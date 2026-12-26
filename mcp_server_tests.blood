@@ -1,0 +1,170 @@
+namespace bleed
+
+priv fn check_mcp_json(result: mcp.Tool.Result) -> str {
+    assert !result.is_error()
+    if result.structured is .Some(o) { o.as_str().to_owned() } else { "" }
+}
+
+/// The text of an error result, or `""` for a success.
+priv fn mcp_failure(name: str, args: str, mut state: ControlSimState) -> str needs { ControlBackend } {
+    let result = handle_bleed_mcp_call(name, args, mut state)
+    if result.is_error() && result.content[0] is .Text(text) { text.clone() } else { "" }
+}
+
+test "the MCP catalog names every tool once and announces the server" {
+    let tools = bleed_mcp_tools()?
+    assert [t.name.clone() for t in tools] == ["bleed_status", "bleed_windows", "bleed_shot", "bleed_input", "bleed_action", "bleed_events"]
+    for t in tools {
+        assert t.description is .Some(_)
+        assert t.input_schema.as_str().contains(r#""additionalProperties":false"#)
+        // Draining events changes the backend, so only the first three are read-only.
+        let read_only = t.name == "bleed_status" || t.name == "bleed_windows" || t.name == "bleed_shot"
+        assert t.annotations is .Some(a) && a.read_only_hint == .Some(read_only)
+    }
+    let _ = mcp.Catalog.new(tools: move tools)?
+    assert bleed_mcp_server_info() == mcp.Implementation { name: "bleed", version: "0.0.1-dev" }
+}
+
+test "MCP status, windows and events return structured snapshots" {
+    let state = control_fixture()
+    provide { ControlBackend.Sim } {
+        let status = std.json.decode<ControlStatus>(check_mcp_json(handle_bleed_mcp_call("bleed_status", "{}", mut state)))?
+        assert status.worlds == state.status.worlds
+        assert status.device_name == "sim"
+        let windows = std.json.decode<McpWindowsResult>(check_mcp_json(handle_bleed_mcp_call("bleed_windows", "{}", mut state)))?
+        assert windows.windows == state.windows
+        assert check_mcp_json(handle_bleed_mcp_call("bleed_events", "{}", mut state))
+            == r#"{"events":[{"FocusChanged":{"win_id":17,"world_id":8}}]}"#
+        assert check_mcp_json(handle_bleed_mcp_call("bleed_events", "{}", mut state)) == r#"{"events":[]}"#
+    }
+}
+
+test "MCP shots show encoded images as image blocks and keep raw pixels in the result" {
+    let state = control_fixture()
+    let target: ControlShotTarget = .Window { win_id: 17, redaction: .Some(.Agent) }
+    let png = ControlShotOutput { width: 1, height: 1, stride: 4, format: "png", blake3_hex: "h", bytes_base64: .Some("iVBO") }
+    let raw = ControlShotOutput { format: "rgba8", ..png.clone() }
+    state.replies.push((target, png.clone()))
+    state.replies.push((target, raw.clone()))
+    provide { ControlBackend.Sim } {
+        let shown = handle_bleed_mcp_call("bleed_shot", r#"{"target":{"Window":{"win_id":17,"redaction":"Agent"}},"format":"png"}"#, mut state)
+        assert shown.content.len() == 2
+        assert shown.content[1] == .Image { data_base64: "iVBO", mime_type: "image/png" }
+        assert std.json.decode<ControlShotOutput>(check_mcp_json(shown))? == ControlShotOutput { bytes_base64: .None, ..png.clone() }
+
+        let plain = handle_bleed_mcp_call("bleed_shot", r#"{"target":{"Window":{"win_id":17,"redaction":"Agent"}},"format":"rgba8"}"#, mut state)
+        assert plain.content.len() == 1
+        assert std.json.decode<ControlShotOutput>(check_mcp_json(plain))? == raw
+        assert state.shots == [(target, "png"), (target, "rgba8")]
+        assert mcp_failure("bleed_shot", r#"{"target":{"Window":{"win_id":17}},"format":"png"}"#, mut state)
+            == "capture failed: no matching shot fixture"
+    }
+}
+
+test "MCP input and action reach the backend" {
+    let state = control_fixture()
+    provide { ControlBackend.Sim } {
+        for args in [
+            r#"{"Key":{"world_id":8,"keycode":38,"pressed":true}}"#
+            r#"{"PointerMotion":{"world_id":8,"x":1.5,"y":-2.0}}"#
+            r#"{"PointerButton":{"world_id":8,"button":272,"pressed":true}}"#
+            r#"{"Text":{"world_id":8,"text":"żółw"}}"#
+        ] {
+            assert check_mcp_json(handle_bleed_mcp_call("bleed_input", args, mut state)) == r#"{"ok":true}"#
+        }
+        assert state.inputs.len() == 4
+        for args in [r#"{"action":"ToggleOverview"}"#, r#"{"action":{"ZoomSet":{"factor":2}}}"#, r#"{"action":{"Spawn":{"world_id":8,"argv":["foot"]}}}"#] {
+            assert check_mcp_json(handle_bleed_mcp_call("bleed_action", args, mut state)) == r#"{"ok":true}"#
+        }
+        assert state.actions.len() == 3
+        assert state.status.zoom_factor == 2.0
+    }
+}
+
+test "MCP reports unknown tools, bad arguments and every ControlError as error results" {
+    let state = control_fixture()
+    provide { ControlBackend.Sim } {
+        assert mcp_failure("bleed_reboot", "{}", mut state) == "invalid params: unknown tool 'bleed_reboot'"
+        for name in ["bleed_status", "bleed_windows", "bleed_events", "bleed_shot", "bleed_input", "bleed_action"] {
+            for args in [r#"{"nope":1}"#, "[", "7"] {
+                assert mcp_failure(name, args, mut state).starts_with("invalid params: ")
+            }
+        }
+        assert state.events.len() == 1
+        assert mcp_failure("bleed_shot", r#"{"target":{"Output":{"output_id":1}},"format":"png"}"#, mut state) == "unknown output 1"
+        for (err, _) in all_control_errors() {
+            state.failure = .Some(err.clone())
+            assert mcp_failure("bleed_action", r#"{"action":"FocusNext"}"#, mut state) == control_error_message(err)
+        }
+        assert state.actions.is_empty()
+    }
+}
+
+/// Runs the stdio server on `requests` after the handshake and returns its response to each.
+priv fn mcp_session_replies(socket_path: str, requests: [str]) -> Vec<str>
+    needs { std.sys.Stdio.CaptureControl, std.sys.Stdio, std.sys.Net, std.sys.Unix }
+    fails { std.sys.IoError }
+{
+    std.sys.Stdio.Capture.feed_text(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}}\n",
+    )
+    std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+    for i in 0..requests.len() {
+        std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":${i + 2},${requests[i]}}\n")
+    }
+    run_bleed_mcp_stdio(socket_path)?
+    std.text.from_utf8_lossy(std.sys.Stdio.Capture.stdout_bytes()).lines()
+}
+
+@timeout(ms: 10000)
+test "the MCP stdio server drives a compositor over its control socket" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("mcp")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("c.sock")?
+        let listener = std.sys.Unix.listen(path, 4)?
+        defer std.sys.Net.close_quiet(move listener)
+        let remote = control_fixture()
+        let (served, lines) = scope {
+            let server = fork { serve_control_sim(listener, remote, 5)? }
+            let lines = try mcp_session_replies(path, [
+                r#""method":"tools/list""#
+                r#""method":"tools/call","params":{"name":"bleed_status"}"#
+                r#""method":"tools/call","params":{"name":"bleed_windows","arguments":{}}"#
+                r#""method":"tools/call","params":{"name":"bleed_action","arguments":{"action":"ToggleOverview"}}"#
+                r#""method":"tools/call","params":{"name":"bleed_input","arguments":{"Text":{"world_id":2,"text":"x"}}}"#
+                r#""method":"tools/call","params":{"name":"bleed_events","arguments":{"bad":1}}"#
+                r#""method":"tools/call","params":{"name":"bleed_events"}"#
+            ])
+            (server.join()?, (move lines)?)
+        }
+        assert lines.len() == 8
+        assert lines[0].contains(r#""name":"bleed""#)
+        assert lines[1].contains(r#""name":"bleed_events""#)
+        assert lines[2].contains(r#""device_name":"sim""#)
+        assert lines[3].contains(r#""app_id":"foot""#)
+        assert lines[4].contains(r#""structuredContent":{"ok":true}"#)
+        assert lines[5].contains("unknown world 2") && lines[5].contains(r#""isError":true"#)
+        assert lines[6].contains(r#""isError":true"#)
+        // The refused call before it took no events.
+        assert lines[7].contains("FocusChanged") && lines[7].contains("OverviewToggled")
+        assert served.status.overview_active
+        assert served.events.is_empty()
+    }
+}
+
+test "the MCP stdio server reports a compositor that is gone from every tool" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Stdio.Capture } {
+        let lines = mcp_session_replies("/nonexistent/c.sock", [
+            r#""method":"tools/call","params":{"name":"bleed_status"}"#
+            r#""method":"tools/call","params":{"name":"bleed_windows"}"#
+            r#""method":"tools/call","params":{"name":"bleed_events"}"#
+            r#""method":"tools/call","params":{"name":"bleed_action","arguments":{"action":"FocusNext"}}"#
+        ])?
+        assert lines.len() == 5
+        for i in 1..5 {
+            assert lines[i].contains(r#""isError":true"#)
+            assert lines[i].contains("No such file or directory")
+        }
+    }
+}

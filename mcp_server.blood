@@ -1,0 +1,155 @@
+/// `bleed mcp`: the MCP tools over [[ControlBackend]], and their stdio server for a compositor's control socket.
+namespace bleed
+
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpNoArgs {}
+
+// MCP requires structured content to be an object.
+@derive(std.Json)
+priv struct McpWindowsResult {
+    windows: Vec<ControlWindowInfo>
+}
+
+@derive(Copy, std.Json)
+priv struct McpDone {
+    ok: bool
+}
+
+priv const NO_ARGS_SCHEMA: str = r#"{"type":"object","properties":{},"additionalProperties":false}"#
+
+priv const REDACTION_SCHEMA: str = r#"{"type":"string","enum":["Screencast","Agent"],"description":"Black out the windows that rules hide from this audience. Without it nothing is blacked out."}"#
+
+priv fn shot_target_schema(kind: str, id: str) -> str {
+    "{\"type\":\"object\",\"properties\":{\"$kind\":{\"type\":\"object\",\"properties\":{\"$id\":{\"type\":\"integer\",\"minimum\":0},\"redaction\":$REDACTION_SCHEMA},\"required\":[\"$id\"],\"additionalProperties\":false}},\"required\":[\"$kind\"],\"additionalProperties\":false}"
+}
+
+priv fn shot_schema() -> str {
+    let format = r#"{"type":"string","description":"Pixel or image format, such as png or rgba8."}"#
+    let targets = "${shot_target_schema("Output", "output_id")},${shot_target_schema("Window", "win_id")}"
+    "{\"type\":\"object\",\"properties\":{\"target\":{\"oneOf\":[$targets]},\"format\":$format},\"required\":[\"target\",\"format\"],\"additionalProperties\":false}"
+}
+
+// Properties instead of a top-level oneOf, which several MCP clients refuse.
+priv const INPUT_SCHEMA: str = r#"{"type":"object","minProperties":1,"maxProperties":1,"properties":{
+"Key":{"type":"object","description":"Press or release a key.","properties":{"world_id":{"type":"integer","minimum":0},"keycode":{"type":"integer","minimum":0,"description":"Linux evdev code."},"pressed":{"type":"boolean"}},"required":["world_id","keycode","pressed"],"additionalProperties":false},
+"PointerMotion":{"type":"object","description":"Move the pointer to a point.","properties":{"world_id":{"type":"integer","minimum":0},"x":{"type":"number"},"y":{"type":"number"}},"required":["world_id","x","y"],"additionalProperties":false},
+"PointerButton":{"type":"object","description":"Press or release a pointer button.","properties":{"world_id":{"type":"integer","minimum":0},"button":{"type":"integer","minimum":0,"description":"Linux evdev code; 272 is the left button."},"pressed":{"type":"boolean"}},"required":["world_id","button","pressed"],"additionalProperties":false},
+"Text":{"type":"object","description":"Type text.","properties":{"world_id":{"type":"integer","minimum":0},"text":{"type":"string"}},"required":["world_id","text"],"additionalProperties":false}},
+"additionalProperties":false}"#
+
+priv const ACTION_SCHEMA: str = r#"{"type":"object","properties":{"action":{"oneOf":[
+{"type":"string","enum":["FocusNext","FocusPrev","WorkspaceNext","WorkspacePrev","ToggleOverview","ToggleFullscreen","ToggleFloating","TogglePinned","CloseWindow"]},
+{"type":"object","properties":{"ZoomSet":{"type":"object","properties":{"factor":{"type":"number","exclusiveMinimum":0}},"required":["factor"],"additionalProperties":false}},"required":["ZoomSet"],"additionalProperties":false},
+{"type":"object","properties":{"Spawn":{"type":"object","properties":{"world_id":{"type":"integer","minimum":0},"argv":{"type":"array","items":{"type":"string"},"minItems":1}},"required":["world_id","argv"],"additionalProperties":false}},"required":["Spawn"],"additionalProperties":false}]}},
+"required":["action"],"additionalProperties":false}"#
+
+/// The name and version the server announces.
+pub fn bleed_mcp_server_info() -> mcp.Implementation {
+    mcp.Implementation { name: "bleed", version: "0.0.1-dev" }
+}
+
+priv fn bleed_tool(name: str, description: str, schema: str, read_only: bool) -> mcp.Tool fails { mcp.Error } {
+    let hints = mcp.Tool.Annotations { read_only_hint: .Some(read_only) }
+    mcp.Tool.new(name.clone(), description.clone(), mcp.Schema.parse(schema)?).with_annotations(move hints)
+}
+
+/// The tools that [[handle_bleed_mcp_call]] runs. Fails only if a schema of this file is malformed.
+pub fn bleed_mcp_tools() -> Vec<mcp.Tool> fails { mcp.Error } {
+    [
+        bleed_tool("bleed_status", "Show the worlds, the outputs, the overview, the zoom and the GPU of the compositor.", NO_ARGS_SCHEMA, true)?
+        bleed_tool("bleed_windows", "List the windows of every world, with their IDs and rectangles.", NO_ARGS_SCHEMA, true)?
+        bleed_tool("bleed_shot", "Capture an output or a window.", shot_schema(), true)?
+        bleed_tool("bleed_input", "Send one key, pointer or text input to a world.", INPUT_SCHEMA, false)?
+        bleed_tool("bleed_action", "Run a window manager action, or spawn a program in a world.", ACTION_SCHEMA, false)?
+        bleed_tool("bleed_events", "Take the events since the last call. Each event is given out once.", NO_ARGS_SCHEMA, false)?
+    ]
+}
+
+/// Runs one tool. Every failure is an error result that the model can read.
+pub fn handle_bleed_mcp_call(name: str, args_json: str, mut state: ControlSimState) -> mcp.Tool.Result
+    needs { ControlBackend }
+{
+    try { call_bleed_tool(name, args_json, mut state)? } catch { e => mcp.Tool.Result.error(control_error_message(e)) }
+}
+
+priv fn call_bleed_tool(name: str, args_json: str, mut state: ControlSimState) -> mcp.Tool.Result
+    needs { ControlBackend }
+    fails { ControlError }
+{
+    match name {
+        "bleed_status" => {
+            let _: McpNoArgs = decode_control_json(args_json)?
+            structured_result(ControlBackend.status(state)?)?
+        }
+        "bleed_windows" => {
+            let _: McpNoArgs = decode_control_json(args_json)?
+            structured_result(McpWindowsResult { windows: ControlBackend.list_windows(state)? })?
+        }
+        "bleed_shot" => {
+            let a: ControlShotParams = decode_control_json(args_json)?
+            shot_result(ControlBackend.shot(mut state, a.target, a.format)?)?
+        }
+        "bleed_input" => {
+            ControlBackend.send_input(mut state, decode_control_json(args_json)?)?
+            structured_result(McpDone { ok: true })?
+        }
+        "bleed_action" => {
+            let a: ControlActionParams = decode_control_json(args_json)?
+            ControlBackend.run_action(mut state, a.action)?
+            structured_result(McpDone { ok: true })?
+        }
+        "bleed_events" => {
+            let _: McpNoArgs = decode_control_json(args_json)?
+            structured_result(ControlEventsResult { events: ControlBackend.drain_events(mut state)? })?
+        }
+        _ => fail .InvalidParams { detail: "unknown tool '$name'" }
+    }
+}
+
+priv fn structured_result<T: std.Json>(value: T) -> mcp.Tool.Result fails { ControlError } {
+    mcp.Tool.Result.structured<T>(value) catch {
+        mcp.Error { message, .. } => fail .BackendFailed { detail: message.clone() }
+    }
+}
+
+/// An encoded image goes out as an image block, which the model can see. Raw pixels stay in `bytes_base64`.
+priv fn shot_result(shot: ControlShotOutput) -> mcp.Tool.Result fails { ControlError } {
+    let is_image = match shot.format { "png" | "webp" | "jpeg" => true, _ => false }
+    if is_image && shot.bytes_base64 is .Some(data) {
+        let result = structured_result(ControlShotOutput { bytes_base64: .None, ..shot.clone() })?
+        result.content.push(.Image { data_base64: data.clone(), mime_type: "image/${shot.format}" })
+        return result
+    }
+    structured_result(shot)?
+}
+
+/// Serves MCP on standard input and output, for the compositor whose control socket is at `socket_path`, until the
+/// client closes them. The compositor may start later, or restart: each call connects anew.
+pub fn run_bleed_mcp_stdio(socket_path: str)
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Unix }
+    fails { std.sys.IoError }
+{
+    let config = mcp.Session.Config {
+        server: bleed_mcp_server_info(),
+        instructions: .Some("bleed is a Wayland compositor. Take world and output IDs from bleed_status and window IDs from bleed_windows."),
+    }
+    // The socket backend needs a state to pass along and never reads it.
+    let state = ControlSimState { status: unreachable_control_status("remote") }
+    provide { ControlBackend.Socket(socket_path) } {
+        try {
+            let session = mcp.Session.new(move config, mcp.Catalog.new(tools: bleed_mcp_tools()?)?)?
+            let runner = mcp.stdio.Runner.new()
+            while runner.next(mut session)? is .Some(event) {
+                if move event is .CallTool(call) {
+                    let result = handle_bleed_mcp_call(call.name, call.arguments_raw, mut state)
+                    // A cancelled call is owed no reply.
+                    let _ = session.reply_tool(call.id, move result)
+                }
+            }
+        } catch {
+            mcp.Error { message, .. } => fail std.sys.io(.Invalid, message)
+            mcp.stdio.Error { message, .. } => fail std.sys.io(.Other { code: std.os.EIO }, message)
+        }
+    }
+}

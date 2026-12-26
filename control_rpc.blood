@@ -1,0 +1,269 @@
+/// JSON-RPC 2.0 over [[ControlBackend]]: the sans-I/O dispatcher the compositor serves, and the [[ControlBackend.Socket]]
+/// client of its Unix socket. One request and one response per line; the client opens a connection per call.
+namespace bleed
+
+/// The longest response line the client accepts: a 4K RGBA shot in base64 takes 44 MiB.
+priv const MAX_CONTROL_RESPONSE: u64 = 67_108_864
+
+/// Bytes asked for by each read of a response.
+priv const CONTROL_READ_CHUNK: u64 = 65_536
+
+/// Every connection carries one request, so they all share an ID.
+priv const CONTROL_REQUEST_ID: i64 = 1
+
+/// Params of `shot`.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ControlShotParams {
+    target: ControlShotTarget
+    format: str
+}
+
+/// Params of `action`. JSON-RPC params must be an object or an array, and an action without a payload is a string.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ControlActionParams {
+    action: ControlAction
+}
+
+/// Result of `subscribe` and `events`.
+@derive(std.Json)
+priv struct ControlEventsResult {
+    events: Vec<ControlEvent>
+}
+
+/// The stable JSON-RPC code of `e`.
+priv fn control_error_code(e: ControlError) -> i32 {
+    match e {
+        .InvalidParams { .. } => jsonrpc.ERR_INVALID_PARAMS
+        .UnknownWorld { .. } => -32001
+        .UnknownOutput { .. } => -32002
+        .UnknownWindow { .. } => -32003
+        .BlockedByTakeover { .. } => -32004
+        .CaptureFailed { .. } => -32005
+        .BackendFailed { .. } => -32006
+    }
+}
+
+priv fn control_error_message(e: ControlError) -> str {
+    match e {
+        .InvalidParams { detail } => "invalid params: $detail"
+        .UnknownWorld { world_id } => "unknown world $world_id"
+        .UnknownOutput { output_id } => "unknown output $output_id"
+        .UnknownWindow { win_id } => "unknown window $win_id"
+        .BlockedByTakeover { client_id } => "input is blocked: client $client_id has taken over"
+        .CaptureFailed { detail } => "capture failed: $detail"
+        .BackendFailed { detail } => "backend failed: $detail"
+    }
+}
+
+/// The error as sent: `data` holds the variant itself, for [[control_error_from_rpc]].
+priv fn control_error_to_rpc(e: ControlError) -> jsonrpc.RpcError {
+    jsonrpc.RpcError.with_data(control_error_code(e), control_error_message(e), e)
+}
+
+/// The variant a server sent. An error that carries none, such as an unknown method, is a `BackendFailed`.
+priv fn control_error_from_rpc(e: jsonrpc.RpcError) -> ControlError {
+    let sent: Option<ControlError> = e.decode_data<ControlError>() catch { std.json.Bad { .. } => .None }
+    if sent is .Some(known) && control_error_code(known) == e.code {
+        return known.clone()
+    }
+    .BackendFailed { detail: "${e.message} (code ${e.code})" }
+}
+
+/// Handles one JSON-RPC 2.0 payload (request, notification or batch) and returns the response without a newline.
+///
+/// Notifications run but are never answered: for a payload of nothing else this returns `""`, and the
+/// transport must then send nothing.
+pub fn dispatch_control_rpc(line: str, mut state: ControlSimState) -> str needs { ControlBackend } {
+    let out = std.bytes.Bytes.new()
+    let incoming = jsonrpc.parse_incoming(line) catch {
+        jsonrpc.Error { code, message, .. } => {
+            jsonrpc.encode_error_into(.Null, jsonrpc.RpcError.new(code, message), mut out)
+            return out.into_str_lossy()
+        }
+    }
+    match move incoming {
+        .Single { item } => answer_control_item(move item, mut state, mut out)
+        .Batch { items } => {
+            for item in move items {
+                let mark = out.len()
+                out.push_byte(if mark == 0 { '[' } else { ',' })
+                let body = out.len()
+                answer_control_item(move item, mut state, mut out)
+                if out.len() == body { out.truncate(mark) }
+            }
+            if out.len() > 0 { out.push_byte(']') }
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Appends the response of one payload item to `out`; a notification appends nothing.
+priv fn answer_control_item(move item: jsonrpc.IncomingItem, mut state: ControlSimState, mut out: std.bytes.Bytes)
+    needs { ControlBackend }
+{
+    match move item {
+        .Invalid { id, error } => jsonrpc.encode_error_into(id, error, mut out)
+        .Request { request } => answer_control_call(request, mut state, mut out)
+        .Notification { notification } => {
+            let ignored = std.bytes.Bytes.new()
+            let request = jsonrpc.Request { id: .Null, method: notification.method, params: notification.params }
+            answer_control_call(request, mut state, mut ignored)
+        }
+    }
+}
+
+priv fn answer_control_call(req: jsonrpc.Request, mut state: ControlSimState, mut out: std.bytes.Bytes)
+    needs { ControlBackend }
+{
+    try {
+        run_control_call(req, mut state, mut out)?
+    } catch {
+        e => jsonrpc.encode_error_into(req.id, control_error_to_rpc(e), mut out)
+    }
+}
+
+/// Runs `req` and appends its response. On failure `out` is untouched.
+priv fn run_control_call(req: jsonrpc.Request, mut state: ControlSimState, mut out: std.bytes.Bytes)
+    needs { ControlBackend }
+    fails { ControlError }
+{
+    match req.method {
+        "status" => jsonrpc.encode_result_into(req.id, ControlBackend.status(state)?, mut out)
+        "windows" => jsonrpc.encode_result_into(req.id, ControlBackend.list_windows(state)?, mut out)
+        "shot" => {
+            let p: ControlShotParams = control_params(req)?
+            jsonrpc.encode_result_into(req.id, ControlBackend.shot(mut state, p.target, p.format)?, mut out)
+        }
+        "input" => {
+            ControlBackend.send_input(mut state, control_params(req)?)?
+            jsonrpc.encode_result_null_into(req.id, mut out)
+        }
+        "action" => {
+            let p: ControlActionParams = control_params(req)?
+            ControlBackend.run_action(mut state, p.action)?
+            jsonrpc.encode_result_null_into(req.id, mut out)
+        }
+        "subscribe" | "events" => {
+            jsonrpc.encode_result_into(req.id, ControlEventsResult { events: ControlBackend.drain_events(mut state)? }, mut out)
+        }
+        _ => jsonrpc.encode_error_into(req.id, jsonrpc.RpcError.method_not_found_name(req.method), mut out)
+    }
+}
+
+priv fn control_params<P: std.Json>(req: jsonrpc.Request) -> P fails { ControlError } {
+    let .Some(raw) = req.params else { fail .InvalidParams { detail: "'${req.method}' needs params" } }
+    decode_control_json(raw)?
+}
+
+priv fn decode_control_json<P: std.Json>(raw: str) -> P fails { ControlError } {
+    std.json.decode<P>(raw) catch { bad => fail .InvalidParams { detail: bad.format() } }
+}
+
+/// Sends `request_line` to the control socket at `socket_path` and returns its response line, without the newline.
+///
+/// Waits as long as the server keeps the connection open. A response that is cut off, or longer than 64 MiB,
+/// fails `BackendFailed`.
+pub fn control_socket_roundtrip(socket_path: str, request_line: str) -> str
+    needs { std.sys.Net, std.sys.Unix }
+    fails { ControlError }
+{
+    if request_line.contains("\n") { fail .InvalidParams { detail: "request spans more than one line" } }
+    let reply = try {
+        exchange_control_line(socket_path, "$request_line\n", MAX_CONTROL_RESPONSE)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail .BackendFailed { detail: "control socket '$socket_path': ${kind.message()}" }
+    }
+    let .Some(line) = reply else {
+        fail .BackendFailed { detail: "control socket '$socket_path' sent no complete response line" }
+    }
+    line.to_str() catch {
+        std.Malformed { .. } => fail .BackendFailed { detail: "response of '$socket_path' is not UTF-8" }
+    }
+}
+
+/// The response line, or `.None` when the peer closes before its newline or it exceeds `max_bytes`.
+priv fn exchange_control_line(socket_path: str, framed: str, max_bytes: u64) -> Option<std.bytes.Bytes>
+    needs { std.sys.Net, std.sys.Unix }
+    fails { std.sys.IoError }
+{
+    let fd = std.sys.Unix.connect(socket_path)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, framed)?
+    let reply = std.bytes.Bytes.new()
+    loop (scanned: u64 = 0) {
+        if scanned > max_bytes { return .None }
+        if std.sys.Net.recv_upto(fd, mut reply, CONTROL_READ_CHUNK)? == 0 { return .None }
+        let end = std.bytes.find_byte(reply, scanned, reply.len(), '\n')
+        if end < reply.len() {
+            if end > max_bytes { return .None }
+            reply.truncate(end)
+            return .Some(reply)
+        }
+        continue(reply.len())
+    }
+}
+
+/// Calls `method` of the control socket and returns its successful response.
+priv fn call_control_socket(socket_path: str, method: str, params_json: Option<str>) -> jsonrpc.Response
+    needs { std.sys.Net, std.sys.Unix }
+    fails { ControlError }
+{
+    let request = jsonrpc.Request { id: .Int { value: CONTROL_REQUEST_ID }, method: method.clone(), params: params_json.clone() }
+    let line = jsonrpc.encode_request(request) catch {
+        jsonrpc.Error { message, .. } => fail .InvalidParams { detail: message.clone() }
+    }
+    let reply = control_socket_roundtrip(socket_path, line)?
+    let response = try {
+        let limits = jsonrpc.Options.default().with_max_payload_bytes(MAX_CONTROL_RESPONSE)
+        jsonrpc.parse_response_view_with(reply, limits)?.to_response()?
+    } catch {
+        jsonrpc.Error { message, .. } => fail .BackendFailed { detail: "malformed response to '$method': $message" }
+    }
+    if response.error() is .Some(e) { fail control_error_from_rpc(e) }
+    if response.id != request.id { fail .BackendFailed { detail: "response to '$method' answers another request" } }
+    response
+}
+
+/// Calls `method` of the control socket and decodes its result.
+priv fn ask_control_socket<T: std.Json>(socket_path: str, method: str, params_json: Option<str> = .None) -> T
+    needs { std.sys.Net, std.sys.Unix }
+    fails { ControlError }
+{
+    let response = call_control_socket(socket_path, method, params_json)?
+    response.decode_result<T>() catch {
+        jsonrpc.Error { message, .. } => fail .BackendFailed { detail: "unexpected result of '$method': $message" }
+    }
+}
+
+/// The compositor behind the control socket at `socket_path`. The `state` of its operations is neither read nor changed.
+pub layer ControlBackend.Socket(socket_path: str): ControlBackend needs { std.sys.Net, std.sys.Unix } {
+    fn status(state: ControlSimState) -> ControlStatus fails { ControlError } {
+        ask_control_socket<ControlStatus>(socket_path, "status")?
+    }
+    fn list_windows(state: ControlSimState) -> Vec<ControlWindowInfo> fails { ControlError } {
+        ask_control_socket<Vec<ControlWindowInfo>>(socket_path, "windows")?
+    }
+    fn shot(mut state: ControlSimState, target: ControlShotTarget, format: str) -> ControlShotOutput fails { ControlError } {
+        let params = std.json.encode(ControlShotParams { target, format: format.clone() })
+        ask_control_socket(socket_path, "shot", .Some(params))?
+    }
+    fn send_input(mut state: ControlSimState, req: ControlInputRequest) fails { ControlError } {
+        let _ = call_control_socket(socket_path, "input", .Some(std.json.encode(req)))?
+    }
+    fn run_action(mut state: ControlSimState, action: ControlAction) fails { ControlError } {
+        let params = std.json.encode(ControlActionParams { action: action.clone() })
+        let _ = call_control_socket(socket_path, "action", .Some(params))?
+    }
+    fn drain_events(mut state: ControlSimState) -> Vec<ControlEvent> fails { ControlError } {
+        let drained = ask_control_socket<ControlEventsResult>(socket_path, "events")?
+        drained.events.clone()
+    }
+}
+
+priv fn unreachable_control_status(why: str) -> ControlStatus {
+    ControlStatus {
+        worlds: [], outputs: [], overview_active: false, zoom_factor: 1.0, device_name: "unavailable: $why", device_gen: 0,
+    }
+}
