@@ -1,0 +1,177 @@
+namespace bleed
+
+priv fn keymap_fixture() -> BleedConfig fails { ConfigError } {
+    parse_bleed_config("""
+        [binds]
+        'Mod+R' = { action = 'enter-submap resize', repeat = false }
+        'Mod+Q' = 'close-window'
+        'Mod+H' = 'focus-prev'
+        Space = { action = 'toggle-overview', repeat = false }
+        XF86AudioMute = { action = { spawn = ['audio', 'mute'] }, allow_when_locked = true }
+        [submaps.resize]
+        H = 'focus-next'
+        X = ['toggle-floating', ['toggle-pinned', 'exit-submap'], 'workspace-next']
+        A = { enter_submap = 'agent' }
+        [submaps.agent]
+        Y = [{ resolve_permission = 'allow-once' }, 'exit-submap']
+        """)?
+}
+
+test "submaps are exclusive and releases follow their own press across transitions" {
+    let cfg = keymap_fixture()?
+    let engine = KeybindEngine.new()
+    let sup = ModMask { bits: MOD_SUPER }
+    let plain = ModMask {}
+    let enter = engine.on_key(cfg, sup, "r", .Press)
+    assert enter is .Consumed { actions, entered_submap, exited_submap } && actions.len() == 1 && entered_submap == .Some("resize") && !exited_submap
+    assert engine.active_submap == .Some("resize")
+    assert engine.on_key(cfg, sup, "Q", .Press) is .PassToClient
+    assert engine.on_key(cfg, plain, "q", .Release) is .PassToClient
+    assert engine.on_key(cfg, sup, "h", .Press) is .PassToClient
+    assert engine.on_key(cfg, plain, "h", .Press) is .Consumed { actions, .. } && actions[0] is .FocusNext
+    assert engine.on_key(cfg, plain, "A", .Press) is .Consumed { .. }
+    assert engine.active_submap == .Some("agent")
+    assert engine.on_key(cfg, plain, "R", .Release) is .SwallowedRelease
+    assert engine.on_key(cfg, sup, "H", .Release) is .SwallowedRelease
+    let answer = engine.on_key(cfg, plain, "y", .Press)
+    assert answer is .Consumed { actions, exited_submap, .. } && exited_submap && actions[0] is .ResolvePermission { decision: .AllowOnce }
+    assert engine.active_submap.is_none()
+    assert engine.on_key(cfg, plain, "Y", .Release) is .SwallowedRelease
+    assert engine.on_key(cfg, plain, "A", .Release) is .SwallowedRelease
+    assert engine.on_key(cfg, plain, "A", .Release) is .PassToClient
+}
+
+test "plain Escape exits an active mode and its release is swallowed only once" {
+    let cfg = keymap_fixture()?
+    let engine = KeybindEngine.new()
+    let plain = ModMask {}
+    assert engine.on_key(cfg, plain, "Escape", .Press) is .PassToClient
+    assert engine.on_key(cfg, plain, "Escape", .Release) is .PassToClient
+    let _ = engine.on_key(cfg, ModMask { bits: MOD_SUPER }, "R", .Press)
+    let result = engine.on_key(cfg, plain, "Escape", .Press)
+    assert result is .Consumed { actions, exited_submap, .. } && exited_submap && actions[0] is .ExitSubmap
+    assert engine.active_submap.is_none()
+    assert engine.on_key(cfg, plain, "Escape", .Release) is .SwallowedRelease
+    assert engine.on_key(cfg, plain, "Escape", .Release) is .PassToClient
+}
+
+test "nested chains flatten synchronously in order and continue after mode exit" {
+    let cfg = keymap_fixture()?
+    let engine = KeybindEngine.new()
+    let sup = ModMask { bits: MOD_SUPER }
+    let _ = engine.on_key(cfg, sup, "R", .Press)
+    let outcome = engine.on_key(cfg, ModMask {}, "X", .Press)
+    assert outcome is .Consumed { exited_submap, entered_submap, .. } && exited_submap && entered_submap.is_none()
+    if outcome is .Consumed { actions, .. } {
+        assert actions.len() == 4
+        assert actions[0] is .ToggleFloating
+        assert actions[1] is .TogglePinned
+        assert actions[2] is .ExitSubmap
+        assert actions[3] is .WorkspaceNext
+    }
+    assert engine.active_submap.is_none()
+    assert engine.on_key(cfg, sup, "Q", .Press) is .Consumed { actions, .. } && actions[0] is .CloseWindow
+    assert engine.on_key(cfg, sup, "Q", .Release) is .SwallowedRelease
+}
+
+test "repeats never duplicate release debt and non-repeating binds do not refire" {
+    let cfg = keymap_fixture()?
+    let engine = KeybindEngine.new()
+    let plain = ModMask {}
+    let sup = ModMask { bits: MOD_SUPER }
+    assert engine.on_key(cfg, plain, "space", .Press) is .Consumed { .. }
+    assert engine.on_key(cfg, sup, "H", .Press) is .Consumed { .. }
+    for _ in 0..50 {
+        assert engine.on_key(cfg, plain, "space", .Repeat) is .SwallowedRelease
+        assert engine.on_key(cfg, sup, "H", .Repeat) is .Consumed { actions, .. } && actions[0] is .FocusPrev
+    }
+    assert engine.on_key(cfg, plain, "Space", .Release) is .SwallowedRelease
+    assert engine.on_key(cfg, plain, "Space", .Release) is .PassToClient
+    assert engine.on_key(cfg, plain, "H", .Release) is .SwallowedRelease
+    assert engine.on_key(cfg, plain, "H", .Release) is .PassToClient
+    assert engine.on_key(cfg, sup, "R", .Press) is .Consumed { .. }
+    assert engine.on_key(cfg, sup, "R", .Repeat) is .SwallowedRelease
+}
+
+test "locking drops modes but not key ownership and filters all non-allowlisted shortcuts" {
+    let cfg = keymap_fixture()?
+    let engine = KeybindEngine.new()
+    let plain = ModMask {}
+    let sup = ModMask { bits: MOD_SUPER }
+    let _ = engine.on_key(cfg, sup, "R", .Press)
+    assert engine.active_submap.is_some()
+    engine.set_locked(true)
+    assert engine.locked && engine.active_submap.is_none()
+    assert engine.on_key(cfg, plain, "R", .Release) is .SwallowedRelease
+    assert engine.on_key(cfg, sup, "Q", .Press) is .PassToClient
+    assert engine.on_key(cfg, sup, "Q", .Release) is .PassToClient
+    for key in ["h", "Space", "a", "Escape"] {
+        assert engine.on_key(cfg, plain, key, .Press) is .PassToClient
+        assert engine.on_key(cfg, plain, key, .Release) is .PassToClient
+    }
+    let media = engine.on_key(cfg, plain, "XF86AudioMute", .Press)
+    assert media is .Consumed { actions, .. } && actions[0] is .Spawn { argv } && argv == ["audio", "mute"]
+    engine.set_locked(false)
+    assert !engine.locked && engine.active_submap.is_none()
+    assert engine.on_key(cfg, plain, "XF86AudioMute", .Release) is .SwallowedRelease
+    assert engine.on_key(cfg, sup, "Q", .Press) is .Consumed { .. }
+}
+
+test "reloading a removed submap recovers on the next press without leaking key ups" {
+    let cfg = keymap_fixture()?
+    let engine = KeybindEngine.new()
+    let sup = ModMask { bits: MOD_SUPER }
+    let _ = engine.on_key(cfg, sup, "R", .Press)
+    let (fresh, err) = reload_bleed_config(cfg, "binds.J='workspace-next'")
+    assert err.is_none()
+    assert engine.on_key(fresh, ModMask {}, "J", .Press) is .Consumed { .. }
+    assert engine.active_submap.is_none()
+    assert engine.on_key(fresh, ModMask {}, "R", .Release) is .SwallowedRelease
+}
+
+test "gestures prefer exact direction, flatten chains, and are disabled while locked" {
+    let cfg = parse_bleed_config("""
+        [[gesture]]
+        kind = 'swipe3'
+        action = 'workspace-prev'
+        [[gesture]]
+        kind = 'swipe3'
+        direction = 'left'
+        action = ['workspace-next', ['toggle-overview', 'focus-next']]
+        [[gesture]]
+        kind = 'pinch4'
+        direction = 'in'
+        action = 'toggle-fullscreen'
+        """)?
+    let engine = KeybindEngine.new()
+    let exact = engine.on_gesture(cfg, .Swipe3, "left")
+    assert exact.len() == 3 && exact[0] is .WorkspaceNext && exact[1] is .ToggleOverview && exact[2] is .FocusNext
+    assert engine.on_gesture(cfg, .Swipe3, "right")[0] is .WorkspacePrev
+    assert engine.on_gesture(cfg, .Swipe4, "left").is_empty()
+    assert engine.on_gesture(cfg, .Pinch4, "out").is_empty()
+    assert engine.on_gesture(cfg, .Pinch4, "in")[0] is .ToggleFullscreen
+    engine.set_locked(true)
+    assert engine.on_gesture(cfg, .Swipe3, "left").is_empty()
+    assert engine.on_gesture(cfg, .Swipe3, "right").is_empty()
+    assert engine.on_gesture(cfg, .Pinch4, "in").is_empty()
+}
+
+test "holding a mode trigger cannot fire its namesake inside the mode or on the lock screen" {
+    let cfg = parse_bleed_config("""
+        [binds]
+        R = 'enter-submap resize'
+        M = { action = 'spawn mute', allow_when_locked = true }
+        [submaps.resize]
+        R = 'close-window'
+        M = 'toggle-pinned'
+        """)?
+    let engine = KeybindEngine.new()
+    let plain = ModMask {}
+    assert engine.on_key(cfg, plain, "R", .Press) is .Consumed { .. }
+    assert engine.on_key(cfg, plain, "R", .Repeat) is .SwallowedRelease
+    assert engine.on_key(cfg, plain, "M", .Press) is .Consumed { .. }
+    engine.set_locked(true)
+    assert engine.on_key(cfg, plain, "M", .Repeat) is .SwallowedRelease
+    assert engine.on_key(cfg, plain, "R", .Release) is .SwallowedRelease
+    assert engine.on_key(cfg, plain, "M", .Press) is .Consumed { .. }
+}

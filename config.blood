@@ -1,0 +1,557 @@
+/// TOML configuration is a value. No filesystem, watcher, process or input state is
+/// touched while building a replacement, including when a late validation fails.
+namespace bleed
+
+/// PermissionLevel is the configured Allow/Ask/Deny. PermissionDecision is a
+/// runtime answer that can include a live request id and must not be persisted.
+pub struct AgentsConfig {
+    pub enabled: bool = false
+    pub default_policy: PermissionLevel = .Allow
+    pub policy_table: PolicyTable = PolicyTable {}
+}
+
+pub struct OutputConfig {
+    pub name: str
+    pub scale_x120: Option<u32> = .None
+    pub axis: Option<ScrollAxis> = .None
+    pub width: Option<u32> = .None
+    pub height: Option<u32> = .None
+    pub refresh_mhz: Option<u32> = .None
+}
+
+pub const MOD_SHIFT: u8 = 1
+pub const MOD_CTRL: u8 = 2
+pub const MOD_ALT: u8 = 4
+pub const MOD_SUPER: u8 = 8
+
+@derive(Copy, std.Eq, std.Show)
+pub struct ModMask { pub bits: u8 = 0 }
+
+pub struct KeyChord {
+    pub mods: ModMask
+    pub key: str
+}
+
+pub struct BindEntry {
+    pub chord: KeyChord
+    pub action: BindAction
+    pub allow_when_locked: bool = false
+    pub repeat: bool = true
+}
+
+pub struct SubmapConfig {
+    pub name: str
+    pub binds: Vec<BindEntry> = []
+}
+
+pub struct GestureBind {
+    pub kind: GestureKind
+    pub direction: str = ""
+    pub action: BindAction
+}
+
+pub struct BleedConfig {
+    pub agents: AgentsConfig = AgentsConfig {}
+    pub outputs: Vec<OutputConfig> = []
+    pub input: DeviceInputConfig = DeviceInputConfig {}
+    pub window_rules: Vec<WindowRule> = []
+    pub binds: Vec<BindEntry> = []
+    pub submaps: Vec<SubmapConfig> = []
+    pub gestures: Vec<GestureBind> = []
+    pub fullscreen_float_policy: FullscreenFloatPolicy = .KeepPinned
+}
+
+@derive(std.Eq, std.Show)
+pub struct ConfigError {
+    pub message: str
+    pub path: str = ""
+}
+
+priv fn super_bind(key: str, move action: BindAction, shift: bool) -> BindEntry {
+    let bits = if shift { MOD_SUPER | MOD_SHIFT } else { MOD_SUPER }
+    BindEntry { chord: KeyChord { mods: ModMask { bits }, key: key.clone() }, action }
+}
+
+/// The default keymap is used only when [binds] is absent. An explicit empty
+/// table disables it; a partial user keymap never inherits surprise shortcuts.
+pub fn default_bleed_config() -> BleedConfig {
+    BleedConfig { binds: [
+        super_bind("Return", .Spawn { argv: ["foot"] }, false),
+        super_bind("Q", .CloseWindow, false),
+        super_bind("H", .FocusPrev, false),
+        super_bind("L", .FocusNext, false),
+        super_bind("J", .WorkspaceNext, false),
+        super_bind("K", .WorkspacePrev, false),
+        super_bind("Tab", .ToggleOverview, false),
+        super_bind("F", .ToggleFullscreen, false),
+        super_bind("Space", .ToggleFloating, true),
+        super_bind("P", .TogglePinned, true),
+    ] }
+}
+
+priv fn config_problem(path: str, message: str) -> ConfigError {
+    ConfigError { path: path.clone(), message: message.clone() }
+}
+
+priv fn unknown_field(path: str) -> ConfigError { config_problem(path, "unknown key") }
+
+priv fn config_table(value: toml.Value, path: str) -> [toml.Entry] fails { ConfigError } {
+    let .Table(entries) = value else { fail config_problem(path, "expected a table") }
+    entries.view_of()
+}
+
+priv fn config_array(value: toml.Value, path: str) -> [toml.Value] fails { ConfigError } {
+    let .Array(items) = value else { fail config_problem(path, "expected an array") }
+    items.view_of()
+}
+
+priv fn config_text(value: toml.Value, path: str) -> str fails { ConfigError } {
+    let .Str(v) = value else { fail config_problem(path, "expected a string") }
+    if v.contains("\0") { fail config_problem(path, "NUL is not allowed in text") }
+    v.clone()
+}
+
+priv fn config_name(value: toml.Value, path: str) -> str fails { ConfigError } {
+    let name = config_text(value, path)?
+    if name.trim().is_empty() { fail config_problem(path, "expected a non-empty name") }
+    name
+}
+
+priv fn config_bool(value: toml.Value, path: str) -> bool fails { ConfigError } {
+    let .Bool(v) = value else { fail config_problem(path, "expected true or false") }
+    v
+}
+
+priv fn config_uint(value: toml.Value, path: str, low: u32, high: u32) -> u32 fails { ConfigError } {
+    if value is .Int(v) && v >= low.to_i64() && v <= high.to_i64() { return v.to_u32() }
+    fail config_problem(path, "expected an integer in $low..$high")
+}
+
+priv fn config_number(value: toml.Value, path: str) -> f64 fails { ConfigError } {
+    match value {
+        .Float(v) => v,
+        .Int(v) => v.to_f64(),
+        _ => fail config_problem(path, "expected a number"),
+    }
+}
+
+priv fn config_level(name: str, path: str) -> PermissionLevel fails { ConfigError } {
+    match name {
+        "allow" => .Allow,
+        "ask" => .Ask,
+        "deny" => .Deny,
+        _ => fail config_problem(path, "expected allow, ask or deny"),
+    }
+}
+
+priv fn config_agent_action(name: str, path: str) -> AgentActionKind fails { ConfigError } {
+    match name.replace("_", "-") {
+        "list-windows" => .ListWindows,
+        "capture-window" => .CaptureWindow,
+        "input-window" => .InputWindow,
+        "manage-human-window" => .ManageHumanWindow,
+        "read-human-clipboard" => .ReadHumanClipboard,
+        "write-human-clipboard" => .WriteHumanClipboard,
+        "rehome-client" => .RehomeClient,
+        "spawn" => .Spawn,
+        _ => fail config_problem(path, "unknown agent action '$name'"),
+    }
+}
+
+priv fn config_permission(value: toml.Value, path: str) -> PermissionRule fails { ConfigError } {
+    let prefix: Option<str> = .None
+    let action: Option<AgentActionKind> = .None
+    let level: Option<PermissionLevel> = .None
+    for e in config_table(value, path)? {
+        let p = "$path.${e.key}"
+        match e.key {
+            "app_id_prefix" => prefix = .Some(config_name(e.value, p)?),
+            "action" => action = .Some(config_agent_action(config_name(e.value, p)?, p)?),
+            "level" => level = .Some(config_level(config_name(e.value, p)?, p)?),
+            _ => fail unknown_field(p),
+        }
+    }
+    let .Some(decision) = level else { fail config_problem("$path.level", "missing allow, ask or deny") }
+    PermissionRule { app_id_prefix: prefix, action, level: decision }
+}
+
+/// [agents] allow/ask/deny lists are app_id prefixes. [[agents.rules]] adds
+/// optional app_id_prefix and action selectors to a required level. Preserve
+/// declaration order; PolicyTable.evaluate owns first-match and deny precedence.
+priv fn config_agents(value: toml.Value) -> AgentsConfig fails { ConfigError } {
+    let cfg = AgentsConfig {}
+    for e in config_table(value, "agents")? {
+        let path = "agents.${e.key}"
+        match e.key {
+            "enabled" => cfg.enabled = config_bool(e.value, path)?,
+            "default_policy" => {
+                let level = config_level(config_name(e.value, path)?, path)?
+                cfg.default_policy = level
+                cfg.policy_table.own_world = level
+                cfg.policy_table.human_read = level
+                cfg.policy_table.human_mutation = level
+                cfg.policy_table.human_clipboard = level
+            },
+            "rules" | "allow" | "ask" | "deny" => {
+                let i: u64 = 0
+                for item in config_array(e.value, path)? {
+                    let p = "$path[$i]"
+                    let rule = if e.key == "rules" {
+                        config_permission(item, p)?
+                    } else {
+                        PermissionRule { app_id_prefix: .Some(config_name(item, p)?), level: config_level(e.key, path)? }
+                    }
+                    cfg.policy_table.rules.push(move rule)
+                    i += 1
+                }
+            },
+            _ => fail unknown_field(path),
+        }
+    }
+    cfg
+}
+
+priv fn config_output(value: toml.Value, path: str, name: Option<str>, mut outputs: Vec<OutputConfig>) fails { ConfigError } {
+    let out = OutputConfig { name: name.clone() ?? "" }
+    for e in config_table(value, path)? {
+        let p = "$path.${e.key}"
+        match e.key {
+            "name" if name.is_none() => out.name = config_name(e.value, p)?,
+            "width" => out.width = .Some(config_uint(e.value, p, 1, MAX_OUTPUT_PX)?),
+            "height" => out.height = .Some(config_uint(e.value, p, 1, MAX_OUTPUT_PX)?),
+            "scale_x120" => out.scale_x120 = .Some(config_uint(e.value, p, 1, std.u32.MAX)?),
+            "refresh_mhz" => out.refresh_mhz = .Some(config_uint(e.value, p, 1, std.u32.MAX)?),
+            "axis" => out.axis = .Some(match config_name(e.value, p)? {
+                "horizontal" => .Horizontal,
+                "vertical" => .Vertical,
+                _ => fail config_problem(p, "expected horizontal or vertical"),
+            }),
+            _ => fail unknown_field(p),
+        }
+    }
+    if out.name.trim().is_empty() || out.name.contains("\0") { fail config_problem(path, "expected a non-empty output name") }
+    if (outputs.any { other => other.name == out.name }) { fail config_problem(path, "duplicate output '${out.name}'") }
+    outputs.push(move out)
+}
+
+priv fn config_input(value: toml.Value) -> DeviceInputConfig fails { ConfigError } {
+    let cfg = DeviceInputConfig {}
+    for e in config_table(value, "input")? {
+        let p = "input.${e.key}"
+        match e.key {
+            "accel" => {
+                let speed = config_number(e.value, p)?
+                if !(speed >= -1.0 && speed <= 1.0) { fail config_problem(p, "expected acceleration in -1..1") }
+                cfg.accel = .Some(speed)
+            },
+            "natural_scroll" => cfg.natural_scroll = .Some(config_bool(e.value, p)?),
+            "tap_to_click" => cfg.tap_to_click = .Some(config_bool(e.value, p)?),
+            "repeat_rate_hz" => cfg.repeat_rate_hz = .Some(config_uint(e.value, p, 0, std.i32.MAX.to_u32())?),
+            "repeat_delay_ms" => cfg.repeat_delay_ms = .Some(config_uint(e.value, p, 0, std.i32.MAX.to_u32())?),
+            "xkb_layout" => cfg.xkb_layout = .Some(config_name(e.value, p)?),
+            "xkb_variant" => cfg.xkb_variant = .Some(config_text(e.value, p)?),
+            _ => fail unknown_field(p),
+        }
+    }
+    cfg
+}
+
+priv fn config_width(value: toml.Value, path: str) -> ColumnWidthSpec fails { ConfigError } {
+    let fields = config_table(value, path)?
+    if fields.len() != 1 { fail config_problem(path, "set exactly one of proportion or fixed_px") }
+    let e = fields[0]
+    let p = "$path.${e.key}"
+    match e.key {
+        "proportion" => {
+            let share = config_number(e.value, p)?
+            if !(share > 0.0 && share <= 1.0) || share.to_f32() == 0.0 {
+                fail config_problem(p, "expected a positive proportion up to 1")
+            }
+            .Proportion { ratio: share.to_f32() }
+        },
+        "fixed_px" => .FixedPx { px: config_uint(e.value, p, 1, std.i32.MAX.to_u32())?.to_i32() },
+        _ => fail unknown_field(p),
+    }
+}
+
+priv fn config_window(value: toml.Value, path: str) -> WindowRule fails { ConfigError } {
+    let selectors: Vec<WindowPredicate> = []
+    let rule = WindowRule { matcher: .AllOf { items: [] } }
+    for e in config_table(value, path)? {
+        let p = "$path.${e.key}"
+        match e.key {
+            "app_id" => selectors.push(.AppId { exact: config_name(e.value, p)? }),
+            "app_id_prefix" => selectors.push(.AppIdPrefix { prefix: config_name(e.value, p)? }),
+            "title_contains" => selectors.push(.TitleContains { needle: config_name(e.value, p)? }),
+            "output" => selectors.push(.Output { name: config_name(e.value, p)? }),
+            "spawn_token" => selectors.push(.SpawnToken { token: config_name(e.value, p)? }),
+            "default_width" => rule.default_width = .Some(config_width(e.value, p)?),
+            "floating" => rule.floating = config_bool(e.value, p)?,
+            "pinned" => rule.pinned = config_bool(e.value, p)?,
+            "block_out" => {
+                for item in config_array(e.value, p)? {
+                    let target: BlockOut = match config_name(item, p)? {
+                        "agent" => .Agent,
+                        "screencast" => .Screencast,
+                        _ => fail config_problem(p, "expected agent or screencast"),
+                    }
+                    if rule.block_out.contains(target) { fail config_problem(p, "duplicate block-out target") }
+                    rule.block_out.push(target)
+                }
+            },
+            _ => fail unknown_field(p),
+        }
+    }
+    rule.matcher = .AllOf { items: selectors }
+    rule
+}
+
+priv fn config_chord(text: str, path: str) -> KeyChord fails { ConfigError } {
+    let parts = text.split("+")
+    let key = parts.pop() ?? ""
+    if key.is_empty() || key.contains("\0") || key.split_whitespace().len() != 1 || key.trim() != key {
+        fail config_problem(path, "expected a keysym after the modifiers")
+    }
+    let bits: u8 = 0
+    for part in parts {
+        let bit: u8 = match std.text.ascii_lower_str(part) {
+            "shift" => MOD_SHIFT,
+            "ctrl" | "control" => MOD_CTRL,
+            "alt" => MOD_ALT,
+            "super" | "mod" => MOD_SUPER,
+            _ => fail config_problem(path, "unknown modifier '$part'"),
+        }
+        if (bits & bit) != 0 { fail config_problem(path, "duplicate modifier '$part'") }
+        bits = bits | bit
+    }
+    KeyChord { mods: ModMask { bits }, key }
+}
+
+priv fn config_command(tag: str, value: toml.Value, path: str) -> BindAction fails { ConfigError } {
+    match tag.replace("_", "-") {
+        "enter-submap" => .EnterSubmap { name: config_name(value, path)? },
+        "toggle-scratch" => .ToggleScratch { name: config_name(value, path)? },
+        "run-script" => .RunScript { source: config_name(value, path)? },
+        "spawn" => {
+            let argv: Vec<str> = []
+            if value is .Str(_) {
+                argv = config_name(value, path)?.split_whitespace()
+            } else {
+                for arg in config_array(value, path)? { argv.push(config_text(arg, "$path[${argv.len()}]")?) }
+            }
+            if argv.is_empty() || argv[0].trim().is_empty() { fail config_problem(path, "spawn needs an executable") }
+            .Spawn { argv }
+        },
+        "resolve-permission" => {
+            let decision: PermissionReply = match config_name(value, path)?.replace("_", "-") {
+                "allow-once" => .AllowOnce,
+                "allow-session" => .AllowSession,
+                "allow-always" => .AllowAlways,
+                "deny" => .Deny,
+                _ => fail config_problem(path, "expected allow-once, allow-session, allow-always or deny"),
+            }
+            .ResolvePermission { decision }
+        },
+        _ => fail config_problem(path, "unknown action '$tag' or unexpected argument"),
+    }
+}
+
+priv fn config_action(value: toml.Value, path: str) -> BindAction fails { ConfigError } {
+    match value {
+        .Array(items) => {
+            if items.is_empty() { fail config_problem(path, "expected at least one action") }
+            let actions: Vec<BindAction> = []
+            for item in items { actions.push(config_action(item, "$path[${actions.len()}]")?) }
+            .Chain { actions }
+        },
+        .Table(entries) => {
+            if entries.len() != 1 { fail config_problem(path, "expected one action and its argument") }
+            let cmd = entries[0]
+            config_command(cmd.key, cmd.value, "$path.${cmd.key}")?
+        },
+        .Str(v) => {
+            let pair = std.text.split_once(v, " ") ?? std.text.Pair { before: v.clone(), after: "" }
+            if pair.before != v {
+                return config_command(pair.before, .Str(pair.after.trim()), path)?
+            }
+            match v.replace("_", "-") {
+                "focus-next" => .FocusNext,
+                "focus-prev" => .FocusPrev,
+                "workspace-next" => .WorkspaceNext,
+                "workspace-prev" => .WorkspacePrev,
+                "toggle-overview" => .ToggleOverview,
+                "toggle-fullscreen" => .ToggleFullscreen,
+                "toggle-floating" => .ToggleFloating,
+                "toggle-pinned" => .TogglePinned,
+                "close-window" => .CloseWindow,
+                "exit-submap" => .ExitSubmap,
+                "takeover" => .Takeover,
+                "release" => .Release,
+                _ => fail config_problem(path, "unknown or incomplete action '$v'"),
+            }
+        },
+        _ => fail config_problem(path, "expected an action string, argument table or chain"),
+    }
+}
+
+priv fn config_bind(move chord: KeyChord, value: toml.Value, path: str) -> BindEntry fails { ConfigError } {
+    if value.get("action") is .Some(action) {
+        let bind = BindEntry { chord, action: config_action(action, "$path.action")? }
+        for e in config_table(value, path)? {
+            let p = "$path.${e.key}"
+            match e.key {
+                "action" => {},
+                "allow_when_locked" => bind.allow_when_locked = config_bool(e.value, p)?,
+                "repeat" => bind.repeat = config_bool(e.value, p)?,
+                _ => fail unknown_field(p),
+            }
+        }
+        return bind
+    }
+    BindEntry { chord, action: config_action(value, path)? }
+}
+
+priv fn config_binds(value: toml.Value, path: str) -> Vec<BindEntry> fails { ConfigError } {
+    let binds: Vec<BindEntry> = []
+    for e in config_table(value, path)? {
+        let p = "$path.${e.key}"
+        let chord = config_chord(e.key, p)?
+        if (binds.any { b => b.chord.mods == chord.mods && std.text.eq_ignore_ascii_case(b.chord.key, chord.key) }) {
+            fail config_problem(p, "duplicate key chord")
+        }
+        let bind = config_bind(move chord, e.value, p)?
+        if path != "binds" && bind.chord.mods.bits == 0 && std.text.eq_ignore_ascii_case(bind.chord.key, "Escape") {
+            if !(bind.action is .ExitSubmap) { fail config_problem(p, "plain Escape is reserved for exit-submap") }
+        }
+        binds.push(move bind)
+    }
+    binds
+}
+
+priv fn config_gesture(value: toml.Value, path: str) -> GestureBind fails { ConfigError } {
+    let kind: Option<GestureKind> = .None
+    let action: Option<BindAction> = .None
+    let direction: str = ""
+    for e in config_table(value, path)? {
+        let p = "$path.${e.key}"
+        match e.key {
+            "kind" => kind = .Some(match config_name(e.value, p)? {
+                "swipe3" => .Swipe3,
+                "swipe4" => .Swipe4,
+                "pinch3" => .Pinch3,
+                "pinch4" => .Pinch4,
+                _ => fail config_problem(p, "expected swipe3, swipe4, pinch3 or pinch4"),
+            }),
+            "direction" => direction = config_text(e.value, p)?,
+            "action" => action = .Some(config_action(e.value, p)?),
+            _ => fail unknown_field(p),
+        }
+    }
+    let .Some(k) = kind else { fail config_problem("$path.kind", "missing gesture kind") }
+    let .Some(a) = action else { fail config_problem("$path.action", "missing gesture action") }
+    let valid = match k {
+        .Swipe3 | .Swipe4 => direction == "left" || direction == "right" || direction == "up" || direction == "down",
+        .Pinch3 | .Pinch4 => direction == "in" || direction == "out",
+    }
+    if !direction.is_empty() && !valid { fail config_problem("$path.direction", "use left/right/up/down for swipe, in/out for pinch") }
+    GestureBind { kind: k, direction, action: a }
+}
+
+priv fn validate_submap_refs(action: BindAction, maps: Vec<SubmapConfig>, path: str) fails { ConfigError } {
+    match action {
+        .EnterSubmap { name } => {
+            if !(maps.any { m => m.name == name }) { fail config_problem(path, "unknown submap '$name'") }
+        },
+        .Chain { actions } => {
+            for i in 0..actions.len() { validate_submap_refs(actions[i], maps, "$path[$i]")? }
+        },
+        _ => {},
+    }
+}
+
+/// The ordered TOML tree is used directly, including arrays of inline tables
+/// emitted by pkgs.formats.toml. Examples (see config_tests for a full file):
+///   [binds]
+///   'Super+Return' = { spawn = ['foot', '--title', 'two words'] }
+///   'Mod+R' = { action = 'enter-submap resize', repeat = false }
+///   [submaps.resize]
+///   H = ['focus-prev', 'exit-submap']
+///   [[gesture]]
+///   kind = 'swipe3'
+///   direction = 'left'
+///   action = 'workspace-next'
+/// Spawn strings split on whitespace, never via a shell. Use an argv array for
+/// exact argument boundaries. An omitted gesture direction is a wildcard.
+pub fn parse_bleed_config(toml_text: str) -> BleedConfig fails { ConfigError } {
+    let root = toml.parse(toml_text) catch {
+        err => fail config_problem("TOML ${err.line}:${err.col}", err.msg),
+    }
+    let cfg = BleedConfig {}
+    let has_binds = false
+    for e in config_table(root, "root")? {
+        match e.key {
+            "agents" => cfg.agents = config_agents(e.value)?,
+            "input" => cfg.input = config_input(e.value)?,
+            "output" => {
+                let items = config_array(e.value, e.key)?
+                for i in 0..items.len() { config_output(items[i], "output[$i]", .None, mut cfg.outputs)? }
+            },
+            "outputs" => {
+                for out in config_table(e.value, e.key)? {
+                    config_output(out.value, "outputs.${out.key}", .Some(out.key.clone()), mut cfg.outputs)?
+                }
+            },
+            "window-rule" => {
+                for item in config_array(e.value, e.key)? {
+                    let path = "window-rule[${cfg.window_rules.len()}]"
+                    cfg.window_rules.push(config_window(item, path)?)
+                }
+            },
+            "binds" => {
+                has_binds = true
+                cfg.binds = config_binds(e.value, e.key)?
+            },
+            "submaps" => {
+                for sub in config_table(e.value, e.key)? {
+                    let path = "submaps.${sub.key}"
+                    if sub.key.trim().is_empty() || sub.key.contains("\0") { fail config_problem(path, "invalid submap name") }
+                    let binds = config_binds(sub.value, path)?
+                    cfg.submaps.push(SubmapConfig { name: sub.key.clone(), binds })
+                }
+            },
+            "gesture" => {
+                for item in config_array(e.value, e.key)? {
+                    let path = "gesture[${cfg.gestures.len()}]"
+                    let g = config_gesture(item, path)?
+                    if (cfg.gestures.any { old => old.kind == g.kind && old.direction == g.direction }) {
+                        fail config_problem(path, "duplicate gesture")
+                    }
+                    cfg.gestures.push(move g)
+                }
+            },
+            "fullscreen_float_policy" => cfg.fullscreen_float_policy = match config_name(e.value, e.key)?.replace("_", "-") {
+                "hide-all" => .HideAll,
+                "keep-pinned" => .KeepPinned,
+                _ => fail config_problem(e.key, "expected hide-all or keep-pinned"),
+            },
+            _ => fail unknown_field(e.key),
+        }
+    }
+    if !has_binds { cfg.binds = default_bleed_config().binds }
+    // Resolve only after the entire file is known. Forward references and
+    // cycles between named submaps are valid, dangling targets are not.
+    for b in cfg.binds { validate_submap_refs(b.action, cfg.submaps, "binds.${b.chord.key}")? }
+    for m in cfg.submaps {
+        for b in m.binds { validate_submap_refs(b.action, cfg.submaps, "submaps.${m.name}.${b.chord.key}")? }
+    }
+    for i in 0..cfg.gestures.len() { validate_submap_refs(cfg.gestures[i].action, cfg.submaps, "gesture[$i].action")? }
+    cfg
+}
+
+/// A failed reload is a HUD notification, not a partially applied configuration.
+pub fn reload_bleed_config(current: BleedConfig, new_toml: str) -> (BleedConfig, Option<str>) {
+    let next = parse_bleed_config(new_toml) catch {
+        err => return (current.clone(), .Some("Config ${err.path}: ${err.message}")),
+    }
+    (next, .None)
+}

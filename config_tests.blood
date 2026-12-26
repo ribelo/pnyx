@@ -1,0 +1,216 @@
+namespace bleed
+
+test "human defaults only apply when the binds table is absent" {
+    let cfg = parse_bleed_config("")?
+    assert !cfg.agents.enabled
+    assert cfg.agents.default_policy == .Allow
+    assert cfg.agents.policy_table.human_clipboard == .Ask
+    assert cfg.fullscreen_float_policy == .KeepPinned
+    assert cfg.binds.len() == 10
+    assert cfg.binds[0].chord.key == "Return"
+    assert cfg.binds[0].action is .Spawn { argv } && argv == ["foot"]
+    assert cfg.binds[1].action is .CloseWindow
+    assert cfg.binds[2].action is .FocusPrev
+    assert cfg.binds[3].action is .FocusNext
+    assert cfg.binds[4].action is .WorkspaceNext
+    assert cfg.binds[5].action is .WorkspacePrev
+    assert cfg.binds[6].action is .ToggleOverview
+    assert cfg.binds[7].action is .ToggleFullscreen
+    assert cfg.binds[8].action is .ToggleFloating
+    assert cfg.binds[9].action is .TogglePinned
+    assert cfg.binds[9].chord.mods.bits == (MOD_SUPER | MOD_SHIFT)
+    assert parse_bleed_config("[binds]")?.binds.is_empty()
+}
+
+test "TOML maps to ordered rules, per-output settings, input and named modes" {
+    let cfg = parse_bleed_config("""
+        fullscreen_float_policy = 'hide-all'
+        [agents]
+        enabled = true
+        default_policy = 'ask'
+        [[agents.rules]]
+        app_id_prefix = 'org.term'
+        action = 'capture-window'
+        level = 'allow'
+        [[agents.rules]]
+        app_id_prefix = 'org.term.private'
+        level = 'deny'
+
+        [[output]]
+        name = 'DP-1'
+        scale_x120 = 150
+        axis = 'horizontal'
+        width = 3840
+        height = 2160
+        refresh_mhz = 60000
+        [outputs.'HDMI-A-1']
+        axis = 'vertical'
+
+        [input]
+        accel = -0.75
+        natural_scroll = true
+        tap_to_click = false
+        repeat_rate_hz = 30
+        repeat_delay_ms = 250
+        xkb_layout = 'pl,us'
+        xkb_variant = ''
+
+        [[window-rule]]
+        app_id_prefix = 'org.'
+        title_contains = 'notes'
+        output = 'DP-1'
+        spawn_token = 'abc'
+        default_width = { proportion = 0.5 }
+        floating = true
+        pinned = true
+        block_out = ['screencast', 'agent']
+        [[window-rule]]
+        app_id = 'foot'
+        default_width = { fixed_px = 900 }
+
+        [binds]
+        'Super+Return' = { spawn = ['foot', '--title', 'two words', ''] }
+        'Mod+Shift+Q' = { action = ['toggle-overview', 'enter-submap resize'], repeat = false }
+        'Ctrl+Alt+L' = { action = 'spawn lock', allow_when_locked = true }
+        [submaps.resize]
+        L = ['focus-next', 'exit-submap']
+        [[gesture]]
+        kind = 'swipe4'
+        direction = 'left'
+        action = 'workspace-next'
+        """)?
+    assert cfg.fullscreen_float_policy == .HideAll
+    assert cfg.agents.enabled && cfg.agents.default_policy == .Ask
+    let table = cfg.agents.policy_table
+    assert table.rules.len() == 2
+    assert table.rules[0].level == .Allow && table.rules[1].level == .Deny
+    assert table.evaluate(PolicyTarget { app_id: "org.term" }, .CaptureWindow) == .Allow
+    assert table.evaluate(PolicyTarget { app_id: "org.term.private" }, .CaptureWindow) == .Deny
+    assert table.evaluate(PolicyTarget { app_id: "org.term" }, .ListWindows) == .Ask
+    assert cfg.outputs.len() == 2
+    let first = cfg.outputs[0]
+    assert first.name == "DP-1" && first.scale_x120 == .Some(150)
+    assert first.axis == .Some(.Horizontal) && first.width == .Some(3840)
+    assert first.height == .Some(2160) && first.refresh_mhz == .Some(60000)
+    assert cfg.outputs[1].name == "HDMI-A-1" && cfg.outputs[1].axis == .Some(.Vertical)
+    assert cfg.input.accel == .Some(-0.75) && cfg.input.natural_scroll == .Some(true)
+    assert cfg.input.tap_to_click == .Some(false) && cfg.input.repeat_rate_hz == .Some(30)
+    assert cfg.input.repeat_delay_ms == .Some(250) && cfg.input.xkb_layout == .Some("pl,us")
+    assert cfg.input.xkb_variant == .Some("")
+    assert cfg.window_rules.len() == 2
+    let rule = cfg.window_rules[0]
+    let info = WindowMatchInfo { app_id: "org.term", title: "my notes", output_name: "DP-1", spawn_token: "abc" }
+    assert rule.matcher.matches(info)
+    info.spawn_token = "wrong"
+    assert !rule.matcher.matches(info)
+    assert rule.default_width is .Some(.Proportion { ratio }) && ratio == 0.5
+    assert rule.floating && rule.pinned
+    assert rule.block_out == [.Screencast, .Agent]
+    assert cfg.window_rules[1].matcher.matches(WindowMatchInfo { app_id: "foot" })
+    assert cfg.window_rules[1].default_width is .Some(.FixedPx { px }) && px == 900
+    assert cfg.binds.len() == 3 && cfg.binds[0].chord.key == "Return"
+    assert cfg.binds[0].action is .Spawn { argv } && argv == ["foot", "--title", "two words", ""]
+    assert cfg.binds[1].chord.mods.bits == (MOD_SUPER | MOD_SHIFT) && !cfg.binds[1].repeat
+    assert cfg.binds[1].action is .Chain { actions } && actions.len() == 2
+    assert cfg.binds[2].allow_when_locked && cfg.binds[2].chord.mods.bits == (MOD_CTRL | MOD_ALT)
+    assert cfg.submaps.len() == 1 && cfg.submaps[0].name == "resize"
+    assert cfg.submaps[0].binds[0].chord.key == "L"
+    assert cfg.gestures.len() == 1 && cfg.gestures[0].kind == .Swipe4
+    assert cfg.gestures[0].direction == "left" && cfg.gestures[0].action is .WorkspaceNext
+}
+
+test "inline tables and shorthand policy lists preserve order and deny vetoes" {
+    let cfg = parse_bleed_config("""
+        agents = { allow = ['org.'], ask = ['app'], deny = ['org.private'] }
+        window-rule = [{ app_id = 'z' }, { app_id = 'a' }]
+        output = [{ name = 'DP-1' }]
+        """)?
+    let table = cfg.agents.policy_table
+    assert table.rules.len() == 3 && table.rules[1].level == .Ask
+    assert table.evaluate(PolicyTarget { app_id: "org.private" }, .Spawn) == .Deny
+    assert table.evaluate(PolicyTarget { app_id: "org.public" }, .Spawn) == .Allow
+    assert cfg.window_rules[0].matcher.matches(WindowMatchInfo { app_id: "z" })
+    assert cfg.window_rules[1].matcher.matches(WindowMatchInfo { app_id: "a" })
+    assert cfg.outputs[0].name == "DP-1"
+}
+
+priv fn config_rejected(src: str, where: str) -> bool {
+    let _ = parse_bleed_config(src) catch {
+        err => return err.path.contains(where) && !err.message.is_empty(),
+    }
+    false
+}
+
+test "unknown keys fail at their actual schema path" {
+    assert config_rejected("[agent]", "agent")
+    assert config_rejected("agents.enable = true", "agents.enable")
+    assert config_rejected("[[agents.rules]]\nlevle = 'deny'", "agents.rules[0].levle")
+    assert config_rejected("outputs.DP.wdith = 4", "outputs.DP.wdith")
+    assert config_rejected("input.tapp = false", "input.tapp")
+    assert config_rejected("[[window-rule]]\ndefault_width.pix = 4", "window-rule[0].default_width.pix")
+    assert config_rejected("[binds]\nX = { action = 'release', repaet = false }", "binds.X.repaet")
+    assert config_rejected("[submaps.m]\nX = { spwan = ['foot'] }", "submaps.m.X.spwan")
+    assert config_rejected("[[gesture]]\ndir = 'left'", "gesture[0].dir")
+}
+
+test "wrong types, invalid ranges, missing fields and ambiguous bindings fail" {
+    assert config_rejected("agents.enabled = 'yes'", "agents.enabled")
+    assert config_rejected("agents.default_policy = 'permissive'", "agents.default_policy")
+    assert config_rejected("[[agents.rules]]", "level")
+    assert config_rejected("[[output]]\nwidth = 1", "output[0]")
+    assert config_rejected("outputs.DP.scale_x120 = 4294967296", "scale_x120")
+    assert config_rejected("outputs.DP.width = 0", "width")
+    assert config_rejected("output = [{name = 'DP'}]\n[outputs.DP]", "outputs.DP")
+    assert config_rejected("input.accel = nan", "accel")
+    assert config_rejected("input.repeat_rate_hz = -1", "repeat_rate_hz")
+    assert config_rejected("[[window-rule]]\ndefault_width.proportion = inf", "proportion")
+    assert config_rejected("[[window-rule]]\ndefault_width.fixed_px = 2147483648", "fixed_px")
+    assert config_rejected("[[window-rule]]\nblock_out = ['record']", "block_out")
+    assert config_rejected("[binds]\n'Super+Mod+Q' = 'release'", "binds")
+    assert config_rejected("[binds]\n'Mod+' = 'release'", "binds")
+    assert config_rejected("[binds]\n'Hypre+Q' = 'release'", "binds")
+    assert config_rejected("[binds]\n'Mod+Q' = 'release'\n'Super+q' = 'takeover'", "Super+q")
+    assert config_rejected("binds.X = 'typo'", "binds.X")
+    assert config_rejected("binds.X = []", "binds.X")
+    assert config_rejected("submaps.mode.Escape = 'release'", "submaps.mode.Escape")
+    assert config_rejected("binds.X.spawn = []", "binds.X.spawn")
+    assert config_rejected("gesture = [{kind='pinch3',direction='up',action='release'}]", "direction")
+}
+
+test "submap reference validation covers nested chains, modes and gestures" {
+    assert config_rejected("binds.R = ['release', ['enter-submap missing']]", "binds.R[1][0]")
+    assert config_rejected("submaps.resize.T.enter_submap = 'missing'", "submaps.resize.T")
+    assert config_rejected("[[gesture]]\nkind='pinch3'\naction='enter-submap missing'", "gesture[0]")
+    let cfg = parse_bleed_config("submaps.a.B.enter_submap='b'\nsubmaps.b.A.enter_submap='a'")?
+    assert cfg.submaps.len() == 2
+}
+
+test "reload returns the complete old config and a HUD message on syntax or schema errors" {
+    let old = parse_bleed_config("agents.enabled=true\noutputs.DP.width=1920\nbinds.Q='close-window'")?
+    let (a, syntax) = reload_bleed_config(old, "[input\n")
+    assert syntax is .Some(text) && text.contains("TOML 1:")
+    assert a.agents.enabled && a.outputs[0].width == .Some(1920) && a.binds[0].action is .CloseWindow
+    let (b, schema) = reload_bleed_config(a, "agents.enabled=false\noutputs.DP.width=200\ninput.typo=1")
+    assert schema is .Some(message) && message.contains("input.typo")
+    assert b.agents.enabled && b.outputs[0].width == .Some(1920) && b.binds.len() == 1
+    let (c, ok) = reload_bleed_config(b, "[binds]\nH='focus-prev'")
+    assert ok.is_none() && !c.agents.enabled && c.outputs.is_empty() && c.binds[0].action is .FocusPrev
+    assert old.agents.enabled && old.binds[0].action is .CloseWindow
+}
+
+test "reload preserves owned long text and exact argv boundaries beyond the TOML lifetime" {
+    let cfg = parse_bleed_config("""
+        [binds]
+        X = [{ spawn = ['tool', 'a sufficiently long argument with spaces'] }, { run_script = 'do something longer than an inline string' }]
+        [outputs.'A long display connector name with spaces']
+        axis = 'vertical'
+        """)?
+    let (preserved, error) = reload_bleed_config(cfg, "input.natural_scroll = 5")
+    assert error.is_some()
+    assert preserved.outputs[0].name == "A long display connector name with spaces"
+    assert preserved.binds[0].action is .Chain { actions } && actions.len() == 2
+    if preserved.binds[0].action is .Chain { actions } {
+        assert actions[0] is .Spawn { argv } && argv[1] == "a sufficiently long argument with spaces"
+        assert actions[1] is .RunScript { source } && source == "do something longer than an inline string"
+    }
+}
