@@ -1,0 +1,130 @@
+/// One linear handle owns the Vulkan device, offscreen targets, and retained
+/// descriptors. RendererState's simulation cache is not shared with the GPU.
+namespace bleed
+
+@repr(transparent) @derive(Copy)
+priv struct VkPointer { priv raw: u64 }
+
+/// The pointer returned by open is nullable. All arrays are call-scoped borrows.
+pub extern service BleedVk {
+    priv fn open(prefer_software: bool, mut status: i32) -> Option<VkPointer> = "bleed_vk_open";
+    priv fn close(raw: u64) = "bleed_vk_close";
+    priv fn device_name(raw: u64, mut bytes: [u8]) -> u64 = "bleed_vk_device_name";
+    priv fn import_shm(raw: u64, id: u64, width: u32, height: u32, pixels: [u8]) -> i32 = "bleed_vk_import_shm";
+    priv fn import_dmabuf(raw: u64, id: u64, width: u32, height: u32, fourcc: u32, modifier: u64,
+        usage: u32, fd: i32, stride: u32, offset: u32, allocation_bytes: u64) -> i32 = "bleed_vk_import_dmabuf";
+    priv fn retire(raw: u64, id: u64) -> i32 = "bleed_vk_retire_buffer";
+    priv fn submit(raw: u64, header: OutputDrawHeader, rects: [DrawRect], quads: [DrawQuad],
+        glyphs: [HudGlyphQuad], mut fd: i32) -> i32 = "bleed_vk_submit_output";
+    priv fn capture(raw: u64, output: u64, x: u32, y: u32, width: u32, height: u32,
+        mut event: i32, mut memfd: i32) -> i32 = "bleed_vk_capture_output";
+    priv fn reset(raw: u64) -> i32 = "bleed_vk_reset_device";
+    priv fn counters(raw: u64, mut images: u64, mut bytes: u64, mut fds: u64, mut generation: u64) = "bleed_vk_counters";
+    priv fn inject(raw: u64) = "bleed_vk_inject_device_lost";
+    fn close_fd(fd: i32) = "bleed_vk_close_fd";
+    fn poll(fd: i32, timeout_ms: i32) -> bool = "bleed_vk_poll";
+    fn seals(fd: i32) -> i32 = "bleed_vk_seals";
+    priv fn read_capture(fd: i32, mut bytes: [u8]) -> i32 = "bleed_vk_read_capture";
+}
+
+priv fn vk_status(code: i32) fails { RendererError } {
+    match code {
+        0 => (),
+        1 => fail .DeviceLost,
+        2 => fail .OutOfMemory,
+        3 => fail .UnsupportedModifier,
+        4 => fail .InvalidDescriptor,
+        6 => fail .ReadbackFailed,
+        _ => fail .SubmitFailed,
+    }
+}
+
+/// Software explicitly requires a CPU device. Otherwise prefer a discrete GPU
+/// with a matching PCI render node, falling back to CPU on headless systems.
+pub fn RendererHandle.open_vulkan(prefer_software: bool) -> RendererHandle needs { BleedVk } fails { RendererError } {
+    let status: i32 = 0
+    let .Some(ptr) = BleedVk.open(prefer_software, mut status) else {
+        vk_status(status)?
+        fail .SubmitFailed
+    }
+    RendererHandle.from_raw(ptr.raw)
+}
+
+pub fn RendererHandle.close_vulkan(move handle: RendererHandle) needs { BleedVk } {
+    BleedVk.close(RendererHandle.into_raw(move handle))
+}
+
+pub fn RendererHandle.device_name(handle: RendererHandle) -> str needs { BleedVk } fails { std.Malformed } {
+    let bytes = Vec.filled<u8>(256, 0)
+    let count = BleedVk.device_name(handle.raw(), mut bytes)
+    std.text.from_utf8_slice(bytes[0..count])?
+}
+
+pub fn RendererHandle.inject_device_lost(handle: RendererHandle) needs { BleedVk } {
+    BleedVk.inject(handle.raw())
+}
+
+/// Read after fence_fd becomes readable. Reject incomplete or unsealed data.
+pub fn CaptureResult.read_rgba8(result: CaptureResult) -> Vec<u8> needs { BleedVk } fails { RendererError } {
+    let bytes = Vec.filled<u8>(result.byte_len, 0)
+    vk_status(BleedVk.read_capture(result.memfd, mut bytes))?
+    move bytes
+}
+
+pub fn CaptureResult.close_fds(result: CaptureResult) needs { BleedVk } {
+    BleedVk.close_fd(result.fence_fd)
+    BleedVk.close_fd(result.memfd)
+}
+
+priv fn vk_counts(handle: RendererHandle) -> RendererCounters needs { BleedVk } {
+    let images: u64 = 0
+    let bytes: u64 = 0
+    let fds: u64 = 0
+    let generation: u64 = 0
+    BleedVk.counters(handle.raw(), mut images, mut bytes, mut fds, mut generation)
+    RendererCounters { live_images: images, live_bytes: bytes, live_fds: fds, device_gen: generation }
+}
+
+/// Draw colors use pkg/color 0xRRGGBBAA, texture opacity is 0..255. The caller
+/// must wait for client acquire points before submit and owns all returned fds.
+pub layer Renderer.Vulkan(handle: RendererHandle): Renderer needs { BleedVk } {
+    fn import_buffer(mut state: RendererState, id: u64, desc: ImportedBufferDesc) fails { RendererError } {
+        match desc {
+            .Shm { width, height, pixels } => vk_status(BleedVk.import_shm(handle.raw(), id, width, height, pixels))?,
+            .DmaBuf { width, height, fourcc, modifier, usage, fd, stride, offset, allocation_bytes } => {
+                let kind: u32 = match usage { .Sampled => 0, .RenderTarget => 1, .ScanoutTarget => 2 }
+                vk_status(BleedVk.import_dmabuf(handle.raw(), id, width, height, fourcc, modifier,
+                    kind, fd, stride, offset, allocation_bytes))?
+            },
+        }
+    }
+
+    fn retire_buffer(mut state: RendererState, id: u64) fails { RendererError } {
+        vk_status(BleedVk.retire(handle.raw(), id))?
+    }
+
+    fn submit_output(mut state: RendererState, draws: OutputDrawList) -> RenderSubmission fails { RendererError } {
+        let fd: i32 = -1
+        vk_status(BleedVk.submit(handle.raw(), draws.header, draws.rects, draws.quads, draws.glyphs, mut fd))?
+        RenderSubmission { sync_fd: fd, device_gen: vk_counts(handle).device_gen }
+    }
+
+    fn request_capture(mut state: RendererState, request: CaptureRequest) -> CaptureResult fails { RendererError } {
+        // A redacted scene must be rendered separately. Never leak the direct image.
+        if request.block_out_redaction.is_some() { fail .ReadbackFailed }
+        let crop = request.crop
+        let .Some(rows) = gpu.RowLayout.tight(crop.width(), crop.height(), 4) else { fail .ReadbackFailed }
+        let .Some(stride) = rows.aligned_bpr_u32() else { fail .ReadbackFailed }
+        let event: i32 = -1
+        let memfd: i32 = -1
+        vk_status(BleedVk.capture(handle.raw(), request.output.raw, crop.x0(), crop.y0(), crop.width(), crop.height(),
+            mut event, mut memfd))?
+        CaptureResult { fence_fd: event, memfd, stride, byte_len: rows.total_bytes() }
+    }
+
+    fn reset_device(mut state: RendererState) fails { RendererError } {
+        vk_status(BleedVk.reset(handle.raw()))?
+    }
+
+    fn counters(state: RendererState) -> RendererCounters { vk_counts(handle) }
+}

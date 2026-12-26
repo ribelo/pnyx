@@ -201,6 +201,38 @@ priv fn run_layout_self_check() -> bool fails { LayoutError } {
     state.focused_window() == .None
 }
 
+priv fn run_vulkan_doctor_check() -> str needs { BleedVk } fails { RendererError, std.Malformed } {
+    let handle = RendererHandle.open_vulkan(false)?
+    defer RendererHandle.close_vulkan(move handle)
+    let dev = handle.device_name()?
+    let state = RendererState.new([])?
+    provide { Renderer.Vulkan(handle) } {
+        let draws = OutputDrawList {
+            header: OutputDrawHeader { output_id: 1, width: 32, height: 32, rect_count: 1, quad_count: 0, glyph_count: 1 },
+            rects: [DrawRect { x: 0, y: 0, width: 32, height: 32, rgba8: 0x112233ff, z: 0 }],
+            glyphs: [HudGlyphQuad { x: 4, y: 4, width: 8, height: 8, glyph_index: 65, rgba8: 0xffffffff, z: 1 }],
+        }
+        let sub = Renderer.submit_output(mut state, draws)?
+        if sub.sync_fd >= 0 { BleedVk.close_fd(sub.sync_fd) }
+        let .Some(crop) = gpu.DeviceBox.new(0, 0, 32, 32) else { fail .ReadbackFailed }
+        let cap = Renderer.request_capture(mut state, CaptureRequest { output: OutputId { raw: 1 }, crop })?
+        defer cap.close_fds()
+        if !BleedVk.poll(cap.fence_fd, 5000) { fail .ReadbackFailed }
+        let pixels = cap.read_rgba8()?
+        if pixels.len() != 32 * 32 * 4 || pixels[0] != 0x11 || pixels[1] != 0x22 || pixels[2] != 0x33 {
+            fail .ReadbackFailed
+        }
+        handle.inject_device_lost()
+        let lost_res = try Renderer.submit_output(mut state, draws)
+        if !(lost_res is .Err(.DeviceLost)) { fail .SubmitFailed }
+        Renderer.reset_device(mut state)?
+        let sub2 = Renderer.submit_output(mut state, draws)?
+        if sub2.sync_fd >= 0 { BleedVk.close_fd(sub2.sync_fd) }
+        if sub2.device_gen <= sub.device_gen { fail .SubmitFailed }
+    }
+    dev
+}
+
 /// CLI dispatch: `--version`, `probe`, `probe-header`, and `doctor`.
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
     let args = std.os.args()
@@ -234,8 +266,21 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError
                     return 1
                 },
             }
+            let vk_device = try {
+                provide { BleedVk } { run_vulkan_doctor_check()? }
+            } catch {
+                RendererError.DeviceLost | RendererError.OutOfMemory | RendererError.UnsupportedModifier |
+                RendererError.InvalidDescriptor | RendererError.SubmitFailed | RendererError.ReadbackFailed => {
+                    std.sys.Stdio.eprintln("bleed doctor vulkan check failed")
+                    return 1
+                },
+                std.Malformed { .. } => {
+                    std.sys.Stdio.eprintln("bleed doctor vulkan device name malformed")
+                    return 1
+                },
+            }
             let header_len = probe_abi_header().len()
-            std.sys.Stdio.write_out("contracts_ok=$contracts_ok abi_header_bytes=$header_len\n")?
+            std.sys.Stdio.write_out("contracts_ok=$contracts_ok abi_header_bytes=$header_len vk_device=\"$vk_device\"\n")?
             if !contracts_ok || report.linked_mask != 0x7fu32 { return 1 }
         }
         return 0
