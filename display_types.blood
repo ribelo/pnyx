@@ -1,0 +1,121 @@
+/// Per-output KMS contract. Node numbers describe one boot, never a selector.
+namespace bleed
+
+/// Match the PCI path and VK_EXT_physical_device_drm before opening a display.
+@derive(Copy, std.Eq, std.Show)
+pub struct GpuIdentity {
+    pub pci_domain: u32
+    pub pci_bus: u32
+    pub pci_device: u32
+    pub pci_function: u32
+    pub primary_major: u32
+    pub primary_minor: u32
+    pub render_major: u32
+    pub render_minor: u32
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct DisplayMode {
+    pub width: u32
+    pub height: u32
+    pub refresh_mhz: u32
+    pub preferred: bool
+}
+
+pub struct ConnectorState {
+    pub connector_id: u32
+    pub name: str
+    pub edid_key: str
+    pub connected: bool
+    pub crtc_id: u32
+    pub primary_plane_id: u32
+    pub cursor_plane_id: u32
+    pub modes: Vec<DisplayMode>
+    /// Primary plane IN_FORMATS for this fourcc only.
+    pub fourcc: u32
+    pub scanout_modifiers: Vec<u64>
+}
+
+/// Query DRM_CAP_CURSOR_WIDTH/HEIGHT (both 256 on heisenbug) before allocating.
+@derive(Copy, std.Eq, std.Show)
+pub struct CursorCommit {
+    pub fb_id: u32
+    pub x: i32
+    pub y: i32
+    pub width: u32
+    pub height: u32
+}
+
+/// One atomic transaction. IN_FENCE_FD is borrowed for this call (-1 if ready).
+/// ATOMIC_ASYNC_PAGE_FLIP=1 permits a request, not a guarantee of success.
+@derive(Copy, std.Eq, std.Show)
+pub struct ScanoutCommit {
+    pub crtc_id: u32
+    pub fb_id: u32
+    pub in_fence_fd: i32
+    pub cursor: Option<CursorCommit> = .None
+    pub async_flip: bool = false
+    pub dpms_on: bool = true
+    pub mode: Option<DisplayMode> = .None
+}
+
+/// OUT_FENCE_PTR yields a caller-owned sync-file. Sequence is local to the CRTC.
+@derive(Copy, std.Eq, std.Show)
+pub struct CommitOutcome {
+    pub out_fence_fd: i32
+    pub pageflip_seq: u64
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum DisplayError {
+    PermissionDenied
+    Busy
+    ModesetFailed
+    AsyncFlipUnsupported
+    DeviceLost
+    InvalidArgument
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum DisplayPower { On, Off }
+
+pub const DRM_FORMAT_MOD_INVALID: u64 = 0x00ffffffffffffff
+pub const DRM_FORMAT_MOD_LINEAR: u64 = 0
+
+/// Stable set intersection for ONE fourcc. Vulkan must filter by usage features
+/// (0x4081 for the M0.5 probe), not merely successful image queries. This keeps
+/// LINEAR legal on capable devices without admitting it on the measured RTX.
+pub fn negotiate_modifiers(plane: Vec<u64>, color_attachments: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for modifier in plane {
+        if modifier != DRM_FORMAT_MOD_INVALID && color_attachments.contains(modifier) && !out.contains(modifier) {
+            out.push(modifier)
+        }
+    }
+    out
+}
+
+pub service Display {
+    fn enumerate_connectors(device: DrmDevice, gpu_id: GpuIdentity) -> Vec<ConnectorState> fails { DisplayError }
+    fn commit_crtc(device: DrmDevice, commit: ScanoutCommit) -> CommitOutcome fails { DisplayError }
+    fn set_dpms(device: DrmDevice, crtc_id: u32, power: DisplayPower) fails { DisplayError }
+    fn negotiate_modifiers(plane: Vec<u64>, color_attachments: Vec<u64>) -> Vec<u64>
+}
+
+/// No physical connectors or CRTCs. Synthetic outputs are owned by the World,
+/// not KMS. Negotiation still operates on caller-supplied capability tables.
+pub layer Display.Headless: Display {
+    fn enumerate_connectors(device: DrmDevice, gpu_id: GpuIdentity) -> Vec<ConnectorState> { [] }
+
+    fn commit_crtc(device: DrmDevice, commit: ScanoutCommit) -> CommitOutcome fails { DisplayError } {
+        fail .InvalidArgument
+    }
+
+    fn set_dpms(device: DrmDevice, crtc_id: u32, power: DisplayPower) fails { DisplayError } {
+        fail .InvalidArgument
+    }
+
+    fn negotiate_modifiers(plane: Vec<u64>, color_attachments: Vec<u64>) -> Vec<u64> {
+        bleed.negotiate_modifiers(plane, color_attachments)
+    }
+}

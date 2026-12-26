@@ -1,0 +1,302 @@
+/// Vulkan draw ABI and rebuildable descriptor cache. No WebGPU service handles.
+namespace bleed
+
+@repr(C) @derive(abi.C, Copy, std.Eq, std.Show)
+pub struct DrawRect {
+    pub x: i32
+    pub y: i32
+    pub width: u32
+    pub height: u32
+    pub rgba8: u32
+    pub z: u32
+}
+
+@repr(C) @derive(abi.C, Copy, std.Eq, std.Show)
+pub struct DrawQuad {
+    pub buffer_id: u64
+    pub x: i32
+    pub y: i32
+    pub width: u32
+    pub height: u32
+    pub opacity: u32
+    pub z: u32
+}
+
+@repr(C) @derive(abi.C, Copy, std.Eq, std.Show)
+pub struct HudGlyphQuad {
+    pub x: i32
+    pub y: i32
+    pub width: u32
+    pub height: u32
+    pub glyph_index: u32
+    pub rgba8: u32
+    pub z: u32
+}
+
+/// The leaf borrows three arrays for one call. Merge in ascending z order.
+@repr(C) @derive(abi.C, Copy, std.Eq, std.Show)
+pub struct OutputDrawHeader {
+    pub output_id: u64
+    pub width: u32
+    pub height: u32
+    pub rect_count: u32
+    pub quad_count: u32
+    pub glyph_count: u32
+}
+
+pub fn renderer_abi_header() -> str {
+    abi.c_header("BLEED_RENDERER_ABI_H", [
+        abi.C.c_decl(Option<DrawRect>.None)
+        abi.C.c_decl(Option<DrawQuad>.None)
+        abi.C.c_decl(Option<HudGlyphQuad>.None)
+        abi.C.c_decl(Option<OutputDrawHeader>.None)
+    ])
+}
+
+@derive(std.Eq, std.Show)
+pub struct OutputDrawList {
+    pub header: OutputDrawHeader
+    pub rects: Vec<DrawRect> = []
+    pub quads: Vec<DrawQuad> = []
+    pub glyphs: Vec<HudGlyphQuad> = []
+}
+
+/// Each row comes from the chosen GPU and one primary plane. Image creation
+/// success alone does not imply VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT.
+pub struct ModifierCaps {
+    pub fourcc: u32
+    pub importable: Vec<u64>
+    pub color_attachments: Vec<u64>
+    pub plane: Vec<u64>
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum BufferUsage { Sampled, RenderTarget, ScanoutTarget }
+
+/// M0.5 measured single-plane 32-bit formats. Shm is a tight RGBA8 pread copy.
+/// Live import duplicates the borrowed dma-buf fd for retention, NOT the fd
+/// consumed by Vulkan. Re-import from a fresh duplicate after each reset.
+pub enum ImportedBufferDesc {
+    Shm { width: u32, height: u32, pixels: Vec<u8> }
+    DmaBuf {
+        width: u32, height: u32, fourcc: u32, modifier: u64, usage: BufferUsage,
+        fd: i32, stride: u32, offset: u32, allocation_bytes: u64
+    }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct RendererCounters {
+    pub live_images: u64 = 0
+    pub live_bytes: u64 = 0
+    pub live_fds: u64 = 0
+    pub live_syncobjs: u64 = 0
+    pub device_gen: u64 = 1
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct CaptureRequest {
+    pub output: OutputId
+    pub crop: gpu.DeviceBox
+    /// Some requires a second, redacted render; never return direct scanout.
+    pub block_out_redaction: Option<BlockOut> = .None
+}
+
+/// Caller owns both fds. Poll fence_fd before reading the sealed RGBA8 memfd.
+@derive(Copy, std.Eq, std.Show)
+pub struct CaptureResult {
+    pub fence_fd: i32
+    pub memfd: i32
+    pub stride: u32
+    pub byte_len: u64
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum RendererError {
+    DeviceLost
+    OutOfMemory
+    UnsupportedModifier
+    InvalidDescriptor
+    SubmitFailed
+    ReadbackFailed
+}
+
+/// Sim completes synchronously (-1); live returns a caller-owned binary SYNC_FD.
+/// Wait for client acquire via DRM_IOCTL_SYNCOBJ_EVENTFD in the poller BEFORE
+/// submit. For release, import the binary sync-file and DRM_IOCTL_SYNCOBJ_TRANSFER
+/// point 0 to the client timeline. Vulkan timeline SYNC_FD is unsupported.
+@derive(Copy, std.Eq, std.Show)
+pub struct RenderSubmission {
+    pub sync_fd: i32
+    pub device_gen: u64
+}
+
+/// The live layer borrows a RendererHandle. HIGH queue priority is optional:
+/// retry at default priority on VK_ERROR_NOT_PERMITTED_KHR (heisenbug).
+pub service Renderer {
+    fn import_buffer(mut state: RendererState, id: u64, desc: ImportedBufferDesc) fails { RendererError }
+    fn retire_buffer(mut state: RendererState, id: u64) fails { RendererError }
+    fn submit_output(mut state: RendererState, draws: OutputDrawList) -> RenderSubmission fails { RendererError }
+    fn request_capture(mut state: RendererState, request: CaptureRequest) -> CaptureResult fails { RendererError }
+    fn reset_device(mut state: RendererState) fails { RendererError }
+    fn counters(state: RendererState) -> RendererCounters
+}
+
+/// Set device_lost to inject a persistent fault until the next successful reset.
+pub struct RendererSimState {
+    pub device_lost: bool = false
+    pub submitted: Vec<OutputDrawList> = []
+    pub captures: Vec<CaptureRequest> = []
+}
+
+pub struct RendererState {
+    pub sim: RendererSimState = RendererSimState {}
+    priv formats: Vec<ModifierCaps>
+    priv retained: Map<u64, ImportedBufferDesc> = Map.new()
+    priv cache: ImageCache
+}
+
+/// Model limits apply to concurrent images, not total imports. Cache slots
+/// cannot be evicted while the corresponding descriptor remains live.
+priv const SIM_IMAGES: u32 = 1024
+
+priv struct ImageCache {
+    priv slots: gpu.LruIndex
+    priv bindings: Map<u64, gpu.ResourceId> = Map.new()
+    priv leases: gpu.LeaseTracker
+    priv frames: gpu.FrameRing
+    priv counts: RendererCounters
+}
+
+priv fn ImageCache.new(generation: u64) -> ImageCache fails { RendererError } {
+    let .Some(frames) = gpu.FrameRing.new(3, 0) else { fail .OutOfMemory }
+    ImageCache {
+        slots: gpu.LruIndex.new(SIM_IMAGES, 0)
+        leases: gpu.LeaseTracker.new(generation, SIM_IMAGES.to_u64(), 3, SIM_IMAGES.to_u64())
+        frames: move frames
+        counts: RendererCounters { device_gen: generation }
+    }
+}
+
+pub fn RendererState.new(move formats: Vec<ModifierCaps>) -> RendererState fails { RendererError } {
+    RendererState { formats: move formats, cache: ImageCache.new(1)? }
+}
+
+priv fn ModifierCaps.accepts(row: ModifierCaps, modifier: u64, usage: BufferUsage) -> bool {
+    if modifier == DRM_FORMAT_MOD_INVALID || !row.importable.contains(modifier) { return false }
+    match usage {
+        .Sampled => true,
+        .RenderTarget => row.color_attachments.contains(modifier),
+        .ScanoutTarget => row.color_attachments.contains(modifier) && row.plane.contains(modifier),
+    }
+}
+
+@derive(Copy)
+priv struct ImageCost { priv bytes: u64, priv fds: u64 }
+
+priv fn image_cost(desc: ImportedBufferDesc, formats: Vec<ModifierCaps>) -> ImageCost fails { RendererError } {
+    match desc {
+        .Shm { width, height, pixels } => {
+            let .Some(rows) = gpu.RowLayout.tight(width, height, 4) else { fail .InvalidDescriptor }
+            if rows.total_bytes() == 0 || pixels.len() != rows.total_bytes() { fail .InvalidDescriptor }
+            ImageCost { bytes: pixels.len(), fds: 0 }
+        },
+        .DmaBuf { width, height, fourcc, modifier, usage, fd, stride, offset, allocation_bytes } => {
+            let .Some(rows) = gpu.RowLayout.tight(width, height, 4) else { fail .InvalidDescriptor }
+            if fd < 0 || width == 0 || height == 0 || stride.to_u64() < rows.tight_bpr() { fail .InvalidDescriptor }
+            // All operands are widened u32. Last row need not include padding.
+            let end = offset.to_u64() + (height.to_u64() - 1) * stride.to_u64() + rows.tight_bpr()
+            if end > allocation_bytes { fail .InvalidDescriptor }
+            if !(formats.any { row => row.fourcc == fourcc && row.accepts(modifier, usage) }) {
+                fail .UnsupportedModifier
+            }
+            ImageCost { bytes: allocation_bytes, fds: 1 }
+        },
+    }
+}
+
+priv fn ImageCache.bind(mut cache: ImageCache, id: u64, cost: ImageCost) fails { RendererError } {
+    let key = gpu.CacheKey.from_u64(id)
+    let .Some(slot) = cache.slots.insert(key, cost.bytes) else { fail .OutOfMemory }
+    let .Some(resource) = cache.leases.bind(slot, cache.counts.device_gen) else {
+        let _ = cache.slots.remove(slot)
+        fail .OutOfMemory
+    }
+    cache.bindings.insert(id, resource)
+    cache.counts.live_images = cache.leases.live_count()
+    // LruIndex.insert checks aggregate byte overflow; at most one fd per slot.
+    cache.counts.live_bytes += cost.bytes
+    cache.counts.live_fds += cost.fds
+}
+
+/// Synchronous model of the hardware boundary. No simulated integer fd is
+/// usable by the OS. Capture records the request, not the contents of a memfd.
+pub layer Renderer.Sim: Renderer {
+    fn import_buffer(mut state: RendererState, id: u64, desc: ImportedBufferDesc) fails { RendererError } {
+        if state.sim.device_lost { fail .DeviceLost }
+        if state.retained.contains(id) { fail .InvalidDescriptor }
+        let cost = image_cost(desc, state.formats)?
+        state.cache.bind(id, cost)?
+        state.retained.insert(id, desc.clone())
+    }
+
+    fn retire_buffer(mut state: RendererState, id: u64) fails { RendererError } {
+        let .Some(desc) = state.retained.get_view(id) else { fail .InvalidDescriptor }
+        let cost = image_cost(desc, state.formats)?
+        let .Some(slot) = state.cache.slots.peek(gpu.CacheKey.from_u64(id)) else { fail .InvalidDescriptor }
+        let .Some(resource) = state.cache.bindings.lookup(id) else { fail .InvalidDescriptor }
+        if !state.cache.leases.retire(resource) || state.cache.leases.reclaim() != .Some(resource) { fail .SubmitFailed }
+        let _ = state.cache.slots.remove(slot)
+        let _ = state.cache.bindings.remove(id)
+        let _ = state.retained.remove(id)
+        state.cache.counts.live_images = state.cache.leases.live_count()
+        state.cache.counts.live_bytes -= cost.bytes
+        state.cache.counts.live_fds -= cost.fds
+    }
+
+    fn submit_output(mut state: RendererState, draws: OutputDrawList) -> RenderSubmission fails { RendererError } {
+        if state.sim.device_lost { fail .DeviceLost }
+        let header = draws.header
+        if header.width == 0 || header.height == 0 || draws.rects.len() != header.rect_count.to_u64()
+            || draws.quads.len() != header.quad_count.to_u64() || draws.glyphs.len() != header.glyph_count.to_u64() {
+            fail .InvalidDescriptor
+        }
+        let used: Vec<gpu.ResourceId> = []
+        for quad in draws.quads {
+            let .Some(resource) = state.cache.bindings.lookup(quad.buffer_id) else { fail .InvalidDescriptor }
+            used.push(resource)
+        }
+        let device_gen = state.cache.counts.device_gen
+        let fence = state.cache.leases.submit(device_gen, used) catch {
+            gpu.LeaseError.StaleResource => fail .InvalidDescriptor,
+            gpu.LeaseError.Capacity => fail .SubmitFailed,
+        }
+        let finished = state.cache.frames.finish_frame(fence)
+        let completed = state.cache.leases.complete(fence)
+        if !finished || !completed || !state.cache.frames.complete(fence) { fail .SubmitFailed }
+        state.sim.submitted.push(draws.clone())
+        RenderSubmission { sync_fd: -1, device_gen }
+    }
+
+    fn request_capture(mut state: RendererState, request: CaptureRequest) -> CaptureResult fails { RendererError } {
+        if state.sim.device_lost { fail .DeviceLost }
+        let box_px = request.crop
+        let .Some(rows) = gpu.RowLayout.tight(box_px.width(), box_px.height(), 4) else { fail .ReadbackFailed }
+        let .Some(stride) = rows.aligned_bpr_u32() else { fail .ReadbackFailed }
+        state.sim.captures.push(request)
+        CaptureResult { fence_fd: -1, memfd: -1, stride, byte_len: rows.total_bytes() }
+    }
+
+    fn reset_device(mut state: RendererState) fails { RendererError } {
+        let generation = state.cache.counts.device_gen.checked_add(1) catch { std.Overflow {} => fail .DeviceLost }
+        // Rebuild separately. A failure cannot publish a partially rebound device.
+        let next = ImageCache.new(generation)?
+        for id in state.retained.keys_view() {
+            let .Some(desc) = state.retained.get_view(id) else { fail .InvalidDescriptor }
+            next.bind(id, image_cost(desc, state.formats)?)?
+        }
+        state.cache = move next
+        state.sim.device_lost = false
+    }
+
+    fn counters(state: RendererState) -> RendererCounters { state.cache.counts }
+}

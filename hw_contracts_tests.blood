@@ -1,0 +1,169 @@
+/// Non-TTY contract tests. Values below are measured XR24 capabilities, not defaults.
+namespace bleed
+
+priv const XR24: u32 = 0x34325258
+priv const GBM_CHOICE: u64 = 0x0300000000606014
+
+priv fn rtx_caps() -> ModifierCaps {
+    let color: Vec<u64> = [
+        0x0300000000606010, 0x0300000000606011, 0x0300000000606012,
+        0x0300000000606013, 0x0300000000606014, 0x0300000000606015
+    ]
+    let plane = color.clone()
+    plane.push(DRM_FORMAT_MOD_LINEAR)
+    ModifierCaps { fourcc: XR24, importable: plane.clone(), color_attachments: move color, plane: move plane }
+}
+
+priv fn dma_desc(modifier: u64, usage: BufferUsage) -> ImportedBufferDesc {
+    .DmaBuf { width: 256, height: 256, fourcc: XR24, modifier, usage, fd: 34, stride: 1024, offset: 0, allocation_bytes: 262144 }
+}
+
+priv fn frame_for(id: u64) -> OutputDrawList {
+    OutputDrawList {
+        header: OutputDrawHeader { output_id: 1, width: 3840, height: 2160, rect_count: 1, quad_count: 1, glyph_count: 1 }
+        rects: [DrawRect { x: 0, y: 0, width: 3840, height: 2160, rgba8: 0xff, z: 0 }]
+        quads: [DrawQuad { buffer_id: id, x: -7, y: 3, width: 256, height: 256, opacity: 255, z: 1 }]
+        glyphs: [HudGlyphQuad { x: 10, y: 10, width: 8, height: 16, glyph_index: 42, rgba8: 0xffffffff, z: 2 }]
+    }
+}
+
+test "XR24 on RTX 5070 Ti has six renderable modifiers, not all seven KMS entries" {
+    let caps = rtx_caps()
+    let choices = provide { Display.Headless } {
+        Display.negotiate_modifiers(caps.plane, caps.color_attachments)
+    }
+    assert choices == caps.color_attachments
+    assert choices.len() == 6
+    assert !choices.contains(DRM_FORMAT_MOD_LINEAR)
+    assert !choices.contains(DRM_FORMAT_MOD_INVALID)
+    let both: Vec<u64> = [DRM_FORMAT_MOD_INVALID, GBM_CHOICE, GBM_CHOICE]
+    assert negotiate_modifiers(both, both) == [GBM_CHOICE]
+    assert negotiate_modifiers([0, GBM_CHOICE], [0]) == [0]
+}
+
+test "sampled foreign LINEAR is legal but not a color target, INVALID never aliases LINEAR" {
+    provide { Renderer.Sim } {
+        let state = RendererState.new([rtx_caps()])?
+        for usage in [BufferUsage.RenderTarget, BufferUsage.ScanoutTarget] {
+            assert (try Renderer.import_buffer(mut state, 1, dma_desc(DRM_FORMAT_MOD_LINEAR, usage))) is .Err(.UnsupportedModifier)
+        }
+        assert (try Renderer.import_buffer(mut state, 1, dma_desc(DRM_FORMAT_MOD_INVALID, .Sampled))) is .Err(.UnsupportedModifier)
+        assert (try Renderer.import_buffer(mut state, 1, .Shm { width: 1, height: 1, pixels: [] })) is .Err(.InvalidDescriptor)
+        assert Renderer.counters(state) == RendererCounters {}
+        Renderer.import_buffer(mut state, 1, dma_desc(DRM_FORMAT_MOD_LINEAR, .Sampled))?
+        assert (try Renderer.import_buffer(mut state, 1, dma_desc(GBM_CHOICE, .Sampled))) is .Err(.InvalidDescriptor)
+        Renderer.retire_buffer(mut state, 1)?
+        assert Renderer.counters(state) == RendererCounters {}
+    }
+}
+
+test "Sim records flat draw lists and models a redacted crop readback" {
+    provide { Renderer.Sim } {
+        let state = RendererState.new([rtx_caps()])?
+        let draws = frame_for(7)
+        Renderer.import_buffer(mut state, 7, dma_desc(GBM_CHOICE, .Sampled))?
+        let submission = Renderer.submit_output(mut state, draws)?
+        assert submission.device_gen == 1
+        assert state.sim.submitted == [draws.clone()]
+        let .Some(crop) = gpu.DeviceBox.new(10, 10, 266, 42) else {
+            assert false
+            return
+        }
+        let result = Renderer.request_capture(mut state, CaptureRequest {
+            output: OutputId { raw: 1 }, crop, block_out_redaction: .Some(.Agent)
+        })?
+        assert result.stride == 1024 && result.byte_len == 32768
+        assert state.sim.captures.get(0)?.block_out_redaction == .Some(.Agent)
+        Renderer.retire_buffer(mut state, 7)?
+        assert (try Renderer.submit_output(mut state, draws)) is .Err(.InvalidDescriptor)
+        assert state.sim.submitted.len() == 1
+    }
+}
+
+test "10k dma-buf leases retire and reclaim their images, bytes and descriptors" {
+    provide { Renderer.Sim } {
+        let state = RendererState.new([rtx_caps()])?
+        let desc = dma_desc(GBM_CHOICE, .ScanoutTarget)
+        for id in 0..10000u64 {
+            Renderer.import_buffer(mut state, id, desc)?
+            assert Renderer.counters(state) == RendererCounters { live_images: 1, live_bytes: 262144, live_fds: 1 }
+            Renderer.retire_buffer(mut state, id)?
+        }
+        assert Renderer.counters(state) == RendererCounters {}
+    }
+}
+
+test "device loss persists until reset, rebuilding both descriptor kinds under the new generation" {
+    provide { Renderer.Sim } {
+        let state = RendererState.new([rtx_caps()])?
+        Renderer.import_buffer(mut state, 1, dma_desc(GBM_CHOICE, .Sampled))?
+        Renderer.import_buffer(mut state, 2, .Shm { width: 1, height: 1, pixels: [1, 2, 3, 4] })?
+        let expected = RendererCounters { live_images: 2, live_bytes: 262148, live_fds: 1 }
+        assert Renderer.counters(state) == expected
+        state.sim.device_lost = true
+        assert (try Renderer.submit_output(mut state, frame_for(1))) is .Err(.DeviceLost)
+        assert (try Renderer.submit_output(mut state, frame_for(2))) is .Err(.DeviceLost)
+        assert state.sim.submitted.is_empty()
+        for gen in 2..=4u64 {
+            Renderer.reset_device(mut state)?
+            expected.device_gen = gen
+            assert Renderer.counters(state) == expected
+            assert Renderer.submit_output(mut state, frame_for(1))?.device_gen == gen
+            assert Renderer.submit_output(mut state, frame_for(2))?.device_gen == gen
+        }
+        Renderer.retire_buffer(mut state, 2)?
+        Renderer.retire_buffer(mut state, 1)?
+        assert Renderer.counters(state) == RendererCounters { device_gen: 4 }
+    }
+}
+
+test "C11 accepts the four draw declarations and generated size, alignment and offset assertions" {
+    let header = renderer_abi_header()
+    for name in ["DrawRect", "DrawQuad", "HudGlyphQuad", "OutputDrawHeader"] {
+        assert header.contains("typedef struct $name {")
+        assert header.contains("_Static_assert(sizeof($name)")
+    }
+    provide { std.sys.Host } {
+        let cmd = std.sys.command("sh")
+        cmd.args = ["-c", r#"printf '%s' "$1" | clang -std=c11 -pedantic-errors -fsyntax-only -x c -"#, "abi", header.clone()]
+        let _ = std.sys.Process.run(cmd)?
+    }
+}
+
+test "Session.Mock dispatches disable then enable across a VT round trip" {
+    provide { Session.Mock } {
+        let state = SessionState { poll_descriptor: 10, events: [.Enable] }
+        assert Session.poll_fd(state)? == 10
+        assert Session.dispatch(mut state)? == .Some(.Enable)
+        let device = Session.open_device(mut state, "/dev/dri/by-path/pci-0000:01:00.0-card")?
+        Session.switch_vt(mut state, 3)?
+        assert Session.dispatch(mut state)? == .Some(.Disable)
+        assert !state.enabled
+        assert (try Session.open_device(mut state, "/dev/input/event1")) is .Err(.DeviceOpenDenied)
+        Session.close_device(mut state, device.id)?
+        assert Session.dispatch(mut state)? == .Some(.Enable)
+        assert state.enabled && state.devices.is_empty()
+        assert Session.dispatch(mut state)?.is_none()
+    }
+}
+
+test "Input drains scripted gestures, merges per-device updates and returns None on empty poll" {
+    provide { Input.Scripted } {
+        let device = InputDeviceId { raw: 72 }
+        let state = InputState { poll_descriptor: 9, events: [
+            .DeviceAdded { device, kind: .Touchpad }
+            .GestureBegin { device, time_us: 42, kind: .Swipe4 }
+            .DeviceRemoved { device }
+        ] }
+        assert Input.poll_fd(state) == 9
+        assert Input.next_event(mut state) is .Some(.DeviceAdded { .. })
+        Input.apply_device_config(mut state, device, DeviceInputConfig { natural_scroll: .Some(true) })?
+        Input.apply_device_config(mut state, device, DeviceInputConfig { tap_to_click: .Some(false) })?
+        assert state.configs.get(device)?.natural_scroll == .Some(true)
+        assert Input.next_event(mut state) is .Some(.GestureBegin { kind: .Swipe4, .. })
+        assert Input.next_event(mut state) is .Some(.DeviceRemoved { .. })
+        assert state.configs.is_empty()
+        assert Input.next_event(mut state).is_none()
+        assert Input.next_event(mut state).is_none()
+    }
+}

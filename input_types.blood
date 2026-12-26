@@ -1,0 +1,75 @@
+/// Seat-local libinput events. Coordinates and gesture deltas remain subpixel.
+namespace bleed
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub struct InputDeviceId { pub raw: u64 }
+
+@derive(Copy, std.Eq, std.Show)
+pub enum InputDeviceKind { Keyboard, Pointer, Touchpad, Touch }
+
+/// None leaves a per-device setting unchanged. Repeat delay is milliseconds.
+pub struct DeviceInputConfig {
+    pub accel: Option<f64> = .None
+    pub natural_scroll: Option<bool> = .None
+    pub tap_to_click: Option<bool> = .None
+    pub repeat_rate_hz: Option<u32> = .None
+    pub repeat_delay_ms: Option<u32> = .None
+    pub xkb_layout: Option<str> = .None
+    pub xkb_variant: Option<str> = .None
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum GestureKind { Swipe3, Swipe4, Pinch3, Pinch4 }
+
+@derive(Copy, std.Show)
+pub enum InputEvent {
+    Key { device: InputDeviceId, time_us: u64, keycode: u32, pressed: bool }
+    PointerMotion { device: InputDeviceId, time_us: u64, dx: f64, dy: f64 }
+    PointerMotionAbsolute { device: InputDeviceId, time_us: u64, x: f64, y: f64 }
+    PointerButton { device: InputDeviceId, time_us: u64, button: u32, pressed: bool }
+    PointerAxis { device: InputDeviceId, time_us: u64, horizontal: f64, vertical: f64 }
+    GestureBegin { device: InputDeviceId, time_us: u64, kind: GestureKind }
+    GestureUpdate { device: InputDeviceId, time_us: u64, dx: f64, dy: f64, scale: f64, rotation: f64 }
+    GestureEnd { device: InputDeviceId, time_us: u64, cancelled: bool }
+    DeviceAdded { device: InputDeviceId, kind: InputDeviceKind }
+    DeviceRemoved { device: InputDeviceId }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum InputError { DeviceRemoved, InvalidConfig, Unsupported }
+
+pub struct InputState {
+    pub poll_descriptor: i32
+    pub events: Vec<InputEvent> = []
+    pub configs: Map<InputDeviceId, DeviceInputConfig> = Map.new()
+}
+
+/// An empty queue (libinput_get_event returned NULL) is a normal end of batch.
+pub service Input {
+    fn poll_fd(state: InputState) -> i32
+    fn next_event(mut state: InputState) -> Option<InputEvent>
+    fn apply_device_config(mut state: InputState, device: InputDeviceId, config: DeviceInputConfig) fails { InputError }
+}
+
+pub layer Input.Scripted: Input {
+    fn poll_fd(state: InputState) -> i32 { state.poll_descriptor }
+
+    fn next_event(mut state: InputState) -> Option<InputEvent> {
+        let event = state.events.try_remove(0)
+        if event is .Some(.DeviceRemoved { device }) { let _ = state.configs.remove(device) }
+        event
+    }
+
+    fn apply_device_config(mut state: InputState, device: InputDeviceId, config: DeviceInputConfig) fails { InputError } {
+        if config.accel is .Some(a) && !(a >= -1.0 && a <= 1.0) { fail .InvalidConfig }
+        let current = state.configs.remove(device) ?? DeviceInputConfig {}
+        if config.accel.is_some() { current.accel = config.accel }
+        if config.natural_scroll.is_some() { current.natural_scroll = config.natural_scroll }
+        if config.tap_to_click.is_some() { current.tap_to_click = config.tap_to_click }
+        if config.repeat_rate_hz.is_some() { current.repeat_rate_hz = config.repeat_rate_hz }
+        if config.repeat_delay_ms.is_some() { current.repeat_delay_ms = config.repeat_delay_ms }
+        if config.xkb_layout.is_some() { current.xkb_layout = config.xkb_layout.clone() }
+        if config.xkb_variant.is_some() { current.xkb_variant = config.xkb_variant.clone() }
+        state.configs.insert(device, move current)
+    }
+}

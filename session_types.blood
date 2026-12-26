@@ -1,0 +1,81 @@
+/// Seat lifecycle. The event loop drains dispatch after poll_fd becomes readable.
+namespace bleed
+
+@derive(std.Eq, std.Show)
+pub enum SessionEvent {
+    Enable
+    Disable
+    DeviceAdded { path: str }
+    DeviceRemoved { path: str }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum SessionError {
+    OpenFailed
+    DeviceOpenDenied
+    VtSwitchFailed
+    Closed
+}
+
+/// libseat closes by device ID, not by the borrowed OS descriptor.
+@derive(Copy, std.Eq, std.Show)
+pub struct SeatDevice {
+    pub id: i32
+    pub fd: i32
+}
+
+pub struct SessionState {
+    pub enabled: bool = false
+    pub poll_descriptor: i32
+    pub devices: Map<i32, SeatDevice> = Map.new()
+    pub events: Vec<SessionEvent> = []
+    priv next_mock_id: i32 = 1
+}
+
+/// Live layers borrow a LibseatHandle; the mutable queue always belongs to the caller.
+pub service Session {
+    fn open_device(mut state: SessionState, path: str) -> SeatDevice fails { SessionError }
+    fn close_device(mut state: SessionState, id: i32) fails { SessionError }
+    fn switch_vt(mut state: SessionState, vt: u32) fails { SessionError }
+    fn poll_fd(state: SessionState) -> i32 fails { SessionError }
+    fn dispatch(mut state: SessionState) -> Option<SessionEvent> fails { SessionError }
+}
+
+/// No system fds. Model the round trip away from and back to the compositor VT
+/// as two separate dispatches; paused clients may close but not acquire devices.
+pub layer Session.Mock: Session {
+    fn open_device(mut state: SessionState, path: str) -> SeatDevice fails { SessionError } {
+        if state.poll_descriptor < 0 { fail .Closed }
+        if !state.enabled || path.is_empty() { fail .DeviceOpenDenied }
+        let id = state.next_mock_id
+        let fd = id.checked_add(100) catch { std.Overflow { .. } => fail .OpenFailed }
+        state.next_mock_id = id + 1
+        let device = SeatDevice { id, fd }
+        state.devices.insert(id, device)
+        device
+    }
+
+    fn close_device(mut state: SessionState, id: i32) fails { SessionError } {
+        if state.poll_descriptor < 0 || state.devices.remove(id).is_none() { fail .Closed }
+    }
+
+    fn switch_vt(mut state: SessionState, vt: u32) fails { SessionError } {
+        if state.poll_descriptor < 0 { fail .Closed }
+        if !state.enabled || vt == 0 { fail .VtSwitchFailed }
+        state.events.push(.Disable)
+        state.events.push(.Enable)
+    }
+
+    fn poll_fd(state: SessionState) -> i32 fails { SessionError } {
+        if state.poll_descriptor < 0 { fail .Closed }
+        state.poll_descriptor
+    }
+
+    fn dispatch(mut state: SessionState) -> Option<SessionEvent> fails { SessionError } {
+        if state.poll_descriptor < 0 { fail .Closed }
+        let event = state.events.try_remove(0)
+        if event is .Some(.Disable) { state.enabled = false }
+        if event is .Some(.Enable) { state.enabled = true }
+        event
+    }
+}
