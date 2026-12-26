@@ -1,8 +1,7 @@
-/// Floating windows, scratchpads, overview drags and springs by example; every short floating
-/// session and every reachable overview drag exhaustively.
+/// Floating windows, scratchpads, overview drags and springs by example. The tiled and floating
+/// layers together, and the overview on its own, also run as state machines.
 namespace bleed
 
-priv const FULL_HD: PixelRect = PixelRect { x: 0, y: 0, w: 1920, h: 1080 }
 priv const BOX: PixelRect = PixelRect { x: 10, y: 20, w: 300, h: 200 }
 
 priv fn sid(raw: u64) -> WorkspaceId { WorkspaceId { raw } }
@@ -15,74 +14,176 @@ priv fn pin_on(win: u64, output: u64) -> FloatingWindow {
     FloatingWindow { win_id: wid(win), output_id: oid(output), workspace_id: .None, pinned: true, rect: BOX }
 }
 
-priv fn shown(f: FloatingLayerState, output: u64, space: u64, fullscreen: Option<FullscreenFloatPolicy>) -> Vec<u64> {
+priv fn under(win: u64, policy: FullscreenFloatPolicy) -> Option<FullscreenContext> {
+    .Some(FullscreenContext { win_id: wid(win), policy })
+}
+
+priv fn shown(f: FloatingLayerState, output: u64, space: u64, fullscreen: Option<FullscreenContext>) -> Vec<u64> {
     let out: Vec<u64> = []
     for w in f.visible_on(oid(output), sid(space), fullscreen) { out.push(w.win_id.raw) }
     out
 }
 
-test "a pinned window shows on every workspace of its output only, in stacking order" {
-    let f = FloatingLayerState.new()
-    f.add_floating(float_on(1, 1, 1))?
-    f.add_floating(pin_on(2, 1))?
-    f.add_floating(float_on(3, 1, 2))?
-    assert shown(f, 1, 1, .None) == [1, 2]
-    assert shown(f, 1, 2, .None) == [2, 3]
-    assert shown(f, 1, 7, .None) == [2]
-    assert shown(f, 2, 8, .None).is_empty()
-    f.toggle_pinned(wid(2), sid(2))?
-    assert shown(f, 1, 1, .None) == [1]
-    assert shown(f, 1, 2, .None) == [2, 3]
-    f.toggle_pinned(wid(1), sid(1))?
-    assert shown(f, 1, 2, .None) == [1, 2, 3]
+/// Output 1 is 3840x2160 and has "@[1][2][3*]|[4*]|" on workspaces 1, 3 and 4. Output 2 is 1080x1920
+/// and has "@[5*]|" on workspaces 2 and 5. Windows from 11 on float.
+priv fn drag_layout() -> LayoutState fails { LayoutError } {
+    let l = test_layout(2)?
+    for win in 1..=3 { l.map_window(oid(1), wid(win), HALF)? }
+    l.focus_workspace_delta(1)?
+    l.map_window(oid(1), wid(4), HALF)?
+    l.focus_workspace_delta(-1)?
+    l.map_window(oid(2), wid(5), HALF)?
+    l
 }
 
-test "a fullscreen tiled window hides floats and keeps pinned ones only on request" {
+priv fn add_dialog(mut f: FloatingLayerState, l: LayoutState, win: u64, parent: u64, output: u64, space: u64) fails { LayoutError } {
+    f.add_modal_dialog(l, wid(win), oid(output), sid(space), wid(parent), BOX, 50, 50)?
+}
+
+priv fn place_of(f: FloatingLayerState, win: u64) -> Option<(u64, u64)> {
+    let .Some(at) = floating_index(f, wid(win)) else { return .None }
+    .Some((f.windows[at].output_id.raw, match f.windows[at].workspace_id { .Some(ws) => ws.raw, .None => 0 }))
+}
+
+/// The window that gets key presses.
+priv fn keyboard(l: LayoutState, f: FloatingLayerState) -> Option<WinId> {
+    let float = keyboard_float(l, f)
+    if float is .Some(_) { float } else { l.focused_window() }
+}
+
+/// `layout_key` with the id counters, which only ever grow. For what must change nothing at all.
+priv fn exact_key(l: LayoutState) -> Vec<u64> {
+    let key = layout_key(l)
+    key.push(l.next_workspace)
+    key.push(l.next_column)
+    key
+}
+
+test "the desk every example starts from is as described" {
+    let l = drag_layout()?
+    assert output_text(l, 1) == "@[1][2][3*]|[4*]|" && output_text(l, 2) == "@[5*]|"
+    assert l.outputs[0].workspaces.map({ ws => ws.id }) == [sid(1), sid(3), sid(4)]
+    assert l.outputs[1].workspaces.map({ ws => ws.id }) == [sid(2), sid(5)]
+}
+
+test "a pinned window shows on every workspace of its output only, in stacking order" {
+    let l = drag_layout()?
     let f = FloatingLayerState.new()
-    f.add_floating(float_on(1, 1, 1))?
-    f.add_floating(pin_on(2, 1))?
-    assert shown(f, 1, 1, .Some(.KeepPinned)) == [2]
-    assert shown(f, 1, 1, .Some(.HideAll)).is_empty()
+    f.add_floating(l, float_on(11, 1, 1))?
+    f.add_floating(l, pin_on(12, 1))?
+    f.add_floating(l, float_on(13, 1, 3))?
+    assert shown(f, 1, 1, .None) == [11, 12]
+    assert shown(f, 1, 3, .None) == [12, 13]
+    assert shown(f, 1, 4, .None) == [12]
+    assert shown(f, 2, 2, .None).is_empty()
+    f.toggle_pinned(l, wid(12), sid(3))?
+    assert shown(f, 1, 1, .None) == [11]
+    assert shown(f, 1, 3, .None) == [12, 13]
+    f.toggle_pinned(l, wid(11), sid(1))?
+    assert shown(f, 1, 3, .None) == [11, 12, 13]
+}
+
+test "above a fullscreen window show its own dialogs, pinned windows on request, and nothing else" {
+    let l = drag_layout()?
+    let f = FloatingLayerState.new()
+    f.add_floating(l, float_on(11, 1, 1))?
+    f.add_floating(l, pin_on(12, 1))?
+    add_dialog(mut f, l, 13, 1, 1, 1)?
+    add_dialog(mut f, l, 14, 13, 1, 1)?
+    add_dialog(mut f, l, 15, 2, 1, 1)?
+    add_dialog(mut f, l, 16, 11, 1, 1)?
+    assert shown(f, 1, 1, under(1, .KeepPinned)) == [12, 13, 14]
+    assert shown(f, 1, 1, under(1, .HideAll)) == [13, 14]
+    assert shown(f, 1, 1, under(2, .HideAll)) == [15]
+    assert shown(f, 1, 1, under(3, .HideAll)).is_empty()
+    assert shown(f, 1, 3, under(1, .HideAll)).is_empty()
+}
+
+test "dialogs that name each other as parents neither hang nor count as anyone's" {
+    let l = drag_layout()?
+    let f = FloatingLayerState.new()
+    f.windows = [
+        FloatingWindow { parent_win: .Some(wid(12)), ..float_on(11, 1, 1) },
+        FloatingWindow { parent_win: .Some(wid(11)), ..float_on(12, 1, 1) },
+    ]
+    f.sync_with_layout(l)
+    assert shown(f, 1, 1, under(1, .HideAll)).is_empty()
+    f.focus_floating(l, wid(11), sid(1))?
+    assert shown(f, 1, 1, .None).len() == 2
 }
 
 test "a window is either pinned or on a workspace, whatever the caller asked for" {
+    let l = drag_layout()?
     let f = FloatingLayerState.new()
-    f.add_floating(FloatingWindow { pinned: true, ..float_on(1, 1, 1) })?
-    f.add_floating(FloatingWindow { pinned: false, ..pin_on(2, 1) })?
+    f.add_floating(l, FloatingWindow { pinned: true, ..float_on(11, 1, 1) })?
+    f.add_floating(l, FloatingWindow { pinned: false, ..pin_on(12, 1) })?
     for w in f.windows { assert w.pinned && w.workspace_id is .None }
 }
 
 test "each workspace remembers its focus layer and falls back to tiled when nothing floats" {
+    let l = drag_layout()?
     let f = FloatingLayerState.new()
     assert f.focus_layer_for(sid(1)) is .Tiled
-    f.add_floating(float_on(1, 1, 1))?
-    f.add_floating(float_on(2, 1, 1))?
-    assert f.focus_layer_for(sid(1)) is .Floating && f.focus_layer_for(sid(2)) is .Tiled
-    assert f.focused_floating == .Some(wid(2))
-    f.set_focus_layer(sid(1), .Tiled)
-    assert f.focus_layer_for(sid(1)) is .Tiled
-    f.set_focus_layer(sid(1), .Floating)
-    f.remove_floating(wid(2))?
-    assert f.focus_layer_for(sid(1)) is .Floating && f.focused_floating == .Some(wid(1))
-    f.remove_floating(wid(1))?
+    f.add_floating(l, float_on(11, 1, 1))?
+    f.add_floating(l, float_on(12, 1, 1))?
+    assert f.focus_layer_for(sid(1)) is .Floating && f.focus_layer_for(sid(3)) is .Tiled
+    assert keyboard(l, f) == .Some(wid(12))
+    f.set_focus_layer(l, sid(1), .Tiled)?
+    assert keyboard(l, f) == .Some(wid(3))
+    f.set_focus_layer(l, sid(1), .Floating)?
+    f.remove_floating(l, wid(12))?
+    assert keyboard(l, f) == .Some(wid(11))
+    f.remove_floating(l, wid(11))?
     assert f.focus_layer_for(sid(1)) is .Tiled && f.focused_floating is .None
 }
 
 test "a pinned window takes no focus, and unpinning it releases the workspaces it leaves" {
+    let l = drag_layout()?
     let f = FloatingLayerState.new()
-    f.add_floating(pin_on(1, 1))?
+    f.add_floating(l, pin_on(11, 1))?
     assert f.focused_floating is .None
-    f.set_focus_layer(sid(1), .Floating)
-    f.set_focus_layer(sid(2), .Floating)
-    f.focused_floating = .Some(wid(1))
-    f.toggle_pinned(wid(1), sid(2))?
-    assert f.focused_floating == .Some(wid(1))
-    assert f.focus_layer_for(sid(1)) is .Tiled && f.focus_layer_for(sid(2)) is .Floating
+    f.set_focus_layer(l, sid(1), .Floating)?
+    f.set_focus_layer(l, sid(3), .Floating)?
+    f.toggle_pinned(l, wid(11), sid(3))?
+    assert f.focused_floating == .Some(wid(11))
+    assert f.focus_layer_for(sid(1)) is .Tiled && f.focus_layer_for(sid(3)) is .Floating
 }
 
+test "removing a pinned window on one output leaves the focus of the other alone" {
+    let l = drag_layout()?
+    let f = FloatingLayerState.new()
+    f.add_floating(l, pin_on(11, 1))?
+    f.add_floating(l, pin_on(12, 2))?
+    for space in [1u64, 3u64, 2u64, 5u64] { f.set_focus_layer(l, sid(space), .Floating)? }
+    f.remove_floating(l, wid(11))?
+    assert f.focus_layer_for(sid(1)) is .Tiled && f.focus_layer_for(sid(3)) is .Tiled
+    assert f.focus_layer_for(sid(2)) is .Floating && f.focus_layer_for(sid(5)) is .Floating
+    assert f.focused_floating == .Some(wid(12))
+}
+
+test "focusing a floating window raises it, but never over its own dialog" {
+    let l = drag_layout()?
+    let f = FloatingLayerState.new()
+    f.add_floating(l, float_on(11, 1, 1))?
+    add_dialog(mut f, l, 12, 11, 1, 1)?
+    f.add_floating(l, float_on(13, 1, 1))?
+    f.add_floating(l, pin_on(14, 1))?
+    f.set_focus_layer(l, sid(1), .Tiled)?
+    f.focus_floating(l, wid(11), sid(1))?
+    assert shown(f, 1, 1, .None) == [13, 14, 11, 12]
+    assert keyboard(l, f) == .Some(wid(11))
+    f.focus_floating(l, wid(14), sid(3))?
+    assert f.focus_layer_for(sid(3)) is .Floating && f.focused_floating == .Some(wid(14))
+    assert (try f.focus_floating(l, wid(11), sid(3))).err() == .Some(.NoFloatingWindow)
+    assert (try f.focus_floating(l, wid(14), sid(2))).err() == .Some(.NoFloatingWindow)
+    assert (try f.focus_floating(l, wid(11), sid(99))).err() == .Some(.UnknownWorkspace { workspace_id: sid(99) })
+    assert (try f.focus_floating(l, wid(99), sid(1))).err() == .Some(.UnknownWindow { win_id: wid(99) })
+}
+
+/// Opened on output 1, 3840x2160.
 priv fn dialog_rect(parent: PixelRect, w: u32, h: u32) -> PixelRect fails { LayoutError } {
     let f = FloatingLayerState.new()
-    f.add_modal_dialog(wid(2), oid(1), sid(1), wid(1), parent, w, h, 1920, 1080)?
+    f.add_modal_dialog(drag_layout()?, wid(11), oid(1), sid(1), wid(1), parent, w, h)?
     f.windows[0].rect
 }
 
@@ -90,82 +191,173 @@ test "a dialog centers over its parent and stays inside the output" {
     assert dialog_rect(PixelRect { x: 100, y: 100, w: 800, h: 600 }, 400, 200)? == PixelRect { x: 300, y: 300, w: 400, h: 200 }
     assert dialog_rect(PixelRect { x: 900, y: 400, w: 100, h: 100 }, 400, 200)? == PixelRect { x: 750, y: 350, w: 400, h: 200 }
     assert dialog_rect(PixelRect { x: -700, y: 0, w: 800, h: 100 }, 400, 200)? == PixelRect { x: 0, y: 0, w: 400, h: 200 }
-    assert dialog_rect(PixelRect { x: 1800, y: 1000, w: 800, h: 600 }, 400, 200)? == PixelRect { x: 1520, y: 880, w: 400, h: 200 }
-    assert dialog_rect(PixelRect { x: 500, y: 500, w: 9, h: 9 }, 5000, 4000)? == FULL_HD
+    assert dialog_rect(PixelRect { x: 3700, y: 2100, w: 800, h: 600 }, 400, 200)? == PixelRect { x: 3440, y: 1960, w: 400, h: 200 }
+    assert dialog_rect(PixelRect { x: 500, y: 500, w: 9, h: 9 }, 5000, 4000)? == PixelRect { x: 0, y: 0, w: 3840, h: 2160 }
     let edge = PixelRect { x: std.i32.MAX, y: std.i32.MIN, w: std.u32.MAX, h: std.u32.MAX }
     let far = dialog_rect(edge, 400, 200)?
-    assert far.x == 1520 && far.y == 0
+    assert far.x == 3440 && far.y == 0
+}
+
+test "on fractionally scaled outputs a dialog keeps its size and is centered to the half pixel" {
+    for scale_x120 in [150u32, 180u32, 210u32] {
+        let l = LayoutState.new()
+        l.add_output(oid(1), MonitorInfo { name: "DP-1", width: 2560, height: 1440, scale_x120 }, .Horizontal)?
+        l.map_window(oid(1), wid(1), HALF)?
+        let o: view OutputState = l.outputs[0]
+        for logical in [57i32, 58i32, 101i32] {
+            let parent = PixelRect { x: o.to_physical_px(logical), y: o.to_physical_px(logical), w: scale_len(scale_x120, 801), h: scale_len(scale_x120, 602) }
+            let w = scale_len(scale_x120, 333)
+            let h = scale_len(scale_x120, 112)
+            let f = FloatingLayerState.new()
+            f.add_modal_dialog(l, wid(11), oid(1), sid(1), wid(1), parent, w, h)?
+            let r = f.windows[0].rect
+            assert r.w == w && r.h == h
+            let off_x = 2 * (r.x - parent.x) + r.w.to_i32() - parent.w.to_i32()
+            let off_y = 2 * (r.y - parent.y) + r.h.to_i32() - parent.h.to_i32()
+            assert off_x.abs() <= 1 && off_y.abs() <= 1
+        }
+    }
 }
 
 test "closing a dialog gives the focus back to its parent" {
+    let l = drag_layout()?
     let f = FloatingLayerState.new()
-    f.add_floating(float_on(1, 1, 1))?
-    f.add_floating(float_on(2, 1, 1))?
-    f.add_modal_dialog(wid(3), oid(1), sid(1), wid(1), BOX, 50, 50, 1920, 1080)?
-    f.remove_floating(wid(3))?
-    assert f.focused_floating == .Some(wid(1)) && f.focus_layer_for(sid(1)) is .Floating
-    // Window 9 is tiled.
-    f.add_modal_dialog(wid(3), oid(1), sid(1), wid(9), BOX, 50, 50, 1920, 1080)?
-    assert f.focus_layer_for(sid(1)) is .Floating
-    f.remove_floating(wid(3))?
-    assert f.focus_layer_for(sid(1)) is .Tiled && f.focused_floating == .Some(wid(2))
+    f.add_floating(l, float_on(11, 1, 1))?
+    f.add_floating(l, float_on(12, 1, 1))?
+    add_dialog(mut f, l, 13, 11, 1, 1)?
+    f.remove_floating(l, wid(13))?
+    assert keyboard(l, f) == .Some(wid(11))
+    add_dialog(mut f, l, 13, 1, 1, 1)?
+    assert keyboard(l, f) == .Some(wid(13))
+    f.remove_floating(l, wid(13))?
+    assert f.focus_layer_for(sid(1)) is .Tiled && f.focused_floating == .Some(wid(12))
 }
 
-test "a scratchpad hides, follows the user to another workspace and keeps its rectangle" {
+test "closing a dialog never sends the focus to a parent on another workspace" {
+    let l = drag_layout()?
     let f = FloatingLayerState.new()
-    f.register_scratchpad("term", wid(1), BOX)?
+    f.add_floating(l, float_on(11, 1, 3))?
+    f.add_floating(l, float_on(12, 1, 1))?
+    f.windows.push(FloatingWindow { parent_win: .Some(wid(11)), ..float_on(13, 1, 1) })
+    f.focus_floating(l, wid(13), sid(1))?
+    f.remove_floating(l, wid(13))?
+    assert f.focused_floating == .Some(wid(12)) && keyboard(l, f) == .Some(wid(12))
+}
+
+test "dialogs outlive a closed parent as windows of their own" {
+    let l = drag_layout()?
+    let f = FloatingLayerState.new()
+    f.add_floating(l, float_on(11, 1, 1))?
+    add_dialog(mut f, l, 12, 11, 1, 1)?
+    add_dialog(mut f, l, 13, 4, 1, 3)?
+    f.remove_floating(l, wid(11))?
+    // Closing window 4 also closes workspace 3.
+    l.unmap_window(wid(4))?
+    f.on_parent_closed(l, wid(4))
+    for w in f.windows { assert w.parent_win is .None }
+    assert place_of(f, 12) == .Some((1, 1)) && place_of(f, 13) == .Some((1, 1))
+    assert f.workspace_focus_layer.keys() == [sid(1)]
+}
+
+test "dialogs center again over a parent that moved, inside the output they are on" {
+    let l = drag_layout()?
+    let f = FloatingLayerState.new()
+    add_dialog(mut f, l, 11, 5, 2, 2)?
+    add_dialog(mut f, l, 12, 1, 1, 1)?
+    let other = f.windows[1].rect
+    f.recenter_dialogs(l, wid(5), PixelRect { x: 100, y: 200, w: 450, h: 250 })
+    assert f.windows[0].rect == PixelRect { x: 300, y: 300, w: 50, h: 50 } && f.windows[1].rect == other
+    f.recenter_dialogs(l, wid(5), PixelRect { x: 3000, y: 200, w: 450, h: 250 })
+    assert f.windows[0].rect == PixelRect { x: 1030, y: 300, w: 50, h: 50 }
+}
+
+test "a scratchpad hides, follows the user to another output and keeps its rectangle" {
+    let l = drag_layout()?
+    let f = FloatingLayerState.new()
+    f.register_scratchpad(l, "term", wid(11), BOX)?
     assert shown(f, 1, 1, .None).is_empty()
-    assert f.toggle_scratchpad("term", oid(1), sid(1))?
-    assert shown(f, 1, 1, .None) == [1] && f.focused_floating == .Some(wid(1))
+    assert f.toggle_scratchpad(l, "term", oid(1), sid(1))?
+    assert keyboard(l, f) == .Some(wid(11))
     let moved = PixelRect { x: 77, ..BOX }
     f.windows[0].rect = moved
-    assert f.toggle_scratchpad("term", oid(2), sid(5))?
-    assert shown(f, 1, 1, .None).is_empty() && shown(f, 2, 5, .None) == [1]
-    assert f.windows[0].output_id == oid(2) && f.windows[0].rect == moved
-    assert f.focus_layer_for(sid(1)) is .Tiled
-    assert !f.toggle_scratchpad("term", oid(2), sid(5))?
+    assert f.toggle_scratchpad(l, "term", oid(2), sid(5))?
+    assert place_of(f, 11) == .Some((2, 5)) && f.windows[0].rect == moved
+    assert f.focus_layer_for(sid(1)) is .Tiled && f.focus_layer_for(sid(5)) is .Floating
+    assert !f.toggle_scratchpad(l, "term", oid(2), sid(5))?
     assert f.windows.is_empty() && !f.scratchpads[0].visible && f.scratchpads[0].rect == moved
     assert f.focus_layer_for(sid(5)) is .Tiled
+    // Output 2 is only 1080 px wide.
+    f.scratchpads[0].rect = PixelRect { x: 3000, ..BOX }
+    assert f.toggle_scratchpad(l, "term", oid(2), sid(2))?
+    assert f.windows[0].rect == PixelRect { x: 780, ..BOX }
 }
 
-test "a pinned scratchpad hides from any workspace of its output and crosses outputs pinned" {
+test "a pinned scratchpad crosses outputs pinned and with the focus, and hides from any workspace" {
+    let l = drag_layout()?
     let f = FloatingLayerState.new()
-    f.register_scratchpad("music", wid(1), BOX)?
-    assert f.toggle_scratchpad("music", oid(1), sid(1))?
-    f.toggle_pinned(wid(1), sid(1))?
-    assert f.toggle_scratchpad("music", oid(2), sid(5))?
-    assert shown(f, 2, 6, .None) == [1] && shown(f, 1, 1, .None).is_empty()
-    assert !f.toggle_scratchpad("music", oid(2), sid(6))?
+    f.register_scratchpad(l, "music", wid(11), BOX)?
+    assert f.toggle_scratchpad(l, "music", oid(1), sid(1))?
+    f.toggle_pinned(l, wid(11), sid(1))?
+    assert f.toggle_scratchpad(l, "music", oid(2), sid(5))?
+    assert shown(f, 2, 2, .None) == [11] && shown(f, 1, 1, .None).is_empty()
+    assert f.focused_floating == .Some(wid(11)) && f.focus_layer_for(sid(5)) is .Floating
+    assert f.focus_layer_for(sid(1)) is .Tiled
+    assert !f.toggle_scratchpad(l, "music", oid(2), sid(2))?
 }
 
 test "a floating window can become a scratchpad, and closing it frees the name" {
+    let l = drag_layout()?
     let f = FloatingLayerState.new()
-    f.add_floating(float_on(1, 1, 1))?
-    f.register_scratchpad("term", wid(1), BOX)?
+    f.add_floating(l, float_on(11, 1, 1))?
+    f.register_scratchpad(l, "term", wid(11), BOX)?
     assert f.windows.is_empty() && f.focus_layer_for(sid(1)) is .Tiled
-    f.remove_floating(wid(1))?
+    f.remove_floating(l, wid(11))?
     assert f.scratchpads.is_empty()
-    f.register_scratchpad("term", wid(2), BOX)?
+    f.register_scratchpad(l, "term", wid(12), BOX)?
 }
 
 test "a refused floating operation names its reason and changes nothing" {
+    let l = drag_layout()?
     let f = FloatingLayerState.new()
-    f.add_floating(float_on(1, 1, 1))?
-    f.register_scratchpad("term", wid(2), BOX)?
+    f.add_floating(l, float_on(11, 1, 1))?
+    f.register_scratchpad(l, "term", wid(12), BOX)?
     let before = float_text(f)
-    let taken: Option<LayoutError> = .Some(.DuplicateWindow { win_id: wid(1) })
-    let slotted: Option<LayoutError> = .Some(.DuplicateWindow { win_id: wid(2) })
-    let unknown: Option<LayoutError> = .Some(.UnknownWindow { win_id: wid(9) })
-    assert (try f.add_floating(pin_on(1, 2))).err() == taken
-    assert (try f.add_floating(pin_on(2, 2))).err() == slotted
-    assert (try f.add_modal_dialog(wid(1), oid(1), sid(1), wid(5), BOX, 9, 9, 99, 99)).err() == taken
-    assert (try f.add_modal_dialog(wid(3), oid(1), sid(1), wid(1), BOX, 9, 9, 0, 99)).err() == .Some(.InvalidMode)
-    assert (try f.add_modal_dialog(wid(3), oid(1), sid(1), wid(3), BOX, 9, 9, 99, 99)).err() == .Some(.DuplicateWindow { win_id: wid(3) })
-    assert (try f.register_scratchpad("term", wid(3), BOX)).err() == slotted
-    assert (try f.register_scratchpad("other", wid(2), BOX)).err() == slotted
-    assert (try f.remove_floating(wid(9))).err() == unknown
-    assert (try f.toggle_pinned(wid(9), sid(1))).err() == unknown
-    assert (try f.toggle_scratchpad("nope", oid(1), sid(1))).err() == .Some(.UnknownWindow { win_id: wid(0) })
+    let taken: Option<LayoutError> = .Some(.DuplicateWindow { win_id: wid(11) })
+    let slotted: Option<LayoutError> = .Some(.DuplicateWindow { win_id: wid(12) })
+    let tiled: Option<LayoutError> = .Some(.DuplicateWindow { win_id: wid(1) })
+    let unknown: Option<LayoutError> = .Some(.UnknownWindow { win_id: wid(19) })
+    let no_output: Option<LayoutError> = .Some(.UnknownOutput { output_id: oid(9) })
+    let elsewhere: Option<LayoutError> = .Some(.UnknownWorkspace { workspace_id: sid(2) })
+    let nowhere: Option<LayoutError> = .Some(.UnknownWorkspace { workspace_id: sid(99) })
+    assert (try f.add_floating(l, pin_on(11, 2))).err() == taken
+    assert (try f.add_floating(l, pin_on(12, 2))).err() == slotted
+    assert (try f.add_floating(l, pin_on(1, 2))).err() == tiled
+    assert (try f.add_floating(l, pin_on(13, 9))).err() == no_output
+    assert (try f.add_floating(l, float_on(13, 9, 1))).err() == no_output
+    assert (try f.add_floating(l, float_on(13, 1, 2))).err() == elsewhere
+    assert (try f.add_floating(l, float_on(13, 1, 99))).err() == nowhere
+
+    assert (try add_dialog(mut f, l, 11, 1, 1, 1)).err() == taken
+    assert (try add_dialog(mut f, l, 13, 1, 9, 1)).err() == no_output
+    assert (try add_dialog(mut f, l, 13, 1, 1, 2)).err() == elsewhere
+    assert (try add_dialog(mut f, l, 13, 13, 1, 1)).err() == .Some(.UnknownWindow { win_id: wid(13) })
+    assert (try add_dialog(mut f, l, 13, 4, 1, 1)).err() == .Some(.UnknownWindow { win_id: wid(4) })
+    assert (try add_dialog(mut f, l, 13, 11, 1, 3)).err() == .Some(.UnknownWindow { win_id: wid(11) })
+    assert (try f.add_modal_dialog(l, wid(13), oid(1), sid(1), wid(1), BOX, 0, 9)).err() == .Some(.InvalidMode)
+    assert (try f.add_modal_dialog(l, wid(13), oid(1), sid(1), wid(1), BOX, 9, 0)).err() == .Some(.InvalidMode)
+
+    assert (try f.register_scratchpad(l, "term", wid(13), BOX)).err() == slotted
+    assert (try f.register_scratchpad(l, "other", wid(12), BOX)).err() == slotted
+    assert (try f.register_scratchpad(l, "other", wid(1), BOX)).err() == tiled
+    assert (try f.toggle_scratchpad(l, "nope", oid(1), sid(1))).err() == .Some(.UnknownScratchpad)
+    assert (try f.toggle_scratchpad(l, "term", oid(9), sid(1))).err() == no_output
+    assert (try f.toggle_scratchpad(l, "term", oid(1), sid(2))).err() == elsewhere
+
+    assert (try f.remove_floating(l, wid(19))).err() == unknown
+    assert (try f.toggle_pinned(l, wid(19), sid(1))).err() == unknown
+    assert (try f.toggle_pinned(l, wid(11), sid(99))).err() == nowhere
+    assert (try f.set_focus_layer(l, sid(99), .Tiled)).err() == nowhere
+    assert (try f.set_focus_layer(l, sid(3), .Floating)).err() == .Some(.NoFloatingWindow)
     assert float_text(f) == before
 }
 
@@ -177,109 +369,472 @@ priv fn float_text(f: FloatingLayerState) -> str {
     out
 }
 
-/// What must hold after any session: one entry a window, pinned exactly without a workspace, a slot
-/// visible exactly while its window floats, focus on a window that exists, and a remembered floating
-/// layer only where something floats. Workspaces 1 and 2 are on output 1, workspace 3 on output 2.
-priv fn floats_hold(f: FloatingLayerState) -> bool {
-    for i in 0..f.windows.len() {
-        let w: view FloatingWindow = f.windows[i]
-        if w.pinned != (w.workspace_id is .None) { return false }
-        for j in 0..i {
-            if f.windows[j].win_id == w.win_id { return false }
-        }
-    }
-    for s in f.scratchpads {
-        if s.visible != (floating_index(f, s.win_id) is .Some(_)) { return false }
-    }
-    if f.focused_floating is .Some(id) && floating_index(f, id) is .None { return false }
-    for space in 1..=3 {
-        let output = if space == 3 { 2 } else { 1 }
-        if f.focus_layer_for(sid(space)) is .Floating && shown(f, output, space, .None).is_empty() { return false }
-    }
-    true
+// Both layers together.
+
+test "floating windows go with a dragged workspace, and pinning one there keeps it there" {
+    let l = drag_layout()?
+    let f = FloatingLayerState.new()
+    f.add_floating(l, FloatingWindow { rect: PixelRect { x: 3000, ..BOX }, ..float_on(11, 1, 1) })?
+    add_dialog(mut f, l, 12, 11, 1, 1)?
+    f.add_floating(l, pin_on(13, 1))?
+    overview_move_workspace(mut l, mut f, sid(1), oid(2), 0)?
+    assert place_of(f, 11) == .Some((2, 1)) && place_of(f, 12) == .Some((2, 1)) && place_of(f, 13) == .Some((1, 0))
+    assert f.windows[0].rect == PixelRect { x: 780, ..BOX }
+    assert keyboard(l, f) == .Some(wid(12))
+    f.toggle_pinned(l, wid(11), sid(1))?
+    assert place_of(f, 11) == .Some((2, 0)) && shown(f, 2, 2, .None) == [11]
 }
 
-priv const FLOAT_ACTS: u64 = 15
+test "pinning follows the workspace even when the window was not told of its move" {
+    let l = drag_layout()?
+    let f = FloatingLayerState.new()
+    f.add_floating(l, float_on(11, 1, 1))?
+    let unaware = FloatingLayerState.new()
+    overview_move_workspace(mut l, mut unaware, sid(1), oid(2), 0)?
+    f.toggle_pinned(l, wid(11), sid(1))?
+    assert place_of(f, 11) == .Some((2, 0))
+}
 
-priv fn float_act(mut f: FloatingLayerState, act: u64) fails { LayoutError } {
-    let win = act % 3 + 1
-    let space = act % 3 + 1
-    let output = if space == 3 { 2 } else { 1 }
-    match act / 3 {
-        0 => f.add_floating(float_on(win, output, space))?,
-        1 => f.remove_floating(wid(win))?,
-        2 => f.toggle_pinned(wid(win), if floating_output(f, win) == 2 { sid(3) } else { sid(1) })?,
-        3 => { let _ = f.toggle_scratchpad("pad", oid(output), sid(space))? },
-        _ => {
-            if win == 1 {
-                f.register_scratchpad("pad", wid(1), BOX)?
-            } else if win == 2 {
-                f.add_modal_dialog(wid(3), oid(1), sid(1), wid(1), BOX, 9, 9, 99, 99)?
+test "a dialog and its own dialog follow a tiled parent, keyboard included" {
+    let l = drag_layout()?
+    let f = FloatingLayerState.new()
+    add_dialog(mut f, l, 11, 2, 1, 1)?
+    add_dialog(mut f, l, 12, 11, 1, 1)?
+    // Column 2 is not the focused one, but its dialog has the keyboard.
+    overview_move_column(mut l, mut f, wid(2), oid(2), sid(2), 0)?
+    assert place_of(f, 11) == .Some((2, 2)) && place_of(f, 12) == .Some((2, 2))
+    assert keyboard(l, f) == .Some(wid(12)) && l.focused_output == .Some(oid(2))
+    assert f.focus_layer_for(sid(1)) is .Tiled
+}
+
+test "a background column with a dialog takes neither the focused column nor the keyboard" {
+    let l = drag_layout()?
+    let f = FloatingLayerState.new()
+    f.add_floating(l, float_on(11, 1, 1))?
+    add_dialog(mut f, l, 12, 4, 1, 3)?
+    assert keyboard(l, f) == .Some(wid(11))
+    overview_move_column(mut l, mut f, wid(4), oid(1), sid(1), 0)?
+    assert output_text(l, 1) == "@[4][1][2][3*]|"
+    assert place_of(f, 12) == .Some((1, 1)) && keyboard(l, f) == .Some(wid(11))
+    f.set_focus_layer(l, sid(1), .Tiled)?
+    overview_move_column(mut l, mut f, wid(5), oid(1), sid(1), 9)?
+    assert output_text(l, 1) == "@[4][1][2][3*][5]|" && keyboard(l, f) == .Some(wid(3))
+}
+
+test "a floating window with the keyboard keeps it when the last column leaves its workspace" {
+    let l = drag_layout()?
+    let f = FloatingLayerState.new()
+    l.focus_workspace_delta(1)?
+    f.add_floating(l, float_on(11, 1, 3))?
+    overview_move_column(mut l, mut f, wid(4), oid(2), sid(2), 0)?
+    // Workspace 3 closed, so output 1 shows its trailing one.
+    assert place_of(f, 11) == .Some((1, 4)) && keyboard(l, f) == .Some(wid(11))
+}
+
+test "floating windows follow lent workspaces and return with them" {
+    let l = drag_layout()?
+    let f = FloatingLayerState.new()
+    f.add_floating(l, float_on(11, 2, 2))?
+    add_dialog(mut f, l, 12, 5, 2, 2)?
+    f.add_floating(l, pin_on(13, 2))?
+    f.add_floating(l, float_on(14, 2, 5))?
+    l.disconnect_output(oid(2))?
+    f.sync_with_layout(l)
+    assert place_of(f, 11) == .Some((1, 2)) && place_of(f, 12) == .Some((1, 2))
+    // Neither the pin nor the window on the empty workspace has a place of its own left.
+    assert place_of(f, 13) == .Some((1, 0)) && place_of(f, 14) == .Some((1, 1))
+    let _ = l.reconnect_output(test_monitor(2))?
+    f.sync_with_layout(l)
+    assert place_of(f, 11) == .Some((2, 2)) && place_of(f, 12) == .Some((2, 2))
+    f.toggle_pinned(l, wid(11), sid(2))?
+    assert place_of(f, 11) == .Some((2, 0))
+}
+
+test "a floating window dropped in the overview lands on its spot, unpinned, on top and focused" {
+    let l = drag_layout()?
+    let f = FloatingLayerState.new()
+    f.add_floating(l, pin_on(11, 1))?
+    add_dialog(mut f, l, 12, 11, 1, 1)?
+    f.add_floating(l, float_on(13, 2, 2))?
+    let rect = PixelRect { x: 5, y: 6, w: 70, h: 80 }
+    overview_apply_drop(mut l, mut f, wid(11), .FloatingSpot { output_id: oid(2), workspace_id: sid(2), rect })?
+    assert shown(f, 2, 2, .None) == [13, 11, 12] && place_of(f, 11) == .Some((2, 2))
+    assert f.windows[1].rect == rect && f.focused_floating == .Some(wid(11)) && f.focus_layer_for(sid(2)) is .Floating
+    // A dialog dragged off its parent's workspace is on its own.
+    overview_apply_drop(mut l, mut f, wid(12), .FloatingSpot { output_id: oid(1), workspace_id: sid(3), rect })?
+    assert place_of(f, 12) == .Some((1, 3)) && f.windows[2].parent_win is .None
+}
+
+test "a dialog dropped on its parent's workspace stays its dialog" {
+    let l = drag_layout()?
+    let f = FloatingLayerState.new()
+    add_dialog(mut f, l, 11, 1, 1, 1)?
+    overview_apply_drop(mut l, mut f, wid(11), .FloatingSpot { output_id: oid(1), workspace_id: sid(1), rect: BOX })?
+    assert f.windows[0].parent_win == .Some(wid(1)) && f.windows[0].rect == BOX
+}
+
+test "overview drops of tiled and floating windows move the column or the workspace" {
+    let l = drag_layout()?
+    let f = FloatingLayerState.new()
+    f.add_floating(l, float_on(11, 1, 3))?
+    f.add_floating(l, pin_on(12, 1))?
+    overview_apply_drop(mut l, mut f, wid(1), .ColumnSlot { output_id: oid(1), workspace_id: sid(1), index: 1 })?
+    assert output_text(l, 1) == "@[2][1][3*]|[4*]|"
+    overview_apply_drop(mut l, mut f, wid(11), .WorkspaceSlot { output_id: oid(1), index: 0 })?
+    assert output_text(l, 1) == "[4*]|@[2][1][3*]|"
+    overview_apply_drop(mut l, mut f, wid(1), .WorkspaceSlot { output_id: oid(2), index: 1 })?
+    assert output_text(l, 2) == "[5*]|@[2][1][3*]|"
+
+    let before = exact_key(l)
+    let floats = float_text(f)
+    let spot: OverviewDropTarget = .FloatingSpot { output_id: oid(1), workspace_id: sid(1), rect: BOX }
+    assert (try overview_apply_drop(mut l, mut f, wid(11), spot)).err() == .Some(.UnknownWorkspace { workspace_id: sid(1) })
+    assert (try overview_apply_drop(mut l, mut f, wid(1), spot)).err() == .Some(.UnknownWindow { win_id: wid(1) })
+    assert (try overview_apply_drop(mut l, mut f, wid(12), .WorkspaceSlot { output_id: oid(1), index: 0 })).err() == .Some(.UnknownWindow { win_id: wid(12) })
+    assert (try overview_apply_drop(mut l, mut f, wid(11), .ColumnSlot { output_id: oid(1), workspace_id: sid(3), index: 0 })).err() == .Some(.UnknownWindow { win_id: wid(11) })
+    assert exact_key(l) == before && float_text(f) == floats
+}
+
+@derive(Copy, std.Eq)
+priv enum FloatFault {
+    None
+    StaleOutput
+    StealFocus
+    WipeLayers
+    HideDialogs
+}
+
+/// Window 11 floats, 12 is a dialog and 13 the scratchpad "pad". Lower ids are tiled.
+@derive(Copy)
+priv enum DeskAct {
+    Base { act: LayoutAct }
+    Float { output: u64, space: u64 }
+    Dialog { parent: u64 }
+    Close { win: u64 }
+    Pin { win: u64, output: u64, space: u64 }
+    Pad { output: u64, space: u64 }
+    Layer { output: u64, space: u64, layer: FocusLayer }
+    Raise { win: u64, output: u64, space: u64 }
+    Column { win: u64, output: u64, space: u64, at: u64 }
+    Space { win: u64, output: u64, at: u64 }
+    Spot { win: u64, output: u64, space: u64 }
+}
+
+@derive(Copy)
+priv struct DeskModel {
+    priv windows: u64
+    priv outputs: u64
+    /// Whether the scratchpad is toggled too. It makes the space too large to exhaust in a test.
+    priv pad: bool = true
+    priv fault: FloatFault = .None
+}
+
+/// Both layers, compared by `desk_key`. `broken` names what the last step itself did wrong.
+priv struct DeskWalk {
+    priv layout: LayoutState
+    priv floats: FloatingLayerState
+    priv key: Vec<u64>
+    priv broken: str
+}
+
+impl std.Eq for DeskWalk {
+    fn eq(a: Self, b: Self) -> bool { a.key == b.key && a.broken == b.broken }
+}
+
+impl std.Hash for DeskWalk {
+    fn hash(v: Self) -> u64 { v.key.hash() }
+}
+
+/// A workspace by position, so that states which differ only in ids are one.
+priv fn space_key(l: LayoutState, id: WorkspaceId) -> u64 {
+    let .Some(home) = workspace_home(l, id) else { return 9999 }
+    home * 100 + (workspace_index(l.outputs[home], id) ?? 99)
+}
+
+/// `layout_key` and the floating layer without rectangles, which no decision reads.
+priv fn desk_key(l: LayoutState, f: FloatingLayerState) -> Vec<u64> {
+    let key = layout_key(l)
+    for w in f.windows {
+        key.push(w.win_id.raw)
+        key.push(w.output_id.raw)
+        key.push(match w.workspace_id { .Some(ws) => space_key(l, ws), .None => 9998 })
+        key.push(match w.parent_win { .Some(id) => id.raw, .None => 0 })
+    }
+    key.push(match f.focused_floating { .Some(id) => id.raw, .None => 0 })
+    for s in f.scratchpads { key.push(if s.visible { s.win_id.raw } else { 0 }) }
+    for o in l.outputs {
+        for ws in o.workspaces { key.push(if f.focus_layer_for(ws.id) is .Floating { 1 } else { 0 }) }
+    }
+    for ws in f.workspace_focus_layer.keys() {
+        if workspace_home(l, ws) is .None { key.push(9997) }
+    }
+    key
+}
+
+priv fn apply_desk(mut l: LayoutState, mut f: FloatingLayerState, a: DeskAct) fails { LayoutError } {
+    match a {
+        .Base { act } => {
+            apply_act(mut l, act)?
+            if act is .Unmap { win } { f.on_parent_closed(l, wid(win)) } else { f.sync_with_layout(l) }
+        },
+        .Float { output, space } => f.add_floating(l, FloatingWindow { workspace_id: .Some(space_at(l, output, space)), ..float_on(11, output, 0) })?,
+        .Dialog { parent } => {
+            let (output, space) = if find_window(l, wid(parent)) is .Some(p) {
+                (l.outputs[p.output].id, l.outputs[p.output].workspaces[p.workspace].id)
+            } else if floating_index(f, wid(parent)) is .Some(at) {
+                let o = workspace_home(l, f.windows[at].workspace_id ?? sid(0)) ?? 0
+                (f.windows[at].output_id, f.windows[at].workspace_id ?? shown_workspace(l.outputs[o]) ?? sid(0))
             } else {
-                f.add_floating(pin_on(2, 2))?
+                (oid(1), sid(0))
             }
+            f.add_modal_dialog(l, wid(12), output, space, wid(parent), BOX, 50, 50)?
+        },
+        .Close { win } => f.remove_floating(l, wid(win))?,
+        .Pin { win, output, space } => f.toggle_pinned(l, wid(win), space_at(l, output, space))?,
+        .Pad { output, space } => { let _ = f.toggle_scratchpad(l, "pad", oid(output), space_at(l, output, space))? },
+        .Layer { output, space, layer } => f.set_focus_layer(l, space_at(l, output, space), layer)?,
+        .Raise { win, output, space } => f.focus_floating(l, wid(win), space_at(l, output, space))?,
+        .Column { win, output, space, at } => {
+            overview_apply_drop(mut l, mut f, wid(win), .ColumnSlot { output_id: oid(output), workspace_id: space_at(l, output, space), index: at })?
+        },
+        .Space { win, output, at } => overview_apply_drop(mut l, mut f, wid(win), .WorkspaceSlot { output_id: oid(output), index: at })?,
+        .Spot { win, output, space } => {
+            overview_apply_drop(mut l, mut f, wid(win), .FloatingSpot { output_id: oid(output), workspace_id: space_at(l, output, space), rect: BOX })?
         },
     }
 }
 
-priv fn floating_output(f: FloatingLayerState, win: u64) -> u64 {
-    if floating_index(f, wid(win)) is .Some(at) { f.windows[at].output_id.raw } else { 1 }
-}
-
-/// Counts the sessions that break an invariant or change something while refusing.
-priv fn count_broken(f: FloatingLayerState, depth: u64) -> u64 {
-    if depth == 0 { return 0 }
-    let broken: u64 = 0
-    for act in 0..FLOAT_ACTS {
-        let next = f.clone()
-        if (try float_act(mut next, act)).is_err() {
-            if float_text(next) != float_text(f) { broken += 1 }
-        } else {
-            if !floats_hold(next) { broken += 1 }
-            broken += count_broken(next, depth - 1)
+/// Spoils a correct result the way the bugs once found here did.
+priv fn plant_float_fault(was: FloatingLayerState, mut l: LayoutState, mut f: FloatingLayerState, a: DeskAct, fault: FloatFault) {
+    if fault is .StaleOutput && a is .Space { win: _, output: _, at: _ } {
+        for w in mut f.windows {
+            if floating_index(was, w.win_id) is .Some(at) { w.output_id = was.windows[at].output_id }
         }
     }
-    broken
+    if fault is .StealFocus && a is .Column { win, output: _, space: _, at: _ } && find_window(l, wid(win)) is .Some(p) {
+        l.outputs[p.output].workspaces[p.workspace].focused_column = .Some(p.column)
+    }
+    if fault is .WipeLayers && a is .Close { win: _ } {
+        for ws in f.workspace_focus_layer.keys() { f.workspace_focus_layer.insert(ws, .Tiled) }
+    }
 }
 
-test "every floating session of five steps keeps its invariants" {
-    assert count_broken(FloatingLayerState.new(), 5) == 0
+/// What the last step did wrong beyond the invariants of a single state, or "".
+priv fn desk_step_fault(s: DeskWalk, l: LayoutState, f: FloatingLayerState, a: DeskAct) -> str {
+    let held = keyboard(s.layout, s.floats)
+    match a {
+        .Column { win: _, output: _, space: _, at: _ } | .Space { win: _, output: _, at: _ } => {
+            // A drag may leave behind a pinned window and its dialog, or pull a pinned dialog away.
+            let loose = held is .Some(id) && s.floats.windows.any({ w =>
+                w.win_id == id && (w.pinned || s.floats.windows.any({ p => p.pinned && w.parent_win == .Some(p.win_id) }))
+            })
+            if held is .Some(_) && !loose && keyboard(l, f) != held { "keyboard" } else { "" }
+        },
+        .Close { win } => {
+            let output = match floating_index(s.floats, wid(win)) { .Some(at) => s.floats.windows[at].output_id.raw, .None => 0 }
+            for o in l.outputs {
+                for ws in o.workspaces {
+                    if o.id.raw != output && f.focus_layer_for(ws.id) != s.floats.focus_layer_for(ws.id) { return "layers" }
+                }
+            }
+            ""
+        },
+        .Raise { win, output, space } | .Spot { win, output, space } => {
+            let ws = space_at(l, output, space)
+            if f.focused_floating == .Some(wid(win)) && f.focus_layer_for(ws) is .Floating { "" } else { "raise" }
+        },
+        _ => "",
+    }
+}
+
+/// What does not hold between the layers in one state, or "".
+priv fn desk_fault(l: LayoutState, f: FloatingLayerState, fault: FloatFault) -> str {
+    if !focus_holds(l) || !workspaces_hold(l) { return "layout" }
+    for w in f.windows {
+        if w.pinned != (w.workspace_id is .None) { return "pinned" }
+        if f.windows.count({ other => other.win_id == w.win_id }) != 1 { return "twice" }
+        let home = l.outputs.find_index { o =>
+            o.id == w.output_id && (if w.workspace_id is .Some(ws) { workspace_index(o, ws) is .Some(_) } else { !o.workspaces.is_empty() })
+        }
+        let .Some(at) = home else { return "home" }
+        let .Some(parent) = w.parent_win else { continue }
+        // The dialog of a hidden scratchpad stays where it was, and joins it when it shows again.
+        if f.scratchpads.any({ s => s.win_id == parent && !s.visible }) { continue }
+        let place: Option<(OutputId, Option<WorkspaceId>)> = .None
+        if find_window(l, parent) is .Some(p) {
+            place = .Some((l.outputs[p.output].id, .Some(l.outputs[p.output].workspaces[p.workspace].id)))
+        } else if floating_index(f, parent) is .Some(i) {
+            place = .Some((f.windows[i].output_id, f.windows[i].workspace_id))
+        }
+        let .Some(there) = place else { return "orphan" }
+        if there.0 != w.output_id { return "dialog" }
+        if there.1 is .Some(ws) && !w.pinned && w.workspace_id != .Some(ws) { return "dialog" }
+        let .Some(ws) = (if w.workspace_id is .Some(_) { w.workspace_id } else { shown_workspace(l.outputs[at]) }) else { return "home" }
+        let over = if fault is .HideDialogs { wid(0) } else { parent }
+        if !f.visible_on(w.output_id, ws, .Some(FullscreenContext { win_id: over, policy: .HideAll })).any({ v => v.win_id == w.win_id }) { return "hidden dialog" }
+    }
+    for s in f.scratchpads {
+        if s.visible != (floating_index(f, s.win_id) is .Some(_)) { return "scratchpad" }
+    }
+    if f.focused_floating is .Some(id) && floating_index(f, id) is .None { return "focused" }
+    for ws in f.workspace_focus_layer.keys() {
+        let .Some(at) = workspace_home(l, ws) else { return "dead workspace" }
+        if f.focus_layer_for(ws) is .Floating && floating_focus_on(f, l.outputs[at].id, ws) is .None { return "empty layer" }
+    }
+    ""
+}
+
+impl verify.Model<DeskWalk, DeskAct> for DeskModel {
+    fn init(m: Self, mut out: Vec<DeskWalk>) {
+        let start = start_walk(LayoutModel { windows: 0, outputs: m.outputs })
+        let floats = FloatingLayerState.new()
+        let ok = (try floats.register_scratchpad(start.layout, "pad", wid(13), BOX)).is_ok()
+        let key = desk_key(start.layout, floats)
+        out.push(DeskWalk { layout: start.layout.clone(), floats, key, broken: if ok { "" } else { "start" } })
+    }
+
+    fn actions(m: Self, s: DeskWalk, mut out: Vec<DeskAct>) {
+        for win in 1..=m.windows {
+            let open = find_window(s.layout, wid(win)) is .Some(_)
+            for output in 1..=m.outputs {
+                if !open { out.push(.Base { act: .Map { win, output } }) }
+                for at in 0..2 { if open { out.push(.Space { win, output, at }) } }
+            }
+            if open { out.push(.Base { act: .Unmap { win } }) }
+            out.push(.Dialog { parent: win })
+        }
+        out.push(.Dialog { parent: 11 })
+        let last: u64 = if m.pad { 13 } else { 12 }
+        if m.pad { out.push(.Dialog { parent: 13 }) }
+        for delta in [-1i32, 1i32] {
+            out.push(.Base { act: .FocusColumn { delta } })
+            out.push(.Base { act: .FocusWorkspace { delta } })
+        }
+        for output in 1..=m.outputs {
+            out.push(.Base { act: .FocusOutput { output } })
+            out.push(.Base { act: .Plug { output } })
+            for win in 11..=last { out.push(.Space { win, output, at: 0 }) }
+        }
+        for win in 11..=12 { out.push(.Close { win }) }
+        for o in s.layout.outputs {
+            let output = o.id.raw
+            for space in 0..o.workspaces.len() {
+                out.push(.Float { output, space })
+                if m.pad { out.push(.Pad { output, space }) }
+                out.push(.Layer { output, space, layer: .Tiled })
+                out.push(.Layer { output, space, layer: .Floating })
+                for win in 11..=last {
+                    out.push(.Pin { win, output, space })
+                    out.push(.Raise { win, output, space })
+                    out.push(.Spot { win, output, space })
+                }
+                for win in 1..=m.windows {
+                    for at in 0..2 { out.push(.Column { win, output, space, at }) }
+                }
+            }
+        }
+    }
+
+    fn step(m: Self, s: DeskWalk, a: DeskAct) -> Option<DeskWalk> {
+        let layout = s.layout.clone()
+        let floats = s.floats.clone()
+        let refused = (try apply_desk(mut layout, mut floats, a)).is_err()
+        if refused && desk_key(layout, floats) == s.key && exact_key(layout) == exact_key(s.layout) {
+            return .Some(DeskWalk { layout, floats, key: s.key.clone(), broken: "" })
+        }
+        plant_float_fault(s.floats, mut layout, mut floats, a, m.fault)
+        let broken = if refused { "refused" } else { desk_step_fault(s, layout, floats, a) }
+        let key = desk_key(layout, floats)
+        .Some(DeskWalk { layout, floats, key, broken })
+    }
+
+    fn check(m: Self, s: DeskWalk, mut broken: Vec<verify.FailureId>) {
+        let name = if s.broken != "" { s.broken.clone() } else { desk_fault(s.layout, s.floats, m.fault) }
+        if name != "" { broken.push(verify.FailureId.invariant(name, .Custom("desk"))) }
+    }
+}
+
+impl verify.Named<DeskAct> for DeskModel {
+    fn action_name(_m: Self, a: DeskAct) -> str {
+        match a {
+            .Base { act } => act_name(act),
+            .Float { output, space } => "float 11 on output $output, workspace $space",
+            .Dialog { parent } => "open dialog 12 of $parent",
+            .Close { win } => "close $win",
+            .Pin { win, output, space } => "pin or unpin $win on output $output, workspace $space",
+            .Pad { output, space } => "toggle the pad on output $output, workspace $space",
+            .Layer { output, space, layer } => "focus ${std.text.show(layer)} on output $output, workspace $space",
+            .Raise { win, output, space } => "raise $win on output $output, workspace $space",
+            .Column { win, output, space, at } => "drop column of $win on output $output, workspace $space, index $at",
+            .Space { win, output, at } => "drop workspace of $win on output $output, index $at",
+            .Spot { win, output, space } => "drop $win on a spot of output $output, workspace $space",
+        }
+    }
+}
+
+priv fn desk_spec(m: DeskModel) -> verify.Spec<DeskModel, DeskWalk, DeskAct, verify.Exact<DeskModel, DeskWalk>> {
+    verify.spec<DeskModel, DeskWalk, DeskAct>(m)
+}
+
+@timeout(secs: 180)
+test "every reachable desk of a tiled window, a floating one and a dialog on two unpluggable outputs holds" {
+    let space = desk_spec(DeskModel { windows: 1, outputs: 2, pad: false }).explore(.{ name: "desk_1x2" })
+    assert space.is_exhausted() && space.states_len() > 1000
+}
+
+@timeout(secs: 180)
+test "long random sessions of tiled and floating windows on three outputs hold after every step" {
+    desk_spec(DeskModel { windows: 4, outputs: 3 }).campaign(.{ name: "desk_4x3", seed: 932, trials: 10_000, max_steps: 96 })
+}
+
+priv fn float_proof(fault: FloatFault) -> verify.Proof<DeskAct> {
+    desk_spec(DeskModel { windows: 2, outputs: 2, fault }).try_explore(.{ name: "desk_fault", max_states: .Some(20_000) }).verdict
+}
+
+@timeout(secs: 180)
+test "the desk invariants catch each bug once found here" {
+    verify.assert_all_break([
+        verify.breaks("output forgotten when a workspace moves", float_proof(.StaleOutput), op: .Some("home")),
+        verify.breaks("background drop takes the focus", float_proof(.StealFocus), op: .Some("keyboard")),
+        verify.breaks("closing a window wipes other outputs' focus", float_proof(.WipeLayers), op: .Some("layers")),
+        verify.breaks("dialog hidden by its fullscreen parent", float_proof(.HideDialogs), op: .Some("hidden dialog")),
+    ])
 }
 
 // Overview.
 
-priv fn space_at(l: LayoutState, output: u64, at: u64) -> WorkspaceId { l.outputs[output - 1].workspaces[at].id }
-
-/// Output 1 shows "[1][2][3*]|[4*]|" and output 2 "[5*]|".
-priv fn drag_layout() -> LayoutState fails { LayoutError } {
-    let l = test_layout(2)?
-    for win in 1..=3 { l.map_window(oid(1), wid(win), HALF)? }
-    l.focus_workspace_delta(1)?
-    l.map_window(oid(1), wid(4), HALF)?
-    l.focus_workspace_delta(-1)?
-    l.map_window(oid(2), wid(5), HALF)?
-    l
+/// Drags without a floating layer in the way.
+priv fn drag_column(mut l: LayoutState, win_id: WinId, output_id: OutputId, workspace_id: WorkspaceId, index: u64) fails { LayoutError } {
+    let floats = FloatingLayerState.new()
+    overview_move_column(mut l, mut floats, win_id, output_id, workspace_id, index)?
 }
+
+priv fn drag_workspace(mut l: LayoutState, workspace_id: WorkspaceId, output_id: OutputId, index: u64) fails { LayoutError } {
+    let floats = FloatingLayerState.new()
+    overview_move_workspace(mut l, mut floats, workspace_id, output_id, index)?
+}
+
+priv fn space_at(l: LayoutState, output: u64, at: u64) -> WorkspaceId { l.outputs[output - 1].workspaces[at].id }
 
 test "a dropped column lands on its index and keeps the focus where it was" {
     let l = drag_layout()?
     let first = space_at(l, 1, 0)
-    overview_move_column(mut l, wid(1), oid(1), first, 1)?
+    drag_column(mut l, wid(1), oid(1), first, 1)?
     assert output_text(l, 1) == "@[2][1][3*]|[4*]|"
-    overview_move_column(mut l, wid(3), oid(1), first, 0)?
+    drag_column(mut l, wid(3), oid(1), first, 0)?
     assert output_text(l, 1) == "@[3*][2][1]|[4*]|"
-    overview_move_column(mut l, wid(2), oid(1), first, 99)?
+    drag_column(mut l, wid(2), oid(1), first, 99)?
     assert output_text(l, 1) == "@[3*][1][2]|[4*]|"
-    overview_move_column(mut l, wid(1), oid(1), space_at(l, 1, 1), 0)?
-    assert output_text(l, 1) == "@[3*][2]|[1*][4]|"
+    drag_column(mut l, wid(1), oid(1), space_at(l, 1, 1), 0)?
+    assert output_text(l, 1) == "@[3*][2]|[1][4*]|"
     assert l.focused_window() == .Some(wid(3))
 }
 
 test "the focus follows a dragged focused column to a new workspace and to another output" {
     let l = drag_layout()?
-    overview_move_column(mut l, wid(3), oid(1), space_at(l, 1, 2), 0)?
+    drag_column(mut l, wid(3), oid(1), space_at(l, 1, 2), 0)?
     assert output_text(l, 1) == "[1][2*]|[4*]|@[3*]|"
-    overview_move_column(mut l, wid(3), oid(2), space_at(l, 2, 0), 0)?
+    drag_column(mut l, wid(3), oid(2), space_at(l, 2, 0), 0)?
     assert output_text(l, 1) == "[1][2*]|[4*]|@"
     assert output_text(l, 2) == "@[3*][5]|"
     assert l.focused_window() == .Some(wid(3)) && l.focused_output == .Some(oid(2))
@@ -288,7 +843,7 @@ test "the focus follows a dragged focused column to a new workspace and to anoth
 test "a dragged fullscreen column leaves fullscreen in its new place" {
     let l = drag_layout()?
     l.toggle_fullscreen(wid(3))?
-    overview_move_column(mut l, wid(3), oid(2), space_at(l, 2, 0), 1)?
+    drag_column(mut l, wid(3), oid(2), space_at(l, 2, 0), 1)?
     assert output_text(l, 2) == "@[5][3F*]|"
     l.toggle_fullscreen(wid(3))?
     assert output_text(l, 2) == "@[5][3*]|"
@@ -297,13 +852,13 @@ test "a dragged fullscreen column leaves fullscreen in its new place" {
 test "a dragged workspace keeps its columns, and both outputs keep one empty workspace" {
     let l = drag_layout()?
     let first = space_at(l, 1, 0)
-    overview_move_workspace(mut l, first, oid(1), 9)?
+    drag_workspace(mut l, first, oid(1), 9)?
     assert output_text(l, 1) == "[4*]|@[1][2][3*]|"
-    overview_move_workspace(mut l, first, oid(2), 0)?
+    drag_workspace(mut l, first, oid(2), 0)?
     assert output_text(l, 1) == "[4*]|@"
     assert output_text(l, 2) == "@[1][2][3*]|[5*]|"
     assert space_at(l, 2, 0) == first && l.focused_window() == .Some(wid(3))
-    overview_move_workspace(mut l, space_at(l, 1, 0), oid(2), 0)?
+    drag_workspace(mut l, space_at(l, 1, 0), oid(2), 0)?
     assert output_text(l, 1) == "@"
     assert output_text(l, 2) == "[4*]|@[1][2][3*]|[5*]|"
     assert l.focused_window() == .Some(wid(3))
@@ -311,9 +866,9 @@ test "a dragged workspace keeps its columns, and both outputs keep one empty wor
 
 test "dragging the trailing empty workspace does nothing" {
     let l = drag_layout()?
-    let before = layout_key(l)
-    overview_move_workspace(mut l, space_at(l, 1, 2), oid(2), 0)?
-    assert layout_key(l) == before
+    let before = exact_key(l)
+    drag_workspace(mut l, space_at(l, 1, 2), oid(2), 0)?
+    assert exact_key(l) == before
 }
 
 test "a lent workspace moved by hand to a third output stays there when its monitor returns" {
@@ -328,7 +883,7 @@ test "a lent workspace moved by hand to a third output stays there when its moni
     let lent = space_at(l, 2, 0)
     l.disconnect_output(oid(2))?
     assert output_text(l, 1) == "[1*]|[2*]|@"
-    overview_move_workspace(mut l, lent, oid(3), 0)?
+    drag_workspace(mut l, lent, oid(3), 0)?
     let _ = l.reconnect_output(test_monitor(2))?
     assert output_text(l, 1) == "@"
     assert output_text(l, 2) == "@[2*]|"
@@ -337,18 +892,17 @@ test "a lent workspace moved by hand to a third output stays there when its moni
 
 test "a refused drop changes nothing" {
     let l = drag_layout()?
-    let before = layout_key(l)
+    let before = exact_key(l)
     let first = space_at(l, 1, 0)
-    let nowhere: Option<LayoutError> = .Some(.NoMatchingOutput)
     let no_output: Option<LayoutError> = .Some(.UnknownOutput { output_id: oid(9) })
-    assert (try overview_move_column(mut l, wid(9), oid(1), first, 0)).err() == .Some(.UnknownWindow { win_id: wid(9) })
-    assert (try overview_move_column(mut l, wid(1), oid(9), first, 0)).err() == no_output
-    assert (try overview_move_column(mut l, wid(1), oid(2), first, 0)).err() == nowhere
-    assert (try overview_move_workspace(mut l, first, oid(9), 0)).err() == no_output
-    assert (try overview_move_workspace(mut l, sid(999), oid(1), 0)).err() == nowhere
-    assert layout_key(l) == before
+    assert (try drag_column(mut l, wid(9), oid(1), first, 0)).err() == .Some(.UnknownWindow { win_id: wid(9) })
+    assert (try drag_column(mut l, wid(1), oid(9), first, 0)).err() == no_output
+    assert (try drag_column(mut l, wid(1), oid(2), first, 0)).err() == .Some(.UnknownWorkspace { workspace_id: first })
+    assert (try drag_workspace(mut l, first, oid(9), 0)).err() == no_output
+    assert (try drag_workspace(mut l, sid(999), oid(1), 0)).err() == .Some(.UnknownWorkspace { workspace_id: sid(999) })
+    assert exact_key(l) == before
     l.disconnect_output(oid(2))?
-    assert (try overview_move_workspace(mut l, first, oid(2), 0)).err() == .Some(.OutputDisconnected { output_id: oid(2) })
+    assert (try drag_workspace(mut l, first, oid(2), 0)).err() == .Some(.OutputDisconnected { output_id: oid(2) })
 }
 
 @derive(Copy)
@@ -373,11 +927,19 @@ priv fn drag_fault(was: LayoutState, now: LayoutState, a: DragAct) -> str {
             let target = was.outputs[output - 1].workspaces[space].id
             let ws: view WorkspaceState = now.outputs[to.output].workspaces[to.workspace]
             if ws.id != target || to.column != std.num.min(at, ws.columns.len() - 1) { return "column index" }
-            let stayed = was.outputs[from.output].workspaces[from.workspace].id == target
-            if !stayed && ws.focused_column != .Some(to.column) { return "column focus" }
             let held = was.focused_window()
-            if (stayed || held == .Some(wid(win))) && now.focused_window() != held { return "input focus" }
-            ""
+            let next = now.focused_window()
+            if held is .Some(_) && next != held { return "input focus" }
+            if held is .None && next is .Some(id) && !ws.columns[to.column].windows.any({ w => w.win_id == id }) { return "input focus" }
+            let old: view WorkspaceState = was.outputs[output - 1].workspaces[space]
+            if was.outputs[from.output].workspaces[from.workspace].id == target { return "" }
+            // The column takes over only with the input focus or in an empty workspace.
+            let origin: view WorkspaceState = was.outputs[from.output].workspaces[from.workspace]
+            let leads = held is .Some(_) && was.outputs[from.output].active_workspace == from.workspace
+                && was.focused_output == .Some(was.outputs[from.output].id) && origin.focused_column == .Some(from.column)
+            let want = if old.focused_column is .Some(f) && !leads { old.columns[f].id } else { ws.columns[to.column].id }
+            if ws.focused_column is .Some(f) && ws.columns[f].id == want { return "" }
+            "column focus"
         },
         .Space { from, space, output, at } => {
             let moved: view WorkspaceState = was.outputs[from - 1].workspaces[space]
@@ -397,9 +959,9 @@ priv fn apply_drag(mut l: LayoutState, a: DragAct) fails { LayoutError } {
     match a {
         .Base { act } => apply_act(mut l, act)?,
         .Column { win, output, space, at } => {
-            overview_move_column(mut l, wid(win), oid(output), space_at(l, output, space), at)?
+            drag_column(mut l, wid(win), oid(output), space_at(l, output, space), at)?
         },
-        .Space { from, space, output, at } => overview_move_workspace(mut l, space_at(l, from, space), oid(output), at)?,
+        .Space { from, space, output, at } => drag_workspace(mut l, space_at(l, from, space), oid(output), at)?,
     }
 }
 
@@ -434,6 +996,7 @@ impl verify.Model<LayoutWalk, DragAct> for DragModel {
         } else {
             drag_fault(s.layout, next, a)
         }
+        if refused && exact_key(next) != exact_key(s.layout) { broken = "refused" }
         .Some(LayoutWalk { layout: next, key, broken })
     }
 
@@ -462,6 +1025,7 @@ test "every reachable overview drag of two windows on two unpluggable outputs ho
     assert space.is_exhausted() && space.states_len() > 500
 }
 
+@timeout(secs: 180)
 test "long random overview sessions of six windows on three outputs hold after every step" {
     drag_spec(LayoutModel { windows: 6, outputs: 3, rotate: true, guided: true })
         .campaign(.{ name: "drag_6x3", seed: 1468, trials: 500, max_steps: 96 })
@@ -492,7 +1056,36 @@ test "a spring stops asking for frames at its settle time, on the rounded target
         assert end < 7 * SECOND
         assert t.is_active(end - 1000) && !t.is_active(end) && !t.is_active(std.u64.MAX)
         assert t.sample_px(end) == 1000 && t.sample_px(std.u64.MAX) == 1000
-        assert (pose_at(t, end - 1000).x - 1000.4).abs() <= 0.26
+        assert (pose_at(t, end - 1000).x - 1000.0).abs() <= 0.26
+    }
+}
+
+test "the last frame of a motion is already on the pixel it rests on, whatever the fraction" {
+    for spring in [STILL, BOUNCY] {
+        for target in [100.6f32, -40.6f32, 100.5f32, 100.499f32, -0.5f32, 0.49f32] {
+            let t = SpringTrack.at_rest(spring, -700.0)
+            t.retarget(SECOND, target)
+            let end = settle_ns(t)
+            assert t.is_active(end - 1000) && !t.is_active(end)
+            assert t.sample_px(end - 1000) == t.sample_px(end)
+            assert t.sample_px(end) == target.round().to_f64().to_i64().to_i32()
+            t.fling(end, 60.3, 900.0, target)
+            assert t.sample_px(settle_ns(t) - 1000) == t.sample_px(settle_ns(t))
+        }
+    }
+}
+
+test "at 125, 150 and 175 percent a motion rests where the layout puts the same length" {
+    for scale_x120 in [150u32, 180u32, 210u32] {
+        let l = LayoutState.new()
+        l.add_output(oid(1), MonitorInfo { name: "DP-1", width: 2560, height: 1440, scale_x120 }, .Horizontal)?
+        for logical in [101i32, 7i32, 1i32, -7i32, -101i32] {
+            let t = SpringTrack.at_rest(BOUNCY, 0.0)
+            t.retarget(0, logical.to_f32() * scale_x120.to_f32() / 120.0)
+            let end = settle_ns(t)
+            assert t.sample_px(end) == l.outputs[0].to_physical_px(logical)
+            assert t.sample_px(end - 1000) == t.sample_px(end)
+        }
     }
 }
 

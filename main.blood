@@ -58,35 +58,53 @@ priv fn run_layout_extras_self_check() -> bool fails { LayoutError } {
     state.map_window(dp4, w1, .Proportion { ratio: 0.5 })?
     let ws_src = state.outputs[0].workspaces[0].id
     let ws_dst = state.outputs[1].workspaces[0].id
-    overview_move_column(mut state, w1, hdmi2, ws_dst, 0)?
-    overview_move_workspace(mut state, ws_dst, dp4, 0)?
 
     let fl = FloatingLayerState.new()
+    overview_move_column(mut state, mut fl, w1, hdmi2, ws_dst, 0)?
+    overview_move_workspace(mut state, mut fl, ws_dst, dp4, 0)?
+    // ws_src was compacted away when w1 left; attaching to it must fail with UnknownWorkspace.
+    let stale_res = try fl.set_focus_layer(state, ws_src, .Floating)
+    if !(stale_res is .Err(.UnknownWorkspace { .. })) { return false }
+
     let fw = WinId { raw: 30 }
     let dlg = WinId { raw: 31 }
     let scratch = WinId { raw: 32 }
-    fl.add_floating(FloatingWindow { win_id: fw, output_id: dp4, workspace_id: .Some(ws_src), rect: PixelRect { x: 40, y: 40, w: 600, h: 400 } })?
-    fl.toggle_pinned(fw, ws_src)?
-    fl.add_modal_dialog(dlg, dp4, ws_src, fw, PixelRect { x: 40, y: 40, w: 600, h: 400 }, 300, 200, 3840, 2160)?
-    fl.set_focus_layer(ws_src, .Floating)
-    if !(fl.focus_layer_for(ws_src) is .Floating) { return false }
-    if fl.visible_on(dp4, ws_src, .Some(.KeepPinned)).is_empty() { return false }
-    fl.register_scratchpad("term", scratch, PixelRect { x: 100, y: 100, w: 900, h: 600 })?
-    if !fl.toggle_scratchpad("term", dp4, ws_src)? { return false }
-    fl.remove_floating(dlg)?
-    fl.remove_floating(fw)?
-    fl.remove_floating(scratch)?
+    fl.add_floating(state, FloatingWindow { win_id: fw, output_id: dp4, workspace_id: .Some(ws_dst), rect: PixelRect { x: 40, y: 40, w: 600, h: 400 } })?
+    fl.add_modal_dialog(state, dlg, dp4, ws_dst, w1, PixelRect { x: 0, y: 0, w: 3840, h: 2160 }, 300, 200)?
+    fl.recenter_dialogs(state, w1, PixelRect { x: 100, y: 100, w: 1200, h: 800 })
+    // Dialog belonging to fullscreen tiled parent w1 stays visible even under HideAll.
+    if fl.visible_on(dp4, ws_dst, .Some(FullscreenContext { win_id: w1, policy: .HideAll })).len() != 1 { return false }
+    fl.toggle_pinned(state, fw, ws_dst)?
+    if fl.visible_on(dp4, ws_dst, .Some(FullscreenContext { win_id: w1, policy: .KeepPinned })).len() != 2 { return false }
+    fl.focus_floating(state, fw, ws_dst)?
+    fl.set_focus_layer(state, ws_dst, .Floating)?
+    if !(fl.focus_layer_for(ws_dst) is .Floating) { return false }
+
+    overview_apply_drop(mut state, mut fl, fw, .FloatingSpot {
+        output_id: dp4,
+        workspace_id: ws_dst,
+        rect: PixelRect { x: 120, y: 120, w: 640, h: 420 },
+    })?
+
+    fl.register_scratchpad(state, "term", scratch, PixelRect { x: 100, y: 100, w: 900, h: 600 })?
+    if !fl.toggle_scratchpad(state, "term", dp4, ws_dst)? { return false }
+    state.unmap_window(w1)?
+    fl.on_parent_closed(state, w1)
+    fl.sync_with_layout(state)
+    fl.remove_floating(state, dlg)?
+    fl.remove_floating(state, fw)?
+    fl.remove_floating(state, scratch)?
 
     let spring = motion.Spring { duration: 0.25f32, bounce: 0.0f32 }
     let tr = SpringTrack.at_rest(spring, 0.0f32)
     tr.retarget(0, 640.0f32)
     tr.fling(16_000_000, 100.0f32, 400.0f32, 640.0f32)
-    let _ = tr.is_active(16_000_000)
+    if !tr.is_active(16_000_000) || tr.is_active(2_000_000_000) { return false }
     if tr.sample_px(2_000_000_000) != 640 { return false }
 
     let zoom = CameraZoomTrack.at_rest(spring, 1.0f32)
     zoom.retarget(0, 2.0f32)
-    let _ = zoom.is_active(16_000_000)
+    if !zoom.is_active(16_000_000) || zoom.is_active(2_000_000_000) { return false }
     let z_end = zoom.sample(2_000_000_000)
     z_end > 1.99f32 && z_end < 2.01f32
 }

@@ -2,6 +2,10 @@
 ///
 /// Every state operation is total: a bad id fails with `LayoutError` and leaves the state unchanged.
 /// Rectangles are physical and output-local, as in `layout_engine`.
+///
+/// The floating layer follows the tiled one. After an operation of `LayoutState` that moves, opens or
+/// closes anything there, hotplug included, call `FloatingLayerState.sync_with_layout`. The
+/// operations here leave both in step.
 namespace bleed
 
 // Floating layer.
@@ -18,6 +22,13 @@ pub enum FocusLayer {
 pub enum FullscreenFloatPolicy {
     HideAll
     KeepPinned
+}
+
+/// Fullscreen context on a workspace: the fullscreen tiled window and floating visibility policy.
+@derive(Copy, std.Eq, std.Show)
+pub struct FullscreenContext {
+    pub win_id: WinId
+    pub policy: FullscreenFloatPolicy
 }
 
 /// A pinned window has no workspace and shows on every workspace of `output_id`. Any other window
@@ -60,69 +71,248 @@ priv fn shows_on(w: FloatingWindow, output_id: OutputId, workspace_id: Workspace
     if w.pinned { w.output_id == output_id } else { w.workspace_id == .Some(workspace_id) }
 }
 
-/// Puts a window on top. One that opens on a workspace takes that workspace's focus; a pinned one
-/// belongs to none and takes nothing.
-priv fn place_floating(mut f: FloatingLayerState, move win: FloatingWindow) {
-    if win.workspace_id is .Some(ws) {
-        f.focused_floating = .Some(win.win_id)
-        f.workspace_focus_layer.insert(ws, .Floating)
-    }
-    f.windows.push(move win)
+priv fn focus_on(mut f: FloatingLayerState, win_id: WinId, workspace_id: WorkspaceId) {
+    f.focused_floating = .Some(win_id)
+    f.workspace_focus_layer.insert(workspace_id, .Floating)
 }
 
-/// Hands on the focus of a window that has left the place `gone` describes: to its floating parent,
-/// else to the topmost window there. A workspace left with nothing floating goes back to `Tiled`.
-priv fn release_floating_focus(mut f: FloatingLayerState, gone: FloatingWindow) {
-    if f.focused_floating == .Some(gone.win_id) {
-        let heir: Option<WinId> = .None
-        for w in f.windows {
-            let near = if gone.workspace_id is .Some(ws) { shows_on(w, gone.output_id, ws) } else { w.output_id == gone.output_id }
-            if near { heir = .Some(w.win_id) }
+/// The window that has the focus of a workspace whose floating layer has it: the focused one when it
+/// shows there, else the topmost.
+priv fn floating_focus_on(f: FloatingLayerState, output_id: OutputId, workspace_id: WorkspaceId) -> Option<WinId> {
+    let found: Option<WinId> = .None
+    for w in f.windows {
+        if !shows_on(w, output_id, workspace_id) { continue }
+        if f.focused_floating == .Some(w.win_id) { return .Some(w.win_id) }
+        found = .Some(w.win_id)
+    }
+    found
+}
+
+/// Whether a window is a dialog of `ancestor`, directly or through other dialogs.
+priv fn is_dialog_of(f: FloatingLayerState, w: FloatingWindow, ancestor: WinId) -> bool {
+    let next = w.parent_win
+    // A chain longer than the list is a cycle.
+    for _ in 0..=f.windows.len() {
+        let .Some(parent) = next else { return false }
+        if parent == ancestor { return true }
+        next = match floating_index(f, parent) {
+            .Some(at) => f.windows[at].parent_win,
+            .None => .None,
         }
-        if gone.parent_win is .Some(parent) {
-            if floating_index(f, parent) is .Some(_) {
-                heir = .Some(parent)
-            } else if gone.workspace_id is .Some(ws) {
-                f.workspace_focus_layer.insert(ws, .Tiled)
+    }
+    false
+}
+
+/// Puts a window on top of the others, and its dialogs on top of it in their order.
+priv fn raise_family(mut f: FloatingLayerState, win_id: WinId) {
+    let stack: Vec<FloatingWindow> = []
+    let own: Vec<FloatingWindow> = []
+    let dialogs: Vec<FloatingWindow> = []
+    for w in f.windows {
+        if w.win_id == win_id {
+            own.push(w.clone())
+        } else if is_dialog_of(f, w, win_id) {
+            dialogs.push(w.clone())
+        } else {
+            stack.push(w.clone())
+        }
+    }
+    for w in move own { stack.push(move w) }
+    for w in move dialogs { stack.push(move w) }
+    f.windows = stack
+}
+
+// Places. A workspace is wherever the layout holds it now.
+
+priv fn workspace_index(o: OutputState, id: WorkspaceId) -> Option<u64> {
+    o.workspaces.find_index { ws => ws.id == id }
+}
+
+/// Index of the output that holds a workspace.
+priv fn workspace_home(layout: LayoutState, id: WorkspaceId) -> Option<u64> {
+    layout.outputs.find_index { o => workspace_index(o, id) is .Some(_) }
+}
+
+priv fn known_home(layout: LayoutState, id: WorkspaceId) -> u64 fails { LayoutError } {
+    let .Some(home) = workspace_home(layout, id) else { fail .UnknownWorkspace { workspace_id: id } }
+    home
+}
+
+/// Index of an output, once it is known to hold the workspace.
+priv fn check_place(layout: LayoutState, output_id: OutputId, workspace_id: WorkspaceId) -> u64 fails { LayoutError } {
+    let output = holding_output(layout, output_id)?
+    if workspace_index(layout.outputs[output], workspace_id) is .None { fail .UnknownWorkspace { workspace_id } }
+    output
+}
+
+priv fn shown_workspace(o: OutputState) -> Option<WorkspaceId> {
+    let .Some(ws) = o.workspaces.get_view(o.active_workspace) else { return .None }
+    .Some(ws.id)
+}
+
+/// Where a window without a place goes: its own output, else the focused one, else any that has
+/// workspaces.
+priv fn refuge(layout: LayoutState, output_id: OutputId) -> Option<u64> {
+    let own = layout.outputs.find_index { o => o.id == output_id && !o.workspaces.is_empty() }
+    if own is .Some(_) { return own }
+    let focused = layout.outputs.find_index { o => layout.focused_output == .Some(o.id) && !o.workspaces.is_empty() }
+    if focused is .Some(_) { return focused }
+    layout.outputs.find_index { o => !o.workspaces.is_empty() }
+}
+
+/// Slides a rectangle inside an output without resizing it. A larger one starts at the edge.
+priv fn slide_inside(rect: PixelRect, o: OutputState) -> PixelRect {
+    let free_x = std.num.max(o.width.to_i64() - rect.w.to_i64(), 0i64)
+    let free_y = std.num.max(o.height.to_i64() - rect.h.to_i64(), 0i64)
+    PixelRect {
+        x: layout_px(std.num.clamp(rect.x.to_i64(), 0i64, free_x)),
+        y: layout_px(std.num.clamp(rect.y.to_i64(), 0i64, free_y)),
+        ..rect
+    }
+}
+
+/// Moves a window to a workspace, or a pinned one just to its output, and returns whether that
+/// changed anything. On another output it is slid into view.
+priv fn settle_window(mut w: FloatingWindow, o: OutputState, workspace_id: WorkspaceId) -> bool {
+    let moved = w.output_id != o.id
+    if moved {
+        w.output_id = o.id
+        w.rect = slide_inside(w.rect, o)
+    }
+    if w.pinned || w.workspace_id == .Some(workspace_id) { return moved }
+    w.workspace_id = .Some(workspace_id)
+    true
+}
+
+/// Forgets workspaces that are gone, and gives a workspace where nothing floats back to its tiles.
+/// Each is judged by the output that holds it now, so no output can disturb another.
+priv fn settle_focus(mut f: FloatingLayerState, layout: LayoutState) {
+    for ws in f.workspace_focus_layer.keys() {
+        let .Some(home) = workspace_home(layout, ws) else {
+            let _ = f.workspace_focus_layer.remove(ws)
+            continue
+        }
+        if f.focus_layer_for(ws) is .Floating && floating_focus_on(f, layout.outputs[home].id, ws) is .None {
+            f.workspace_focus_layer.insert(ws, .Tiled)
+        }
+    }
+    if f.focused_floating is .Some(id) && floating_index(f, id) is .None { f.focused_floating = .None }
+}
+
+/// Hands on the focus of a window that was taken out: to its floating parent when that shows in the
+/// same place, else to the topmost window there. A dialog of a tiled window there returns the focus
+/// to the tiles.
+priv fn release_floating_focus(mut f: FloatingLayerState, layout: LayoutState, gone: FloatingWindow) {
+    let had_focus = f.focused_floating == .Some(gone.win_id)
+    if had_focus { f.focused_floating = .None }
+    let home = match gone.workspace_id {
+        .Some(ws) => workspace_home(layout, ws),
+        .None => layout.outputs.find_index { o => o.id == gone.output_id },
+    }
+    if had_focus && home is .Some(at) {
+        let o: view OutputState = layout.outputs[at]
+        let place = if gone.workspace_id is .Some(_) { gone.workspace_id } else { shown_workspace(o) }
+        if place is .Some(ws) {
+            f.focused_floating = floating_focus_on(f, o.id, ws)
+            if gone.parent_win is .Some(parent) {
+                if floating_index(f, parent) is .Some(p) && shows_on(f.windows[p], o.id, ws) {
+                    f.focused_floating = .Some(parent)
+                } else if find_window(layout, parent) is .Some(p) && layout.outputs[p.output].workspaces[p.workspace].id == ws {
+                    f.workspace_focus_layer.insert(ws, .Tiled)
+                }
             }
         }
-        f.focused_floating = heir
     }
-    if f.windows.any({ w => w.pinned && w.output_id == gone.output_id }) { return }
-    for ws in f.workspace_focus_layer.keys() {
-        let left = gone.pinned || gone.workspace_id == .Some(ws)
-        if left && !f.windows.any({ w => w.workspace_id == .Some(ws) }) { f.workspace_focus_layer.insert(ws, .Tiled) }
-    }
+    settle_focus(mut f, layout)
 }
 
-priv fn take_floating(mut f: FloatingLayerState, win_id: WinId) -> Option<FloatingWindow> {
+priv fn take_floating(mut f: FloatingLayerState, layout: LayoutState, win_id: WinId) -> Option<FloatingWindow> {
     let .Some(at) = floating_index(f, win_id) else { return .None }
     let .Some(gone) = f.windows.try_remove(at) else { return .None }
-    release_floating_focus(mut f, gone)
+    release_floating_focus(mut f, layout, gone)
     .Some(move gone)
 }
 
-/// Refuses a window that already floats or waits in a scratchpad.
-priv fn check_new_floating(f: FloatingLayerState, win_id: WinId) fails { LayoutError } {
-    if floating_index(f, win_id) is .Some(_) || f.scratchpads.any({ s => s.win_id == win_id }) {
-        fail .DuplicateWindow { win_id }
+/// Refuses a window that is tiled, floats already or waits in a scratchpad.
+priv fn check_new_floating(f: FloatingLayerState, layout: LayoutState, win_id: WinId) fails { LayoutError } {
+    let known = floating_index(f, win_id) is .Some(_) || find_window(layout, win_id) is .Some(_)
+    if known || f.scratchpads.any({ s => s.win_id == win_id }) { fail .DuplicateWindow { win_id } }
+}
+
+/// Centers a dialog over its parent and slides it inside the output. A dialog larger than the output
+/// is cut to it.
+priv fn center_dialog(o: OutputState, parent_rect: PixelRect, dialog_w: u32, dialog_h: u32) -> PixelRect {
+    let rel_x = layout_px((parent_rect.w.to_i64() - std.num.min(dialog_w, o.width).to_i64()) / 2)
+    let rel_y = layout_px((parent_rect.h.to_i64() - std.num.min(dialog_h, o.height).to_i64()) / 2)
+    resolve_popup_rect(parent_rect, rel_x, rel_y, dialog_w, dialog_h, o.width, o.height)
+}
+
+priv fn forget_parent(mut f: FloatingLayerState, parent_win: WinId) {
+    for w in mut f.windows {
+        if w.parent_win == .Some(parent_win) { w.parent_win = .None }
     }
 }
 
 pub fn FloatingLayerState.new() -> FloatingLayerState { FloatingLayerState {} }
 
+/// Brings the floating layer in step with the tiled one after anything moved there.
+///
+/// A dialog goes where its parent is, and any other window where its workspace is. A window whose
+/// workspace closed goes to the workspace shown on its output, and one whose output is unplugged, also
+/// a pinned one, to the focused output. A window that changes output is slid into view there.
+pub fn FloatingLayerState.sync_with_layout(mut f: FloatingLayerState, layout: LayoutState) {
+    for i in 0..f.windows.len() {
+        let output_id = f.windows[i].output_id
+        if f.windows[i].parent_win is .Some(parent) && find_window(layout, parent) is .Some(p) {
+            let o: view OutputState = layout.outputs[p.output]
+            let _ = settle_window(mut f.windows[i], o, o.workspaces[p.workspace].id)
+        } else if f.windows[i].workspace_id is .Some(ws) && workspace_home(layout, ws) is .Some(home) {
+            let _ = settle_window(mut f.windows[i], layout.outputs[home], ws)
+        } else if refuge(layout, output_id) is .Some(home) && shown_workspace(layout.outputs[home]) is .Some(ws) {
+            let _ = settle_window(mut f.windows[i], layout.outputs[home], ws)
+        }
+    }
+    // Dialogs of floating windows, one generation a pass. The bound also ends a cycle.
+    for _ in 0..f.windows.len() {
+        let moved = false
+        for i in 0..f.windows.len() {
+            let .Some(parent) = f.windows[i].parent_win else { continue }
+            if find_window(layout, parent) is .Some(_) { continue }
+            let .Some(at) = floating_index(f, parent) else { continue }
+            let output_id = f.windows[at].output_id
+            let .Some(home) = layout.outputs.find_index { o => o.id == output_id } else { continue }
+            // Under a pinned parent a dialog keeps its workspace while that is on the same output.
+            let place = f.windows[at].workspace_id
+            if place is .None && f.windows[i].output_id == output_id { continue }
+            if place is .None { place = shown_workspace(layout.outputs[home]) }
+            if place is .Some(ws) && settle_window(mut f.windows[i], layout.outputs[home], ws) { moved = true }
+        }
+        if !moved { break }
+    }
+    settle_focus(mut f, layout)
+}
+
 /// Floats a window on top of the others. A window without a workspace is pinned, and a pinned one
 /// drops its workspace. Unless pinned, it takes the focus of its workspace.
-pub fn FloatingLayerState.add_floating(mut f: FloatingLayerState, move win: FloatingWindow) fails { LayoutError } {
-    check_new_floating(f, win.win_id)?
-    let pinned = win.pinned || win.workspace_id is .None
-    place_floating(mut f, FloatingWindow { pinned, workspace_id: if pinned { .None } else { win.workspace_id }, ..win })
+pub fn FloatingLayerState.add_floating(mut f: FloatingLayerState, layout: LayoutState, move win: FloatingWindow) fails { LayoutError } {
+    check_new_floating(f, layout, win.win_id)?
+    let win_id = win.win_id
+    let place: Option<WorkspaceId> = if win.pinned { .None } else { win.workspace_id }
+    if place is .Some(ws) {
+        let _ = check_place(layout, win.output_id, ws)?
+    } else {
+        let _ = holding_output(layout, win.output_id)?
+    }
+    f.windows.push(FloatingWindow { pinned: place is .None, workspace_id: place, ..win })
+    if place is .Some(ws) { focus_on(mut f, win_id, ws) }
+    f.sync_with_layout(layout)
 }
 
 /// Floats a dialog centered over its parent and slid inside the output. A dialog larger than the
-/// output is cut to it.
+/// output is cut to it. The parent must be on the same workspace, tiled or floating.
 pub fn FloatingLayerState.add_modal_dialog(
     mut f: FloatingLayerState,
+    layout: LayoutState,
     win_id: WinId,
     output_id: OutputId,
     workspace_id: WorkspaceId,
@@ -130,58 +320,97 @@ pub fn FloatingLayerState.add_modal_dialog(
     parent_rect: PixelRect,
     dialog_w: u32,
     dialog_h: u32,
-    output_w: u32,
-    output_h: u32,
 ) fails { LayoutError } {
-    check_new_floating(f, win_id)?
-    if parent_win == win_id { fail .DuplicateWindow { win_id } }
-    if output_w == 0 || output_h == 0 { fail .InvalidMode }
-    let rel_x = layout_px((parent_rect.w.to_i64() - std.num.min(dialog_w, output_w).to_i64()) / 2)
-    let rel_y = layout_px((parent_rect.h.to_i64() - std.num.min(dialog_h, output_h).to_i64()) / 2)
-    place_floating(mut f, FloatingWindow {
+    check_new_floating(f, layout, win_id)?
+    if dialog_w == 0 || dialog_h == 0 { fail .InvalidMode }
+    let output = check_place(layout, output_id, workspace_id)?
+    let tiled = find_window(layout, parent_win) is .Some(p) && layout.outputs[p.output].workspaces[p.workspace].id == workspace_id
+    let floats = floating_index(f, parent_win) is .Some(at) && shows_on(f.windows[at], output_id, workspace_id)
+    if !tiled && !floats { fail .UnknownWindow { win_id: parent_win } }
+    f.windows.push(FloatingWindow {
         win_id,
         output_id,
         workspace_id: .Some(workspace_id),
         parent_win: .Some(parent_win),
-        rect: resolve_popup_rect(parent_rect, rel_x, rel_y, dialog_w, dialog_h, output_w, output_h),
+        rect: center_dialog(layout.outputs[output], parent_rect, dialog_w, dialog_h),
     })
+    focus_on(mut f, win_id, workspace_id)
 }
 
-/// Forgets a window that closed or went back to tiling, along with its scratchpad, shown or not.
-pub fn FloatingLayerState.remove_floating(mut f: FloatingLayerState, win_id: WinId) fails { LayoutError } {
+/// Forgets a window that closed or went back to tiling, along with its scratchpad, shown or not. Its
+/// dialogs stay as windows of their own.
+pub fn FloatingLayerState.remove_floating(mut f: FloatingLayerState, layout: LayoutState, win_id: WinId) fails { LayoutError } {
     let slot = f.scratchpads.find_index { s => s.win_id == win_id }
     if slot is .Some(at) { let _ = f.scratchpads.try_remove(at) }
-    if take_floating(mut f, win_id) is .None && slot is .None { fail .UnknownWindow { win_id } }
+    if take_floating(mut f, layout, win_id) is .None && slot is .None { fail .UnknownWindow { win_id } }
+    forget_parent(mut f, win_id)
 }
 
-/// Pins a window to every workspace of its output, or drops it onto `active_workspace`. Its place
-/// in the stack and its focus stay.
-pub fn FloatingLayerState.toggle_pinned(mut f: FloatingLayerState, win_id: WinId, active_workspace: WorkspaceId) fails { LayoutError } {
+/// Makes the dialogs of a closed window windows of their own, and finds them a workspace if theirs
+/// closed with it. Call it once the parent has left the layout.
+pub fn FloatingLayerState.on_parent_closed(mut f: FloatingLayerState, layout: LayoutState, parent_win: WinId) {
+    forget_parent(mut f, parent_win)
+    f.sync_with_layout(layout)
+}
+
+/// Centers the dialogs of a window over its new rectangle, as after a move or a resize. Dialogs of
+/// those dialogs are not touched.
+pub fn FloatingLayerState.recenter_dialogs(mut f: FloatingLayerState, layout: LayoutState, parent_win: WinId, parent_rect: PixelRect) {
+    f.sync_with_layout(layout)
+    for w in mut f.windows {
+        if w.parent_win != .Some(parent_win) { continue }
+        let output_id = w.output_id
+        if layout.outputs.find_index({ o => o.id == output_id }) is .Some(at) {
+            w.rect = center_dialog(layout.outputs[at], parent_rect, w.rect.w, w.rect.h)
+        }
+    }
+}
+
+/// Pins a window to every workspace of the output that holds `active_workspace`, or drops it onto
+/// that workspace. Its place in the stack and its focus stay.
+pub fn FloatingLayerState.toggle_pinned(
+    mut f: FloatingLayerState,
+    layout: LayoutState,
+    win_id: WinId,
+    active_workspace: WorkspaceId,
+) fails { LayoutError } {
     let .Some(at) = floating_index(f, win_id) else { fail .UnknownWindow { win_id } }
-    let was = f.windows[at].clone()
-    f.windows[at].pinned = !was.pinned
-    f.windows[at].workspace_id = if was.pinned { .Some(active_workspace) } else { .None }
-    if !was.pinned { return }
-    // The workspaces it no longer covers may have nothing left to focus.
-    let focused = f.focused_floating
-    f.focused_floating = .None
-    release_floating_focus(mut f, was)
-    f.focused_floating = focused
+    let home = known_home(layout, active_workspace)?
+    let pinned = !f.windows[at].pinned
+    f.windows[at].pinned = pinned
+    if pinned { f.windows[at].workspace_id = .None }
+    let _ = settle_window(mut f.windows[at], layout.outputs[home], active_workspace)
+    f.sync_with_layout(layout)
 }
 
-/// The windows to draw on an output showing `workspace_id`, back to front. `fullscreen` is the policy
-/// to apply when a tiled window there is fullscreen, and `.None` when none is.
+/// Raises a floating window with its dialogs and gives it the focus of a workspace it shows on. Fails
+/// with `NoFloatingWindow` when it shows elsewhere.
+pub fn FloatingLayerState.focus_floating(
+    mut f: FloatingLayerState,
+    layout: LayoutState,
+    win_id: WinId,
+    active_workspace: WorkspaceId,
+) fails { LayoutError } {
+    let .Some(at) = floating_index(f, win_id) else { fail .UnknownWindow { win_id } }
+    let home = known_home(layout, active_workspace)?
+    if !shows_on(f.windows[at], layout.outputs[home].id, active_workspace) { fail .NoFloatingWindow }
+    raise_family(mut f, win_id)
+    focus_on(mut f, win_id, active_workspace)
+}
+
+/// The windows to draw on an output showing `workspace_id`, back to front. `fullscreen` names the
+/// tiled window that is fullscreen there, if any. Its own dialogs always show above it, pinned windows
+/// as the policy says, and nothing else.
 pub fn FloatingLayerState.visible_on(
     f: FloatingLayerState,
     output_id: OutputId,
     workspace_id: WorkspaceId,
-    fullscreen: Option<FullscreenFloatPolicy>,
+    fullscreen: Option<FullscreenContext>,
 ) -> Vec<FloatingWindow> {
     f.windows.filter { w =>
         let kept = match fullscreen {
             .None => true,
-            .Some(.KeepPinned) => w.pinned,
-            .Some(.HideAll) => false,
+            .Some(ctx) => (w.pinned && ctx.policy is .KeepPinned) || is_dialog_of(f, w, ctx.win_id),
         }
         kept && shows_on(w, output_id, workspace_id)
     }
@@ -189,26 +418,35 @@ pub fn FloatingLayerState.visible_on(
 
 /// Names a window as a scratchpad and hides it until the first toggle, also when it floats now.
 /// A name or a window that is taken fails with `DuplicateWindow` of its holder.
-pub fn FloatingLayerState.register_scratchpad(mut f: FloatingLayerState, name: str, win_id: WinId, rect: PixelRect) fails { LayoutError } {
+pub fn FloatingLayerState.register_scratchpad(
+    mut f: FloatingLayerState,
+    layout: LayoutState,
+    name: str,
+    win_id: WinId,
+    rect: PixelRect,
+) fails { LayoutError } {
     for s in f.scratchpads {
         if s.name == name || s.win_id == win_id { fail .DuplicateWindow { win_id: s.win_id } }
     }
-    let _ = take_floating(mut f, win_id)
+    if find_window(layout, win_id) is .Some(_) { fail .DuplicateWindow { win_id } }
+    let _ = take_floating(mut f, layout, win_id)
     f.scratchpads.push(ScratchpadSlot { name: name.clone(), win_id, rect })
 }
 
-/// Hides a scratchpad shown on this workspace, or brings it here on top from wherever it is, and
-/// returns whether it is now visible. It keeps its last rectangle, and its pin while it is shown.
-/// An unknown name fails with `UnknownWindow` of id 0.
+/// Hides a scratchpad shown on this workspace, or brings it here on top from wherever it is with the
+/// focus, and returns whether it is now visible. It keeps its last rectangle, slid inside this output,
+/// and its pin while it is shown.
 pub fn FloatingLayerState.toggle_scratchpad(
     mut f: FloatingLayerState,
+    layout: LayoutState,
     name: str,
     output_id: OutputId,
     workspace_id: WorkspaceId,
 ) -> bool fails { LayoutError } {
-    let .Some(at) = f.scratchpads.find_index { s => s.name == name } else { fail .UnknownWindow { win_id: WinId { raw: 0 } } }
+    let .Some(at) = f.scratchpads.find_index { s => s.name == name } else { fail .UnknownScratchpad }
+    let output = check_place(layout, output_id, workspace_id)?
     let win_id = f.scratchpads[at].win_id
-    let shown = take_floating(mut f, win_id)
+    let shown = take_floating(mut f, layout, win_id)
     let pinned = false
     if shown is .Some(w) {
         f.scratchpads[at].rect = w.rect
@@ -219,17 +457,32 @@ pub fn FloatingLayerState.toggle_scratchpad(
         pinned = w.pinned
     }
     f.scratchpads[at].visible = true
-    place_floating(mut f, FloatingWindow {
+    f.windows.push(FloatingWindow {
         win_id,
         output_id,
         workspace_id: if pinned { .None } else { .Some(workspace_id) },
         pinned,
-        rect: f.scratchpads[at].rect,
+        rect: slide_inside(f.scratchpads[at].rect, layout.outputs[output]),
     })
+    raise_family(mut f, win_id)
+    focus_on(mut f, win_id, workspace_id)
+    f.sync_with_layout(layout)
     true
 }
 
-pub fn FloatingLayerState.set_focus_layer(mut f: FloatingLayerState, workspace_id: WorkspaceId, layer: FocusLayer) {
+/// Gives a workspace's focus to its tiles or to its floating windows, there to the last focused one
+/// or else the topmost. Fails with `NoFloatingWindow` when nothing floats there.
+pub fn FloatingLayerState.set_focus_layer(
+    mut f: FloatingLayerState,
+    layout: LayoutState,
+    workspace_id: WorkspaceId,
+    layer: FocusLayer,
+) fails { LayoutError } {
+    let home = known_home(layout, workspace_id)?
+    if layer is .Floating {
+        let .Some(win_id) = floating_focus_on(f, layout.outputs[home].id, workspace_id) else { fail .NoFloatingWindow }
+        f.focused_floating = .Some(win_id)
+    }
     f.workspace_focus_layer.insert(workspace_id, layer)
 }
 
@@ -241,14 +494,12 @@ pub fn FloatingLayerState.focus_layer_for(f: FloatingLayerState, workspace_id: W
 // Overview drag and drop.
 
 /// Where a drag in the overview would land. `index` is the position the dragged item ends up at.
+/// `WorkspaceSlot` takes the whole workspace the dragged window is on.
 @derive(Copy, std.Eq, std.Show)
 pub enum OverviewDropTarget {
     ColumnSlot { output_id: OutputId, workspace_id: WorkspaceId, index: u64 }
     WorkspaceSlot { output_id: OutputId, index: u64 }
-}
-
-priv fn workspace_index(o: OutputState, id: WorkspaceId) -> Option<u64> {
-    o.workspaces.find_index { ws => ws.id == id }
+    FloatingSpot { output_id: OutputId, workspace_id: WorkspaceId, rect: PixelRect }
 }
 
 /// Shows a workspace the output holds; any other id leaves the output as it is.
@@ -260,8 +511,8 @@ priv fn show_workspace(mut o: OutputState, id: WorkspaceId) {
 /// place, and fullscreen windows that came from the column stay behind without it.
 priv fn detach_column(mut layout: LayoutState, p: WindowPath, target_workspace: WorkspaceId) {
     let column_id = layout.outputs[p.output].workspaces[p.workspace].columns[p.column].id
-    let win = layout.outputs[p.output].workspaces[p.workspace].columns[p.column].windows[p.slot]
-    if win.saved_placement is .Some(saved) {
+    let placement = layout.outputs[p.output].workspaces[p.workspace].columns[p.column].windows[p.slot].saved_placement
+    if placement is .Some(saved) {
         close_frame_slot(mut layout.outputs[p.output].workspaces[p.workspace], saved.column_id, saved.slot_index)
         layout.outputs[p.output].workspaces[p.workspace].columns[p.column].windows[p.slot].saved_placement = .Some(SavedPlacement {
             workspace_id: target_workspace,
@@ -292,37 +543,70 @@ priv fn reorder_column(mut ws: WorkspaceState, from: u64, target_index: u64) {
     })
 }
 
-/// Moves a window's whole column to `target_index` of a workspace, or to its end when that is
-/// further. In another workspace it becomes the focused column, and input focus follows only when
-/// the column had it. Fails with `NoMatchingOutput` when the output does not hold the workspace.
+/// The floating window that has the keyboard, if one does.
+priv fn keyboard_float(layout: LayoutState, floats: FloatingLayerState) -> Option<WinId> {
+    let .Some(at) = layout.outputs.find_index { o => layout.focused_output == .Some(o.id) } else { return .None }
+    let .Some(ws) = shown_workspace(layout.outputs[at]) else { return .None }
+    if floats.focus_layer_for(ws) is .Tiled { return .None }
+    floating_focus_on(floats, layout.outputs[at].id, ws)
+}
+
+/// Gives the keyboard back to a floating window that a drop moved about, if it is still in view.
+priv fn restore_keyboard(layout: LayoutState, mut floats: FloatingLayerState, win_id: WinId) {
+    let .Some(at) = floating_index(floats, win_id) else { return }
+    let .Some(home) = layout.outputs.find_index { o => layout.focused_output == .Some(o.id) } else { return }
+    let .Some(ws) = shown_workspace(layout.outputs[home]) else { return }
+    if shows_on(floats.windows[at], layout.outputs[home].id, ws) { focus_on(mut floats, win_id, ws) }
+}
+
+/// Moves a window's whole column, with its dialogs, to `target_index` of a workspace, or to its end
+/// when that is further. A column that had the input focus, itself or through a dialog, keeps it and
+/// is shown where it lands. Any other leaves the target's focused column alone, unless the workspace
+/// was empty. Fails with `UnknownWorkspace` when the output does not hold the workspace.
 pub fn overview_move_column(
     mut layout: LayoutState,
+    mut floats: FloatingLayerState,
     win_id: WinId,
     target_output: OutputId,
     target_workspace: WorkspaceId,
     target_index: u64,
 ) fails { LayoutError } {
     let p = window_path(layout, win_id)?
-    let target = holding_output(layout, target_output)?
-    let .Some(to) = workspace_index(layout.outputs[target], target_workspace) else { fail .NoMatchingOutput }
+    let target = check_place(layout, target_output, target_workspace)?
+    let to = workspace_index(layout.outputs[target], target_workspace) ?? 0
     if target == p.output && to == p.workspace {
         reorder_column(mut layout.outputs[target].workspaces[to], p.column, target_index)
+        floats.sync_with_layout(layout)
         return
     }
-    let had_focus = layout.focused_output == .Some(layout.outputs[p.output].id)
-        && layout.outputs[p.output].active_workspace == p.workspace
-        && layout.outputs[p.output].workspaces[p.workspace].focused_column == .Some(p.column)
+    let in_view = layout.focused_output == .Some(layout.outputs[p.output].id) && layout.outputs[p.output].active_workspace == p.workspace
+    let typing = keyboard_float(layout, floats)
+    let has_keyboard = match typing {
+        .Some(id) => floats.windows.any { w =>
+            w.win_id == id && layout.outputs[p.output].workspaces[p.workspace].columns[p.column].windows.any({ t => is_dialog_of(floats, w, t.win_id) })
+        },
+        .None => layout.outputs[p.output].workspaces[p.workspace].focused_column == .Some(p.column),
+    }
+    let had_focus = in_view && has_keyboard
     detach_column(mut layout, p, target_workspace)
     let .Some(col) = take_column(mut layout.outputs[p.output].workspaces[p.workspace], p.column) else { return }
     let at = std.num.min(target_index, layout.outputs[target].workspaces[to].columns.len())
     layout_insert_at(mut layout.outputs[target].workspaces[to].columns, at, move col)
-    layout.outputs[target].workspaces[to].focused_column = .Some(at)
+    let focus = layout.outputs[target].workspaces[to].focused_column
+    layout.outputs[target].workspaces[to].focused_column = .Some(if focus is .Some(f) && !had_focus {
+        if f >= at { f + 1 } else { f }
+    } else {
+        at
+    })
     compact_workspaces(mut layout, p.output)
     compact_workspaces(mut layout, target)
     if had_focus {
         layout.focused_output = .Some(target_output)
         show_workspace(mut layout.outputs[target], target_workspace)
+        if typing is .None { floats.workspace_focus_layer.insert(target_workspace, .Tiled) }
     }
+    floats.sync_with_layout(layout)
+    if typing is .Some(id) { restore_keyboard(layout, mut floats, id) }
 }
 
 /// Ends the claim of an unplugged output on a workspace that was given a new home by hand.
@@ -337,21 +621,26 @@ priv fn end_lease(mut layout: LayoutState, id: WorkspaceId) {
     }
 }
 
-/// Moves a workspace with everything in it to `target_index` of an output, or just before its
-/// trailing empty workspace when that is further. Both outputs keep showing what they showed, but a
-/// workspace with the input focus keeps it and is shown where it lands. On another output it stays
-/// for good, also when an unplugged monitor had lent it. The trailing empty workspace does not move.
-/// Fails with `NoMatchingOutput` when no output holds the workspace.
+/// Moves a workspace with everything in it, floating windows too, to `target_index` of an output, or
+/// just before its trailing empty workspace when that is further. Both outputs keep showing what they
+/// showed, but a workspace with the input focus keeps it and is shown where it lands. On another
+/// output it stays for good, also when an unplugged monitor had lent it. A workspace without tiled
+/// windows is the trailing one and does not move. Fails with `UnknownWorkspace` when no output holds it.
 pub fn overview_move_workspace(
     mut layout: LayoutState,
+    mut floats: FloatingLayerState,
     workspace_id: WorkspaceId,
     target_output: OutputId,
     target_index: u64,
 ) fails { LayoutError } {
     let target = holding_output(layout, target_output)?
-    let .Some(source) = layout.outputs.find_index { o => workspace_index(o, workspace_id) is .Some(_) } else { fail .NoMatchingOutput }
-    let .Some(from) = workspace_index(layout.outputs[source], workspace_id) else { fail .NoMatchingOutput }
-    if layout.outputs[source].workspaces[from].columns.is_empty() { return }
+    let source = known_home(layout, workspace_id)?
+    let from = workspace_index(layout.outputs[source], workspace_id) ?? 0
+    if layout.outputs[source].workspaces[from].columns.is_empty() {
+        floats.sync_with_layout(layout)
+        return
+    }
+    let typing = keyboard_float(layout, floats)
     let was_shown = layout.outputs[source].active_workspace == from
     let had_focus = was_shown && layout.focused_output == .Some(layout.outputs[source].id)
     let source_shows = layout.outputs[source].workspaces[layout.outputs[source].active_workspace].id
@@ -366,17 +655,71 @@ pub fn overview_move_workspace(
     // when the shown workspace left, so the one that takes its place is shown.
     show_workspace(mut layout.outputs[source], source_shows)
     show_workspace(mut layout.outputs[target], target_shows)
-    if source == target { return }
-    end_lease(mut layout, workspace_id)
-    if had_focus {
-        layout.focused_output = .Some(target_output)
-        show_workspace(mut layout.outputs[target], workspace_id)
+    if source != target {
+        end_lease(mut layout, workspace_id)
+        if had_focus {
+            layout.focused_output = .Some(target_output)
+            show_workspace(mut layout.outputs[target], workspace_id)
+        }
+    }
+    floats.sync_with_layout(layout)
+    // Another output's pinned window may be the last one focused.
+    if typing is .Some(id) { restore_keyboard(layout, mut floats, id) }
+}
+
+/// Moves a floating window to a spot, unpinned, on top and focused. A dialog that leaves its parent's
+/// workspace stops being its dialog, or it would be pulled back.
+priv fn drop_floating(layout: LayoutState, mut floats: FloatingLayerState, move spot: FloatingWindow) fails { LayoutError } {
+    let win_id = spot.win_id
+    let .Some(at) = floating_index(floats, win_id) else { fail .UnknownWindow { win_id } }
+    let .Some(ws) = spot.workspace_id else { fail .UnknownWindow { win_id } }
+    let _ = check_place(layout, spot.output_id, ws)?
+    let parent = floats.windows[at].parent_win
+    if parent is .Some(id) {
+        let near = match find_window(layout, id) {
+            .Some(p) => layout.outputs[p.output].workspaces[p.workspace].id == ws,
+            .None => floating_index(floats, id) is .Some(f) && shows_on(floats.windows[f], spot.output_id, ws),
+        }
+        if !near { parent = .None }
+    }
+    floats.windows[at] = FloatingWindow { parent_win: parent, ..spot }
+    raise_family(mut floats, win_id)
+    focus_on(mut floats, win_id, ws)
+    floats.sync_with_layout(layout)
+}
+
+/// Carries out a drop in the overview of the window `win_id`. A pinned window has no workspace to
+/// move, so `WorkspaceSlot` fails with `UnknownWindow` for it.
+pub fn overview_apply_drop(
+    mut layout: LayoutState,
+    mut floats: FloatingLayerState,
+    win_id: WinId,
+    target: OverviewDropTarget,
+) fails { LayoutError } {
+    match target {
+        .ColumnSlot { output_id, workspace_id, index } => {
+            overview_move_column(mut layout, mut floats, win_id, output_id, workspace_id, index)?
+        },
+        .WorkspaceSlot { output_id, index } => {
+            let held: Option<WorkspaceId> = .None
+            if find_window(layout, win_id) is .Some(p) {
+                held = .Some(layout.outputs[p.output].workspaces[p.workspace].id)
+            } else if floating_index(floats, win_id) is .Some(at) {
+                held = floats.windows[at].workspace_id
+            }
+            let .Some(ws) = held else { fail .UnknownWindow { win_id } }
+            overview_move_workspace(mut layout, mut floats, ws, output_id, index)?
+        },
+        .FloatingSpot { output_id, workspace_id, rect } => {
+            drop_floating(layout, mut floats, FloatingWindow { win_id, output_id, workspace_id: .Some(workspace_id), rect })?
+        },
     }
 }
 
 // Springs.
 
-/// A pixel track is settled within a quarter pixel of its target.
+/// A pixel track is settled within a quarter pixel of its target. Targets are whole pixels, so by then
+/// the nearest pixel is the target's and the end of the motion cannot be seen.
 priv const SETTLE_PX: f32 = 0.25
 
 /// The same quarter pixel for a zoom, at the far edge of an 8192 px output, in log units.
@@ -409,19 +752,21 @@ priv fn retarget_track(mut track: SpringTrack, now_ns: u64, target: f32, eps: f3
     track = start_track(track.spring, segment, now_ns, eps)
 }
 
+/// Stands still on the pixel nearest to `x`.
 pub fn SpringTrack.at_rest(spring: motion.Spring, x: f32) -> SpringTrack {
-    start_track(spring, motion.segment(spring, x, 0.0, x), 0, SETTLE_PX)
+    start_track(spring, motion.segment(spring, x.round(), 0.0, x.round()), 0, SETTLE_PX)
 }
 
-/// Heads for a new target from the current position and velocity. A target that is not finite stops
-/// the track where it is.
+/// Heads for the pixel nearest to `target` from the current position and velocity. A target that is
+/// not finite stops the track where it is.
 pub fn SpringTrack.retarget(mut track: SpringTrack, now_ns: u64, target: f32) {
-    retarget_track(mut track, now_ns, target, SETTLE_PX)
+    retarget_track(mut track, now_ns, target.round(), SETTLE_PX)
 }
 
-/// Takes over from a gesture that let go at `x0` moving at `v0` pixels a second.
+/// Takes over from a gesture that let go at `x0` moving at `v0` pixels a second, heading for the pixel
+/// nearest to `target`.
 pub fn SpringTrack.fling(mut track: SpringTrack, now_ns: u64, x0: f32, v0: f32, target: f32) {
-    track = start_track(track.spring, motion.segment(track.spring, x0, v0, target), now_ns, SETTLE_PX)
+    track = start_track(track.spring, motion.segment(track.spring, x0, v0, target.round()), now_ns, SETTLE_PX)
 }
 
 /// The position on the physical pixel grid, and exactly the rounded target once settled.
@@ -442,7 +787,7 @@ pub struct CameraZoomTrack { pub zoom: SpringTrack }
 
 /// A factor that is not positive and finite reads as 1.
 pub fn CameraZoomTrack.at_rest(spring: motion.Spring, factor: f32) -> CameraZoomTrack {
-    CameraZoomTrack { zoom: SpringTrack.at_rest(spring, factor.ln()) }
+    CameraZoomTrack { zoom: start_track(spring, motion.segment(spring, factor.ln(), 0.0, factor.ln()), 0, SETTLE_LOG_ZOOM) }
 }
 
 /// Heads for a new factor from the current one. A factor that is not positive and finite stops the
