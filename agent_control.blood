@@ -1,0 +1,161 @@
+/// Stateless agent middleware. Provide Memory, PolicyGate, TakeoverGuard,
+/// Journal in that order so every attempt is recorded before arbitration.
+namespace bleed
+
+@derive(std.Eq, std.Show)
+pub enum AgentControlError {
+    HumanControlLocked { client_id: ClientId }
+    PermissionDenied { reason: str }
+    PendingPermission { req_id: u64 }
+    WindowNotFound { win_id: WinId }
+    InvalidInput { detail: str }
+}
+
+@derive(std.Eq, std.Show)
+pub struct AgentWindowMeta {
+    pub win_id: WinId
+    pub client_id: ClientId
+    pub world_id: WorldId
+    pub app_id: str
+    pub title: str
+    pub blocked_from_agent: bool = false
+}
+
+/// Per-caller state. Pending requests, grants and the journal survive failed calls.
+pub struct AgentWorldCtx {
+    pub caller_world: WorldId
+    pub windows: Vec<AgentWindowMeta> = []
+    pub takeover: TakeoverState = TakeoverState {}
+    pub policy: PolicyTable = PolicyTable {}
+    pub pending: Vec<PermissionRequest> = []
+    pub next_req_id: u64 = 1
+    pub human_clipboard: str = ""
+    pub journal: Vec<str> = []
+}
+
+pub service AgentControl {
+    fn list_windows(mut ctx: AgentWorldCtx) -> Vec<AgentWindowMeta> fails { AgentControlError }
+    fn send_input(mut ctx: AgentWorldCtx, win_id: WinId, payload: str) fails { AgentControlError }
+    fn read_human_clipboard(mut ctx: AgentWorldCtx) -> str fails { AgentControlError }
+    fn write_human_clipboard(mut ctx: AgentWorldCtx, text: str) fails { AgentControlError }
+}
+
+priv fn AgentWorldCtx.window(ctx: AgentWorldCtx, win_id: WinId) -> AgentWindowMeta fails { AgentControlError } {
+    let found = ctx.windows.find { w => w.win_id == win_id }
+    let .Some(window) = found else { fail .WindowNotFound { win_id } }
+    window
+}
+
+/// Deterministic model: validate input targets and payloads without injecting events.
+pub layer AgentControl.Memory: AgentControl {
+    fn list_windows(mut ctx: AgentWorldCtx) -> Vec<AgentWindowMeta> {
+        ctx.windows.clone()
+    }
+
+    fn send_input(mut ctx: AgentWorldCtx, win_id: WinId, payload: str) fails { AgentControlError } {
+        let _ = ctx.window(win_id)?
+        if payload.is_empty() { fail .InvalidInput { detail: "empty input payload" } }
+    }
+
+    fn read_human_clipboard(mut ctx: AgentWorldCtx) -> str {
+        ctx.human_clipboard.clone()
+    }
+
+    fn write_human_clipboard(mut ctx: AgentWorldCtx, text: str) {
+        ctx.human_clipboard = text.clone()
+    }
+}
+
+/// Takeover applies to all windows backed by the same client connection.
+pub layer AgentControl.TakeoverGuard: AgentControl needs { AgentControl } {
+    fn send_input(mut ctx: AgentWorldCtx, win_id: WinId, payload: str) fails { AgentControlError } {
+        let client_id = ctx.window(win_id)?.client_id
+        if ctx.takeover.is_client_locked(client_id) {
+            fail .HumanControlLocked { client_id }
+        }
+        AgentControl.send_input(mut ctx, win_id, payload)?
+    }
+    ..
+}
+
+/// Enqueue exactly one request on Ask and unwind without waiting for a reply.
+priv fn AgentWorldCtx.require_permission(mut ctx: AgentWorldCtx, level: PermissionLevel, action: AgentActionKind, app_id: str, win_id: Option<WinId>) fails { AgentControlError } {
+    match level {
+        .Allow => (),
+        .Deny => fail .PermissionDenied { reason: "agent action denied by policy" },
+        .Ask => {
+            let req_id = ctx.next_req_id
+            ctx.next_req_id = req_id.checked_add(1) catch {
+                std.Overflow { .. } => fail .InvalidInput { detail: "permission request IDs exhausted" },
+            }
+            ctx.pending.push(PermissionRequest {
+                req_id, world_id: ctx.caller_world, action, app_id: app_id.clone(), win_id,
+            })
+            fail .PendingPermission { req_id }
+        },
+    }
+}
+
+/// A denied list entry is invisible, not an error for the whole list.
+/// Clipboard requests target no application or window.
+pub layer AgentControl.PolicyGate: AgentControl needs { AgentControl } {
+    fn list_windows(mut ctx: AgentWorldCtx) -> Vec<AgentWindowMeta> fails { AgentControlError } {
+        let windows = AgentControl.list_windows(mut ctx)?
+        let visible: Vec<AgentWindowMeta> = []
+        for w in windows {
+            let level = ctx.policy.evaluate(
+                PolicyTarget { in_own_world: w.world_id == ctx.caller_world, blocked_from_agent: w.blocked_from_agent, app_id: w.app_id.clone() },
+                .ListWindows,
+            )
+            if level is .Deny { continue }
+            ctx.require_permission(level, .ListWindows, w.app_id, .Some(w.win_id))?
+            visible.push(w.clone())
+        }
+        visible
+    }
+
+    fn send_input(mut ctx: AgentWorldCtx, win_id: WinId, payload: str) fails { AgentControlError } {
+        let w = ctx.window(win_id)?
+        let level = ctx.policy.evaluate(
+            PolicyTarget { in_own_world: w.world_id == ctx.caller_world, blocked_from_agent: w.blocked_from_agent, app_id: w.app_id.clone() },
+            .InputWindow,
+        )
+        ctx.require_permission(level, .InputWindow, w.app_id, .Some(win_id))?
+        AgentControl.send_input(mut ctx, win_id, payload)?
+    }
+
+    fn read_human_clipboard(mut ctx: AgentWorldCtx) -> str fails { AgentControlError } {
+        let level = ctx.policy.evaluate(PolicyTarget {}, .ReadHumanClipboard)
+        ctx.require_permission(level, .ReadHumanClipboard, "", .None)?
+        AgentControl.read_human_clipboard(mut ctx)?
+    }
+
+    fn write_human_clipboard(mut ctx: AgentWorldCtx, text: str) fails { AgentControlError } {
+        let level = ctx.policy.evaluate(PolicyTarget {}, .WriteHumanClipboard)
+        ctx.require_permission(level, .WriteHumanClipboard, "", .None)?
+        AgentControl.write_human_clipboard(mut ctx, text)?
+    }
+}
+
+/// Log operations, not clipboard contents or input payloads.
+pub layer AgentControl.Journal: AgentControl needs { AgentControl } {
+    fn list_windows(mut ctx: AgentWorldCtx) -> Vec<AgentWindowMeta> fails { AgentControlError } {
+        ctx.journal.push("list_windows")
+        AgentControl.list_windows(mut ctx)?
+    }
+
+    fn send_input(mut ctx: AgentWorldCtx, win_id: WinId, payload: str) fails { AgentControlError } {
+        ctx.journal.push("send_input")
+        AgentControl.send_input(mut ctx, win_id, payload)?
+    }
+
+    fn read_human_clipboard(mut ctx: AgentWorldCtx) -> str fails { AgentControlError } {
+        ctx.journal.push("read_human_clipboard")
+        AgentControl.read_human_clipboard(mut ctx)?
+    }
+
+    fn write_human_clipboard(mut ctx: AgentWorldCtx, text: str) fails { AgentControlError } {
+        ctx.journal.push("write_human_clipboard")
+        AgentControl.write_human_clipboard(mut ctx, text)?
+    }
+}

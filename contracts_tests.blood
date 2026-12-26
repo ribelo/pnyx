@@ -1,0 +1,189 @@
+/// M0 contracts: no compositor process, OS resources or renderer required.
+namespace bleed
+
+test "nested window predicates combine exact, prefix, title, output and token selectors" {
+    let p: WindowPredicate = .AllOf { items: [
+        .AppIdPrefix { prefix: "org." },
+        .Output { name: "DP-4" },
+        .AnyOf { items: [
+            .AppId { exact: "org.editor" },
+            .AllOf { items: [.TitleContains { needle: "notes" }, .SpawnToken { token: "abc" }] },
+        ] },
+    ] }
+    assert p.matches(WindowMatchInfo { app_id: "org.editor", title: "draft", output_name: "DP-4" })
+    assert p.matches(WindowMatchInfo { app_id: "org.viewer", title: "my notes", output_name: "DP-4", spawn_token: "abc" })
+    assert !p.matches(WindowMatchInfo { app_id: "org.viewer", title: "draft", output_name: "DP-4", spawn_token: "abc" })
+    assert !p.matches(WindowMatchInfo { app_id: "org.viewer", title: "notes", output_name: "DP-4", spawn_token: "xyz" })
+    assert !p.matches(WindowMatchInfo { app_id: "viewer", title: "notes", output_name: "DP-4", spawn_token: "abc" })
+    assert !p.matches(WindowMatchInfo { app_id: "org.editor", title: "draft", output_name: "HDMI-A-2" })
+    let all: WindowPredicate = .AllOf { items: [] }
+    let any: WindowPredicate = .AnyOf { items: [] }
+    assert all.matches(WindowMatchInfo {})
+    assert !any.matches(WindowMatchInfo {})
+}
+
+test "own input and human reads default to Allow but disturbing verbs prompt" {
+    let policy = PolicyTable {}
+    assert policy.evaluate(PolicyTarget { in_own_world: true, app_id: "app" }, .InputWindow) is .Allow
+    assert policy.evaluate(PolicyTarget { app_id: "app" }, .ListWindows) is .Allow
+    assert policy.evaluate(PolicyTarget { app_id: "app" }, .CaptureWindow) is .Allow
+    assert policy.evaluate(PolicyTarget { app_id: "app" }, .InputWindow) is .Ask
+    assert policy.evaluate(PolicyTarget { app_id: "app" }, .ManageHumanWindow) is .Ask
+    assert policy.evaluate(PolicyTarget {}, .ReadHumanClipboard) is .Ask
+    assert policy.evaluate(PolicyTarget {}, .WriteHumanClipboard) is .Ask
+}
+
+test "first rule wins except for block-out and explicit Deny, even with exact grants" {
+    let policy = PolicyTable {
+        rules: [
+            PermissionRule { app_id_prefix: .Some("org."), action: .Some(.InputWindow), level: .Ask },
+            PermissionRule { level: .Allow },
+        ],
+        session_grants: [SessionGrant { app_id: "org.notes", action: .InputWindow }],
+    }
+    assert policy.evaluate(PolicyTarget { app_id: "org.notes" }, .InputWindow) is .Allow
+    assert policy.evaluate(PolicyTarget { app_id: "org.notes.extra" }, .InputWindow) is .Ask
+    assert policy.evaluate(PolicyTarget { in_own_world: true, blocked_from_agent: true, app_id: "org.notes" }, .InputWindow) is .Deny
+    assert policy.evaluate(PolicyTarget { blocked_from_agent: true, app_id: "other" }, .ListWindows) is .Deny
+    policy.rules.push(PermissionRule { app_id_prefix: .Some("org.notes"), action: .Some(.InputWindow), level: .Deny })
+    assert policy.evaluate(PolicyTarget { in_own_world: true, app_id: "org.notes" }, .InputWindow) is .Deny
+    assert policy.evaluate(PolicyTarget { app_id: "org.notes.extra" }, .InputWindow) is .Deny
+    assert policy.evaluate(PolicyTarget { app_id: "org.notes" }, .CaptureWindow) is .Allow
+    assert policy.evaluate(PolicyTarget { app_id: "other" }, .InputWindow) is .Allow
+}
+
+test "takeover is idempotent and releasing a client leaves the others locked" {
+    let a = ClientId { raw: 7 }
+    let b = ClientId { raw: 8 }
+    let state = TakeoverState {}
+    state.lock_client(a)
+    state.lock_client(a)
+    assert state.locked_clients.len() == 1
+    assert !state.is_client_locked(b)
+    state.lock_client(b)
+    state.unlock_client(a)
+    state.unlock_client(a)
+    assert !state.is_client_locked(a)
+    assert state.is_client_locked(b)
+}
+
+priv fn model_window(id: u64, client: u64, world: u64, blocked: bool) -> AgentWindowMeta {
+    AgentWindowMeta {
+        win_id: WinId { raw: id }, client_id: ClientId { raw: client }, world_id: WorldId { raw: world },
+        app_id: "org.notes", title: "draft", blocked_from_agent: blocked,
+    }
+}
+
+test "block-out hides metadata and rejects even own-world input before reaching memory" {
+    let ctx = AgentWorldCtx {
+        caller_world: WorldId { raw: 1 },
+        windows: [model_window(1, 7, 1, true), model_window(2, 8, 2, false)],
+    }
+    provide { AgentControl.Memory, AgentControl.PolicyGate, AgentControl.TakeoverGuard, AgentControl.Journal } {
+        let visible = AgentControl.list_windows(mut ctx)?
+        assert visible == [model_window(2, 8, 2, false)]
+        assert (try AgentControl.send_input(mut ctx, WinId { raw: 1 }, "key")) is .Err(.PermissionDenied { .. })
+    }
+    assert ctx.pending.is_empty()
+    assert ctx.journal == ["list_windows", "send_input"]
+}
+
+test "takeover rejects both client windows before Ask and release restores policy" {
+    let ctx = AgentWorldCtx {
+        caller_world: WorldId { raw: 1 },
+        windows: [model_window(1, 7, 2, false), model_window(2, 7, 2, false), model_window(3, 8, 1, false)],
+    }
+    let client = ClientId { raw: 7 }
+    ctx.takeover.lock_client(client)
+    provide { AgentControl.Memory, AgentControl.PolicyGate, AgentControl.TakeoverGuard, AgentControl.Journal } {
+        for id in 1..=2 {
+            let result = try AgentControl.send_input(mut ctx, WinId { raw: id }, "key")
+            assert result == .Err(.HumanControlLocked { client_id: client })
+        }
+        AgentControl.send_input(mut ctx, WinId { raw: 3 }, "key")?
+        assert ctx.pending.is_empty()
+        assert ctx.next_req_id == 1
+        ctx.takeover.unlock_client(client)
+        let win = WinId { raw: 2 }
+        let result = try AgentControl.send_input(mut ctx, win, "key")
+        assert result == .Err(.PendingPermission { req_id: 1 })
+        assert ctx.pending == [PermissionRequest {
+            req_id: 1, world_id: ctx.caller_world, action: .InputWindow, app_id: "org.notes", win_id: .Some(win),
+        }]
+    }
+    assert ctx.journal == ["send_input", "send_input", "send_input", "send_input"]
+}
+
+test "human clipboard asks are FIFO, preserve data and journal both attempts" {
+    let ctx = AgentWorldCtx { caller_world: WorldId { raw: 4 }, human_clipboard: "original", next_req_id: 42 }
+    provide { AgentControl.Memory, AgentControl.PolicyGate, AgentControl.TakeoverGuard, AgentControl.Journal } {
+        let read = try AgentControl.read_human_clipboard(mut ctx)
+        let write = try AgentControl.write_human_clipboard(mut ctx, "changed")
+        assert read == .Err(.PendingPermission { req_id: 42 })
+        assert write == .Err(.PendingPermission { req_id: 43 })
+    }
+    assert ctx.pending == [
+        PermissionRequest { req_id: 42, world_id: ctx.caller_world, action: .ReadHumanClipboard, app_id: "", win_id: .None },
+        PermissionRequest { req_id: 43, world_id: ctx.caller_world, action: .WriteHumanClipboard, app_id: "", win_id: .None },
+    ]
+    assert ctx.next_req_id == 44
+    assert ctx.human_clipboard == "original"
+    assert ctx.journal == ["read_human_clipboard", "write_human_clipboard"]
+}
+
+test "allowed operations reach memory and failed operations are still journaled" {
+    let ctx = AgentWorldCtx { caller_world: WorldId { raw: 1 }, windows: [model_window(5, 6, 1, false)] }
+    ctx.policy.human_clipboard = .Allow
+    provide { AgentControl.Memory, AgentControl.PolicyGate, AgentControl.TakeoverGuard, AgentControl.Journal } {
+        AgentControl.write_human_clipboard(mut ctx, "shared")?
+        assert AgentControl.read_human_clipboard(mut ctx)? == "shared"
+        ctx.policy.human_clipboard = .Deny
+        assert (try AgentControl.write_human_clipboard(mut ctx, "not shared")) is .Err(.PermissionDenied { .. })
+        assert (try AgentControl.send_input(mut ctx, WinId { raw: 5 }, "")) is .Err(.InvalidInput { .. })
+        assert (try AgentControl.send_input(mut ctx, WinId { raw: 8 }, "key")) is .Err(.WindowNotFound { .. })
+    }
+    assert ctx.pending.is_empty()
+    assert ctx.human_clipboard == "shared"
+    assert ctx.journal == ["write_human_clipboard", "read_human_clipboard", "write_human_clipboard", "send_input", "send_input"]
+}
+
+test "permission ID exhaustion never wraps, enqueues or writes" {
+    let ctx = AgentWorldCtx { caller_world: WorldId { raw: 1 }, next_req_id: std.u64.MAX }
+    provide { AgentControl.Memory, AgentControl.PolicyGate, AgentControl.TakeoverGuard, AgentControl.Journal } {
+        assert (try AgentControl.write_human_clipboard(mut ctx, "ignored")) is .Err(.InvalidInput { .. })
+    }
+    assert ctx.pending.is_empty()
+    assert ctx.next_req_id == std.u64.MAX
+    assert ctx.human_clipboard.is_empty()
+    assert ctx.journal == ["write_human_clipboard"]
+}
+
+test "linear singleton handles allow borrowing, transfer and model close" {
+    let h0 = LibseatHandle.from_raw(10)
+    assert h0.raw() == 10
+    let raw0 = LibseatHandle.into_raw(move h0)
+    assert raw0 == 10
+    let owned0 = LibseatHandle.from_raw(raw0)
+    LibseatHandle.close_noop(move owned0)
+
+    let h1 = DrmDevice.from_raw(11)
+    assert h1.raw() == 11
+    let raw1 = DrmDevice.into_raw(move h1)
+    assert raw1 == 11
+    let owned1 = DrmDevice.from_raw(raw1)
+    DrmDevice.close_noop(move owned1)
+
+    let h2 = RendererHandle.from_raw(12)
+    assert h2.raw() == 12
+    let raw2 = RendererHandle.into_raw(move h2)
+    assert raw2 == 12
+    let owned2 = RendererHandle.from_raw(raw2)
+    RendererHandle.close_noop(move owned2)
+
+    let h3 = InotifyFd.from_raw(13)
+    assert h3.raw() == 13
+    let raw3 = InotifyFd.into_raw(move h3)
+    assert raw3 == 13
+    let owned3 = InotifyFd.from_raw(raw3)
+    InotifyFd.close_noop(move owned3)
+}

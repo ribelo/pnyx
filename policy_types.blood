@@ -1,0 +1,126 @@
+/// Pure policy evaluation and client-granular ownership of input.
+namespace bleed
+
+@derive(Copy, std.Eq, std.Show)
+pub enum PermissionLevel {
+    Allow
+    Ask
+    Deny
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum PermissionReply {
+    AllowOnce
+    AllowSession
+    AllowAlways
+    Deny
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum AgentActionKind {
+    ListWindows
+    CaptureWindow
+    InputWindow
+    ManageHumanWindow
+    ReadHumanClipboard
+    WriteHumanClipboard
+    RehomeClient
+    Spawn
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum PermissionDecision {
+    Allowed
+    Denied
+    Pending { req_id: u64 }
+}
+
+/// Omitted selectors match every application or action, respectively.
+pub struct PermissionRule {
+    pub app_id_prefix: Option<str> = .None
+    pub action: Option<AgentActionKind> = .None
+    pub level: PermissionLevel
+}
+
+@derive(std.Eq, std.Show)
+pub struct PermissionRequest {
+    pub req_id: u64
+    pub world_id: WorldId
+    pub action: AgentActionKind
+    pub app_id: str
+    pub win_id: Option<WinId>
+}
+
+/// Every toplevel on one connection shares keyboard and pointer state.
+pub struct TakeoverState {
+    pub locked_clients: Vec<ClientId> = []
+}
+
+pub fn TakeoverState.is_client_locked(state: TakeoverState, client_id: ClientId) -> bool {
+    state.locked_clients.contains(client_id)
+}
+
+pub fn TakeoverState.lock_client(mut state: TakeoverState, client_id: ClientId) {
+    if !state.is_client_locked(client_id) {
+        state.locked_clients.push(client_id)
+    }
+}
+
+pub fn TakeoverState.unlock_client(mut state: TakeoverState, client_id: ClientId) {
+    state.locked_clients.retain { id => id != client_id }
+}
+
+/// A session approval is exact, never a prefix or wildcard.
+pub struct SessionGrant {
+    pub app_id: str
+    pub action: AgentActionKind
+}
+
+/// One table per caller World. Only rules, not grants, are shared configuration.
+pub struct PolicyTable {
+    pub own_world: PermissionLevel = .Allow
+    pub human_read: PermissionLevel = .Allow
+    pub human_mutation: PermissionLevel = .Ask
+    pub human_clipboard: PermissionLevel = .Ask
+    pub rules: Vec<PermissionRule> = []
+    pub session_grants: Vec<SessionGrant> = []
+}
+
+/// Target context evaluated against `PolicyTable`.
+pub struct PolicyTarget {
+    pub in_own_world: bool = false
+    pub blocked_from_agent: bool = false
+    pub app_id: str = ""
+}
+
+/// The first matching rule sets the level, but any matching Deny vetoes it.
+/// A session approval can satisfy Ask, never a block-out or Deny.
+pub fn PolicyTable.evaluate(policy: PolicyTable, target: PolicyTarget, action: AgentActionKind) -> PermissionLevel {
+    if target.blocked_from_agent { return .Deny }
+    let level = match action {
+        .ReadHumanClipboard | .WriteHumanClipboard => policy.human_clipboard,
+        .ListWindows | .CaptureWindow => if target.in_own_world { policy.own_world } else { policy.human_read },
+        .InputWindow | .Spawn => if target.in_own_world { policy.own_world } else { policy.human_mutation },
+        .ManageHumanWindow | .RehomeClient => policy.human_mutation,
+    }
+    let matched = false
+    for rule in policy.rules {
+        if rule.action is .Some(kind) {
+            if kind != action { continue }
+        }
+        if rule.app_id_prefix is .Some(prefix) {
+            if !target.app_id.starts_with(prefix) { continue }
+        }
+        if rule.level is .Deny { return .Deny }
+        if !matched {
+            level = rule.level
+            matched = true
+        }
+    }
+    if level is .Ask {
+        for grant in policy.session_grants {
+            if grant.action == action && grant.app_id == target.app_id { return .Allow }
+        }
+    }
+    level
+}

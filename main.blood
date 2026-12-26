@@ -1,0 +1,83 @@
+/// `bleed` CLI entry point (M0 bringup: version, FFI library probe, ABI header, doctor self-check).
+namespace bleed
+
+priv fn format_vulkan_version(packed: u32) -> str {
+    let major = (packed >> 22) & 0x7fu32
+    let minor = (packed >> 12) & 0x3ffu32
+    let patch = packed & 0xfffu32
+    "$major.$minor.$patch"
+}
+
+priv fn run_contract_self_check() -> bool {
+    let pred: WindowPredicate = .AppId { exact: "org.bleed.check" }
+    if !pred.matches(WindowMatchInfo { app_id: "org.bleed.check" }) { return false }
+
+    let policy = PolicyTable {}
+    if !(policy.evaluate(PolicyTarget { in_own_world: true, app_id: "org.bleed.check" }, .InputWindow) is .Allow) {
+        return false
+    }
+
+    let client = ClientId { raw: 1 }
+    let takeover = TakeoverState {}
+    takeover.lock_client(client)
+    if !takeover.is_client_locked(client) { return false }
+    takeover.unlock_client(client)
+    if takeover.is_client_locked(client) { return false }
+
+    let h0 = LibseatHandle.from_raw(1)
+    let r0 = h0.raw()
+    let _ = LibseatHandle.into_raw(move h0)
+    LibseatHandle.close_noop(LibseatHandle.from_raw(r0))
+
+    let h1 = DrmDevice.from_raw(2)
+    let r1 = h1.raw()
+    let _ = DrmDevice.into_raw(move h1)
+    DrmDevice.close_noop(DrmDevice.from_raw(r1))
+
+    let h2 = RendererHandle.from_raw(3)
+    let r2 = h2.raw()
+    let _ = RendererHandle.into_raw(move h2)
+    RendererHandle.close_noop(RendererHandle.from_raw(r2))
+
+    let h3 = InotifyFd.from_raw(4)
+    let r3 = h3.raw()
+    let _ = InotifyFd.into_raw(move h3)
+    InotifyFd.close_noop(InotifyFd.from_raw(r3))
+    true
+}
+
+/// CLI dispatch: `--version`, `probe`, `probe-header`, and `doctor`.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let args = std.os.args()
+    if args.len() > 0 && (args[0] == "--version" || args[0] == "-V") {
+        std.sys.Stdio.write_out("bleed 0.0.1-dev\n")?
+        return 0
+    }
+    if args.len() > 0 && args[0] == "probe-header" {
+        std.sys.Stdio.write_out(probe_abi_header())?
+        return 0
+    }
+    if args.len() > 0 && (args[0] == "probe" || args[0] == "doctor") {
+        let report = try {
+            provide { BleedProbe } { run_ffi_probe()? }
+        } catch {
+            FfiProbeError { code } => {
+                std.sys.Stdio.eprintln("bleed probe failed: code=$code")
+                return 1
+            },
+        }
+        let vk = format_vulkan_version(report.vulkan_api_version)
+        std.sys.Stdio.write_out(
+            "vulkan=$vk drm_available=${report.drm_available} udev_ok=${report.udev_ok} xkb_ok=${report.xkb_ok} linked_mask=${report.linked_mask}\n",
+        )?
+        if args[0] == "doctor" {
+            let contracts_ok = run_contract_self_check()
+            let header_len = probe_abi_header().len()
+            std.sys.Stdio.write_out("contracts_ok=$contracts_ok abi_header_bytes=$header_len\n")?
+            if !contracts_ok || report.linked_mask != 0x7fu32 { return 1 }
+        }
+        return 0
+    }
+    std.sys.Stdio.write_out("bleed 0.0.1-dev (M0: use --version, probe, probe-header, or doctor)\n")?
+    0
+}
