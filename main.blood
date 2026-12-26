@@ -8,7 +8,7 @@ priv fn format_vulkan_version(packed: u32) -> str {
     "$major.$minor.$patch"
 }
 
-priv fn run_contract_self_check() -> bool {
+priv fn run_contract_self_check() -> bool fails { LayoutError } {
     let pred: WindowPredicate = .AppId { exact: "org.bleed.check" }
     if !pred.matches(WindowMatchInfo { app_id: "org.bleed.check" }) { return false }
 
@@ -43,6 +43,46 @@ priv fn run_contract_self_check() -> bool {
     let r3 = h3.raw()
     let _ = InotifyFd.into_raw(move h3)
     InotifyFd.close_noop(InotifyFd.from_raw(r3))
+    run_layout_self_check()?
+}
+
+priv fn run_layout_self_check() -> bool fails { LayoutError } {
+    let state = LayoutState.new()
+    let dp4 = OutputId { raw: 1 }
+    let hdmi2 = OutputId { raw: 2 }
+    let m_dp4 = MonitorInfo { name: "DP-4", edid_key: "BNQ-RD320U", width: 3840, height: 2160, scale_x120: 180 }
+    let m_hdmi2 = MonitorInfo { name: "HDMI-A-2", edid_key: "SEC-1080P", width: 1920, height: 1080, scale_x120: 120 }
+    state.add_output(dp4, m_dp4, .Horizontal)?
+    state.add_output(hdmi2, m_hdmi2, .Vertical)?
+    state.focus_output(dp4)?
+
+    let w1 = WinId { raw: 10 }
+    let w2 = WinId { raw: 11 }
+    state.map_window(dp4, w1, .Proportion { ratio: 0.5 })?
+    state.map_window(dp4, w2, .Proportion { ratio: 0.5 })?
+    state.focus_column_delta(-1)?
+    state.consume_into_column()?
+    state.focus_window_in_column_delta(1)?
+    state.toggle_column_tabbed()?
+    state.expel_from_column()?
+    state.toggle_fullscreen(w2)?
+    state.toggle_fullscreen(w2)?
+    state.move_column_to_output(w2, hdmi2)?
+    state.set_output_axis(hdmi2, .Horizontal)?
+    state.focus_workspace_delta(1)?
+    state.focus_workspace_delta(-1)?
+    state.settle_camera(dp4, 12)?
+    let geom = state.compute_geometry(dp4, 12)?
+    if geom.is_empty() { return false }
+    let scaled = state.outputs[0].to_physical_px(20)
+    let popup = resolve_popup_rect(geom[0].1, scaled, scaled, 320, 200, 3840, 2160)
+    if popup.w != 320 || popup.h != 200 { return false }
+    state.disconnect_output(hdmi2)?
+    let reconnected = state.reconnect_output(MonitorInfo { name: "HDMI-A-2", edid_key: "SEC-1080P", width: 1920, height: 1080, scale_x120: 120 })?
+    if reconnected != hdmi2 { return false }
+    let _ = state.focused_window()
+    state.unmap_window(w1)?
+    state.unmap_window(w2)?
     true
 }
 
@@ -71,7 +111,14 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError
             "vulkan=$vk drm_available=${report.drm_available} udev_ok=${report.udev_ok} xkb_ok=${report.xkb_ok} linked_mask=${report.linked_mask}\n",
         )?
         if args[0] == "doctor" {
-            let contracts_ok = run_contract_self_check()
+            let contracts_ok = try {
+                run_contract_self_check()?
+            } catch {
+                e => {
+                    std.sys.Stdio.eprintln("bleed doctor layout check failed: $e")
+                    return 1
+                },
+            }
             let header_len = probe_abi_header().len()
             std.sys.Stdio.write_out("contracts_ok=$contracts_ok abi_header_bytes=$header_len\n")?
             if !contracts_ok || report.linked_mask != 0x7fu32 { return 1 }

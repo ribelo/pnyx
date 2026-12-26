@@ -1,0 +1,1000 @@
+/// Layout behaviour by example, then the whole state machine under pkg/verify.
+namespace bleed
+
+priv const HALF: ColumnWidthSpec = ColumnWidthSpec.Proportion { ratio: 0.5 }
+
+priv fn oid(raw: u64) -> OutputId { OutputId { raw } }
+
+priv fn wid(raw: u64) -> WinId { WinId { raw } }
+
+priv fn test_monitor(raw: u64) -> MonitorInfo {
+    match raw {
+        1 => MonitorInfo { name: "DP-4", edid_key: "BNQ-RD320U-1", width: 3840, height: 2160, scale_x120: 180 },
+        2 => MonitorInfo { name: "HDMI-A-2", edid_key: "DEL-P2419H-7", width: 1080, height: 1920 },
+        _ => MonitorInfo { name: "eDP-$raw", width: 101, height: 67, scale_x120: 150 },
+    }
+}
+
+priv fn test_axis(raw: u64) -> ScrollAxis {
+    if raw == 2 { .Vertical } else { .Horizontal }
+}
+
+priv fn test_width(win: u64) -> ColumnWidthSpec {
+    match win % 3 {
+        0 => .Proportion { ratio: 1.0 },
+        1 => .Proportion { ratio: 0.5 },
+        _ => .FixedPx { px: 700 },
+    }
+}
+
+/// Outputs 1..=n, with output 1 focused.
+priv fn test_layout(outputs: u64) -> LayoutState fails { LayoutError } {
+    let l = LayoutState.new()
+    for raw in 1..=outputs { l.add_output(oid(raw), test_monitor(raw), test_axis(raw))? }
+    l
+}
+
+priv fn window_text(win: TiledWindowState) -> str {
+    if win.fullscreen { "${win.win_id.raw}F" } else { "${win.win_id.raw}" }
+}
+
+/// One output as text: workspaces split by "|", columns in brackets, "T" for tabbed, "*" on focus
+/// and "@" on the active workspace.
+priv fn output_text(l: LayoutState, raw: u64) -> str {
+    let out = ""
+    for o in l.outputs {
+        if o.id.raw != raw { continue }
+        for w in 0..o.workspaces.len() {
+            if w > 0 { out.push("|") }
+            if w == o.active_workspace { out.push("@") }
+            let ws: view WorkspaceState = o.workspaces[w]
+            for c in 0..ws.columns.len() {
+                let col: view ColumnState = ws.columns[c]
+                out.push(if col.tabbed { "T[" } else { "[" })
+                for s in 0..col.windows.len() {
+                    if s > 0 { out.push(" ") }
+                    out.push(window_text(col.windows[s]))
+                    if ws.focused_column is .Some(f) && f == c && s == col.focused_slot { out.push("*") }
+                }
+                out.push("]")
+            }
+        }
+    }
+    out
+}
+
+priv fn rect_of(l: LayoutState, output: u64, gap_px: u32, win: u64) -> Option<PixelRect> fails { LayoutError } {
+    for item in l.compute_geometry(oid(output), gap_px)? {
+        if item.0 == wid(win) { return .Some(item.1) }
+    }
+    .None
+}
+
+priv fn rect(x: i32, y: i32, w: u32, h: u32) -> Option<PixelRect> { .Some(PixelRect { x, y, w, h }) }
+
+test "a new window opens after the focused column and closing it returns to its opener" {
+    let l = test_layout(1)?
+    assert l.focused_window() is .None
+    for win in 1..=3 { l.map_window(oid(1), wid(win), HALF)? }
+    assert output_text(l, 1) == "@[1][2][3*]|"
+    l.focus_column_delta(-1)?
+    l.map_window(oid(1), wid(4), HALF)?
+    assert output_text(l, 1) == "@[1][2][4*][3]|"
+    assert l.focused_window() == .Some(wid(4))
+    l.unmap_window(wid(4))?
+    assert output_text(l, 1) == "@[1][2*][3]|"
+    l.unmap_window(wid(1))?
+    assert output_text(l, 1) == "@[2*][3]|"
+    l.unmap_window(wid(3))?
+    l.unmap_window(wid(2))?
+    assert output_text(l, 1) == "@"
+}
+
+test "focus steps stop at the ends, whatever the delta" {
+    let l = test_layout(1)?
+    for win in 1..=3 { l.map_window(oid(1), wid(win), HALF)? }
+    l.focus_column_delta(std.i32.MIN)?
+    assert l.focused_window() == .Some(wid(1))
+    l.focus_column_delta(std.i32.MAX)?
+    assert l.focused_window() == .Some(wid(3))
+    l.focus_workspace_delta(std.i32.MAX)?
+    assert output_text(l, 1) == "[1][2][3*]|@"
+    l.focus_column_delta(1)?
+    l.focus_window_in_column_delta(1)?
+    assert l.focused_window() is .None
+    l.focus_workspace_delta(std.i32.MIN)?
+    assert l.focused_window() == .Some(wid(3))
+}
+
+test "one empty workspace always trails, and an emptied one closes" {
+    let l = test_layout(1)?
+    for win in 1..=3 {
+        l.map_window(oid(1), wid(win), HALF)?
+        l.focus_workspace_delta(1)?
+    }
+    assert output_text(l, 1) == "[1*]|[2*]|[3*]|@"
+    l.focus_workspace_delta(-2)?
+    l.unmap_window(wid(2))?
+    assert output_text(l, 1) == "[1*]|@[3*]|"
+    l.unmap_window(wid(1))?
+    assert output_text(l, 1) == "@[3*]|"
+    l.unmap_window(wid(3))?
+    assert output_text(l, 1) == "@"
+}
+
+test "consume stacks the next column and expel undoes it" {
+    let l = test_layout(1)?
+    for win in 1..=3 { l.map_window(oid(1), wid(win), HALF)? }
+    l.focus_column_delta(-2)?
+    l.consume_into_column()?
+    l.consume_into_column()?
+    assert output_text(l, 1) == "@[1* 2 3]|"
+    l.consume_into_column()?
+    assert output_text(l, 1) == "@[1* 2 3]|"
+    l.focus_window_in_column_delta(9)?
+    assert output_text(l, 1) == "@[1 2 3*]|"
+    l.expel_from_column()?
+    assert output_text(l, 1) == "@[1 2*][3]|"
+    l.expel_from_column()?
+    l.expel_from_column()?
+    assert output_text(l, 1) == "@[1*][2][3]|"
+}
+
+test "a tabbed column shows only its focused window, at full column size" {
+    let l = test_layout(1)?
+    l.map_window(oid(1), wid(1), HALF)?
+    l.map_window(oid(1), wid(2), HALF)?
+    l.focus_column_delta(-1)?
+    l.consume_into_column()?
+    assert rect_of(l, 1, 16, 1)? == rect(16, 16, 1896, 1056)
+    assert rect_of(l, 1, 16, 2)? == rect(16, 1088, 1896, 1056)
+    l.toggle_column_tabbed()?
+    assert output_text(l, 1) == "@T[1* 2]|"
+    assert rect_of(l, 1, 16, 1)? == rect(16, 16, 1896, 2128)
+    assert rect_of(l, 1, 16, 2)? is .None
+    l.focus_window_in_column_delta(1)?
+    assert rect_of(l, 1, 16, 1)? is .None
+    assert rect_of(l, 1, 16, 2)? == rect(16, 16, 1896, 2128)
+    l.toggle_column_tabbed()?
+    assert l.compute_geometry(oid(1), 16)?.len() == 2
+}
+
+test "the same strip projects to columns on a landscape output and rows on a portrait one" {
+    let l = test_layout(2)?
+    for win in 1..=2 { l.map_window(oid(1), wid(win), HALF)? }
+    for win in 3..=4 { l.map_window(oid(2), wid(win), HALF)? }
+    assert rect_of(l, 1, 16, 1)? == rect(16, 16, 1896, 2128)
+    assert rect_of(l, 1, 16, 2)? == rect(1928, 16, 1896, 2128)
+    assert rect_of(l, 2, 16, 3)? == rect(16, 16, 1048, 936)
+    assert rect_of(l, 2, 16, 4)? == rect(16, 968, 1048, 936)
+}
+
+test "rotating an output reprojects the strip and keeps columns, tabs and focus" {
+    let l = test_layout(1)?
+    for win in 1..=3 { l.map_window(oid(1), wid(win), HALF)? }
+    l.focus_column_delta(-1)?
+    l.consume_into_column()?
+    let before = output_text(l, 1)
+    let flat = l.compute_geometry(oid(1), 10)?
+    l.set_output_axis(oid(1), .Vertical)?
+    assert output_text(l, 1) == before
+    assert rect_of(l, 1, 10, 1)? == rect(10, 10, 3820, 1065)
+    assert rect_of(l, 1, 10, 2)? == rect(10, 1085, 1905, 1065)
+    assert rect_of(l, 1, 10, 3)? == rect(1925, 1085, 1905, 1065)
+    l.set_output_axis(oid(1), .Horizontal)?
+    assert l.compute_geometry(oid(1), 10)? == flat
+}
+
+test "stacked windows fill the column exactly, spare pixels first, and give up gaps before size" {
+    let l = test_layout(3)?
+    for win in 1..=3 { l.map_window(oid(3), wid(win), .FixedPx { px: 40 })? }
+    l.focus_output(oid(3))?
+    l.focus_column_delta(-2)?
+    l.consume_into_column()?
+    l.consume_into_column()?
+    assert rect_of(l, 3, 5, 1)? == rect(5, 5, 40, 16)
+    assert rect_of(l, 3, 5, 2)? == rect(5, 26, 40, 16)
+    assert rect_of(l, 3, 5, 3)? == rect(5, 47, 40, 15)
+    // Four 30 px gaps cannot fit in 67 px.
+    assert rect_of(l, 3, 30, 1)? == rect(30, 16, 40, 1)
+    assert rect_of(l, 3, 30, 3)? == rect(30, 50, 40, 1)
+}
+
+test "the camera scrolls only as far as the focused column needs, from where it last settled" {
+    let l = test_layout(1)?
+    for win in 1..=4 { l.map_window(oid(1), wid(win), HALF)? }
+    // Strip starts: 16, 1928, 3840, 5752.
+    assert rect_of(l, 1, 16, 4)? == rect(1928, 16, 1896, 2128)
+    l.settle_camera(oid(1), 16)?
+    l.focus_column_delta(-1)?
+    assert rect_of(l, 1, 16, 3)? == rect(16, 16, 1896, 2128)
+    assert rect_of(l, 1, 16, 4)? == rect(1928, 16, 1896, 2128)
+    l.focus_column_delta(-1)?
+    l.settle_camera(oid(1), 16)?
+    assert rect_of(l, 1, 16, 2)? == rect(16, 16, 1896, 2128)
+    assert rect_of(l, 1, 16, 1)? == rect(-1896, 16, 1896, 2128)
+    l.unmap_window(wid(4))?
+    l.unmap_window(wid(3))?
+    assert rect_of(l, 1, 16, 1)? == rect(16, 16, 1896, 2128)
+}
+
+test "widths clamp to the output and a gap can never consume a small one" {
+    let l = test_layout(3)?
+    l.map_window(oid(3), wid(1), .FixedPx { px: std.i32.MAX })?
+    assert rect_of(l, 3, 5, 1)? == rect(5, 5, 91, 57)
+    assert rect_of(l, 3, std.u32.MAX, 1)? == rect(33, 33, 35, 1)
+    l.map_window(oid(3), wid(2), .Proportion { ratio: std.f32.INFINITY })?
+    assert rect_of(l, 3, 0, 2)? == rect(0, 0, 101, 67)
+    l.map_window(oid(3), wid(3), .Proportion { ratio: 0.0001 })?
+    let .Some(thin) = rect_of(l, 3, 5, 3)? else { assert false; return }
+    assert thin.w == 1
+}
+
+test "unfullscreen returns to the same column and slot beside changed neighbours" {
+    let l = test_layout(1)?
+    for win in 1..=4 { l.map_window(oid(1), wid(win), HALF)? }
+    l.focus_column_delta(-2)?
+    l.consume_into_column()?
+    l.consume_into_column()?
+    l.focus_window_in_column_delta(1)?
+    assert output_text(l, 1) == "@[1][2 3* 4]|"
+    l.toggle_fullscreen(wid(3))?
+    assert output_text(l, 1) == "@[1][2 4][3F*]|"
+    assert rect_of(l, 1, 16, 3)? == rect(0, 0, 3840, 2160)
+    // A dialog opens next to it, a stacked sibling closes and focus wanders.
+    l.map_window(oid(1), wid(5), HALF)?
+    l.unmap_window(wid(2))?
+    l.focus_column_delta(-9)?
+    l.toggle_fullscreen(wid(3))?
+    assert output_text(l, 1) == "@[1*][3 4][5]|"
+}
+
+test "windows of one column leave fullscreen in any order and keep their slots" {
+    let orders: Vec<Vec<u64>> = [[1, 2, 3], [1, 3, 2], [2, 1, 3], [2, 3, 1], [3, 1, 2], [3, 2, 1]]
+    for order in orders {
+        let l = test_layout(1)?
+        for win in 1..=3 { l.map_window(oid(1), wid(win), .FixedPx { px: 640 })? }
+        l.focus_column_delta(-2)?
+        l.consume_into_column()?
+        l.consume_into_column()?
+        for win in orders[2] { l.toggle_fullscreen(wid(win))? }
+        assert !output_text(l, 1).contains(" ")
+        for win in order { l.toggle_fullscreen(wid(win))? }
+        assert output_text(l, 1).replace("*", "") == "@[1 2 3]|"
+        assert l.outputs[0].workspaces[0].columns[0].width_spec is .FixedPx { px } && px == 640
+    }
+}
+
+test "a lone tabbed window unfullscreens to its own width, id and mode" {
+    let l = test_layout(1)?
+    l.map_window(oid(1), wid(1), .FixedPx { px: 500 })?
+    l.toggle_column_tabbed()?
+    let id = l.outputs[0].workspaces[0].columns[0].id
+    let before = l.compute_geometry(oid(1), 8)?
+    l.toggle_fullscreen(wid(1))?
+    assert rect_of(l, 1, 8, 1)? == rect(0, 0, 3840, 2160)
+    l.toggle_fullscreen(wid(1))?
+    assert l.outputs[0].workspaces[0].columns[0].id == id
+    assert output_text(l, 1) == "@T[1*]|"
+    assert l.compute_geometry(oid(1), 8)? == before
+}
+
+test "a fullscreen window cannot be stacked and says so" {
+    let l = test_layout(1)?
+    for win in 1..=2 { l.map_window(oid(1), wid(win), HALF)? }
+    l.focus_column_delta(-1)?
+    l.toggle_fullscreen(wid(2))?
+    assert (try l.consume_into_column()).err() == .Some(.FullscreenColumn { win_id: wid(2) })
+    l.toggle_fullscreen(wid(2))?
+    l.toggle_fullscreen(wid(1))?
+    assert (try l.consume_into_column()).err() == .Some(.FullscreenColumn { win_id: wid(1) })
+    assert output_text(l, 1) == "@[1F*][2]|"
+}
+
+test "a column moves between landscape and portrait outputs with its windows and focus" {
+    let l = test_layout(2)?
+    for win in 1..=3 { l.map_window(oid(1), wid(win), HALF)? }
+    l.map_window(oid(2), wid(4), HALF)?
+    l.focus_column_delta(-1)?
+    l.consume_into_column()?
+    l.move_column_to_output(wid(3), oid(2))?
+    assert output_text(l, 1) == "@[1*]|"
+    assert output_text(l, 2) == "@[4][2* 3]|"
+    assert l.focused_window() == .Some(wid(2))
+    assert rect_of(l, 2, 0, 2)? == rect(0, 960, 540, 960)
+    assert rect_of(l, 2, 0, 3)? == rect(540, 960, 540, 960)
+    // A background column leaves the input focus alone.
+    l.move_column_to_output(wid(1), oid(2))?
+    assert output_text(l, 1) == "@"
+    assert output_text(l, 2) == "@[4][2 3][1*]|"
+    l.move_column_to_output(wid(1), oid(2))?
+    assert output_text(l, 2) == "@[4][2 3][1*]|"
+}
+
+test "a moved fullscreen window leaves fullscreen where it is, and so do those left behind" {
+    let l = test_layout(2)?
+    for win in 1..=3 { l.map_window(oid(1), wid(win), HALF)? }
+    l.focus_column_delta(-2)?
+    l.consume_into_column()?
+    l.consume_into_column()?
+    l.toggle_fullscreen(wid(1))?
+    l.move_column_to_output(wid(1), oid(2))?
+    l.toggle_fullscreen(wid(1))?
+    assert output_text(l, 1) == "@[2* 3]|"
+    assert output_text(l, 2) == "@[1*]|"
+
+    l.toggle_fullscreen(wid(3))?
+    l.move_column_to_output(wid(2), oid(2))?
+    l.toggle_fullscreen(wid(3))?
+    assert output_text(l, 1) == "@[3*]|"
+    assert output_text(l, 2) == "@[1][2*]|"
+}
+
+test "unplugging lends workspaces to the other output and replugging returns them by EDID" {
+    let l = test_layout(2)?
+    l.map_window(oid(1), wid(1), HALF)?
+    l.focus_workspace_delta(1)?
+    l.map_window(oid(1), wid(2), HALF)?
+    l.map_window(oid(1), wid(3), HALF)?
+    l.map_window(oid(2), wid(4), HALF)?
+    let first = l.outputs[0].workspaces[0].id
+    let second = l.outputs[0].workspaces[1].id
+    l.disconnect_output(oid(1))?
+    assert output_text(l, 1) == ""
+    assert output_text(l, 2) == "[4*]|[1*]|@[2][3*]|"
+    assert l.focused_window() == .Some(wid(3))
+    assert (try l.compute_geometry(oid(1), 0)).err() == .Some(.OutputDisconnected { output_id: oid(1) })
+
+    // Work goes on while it is away. The monitor returns on another connector and mode.
+    l.unmap_window(wid(2))?
+    l.map_window(oid(2), wid(5), HALF)?
+    let back = MonitorInfo { name: "DP-1", edid_key: "BNQ-RD320U-1", width: 1920, height: 1080 }
+    assert l.reconnect_output(back)? == oid(1)
+    assert output_text(l, 1) == "[1*]|@[3][5*]|"
+    assert output_text(l, 2) == "@[4*]|"
+    assert l.focused_window() == .Some(wid(5))
+    assert l.outputs[0].workspaces[0].id == first && l.outputs[0].workspaces[1].id == second
+    assert rect_of(l, 1, 0, 5)? == rect(960, 0, 960, 1080)
+}
+
+test "a background unplug does not disturb the focused output" {
+    let l = test_layout(2)?
+    l.map_window(oid(1), wid(1), HALF)?
+    l.map_window(oid(2), wid(2), HALF)?
+    l.disconnect_output(oid(2))?
+    assert output_text(l, 1) == "@[1*]|[2*]|"
+    // Emptied while away: nothing comes back, and nothing breaks.
+    l.unmap_window(wid(2))?
+    assert l.reconnect_output(test_monitor(2))? == oid(2)
+    assert output_text(l, 1) == "@[1*]|"
+    assert output_text(l, 2) == "@"
+    assert l.focused_window() == .Some(wid(1))
+}
+
+test "a night with every monitor asleep loses no window and no home" {
+    let l = test_layout(2)?
+    l.map_window(oid(1), wid(1), HALF)?
+    l.map_window(oid(2), wid(2), HALF)?
+    l.disconnect_output(oid(1))?
+    l.disconnect_output(oid(2))?
+    assert output_text(l, 2) == "[2*]|@[1*]|"
+    // An overnight job still opens windows.
+    l.map_window(oid(2), wid(3), HALF)?
+    let _ = l.reconnect_output(test_monitor(1))?
+    assert output_text(l, 1) == "@[1][3*]|[2*]|"
+    let _ = l.reconnect_output(test_monitor(2))?
+    assert output_text(l, 1) == "@[1][3*]|"
+    assert output_text(l, 2) == "@[2*]|"
+
+    // Woken into a dock instead: a new monitor takes everything.
+    l.disconnect_output(oid(2))?
+    l.disconnect_output(oid(1))?
+    l.add_output(oid(9), MonitorInfo { name: "DP-9", width: 1920, height: 1080 }, .Horizontal)?
+    assert output_text(l, 9) == "@[1][3*]|[2*]|"
+    assert l.focused_window() == .Some(wid(3))
+}
+
+test "monitors match by EDID, then by connector only when an EDID is missing" {
+    let l = test_layout(1)?
+    l.add_output(oid(5), MonitorInfo { name: "DP-1", edid_key: "TWIN", width: 800, height: 600 }, .Horizontal)?
+    l.add_output(oid(6), MonitorInfo { name: "DP-2", edid_key: "TWIN", width: 800, height: 600 }, .Horizontal)?
+    l.add_output(oid(7), MonitorInfo { name: "eDP-1", width: 800, height: 600 }, .Horizontal)?
+    for raw in 5..=7 { l.disconnect_output(oid(raw))? }
+    assert l.reconnect_output(MonitorInfo { name: "DP-2", edid_key: "TWIN", width: 800, height: 600 })? == oid(6)
+    assert l.reconnect_output(MonitorInfo { name: "DP-3", edid_key: "TWIN", width: 800, height: 600 })? == oid(5)
+    let stranger = MonitorInfo { name: "DP-9", edid_key: "OTHER", width: 800, height: 600 }
+    assert (try l.reconnect_output(stranger)).err() == .Some(.NoMatchingOutput)
+    assert l.reconnect_output(MonitorInfo { name: "eDP-1", edid_key: "PANEL", width: 800, height: 600 })? == oid(7)
+    assert l.outputs[3].edid_key == "PANEL"
+    // Another monitor on a known connector is not that monitor.
+    l.disconnect_output(oid(1))?
+    let swapped = MonitorInfo { name: "DP-4", edid_key: "OTHER", width: 800, height: 600 }
+    assert (try l.reconnect_output(swapped)).err() == .Some(.NoMatchingOutput)
+}
+
+test "bad ids, modes and widths fail with a reason and change nothing" {
+    let empty = LayoutState.new()
+    assert (try empty.focus_column_delta(1)).err() == .Some(.NoOutput)
+    let l = test_layout(2)?
+    l.map_window(oid(1), wid(1), HALF)?
+    let before = layout_key(l)
+    let no_output: Option<LayoutError> = .Some(.UnknownOutput { output_id: oid(9) })
+    let no_window: Option<LayoutError> = .Some(.UnknownWindow { win_id: wid(2) })
+    let duplicate: Option<LayoutError> = .Some(.DuplicateOutput { output_id: oid(2) })
+    assert (try l.map_window(oid(9), wid(2), HALF)).err() == no_output
+    assert (try l.map_window(oid(1), wid(1), HALF)).err() == .Some(.DuplicateWindow { win_id: wid(1) })
+    for ratio in [0.0f32, -1.0f32, std.f32.NAN] {
+        assert (try l.map_window(oid(1), wid(2), .Proportion { ratio })).err() == .Some(.InvalidWidth)
+    }
+    assert (try l.map_window(oid(1), wid(2), .FixedPx { px: 0 })).err() == .Some(.InvalidWidth)
+    assert (try l.unmap_window(wid(2))).err() == no_window
+    assert (try l.toggle_fullscreen(wid(2))).err() == no_window
+    assert (try l.move_column_to_output(wid(2), oid(2))).err() == no_window
+    assert (try l.move_column_to_output(wid(1), oid(9))).err() == no_output
+    assert (try l.set_output_axis(oid(9), .Vertical)).err() == no_output
+    assert (try l.focus_output(oid(9))).err() == no_output
+    assert (try l.settle_camera(oid(9), 0)).err() == no_output
+    assert (try l.compute_geometry(oid(9), 0)).err() == no_output
+    assert (try l.disconnect_output(oid(9))).err() == no_output
+    assert (try l.add_output(oid(3), test_monitor(2), .Horizontal)).err() == duplicate
+    assert (try l.reconnect_output(test_monitor(2))).err() == duplicate
+    let flat = MonitorInfo { name: "new", width: 0, height: 1 }
+    assert (try l.add_output(oid(3), flat, .Horizontal)).err() == .Some(.InvalidMode)
+    let vast = MonitorInfo { name: "new", width: 65536, height: 1 }
+    assert (try l.add_output(oid(3), vast, .Horizontal)).err() == .Some(.InvalidMode)
+    assert layout_key(l) == before
+}
+
+test "popups follow their parent and slide inside the output" {
+    let parent = PixelRect { x: 100, y: 50, w: 400, h: 300 }
+    assert resolve_popup_rect(parent, 10, 300, 200, 100, 1920, 1080) == PixelRect { x: 110, y: 350, w: 200, h: 100 }
+    assert resolve_popup_rect(parent, 1700, 1000, 200, 100, 1920, 1080) == PixelRect { x: 1720, y: 980, w: 200, h: 100 }
+    assert resolve_popup_rect(parent, -500, -60, 200, 100, 1920, 1080) == PixelRect { x: 0, y: 0, w: 200, h: 100 }
+    assert resolve_popup_rect(parent, 0, 0, 5000, 2000, 1920, 1080) == PixelRect { x: 0, y: 0, w: 1920, h: 1080 }
+    let edge = PixelRect { x: std.i32.MAX, y: std.i32.MIN, w: 1, h: 1 }
+    assert resolve_popup_rect(edge, std.i32.MAX, std.i32.MIN, 9, 9, 100, 100) == PixelRect { x: 91, y: 0, w: 9, h: 9 }
+}
+
+test "popup offsets land on the same pixel wherever the parent sits on a scaled output" {
+    let l = test_layout(1)?
+    let o: view OutputState = l.outputs[0]
+    assert o.to_physical_px(7) == 11
+    assert o.to_physical_px(-7) == -10
+    assert o.to_physical_px(-1) == -1
+    let offset = o.to_physical_px(7)
+    for x in 0i32..50i32 {
+        let parent = PixelRect { x, y: 0, w: 300, h: 300 }
+        assert resolve_popup_rect(parent, offset, 0, 60, 60, o.width, o.height).x - x == 11
+    }
+}
+
+// The state machine. Every invariant is a predicate on a single state, so each reachable state also
+// answers for the operations it could take next: a fullscreen round trip and an unplug round trip.
+
+@derive(Copy, std.Eq)
+priv enum LayoutFault {
+    None
+    ForgetSlot
+    ForgetHome
+    KeepEmptyWorkspace
+    LoseFocus
+    DropConsumed
+    CloneWindow
+}
+
+@derive(Copy)
+priv enum LayoutAct {
+    Map { win: u64, output: u64 }
+    Unmap { win: u64 }
+    FocusColumn { delta: i32 }
+    FocusWindow { delta: i32 }
+    FocusWorkspace { delta: i32 }
+    FocusOutput { output: u64 }
+    Consume
+    Expel
+    ToggleTabbed
+    ToggleFullscreen { win: u64 }
+    MoveColumn { win: u64, output: u64 }
+    Rotate { output: u64 }
+    Plug { output: u64 }
+    Settle { output: u64 }
+}
+
+/// A layout, compared by `layout_key`. `broken` names what the last step itself did wrong.
+priv struct LayoutWalk {
+    priv layout: LayoutState
+    priv key: Vec<u64>
+    priv broken: str
+}
+
+impl std.Eq for LayoutWalk {
+    fn eq(a: Self, b: Self) -> bool { a.key == b.key && a.broken == b.broken }
+}
+
+impl std.Hash for LayoutWalk {
+    fn hash(v: Self) -> u64 { v.key.hash() }
+}
+
+/// `guided` skips operations that would be refused and favours stacking and fullscreen, so random
+/// sessions reach crowded layouts. The exhaustive models offer everything, refusals included.
+@derive(Copy)
+priv struct LayoutModel {
+    priv windows: u64
+    priv outputs: u64
+    priv rotate: bool = false
+    priv guided: bool = false
+    priv fault: LayoutFault = .None
+}
+
+priv fn label_of(mut seen: Vec<u64>, raw: u64) -> u64 {
+    if seen.find_index({ s => s == raw }) is .Some(i) { return i }
+    seen.push(raw)
+    seen.len() - 1
+}
+
+priv fn width_key(spec: ColumnWidthSpec) -> u64 {
+    match spec {
+        .Proportion { ratio } => (ratio.to_f64() * 1000.0).to_u64(),
+        .FixedPx { px } => 1_000_000 + px.to_u64(),
+    }
+}
+
+priv fn holds_workspace(l: LayoutState, id: WorkspaceId) -> bool {
+    l.outputs.any { o => o.workspaces.any { ws => ws.id == id } }
+}
+
+/// Everything a layout holds, with workspace and column ids renamed in order of appearance. Ids are
+/// only ever compared for equality, so two layouts with one key behave the same.
+priv fn layout_key(l: LayoutState) -> Vec<u64> {
+    let key: Vec<u64> = []
+    let spaces: Vec<u64> = []
+    let columns: Vec<u64> = []
+    key.push(match l.focused_output { .Some(id) => id.raw + 1, .None => 0 })
+    for o in l.outputs {
+        for ws in o.workspaces { let _ = label_of(mut spaces, ws.id.raw) }
+    }
+    for o in l.outputs {
+        key.push(o.id.raw)
+        key.push(if o.connected { 1 } else { 0 })
+        key.push(if o.axis is .Vertical { 1 } else { 0 })
+        key.push(o.width.to_u64() * 65536 + o.height.to_u64())
+        key.push(o.active_workspace)
+        if o.eviction is .Some(e) {
+            for ws in e.workspaces {
+                if holds_workspace(l, ws) { key.push(label_of(mut spaces, ws.raw)) }
+            }
+            for ws in [e.active, e.covered] {
+                key.push(9_000_000)
+                if ws is .Some(id) && holds_workspace(l, id) { key.push(label_of(mut spaces, id.raw)) }
+            }
+        }
+        for ws in o.workspaces {
+            key.push(9_000_001)
+            key.push(label_of(mut spaces, ws.id.raw))
+            key.push(match ws.focused_column { .Some(f) => f + 1, .None => 0 })
+            key.push(ws.camera_main_px.to_u64())
+            for col in ws.columns {
+                key.push(9_000_002)
+                key.push(label_of(mut columns, col.id.raw))
+                key.push(width_key(col.width_spec))
+                key.push(if col.tabbed { 1 } else { 0 })
+                key.push(col.focused_slot)
+                for win in col.windows {
+                    key.push(win.win_id.raw)
+                    key.push(if win.fullscreen { 1 } else { 0 })
+                    if win.saved_placement is .Some(p) {
+                        key.push(label_of(mut spaces, p.workspace_id.raw))
+                        key.push(label_of(mut columns, p.column_id.raw))
+                        key.push(p.slot_index)
+                        key.push(width_key(p.width_spec))
+                    }
+                }
+            }
+        }
+    }
+    key
+}
+
+/// `layout_key` without the slot memory of columns that are not focused. A window that leaves and
+/// returns to a background column cannot tell that column it was its focused one.
+priv fn placement_key(l: LayoutState) -> Vec<u64> {
+    let flat = l.clone()
+    for o in mut flat.outputs {
+        for ws in mut o.workspaces {
+            let focus = ws.focused_column
+            for c in 0..ws.columns.len() {
+                if !(focus is .Some(f) && f == c) { ws.columns[c].focused_slot = 0 }
+            }
+        }
+    }
+    layout_key(flat)
+}
+
+priv fn layout_windows(l: LayoutState) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for o in l.outputs {
+        for ws in o.workspaces {
+            for col in ws.columns {
+                for win in col.windows { out.push(win.win_id.raw) }
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn rects_overlap(a: PixelRect, b: PixelRect) -> bool {
+    let left = std.num.max(a.x.to_i64(), b.x.to_i64())
+    let right = std.num.min(a.x.to_i64() + a.w.to_i64(), b.x.to_i64() + b.w.to_i64())
+    let top = std.num.max(a.y.to_i64(), b.y.to_i64())
+    let bottom = std.num.min(a.y.to_i64() + a.h.to_i64(), b.y.to_i64() + b.h.to_i64())
+    left < right && top < bottom
+}
+
+test "rects_overlap sees shared pixels and not shared edges" {
+    let a = PixelRect { x: 0, y: 0, w: 10, h: 10 }
+    assert rects_overlap(a, PixelRect { x: 9, y: 9, w: 5, h: 5 })
+    assert rects_overlap(a, a)
+    assert !rects_overlap(a, PixelRect { x: 10, y: 0, w: 5, h: 10 })
+    assert !rects_overlap(a, PixelRect { x: 0, y: 10, w: 10, h: 1 })
+}
+
+/// No overlap, no hidden or empty stacked window, everything inside the cross edges, and the
+/// focused window wholly on screen.
+priv fn geometry_holds(o: OutputState, ws: WorkspaceState, gap_px: u32) -> bool {
+    let rects = workspace_geometry(o, ws, gap_px)
+    let expected: u64 = 0
+    for col in ws.columns { expected += if col.tabbed { 1 } else { col.windows.len() } }
+    if rects.len() != expected { return false }
+    let focused: Option<WinId> = .None
+    if ws.focused_column is .Some(f) {
+        focused = .Some(ws.columns[f].windows[ws.columns[f].focused_slot].win_id)
+    }
+    let seen_focus = focused is .None
+    for i in 0..rects.len() {
+        let r = rects[i].1
+        if r.w == 0 || r.h == 0 { return false }
+        let inside_x = r.x >= 0 && r.x.to_i64() + r.w.to_i64() <= o.width.to_i64()
+        let inside_y = r.y >= 0 && r.y.to_i64() + r.h.to_i64() <= o.height.to_i64()
+        let inside_cross = if o.axis is .Horizontal { inside_y } else { inside_x }
+        if !inside_cross { return false }
+        if focused is .Some(id) && id == rects[i].0 { seen_focus = inside_x && inside_y }
+        for j in 0..i {
+            if rects_overlap(r, rects[j].1) { return false }
+        }
+    }
+    seen_focus
+}
+
+priv fn focus_holds(l: LayoutState) -> bool {
+    for o in l.outputs {
+        if !o.workspaces.is_empty() && o.active_workspace >= o.workspaces.len() { return false }
+        for ws in o.workspaces {
+            let ok = match ws.focused_column {
+                .Some(f) => f < ws.columns.len(),
+                .None => ws.columns.is_empty(),
+            }
+            if !ok || ws.columns.any({ c => c.focused_slot >= c.windows.len() }) { return false }
+        }
+    }
+    let .Some(id) = l.focused_output else { return l.outputs.is_empty() }
+    l.outputs.any { o => o.id == id && !o.workspaces.is_empty() }
+}
+
+/// Holding outputs have exactly one empty workspace, the last. An unplugged output holds workspaces
+/// only when nothing is plugged in, and otherwise remembers which ones it lent.
+priv fn workspaces_hold(l: LayoutState) -> bool {
+    let plugged = l.outputs.any { o => o.connected }
+    let ids: Vec<u64> = []
+    for o in l.outputs {
+        if o.connected && o.workspaces.is_empty() { return false }
+        if !o.connected && plugged && !o.workspaces.is_empty() { return false }
+        if (o.eviction is .Some(_)) != o.workspaces.is_empty() { return false }
+        for w in 0..o.workspaces.len() {
+            if o.workspaces[w].columns.is_empty() != (w + 1 == o.workspaces.len()) { return false }
+            if ids.contains(o.workspaces[w].id.raw) { return false }
+            ids.push(o.workspaces[w].id.raw)
+        }
+    }
+    true
+}
+
+/// Fullscreen windows are alone, know their workspace, and have distinct slots in a column that is
+/// nowhere else.
+priv fn saved_placements_hold(l: LayoutState) -> bool {
+    let columns: Vec<u64> = []
+    for o in l.outputs {
+        for ws in o.workspaces {
+            for col in ws.columns {
+                if columns.contains(col.id.raw) { return false }
+                columns.push(col.id.raw)
+            }
+        }
+    }
+    for o in l.outputs {
+        for ws in o.workspaces {
+            for col in ws.columns {
+                for win in col.windows {
+                    if win.fullscreen != (win.saved_placement is .Some(_)) { return false }
+                    let .Some(p) = win.saved_placement else { continue }
+                    if col.windows.len() != 1 || p.workspace_id != ws.id { return false }
+                    let slots = saved_slots(ws, p.column_id)
+                    if slots.count({ s => s == p.slot_index }) != 1 { return false }
+                    let live: u64 = 0
+                    let here = false
+                    for home in ws.columns {
+                        if home.id == p.column_id && home.id != col.id {
+                            here = true
+                            live = home.windows.len()
+                        }
+                    }
+                    if p.slot_index >= live + slots.len() { return false }
+                    if !here && p.column_id != col.id && columns.contains(p.column_id.raw) { return false }
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn find_state(l: LayoutState, win: u64) -> Option<TiledWindowState> {
+    for o in l.outputs {
+        for ws in o.workspaces {
+            for col in ws.columns {
+                for w in col.windows {
+                    if w.win_id.raw == win { return .Some(w) }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Toggling fullscreen twice gives back every tiled window's exact layout, and a fullscreen window
+/// always leaves to its saved column and slot.
+priv fn fullscreen_returns(l: LayoutState) -> bool {
+    let before = placement_key(l)
+    for win in layout_windows(l) {
+        let .Some(was) = find_state(l, win) else { return false }
+        let next = l.clone()
+        if (try next.toggle_fullscreen(wid(win))).is_err() { return false }
+        if next.focused_window() != l.focused_window() { return false }
+        let .Some(mid) = find_state(next, win) else { return false }
+        if mid.fullscreen == was.fullscreen { return false }
+        if was.saved_placement is .Some(p) {
+            let .Some(at) = find_window(next, wid(win)) else { return false }
+            let ws: view WorkspaceState = next.outputs[at.output].workspaces[at.workspace]
+            if ws.id != p.workspace_id || ws.columns[at.column].id != p.column_id { return false }
+            if frame_slot(ws, p.column_id, at.slot) != p.slot_index { return false }
+        }
+        for o in next.outputs {
+            for ws in o.workspaces {
+                if !geometry_holds(o, ws, 16) { return false }
+            }
+        }
+        if was.fullscreen { continue }
+        if (try next.toggle_fullscreen(wid(win))).is_err() { return false }
+        if placement_key(next) != before { return false }
+    }
+    true
+}
+
+/// With every monitor plugged in, unplugging and replugging any one of them changes nothing. Only
+/// the focus of an output that showed no window stays where the unplug sent it.
+priv fn replug_returns(l: LayoutState) -> bool {
+    if l.outputs.len() < 2 || l.outputs.any({ o => !o.connected }) { return true }
+    let before = layout_key(l)
+    for i in 0..l.outputs.len() {
+        let next = l.clone()
+        if (try next.disconnect_output(l.outputs[i].id)).is_err() { return false }
+        if l.focused_window() is .Some(_) && next.focused_window() != l.focused_window() { return false }
+        if (try next.reconnect_output(test_monitor(l.outputs[i].id.raw))).ok() != .Some(l.outputs[i].id) { return false }
+        if l.focused_window() is .None { next.focused_output = l.focused_output }
+        if layout_key(next) != before { return false }
+    }
+    true
+}
+
+priv fn act_name(a: LayoutAct) -> str {
+    match a {
+        .Map { win, output } => "map $win on $output",
+        .Unmap { win } => "unmap $win",
+        .FocusColumn { delta } => "focus column $delta",
+        .FocusWindow { delta } => "focus window $delta",
+        .FocusWorkspace { delta } => "focus workspace $delta",
+        .FocusOutput { output } => "focus output $output",
+        .Consume => "consume",
+        .Expel => "expel",
+        .ToggleTabbed => "toggle tabbed",
+        .ToggleFullscreen { win } => "toggle fullscreen $win",
+        .MoveColumn { win, output } => "move column of $win to $output",
+        .Rotate { output } => "rotate $output",
+        .Plug { output } => "plug or unplug $output",
+        .Settle { output } => "settle $output",
+    }
+}
+
+priv fn apply_act(mut l: LayoutState, a: LayoutAct) fails { LayoutError } {
+    match a {
+        .Map { win, output } => l.map_window(oid(output), wid(win), test_width(win))?,
+        .Unmap { win } => l.unmap_window(wid(win))?,
+        .FocusColumn { delta } => l.focus_column_delta(delta)?,
+        .FocusWindow { delta } => l.focus_window_in_column_delta(delta)?,
+        .FocusWorkspace { delta } => l.focus_workspace_delta(delta)?,
+        .FocusOutput { output } => l.focus_output(oid(output))?,
+        .Consume => l.consume_into_column()?,
+        .Expel => l.expel_from_column()?,
+        .ToggleTabbed => l.toggle_column_tabbed()?,
+        .ToggleFullscreen { win } => l.toggle_fullscreen(wid(win))?,
+        .MoveColumn { win, output } => l.move_column_to_output(wid(win), oid(output))?,
+        .Rotate { output } => {
+            let turned = l.outputs.any { o => o.id.raw == output && o.axis is .Vertical }
+            l.set_output_axis(oid(output), if turned { .Horizontal } else { .Vertical })?
+        },
+        .Plug { output } => {
+            if l.outputs.any({ o => o.id.raw == output && o.connected }) {
+                l.disconnect_output(oid(output))?
+            } else {
+                let _ = l.reconnect_output(test_monitor(output))?
+            }
+        },
+        .Settle { output } => l.settle_camera(oid(output), 16)?,
+    }
+}
+
+/// Spoils a correct result the way a plausible bug would, to prove the invariants notice.
+priv fn plant_fault(mut l: LayoutState, a: LayoutAct, fault: LayoutFault) {
+    if fault is .None { return }
+    let unmapped = a is .Unmap { win: _ }
+    for o in mut l.outputs {
+        if fault is .ForgetHome { o.eviction = .None }
+        if fault is .KeepEmptyWorkspace && unmapped { o.workspaces.push(WorkspaceState { id: WorkspaceId { raw: 9999 } }) }
+        for ws in mut o.workspaces {
+            if fault is .LoseFocus && unmapped && ws.columns.len() > 0 { ws.focused_column = .Some(ws.columns.len()) }
+            for col in mut ws.columns {
+                if fault is .DropConsumed && a is .Consume && col.windows.len() > 1 { let _ = col.windows.try_pop() }
+                if fault is .CloneWindow && a is .Expel { col.windows.push(col.windows[0]) }
+                for win in mut col.windows {
+                    if fault is .ForgetSlot && win.saved_placement is .Some(p) {
+                        win.saved_placement = .Some(SavedPlacement { slot_index: 0, ..p })
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn start_walk(m: LayoutModel) -> LayoutWalk {
+    let started = try test_layout(m.outputs)
+    let broken = if started.is_ok() { "" } else { "start" }
+    let layout = started.ok() ?? LayoutState.new()
+    let key = layout_key(layout)
+    LayoutWalk { layout, key, broken }
+}
+
+/// Windows appear and vanish only by map and unmap, and a refused operation changes nothing.
+priv fn walk_step(m: LayoutModel, s: LayoutWalk, a: LayoutAct) -> LayoutWalk {
+    let next = s.layout.clone()
+    let refused = (try apply_act(mut next, a)).is_err()
+    if !refused { plant_fault(mut next, a, m.fault) }
+    let want = layout_windows(s.layout)
+    if !refused && a is .Map { win, output: _ } {
+        want.push(win)
+        want.sort()
+    }
+    if !refused && a is .Unmap { win } { want.retain { w => w != win } }
+    let key = layout_key(next)
+    let broken = if refused && key != s.key {
+        "refused"
+    } else if layout_windows(next) != want {
+        "windows"
+    } else {
+        ""
+    }
+    LayoutWalk { layout: next, key, broken }
+}
+
+priv fn broken_invariants(s: LayoutWalk) -> Vec<str> {
+    if s.broken != "" { return [s.broken.clone()] }
+    let l: view LayoutState = s.layout
+    // The later checks index by focus, so a broken focus answers alone.
+    if !focus_holds(l) { return ["focus"] }
+    let out: Vec<str> = []
+    let windows = layout_windows(l)
+    let distinct = windows.clone()
+    distinct.dedup()
+    if distinct.len() != windows.len() { out.push("duplicates") }
+    if !workspaces_hold(l) { out.push("workspaces") }
+    for o in l.outputs {
+        for ws in o.workspaces {
+            if !geometry_holds(o, ws, 0) || !geometry_holds(o, ws, 16) { out.push("geometry") }
+        }
+    }
+    if out.is_empty() {
+        if !saved_placements_hold(l) { out.push("saved") }
+        if !fullscreen_returns(l) { out.push("fullscreen") }
+        if !replug_returns(l) { out.push("replug") }
+    }
+    out
+}
+
+impl verify.Model<LayoutWalk, LayoutAct> for LayoutModel {
+    fn init(m: Self, mut out: Vec<LayoutWalk>) { out.push(start_walk(m)) }
+
+    fn actions(m: Self, s: LayoutWalk, mut out: Vec<LayoutAct>) {
+        let mapped = layout_windows(s.layout)
+        for win in 1..=m.windows {
+            let open = mapped.contains(win)
+            for output in 1..=m.outputs {
+                if !m.guided || !open { out.push(.Map { win, output }) }
+                if m.outputs > 1 && (!m.guided || open) { out.push(.MoveColumn { win, output }) }
+            }
+            if !m.guided || open {
+                out.push(.Unmap { win })
+                out.push(.ToggleFullscreen { win })
+            }
+        }
+        if m.guided {
+            for _ in 0..4 { out.push(.Consume) }
+            for win in mapped { out.push(.ToggleFullscreen { win }) }
+        }
+        for delta in [-1i32, 1i32] {
+            out.push(.FocusColumn { delta })
+            out.push(.FocusWindow { delta })
+            out.push(.FocusWorkspace { delta })
+        }
+        out.push(.Consume)
+        out.push(.Expel)
+        out.push(.ToggleTabbed)
+        for output in 1..=m.outputs {
+            if m.outputs > 1 { out.push(.FocusOutput { output }) }
+            out.push(.Plug { output })
+            if m.rotate { out.push(.Rotate { output }) }
+            if m.guided { out.push(.Settle { output }) }
+        }
+    }
+
+    fn step(m: Self, s: LayoutWalk, a: LayoutAct) -> Option<LayoutWalk> { .Some(walk_step(m, s, a)) }
+
+    fn check(_m: Self, s: LayoutWalk, mut broken: Vec<verify.FailureId>) {
+        for name in broken_invariants(s) { broken.push(verify.FailureId.invariant(name, .Custom("layout"))) }
+    }
+}
+
+impl verify.Named<LayoutAct> for LayoutModel {
+    fn action_name(_m: Self, a: LayoutAct) -> str { act_name(a) }
+}
+
+priv fn layout_spec(m: LayoutModel) -> verify.Spec<LayoutModel, LayoutWalk, LayoutAct, verify.Exact<LayoutModel, LayoutWalk>> {
+    verify.spec<LayoutModel, LayoutWalk, LayoutAct>(m)
+}
+
+test "every reachable layout of two windows on two rotating, unpluggable outputs holds" {
+    let space = layout_spec(LayoutModel { windows: 2, outputs: 2, rotate: true }).explore(.{ name: "layout_2x2" })
+    assert space.is_exhausted() && space.states_len() > 1000
+}
+
+test "every reachable layout of three windows on one output holds" {
+    let space = layout_spec(LayoutModel { windows: 3, outputs: 1 }).explore(.{ name: "layout_3x1" })
+    assert space.is_exhausted() && space.states_len() > 1000
+}
+
+test "long random sessions of six windows on three outputs hold after every step" {
+    layout_spec(LayoutModel { windows: 6, outputs: 3, rotate: true, guided: true })
+        .campaign(.{ name: "layout_6x3", seed: 1071, trials: 2000, max_steps: 128 })
+}
+
+priv fn fault_proof(fault: LayoutFault) -> verify.Proof<LayoutAct> {
+    layout_spec(LayoutModel { windows: 2, outputs: 2, fault }).try_explore(.{ name: "layout_fault", max_states: .Some(20_000) }).verdict
+}
+
+test "the invariants catch a planted bug of each kind" {
+    verify.assert_all_break([
+        verify.breaks("slot forgotten on fullscreen", fault_proof(.ForgetSlot), op: .Some("saved")),
+        verify.breaks("home forgotten on unplug", fault_proof(.ForgetHome), op: .Some("workspaces")),
+        verify.breaks("second empty workspace", fault_proof(.KeepEmptyWorkspace), op: .Some("workspaces")),
+        verify.breaks("focus past the end", fault_proof(.LoseFocus), op: .Some("focus")),
+        verify.breaks("window lost on consume", fault_proof(.DropConsumed), op: .Some("windows")),
+        verify.breaks("window duplicated on expel", fault_proof(.CloneWindow), op: .Some("windows")),
+    ])
+}

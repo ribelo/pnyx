@@ -1,0 +1,866 @@
+/// Discrete scrollable-strip layout: outputs, workspaces, columns, focus and pixel projection.
+///
+/// Every operation is total: a bad id fails with `LayoutError` and leaves the state unchanged.
+/// All pixels are physical and output-local. `main` runs along the strip, `cross` across it.
+namespace bleed
+
+/// Largest accepted output edge. Keeps strip arithmetic far from overflow.
+priv const MAX_OUTPUT_PX: u32 = 65535
+
+@derive(Copy, std.Eq, std.Show)
+pub enum LayoutError {
+    UnknownOutput { output_id: OutputId }
+    /// The output is unplugged and its workspaces live elsewhere, or it was unplugged already.
+    OutputDisconnected { output_id: OutputId }
+    /// The id is taken, or a connected output already uses the connector name.
+    DuplicateOutput { output_id: OutputId }
+    /// No disconnected output matches the monitor.
+    NoMatchingOutput
+    NoOutput
+    InvalidMode
+    UnknownWindow { win_id: WinId }
+    DuplicateWindow { win_id: WinId }
+    /// A width ratio must be positive and a fixed width at least 1 px.
+    InvalidWidth
+    /// A fullscreen window is alone in its column, so it cannot be stacked.
+    FullscreenColumn { win_id: WinId }
+}
+
+/// Where a fullscreen window goes back to.
+///
+/// `slot_index` counts live windows and every fullscreen window saved from the same column, so
+/// several windows of one column return to their exact order whichever leaves fullscreen first.
+@derive(Copy, std.Show)
+pub struct SavedPlacement {
+    pub workspace_id: WorkspaceId
+    pub column_id: ColumnId
+    pub slot_index: u64
+    pub width_spec: ColumnWidthSpec
+}
+
+/// `saved_placement` is present exactly while `fullscreen` is set.
+@derive(Copy, std.Show)
+pub struct TiledWindowState {
+    pub win_id: WinId
+    pub fullscreen: bool = false
+    pub saved_placement: Option<SavedPlacement> = .None
+}
+
+/// Never empty. A fullscreen window is always the only window of its column.
+pub struct ColumnState {
+    pub id: ColumnId
+    pub width_spec: ColumnWidthSpec
+    pub tabbed: bool = false
+    pub windows: Vec<TiledWindowState>
+    pub focused_slot: u64 = 0
+}
+
+pub struct WorkspaceState {
+    pub id: WorkspaceId
+    pub columns: Vec<ColumnState> = []
+    /// Index into `columns`; `.None` exactly when the workspace is empty.
+    pub focused_column: Option<u64> = .None
+    /// Strip position of the viewport's leading edge, stored by `LayoutState.settle_camera`.
+    pub camera_main_px: i32 = 0
+}
+
+/// Workspaces an unplugged output lent to another one, to be taken back on reconnect.
+pub struct Eviction {
+    /// Lent workspaces in their original order, also those that emptied and vanished since.
+    pub workspaces: Vec<WorkspaceId>
+    /// The workspace that was visible; `.None` for the trailing empty one.
+    pub active: Option<WorkspaceId>
+    /// The host's visible workspace that a lent one replaced.
+    pub covered: Option<WorkspaceId>
+}
+
+/// An output holds its workspaces while connected, and also when it was the last one unplugged.
+/// Only the last workspace of a holding output is empty.
+pub struct OutputState {
+    pub id: OutputId
+    pub name: str
+    pub edid_key: str
+    pub width: u32
+    pub height: u32
+    /// Fractional scale in 1/120ths, as in `wp_fractional_scale_v1`.
+    pub scale_x120: u32
+    pub axis: ScrollAxis
+    /// Index into `workspaces`.
+    pub active_workspace: u64
+    pub workspaces: Vec<WorkspaceState>
+    pub connected: bool
+    pub eviction: Option<Eviction> = .None
+}
+
+/// What hotplug reports about a monitor. An empty `edid_key` means it has no usable EDID.
+pub struct MonitorInfo {
+    pub name: str
+    pub edid_key: str = ""
+    pub width: u32
+    pub height: u32
+    pub scale_x120: u32 = 120
+}
+
+pub struct LayoutState {
+    pub outputs: Vec<OutputState>
+    /// The output that focus operations act on; `.None` only before the first output.
+    pub focused_output: Option<OutputId>
+    /// Fresh ids are never reused.
+    pub next_workspace: u64
+    pub next_column: u64
+}
+
+@derive(Copy)
+priv struct WindowPath {
+    priv output: u64
+    priv workspace: u64
+    priv column: u64
+    priv slot: u64
+}
+
+/// A column's extent along the strip, before the camera is applied.
+@derive(Copy)
+priv struct MainSpan {
+    priv start: i64
+    priv size: i64
+}
+
+priv fn layout_insert_at<T>(mut v: Vec<T>, at: u64, move x: T) {
+    v.push(move x)
+    let i = v.len() - 1
+    while i > at {
+        v.swap(i, i - 1)
+        i -= 1
+    }
+}
+
+/// Moves an index by `delta`, stopping at both ends of a non-empty range.
+priv fn layout_step_index(current: u64, delta: i32, len: u64) -> u64 {
+    let last = len.to_i64() - 1
+    std.num.clamp(current.to_i64() + delta.to_i64(), 0i64, last).to_u64()
+}
+
+priv fn layout_px(v: i64) -> i32 {
+    std.num.clamp(v, std.i32.MIN.to_i64(), std.i32.MAX.to_i64()).to_i32()
+}
+
+priv fn layout_check_width(spec: ColumnWidthSpec) fails { LayoutError } {
+    let ok = match spec {
+        .Proportion { ratio } => ratio > 0.0,
+        .FixedPx { px } => px > 0,
+    }
+    if !ok { fail .InvalidWidth }
+}
+
+priv fn layout_check_mode(info: MonitorInfo) fails { LayoutError } {
+    if info.width == 0 || info.height == 0 || info.scale_x120 == 0 || info.width > MAX_OUTPUT_PX || info.height > MAX_OUTPUT_PX {
+        fail .InvalidMode
+    }
+}
+
+// Slot bookkeeping. A column's frame is its live windows plus the fullscreen windows saved from it.
+
+priv fn saved_slots(ws: WorkspaceState, column_id: ColumnId) -> Vec<u64> {
+    let slots: Vec<u64> = []
+    for col in ws.columns {
+        for win in col.windows {
+            if win.saved_placement is .Some(p) && p.column_id == column_id { slots.push(p.slot_index) }
+        }
+    }
+    slots
+}
+
+/// The frame slot of the window at live index `live`: the least f with f = live + saved slots <= f.
+priv fn frame_slot(ws: WorkspaceState, column_id: ColumnId, live: u64) -> u64 {
+    let saved = saved_slots(ws, column_id)
+    let at = live
+    loop {
+        let next = live + saved.count { s => s <= at }
+        if next == at { return at }
+        at = next
+    }
+}
+
+/// Closes the gap that a window leaves in a column's frame.
+priv fn close_frame_slot(mut ws: WorkspaceState, column_id: ColumnId, slot: u64) {
+    for col in mut ws.columns {
+        for win in mut col.windows {
+            if win.saved_placement is .Some(p) && p.column_id == column_id && p.slot_index > slot {
+                win.saved_placement = .Some(SavedPlacement { slot_index: p.slot_index - 1, ..p })
+            }
+        }
+    }
+}
+
+/// Takes one window out and leaves the column in place, even when that empties it.
+priv fn take_slot(mut col: ColumnState, slot: u64) -> Option<TiledWindowState> {
+    let taken = col.windows.try_remove(slot)
+    if col.focused_slot > slot || (col.focused_slot == slot && slot > 0 && slot == col.windows.len()) {
+        col.focused_slot -= 1
+    }
+    taken
+}
+
+/// Takes a column out. Focus on it falls to the column before it, where a new window came from.
+priv fn take_column(mut ws: WorkspaceState, at: u64) -> Option<ColumnState> {
+    let taken = ws.columns.try_remove(at)
+    if ws.columns.is_empty() {
+        ws.focused_column = .None
+        ws.camera_main_px = 0
+    } else if ws.focused_column is .Some(f) && f >= at && f > 0 {
+        ws.focused_column = .Some(f - 1)
+    }
+    taken
+}
+
+/// Takes a window out for good and drops its column when nothing is left in it.
+priv fn take_window(mut ws: WorkspaceState, column: u64, slot: u64) -> Option<TiledWindowState> {
+    if column >= ws.columns.len() { return .None }
+    let column_id = ws.columns[column].id
+    let live_frame = frame_slot(ws, column_id, slot)
+    let taken = take_slot(mut ws.columns[column], slot)
+    if ws.columns[column].windows.is_empty() { let _ = take_column(mut ws, column) }
+    if taken is .Some(win) {
+        match win.saved_placement {
+            .Some(p) => close_frame_slot(mut ws, p.column_id, p.slot_index),
+            .None => close_frame_slot(mut ws, column_id, live_frame),
+        }
+    }
+    taken
+}
+
+/// Inserts a column after the focused one, or alone in an empty workspace, and returns its index.
+priv fn insert_after_focus(mut ws: WorkspaceState, move col: ColumnState) -> u64 {
+    let at = match ws.focused_column {
+        .Some(f) => f + 1,
+        .None => 0,
+    }
+    layout_insert_at(mut ws.columns, at, move col)
+    at
+}
+
+priv fn enter_fullscreen(mut ws: WorkspaceState, column: u64, slot: u64, fresh: ColumnId) {
+    let source = ws.columns[column].id
+    let saved = SavedPlacement {
+        workspace_id: ws.id,
+        column_id: source,
+        slot_index: frame_slot(ws, source, slot),
+        width_spec: ws.columns[column].width_spec,
+    }
+    let tabbed = ws.columns[column].tabbed
+    let had_focus = ws.columns[column].focused_slot == slot
+    let .Some(win) = take_slot(mut ws.columns[column], slot) else { return }
+    let own = ColumnState {
+        id: fresh,
+        width_spec: saved.width_spec,
+        tabbed,
+        windows: [TiledWindowState { win_id: win.win_id, fullscreen: true, saved_placement: .Some(saved) }],
+    }
+    if ws.columns[column].windows.is_empty() {
+        ws.columns[column] = own
+        return
+    }
+    layout_insert_at(mut ws.columns, column + 1, move own)
+    if ws.focused_column is .Some(f) && (f > column || (f == column && had_focus)) {
+        ws.focused_column = .Some(f + 1)
+    }
+}
+
+/// Returns a fullscreen window to its saved column, or rebuilds that column in place when every
+/// other window has left it.
+priv fn leave_fullscreen(mut ws: WorkspaceState, column: u64) {
+    let win = ws.columns[column].windows[0]
+    let .Some(saved) = win.saved_placement else { return }
+    let restored = TiledWindowState { win_id: win.win_id }
+    let home = ws.columns.find_index { c => c.id == saved.column_id }
+    let .Some(found) = home else {
+        ws.columns[column].id = saved.column_id
+        ws.columns[column].width_spec = saved.width_spec
+        ws.columns[column].windows = [restored]
+        return
+    }
+    if found == column {
+        ws.columns[column].width_spec = saved.width_spec
+        ws.columns[column].windows = [restored]
+        return
+    }
+    let had_focus = ws.focused_column is .Some(f) && f == column
+    let slot = saved.slot_index - saved_slots(ws, saved.column_id).count { s => s < saved.slot_index }
+    let _ = take_column(mut ws, column)
+    let at = if found > column { found - 1 } else { found }
+    layout_insert_at(mut ws.columns[at].windows, slot, restored)
+    if had_focus {
+        ws.focused_column = .Some(at)
+        ws.columns[at].focused_slot = slot
+    } else if ws.columns[at].focused_slot >= slot {
+        ws.columns[at].focused_slot += 1
+    }
+}
+
+/// Cuts a departing column loose from the fullscreen windows it leaves behind. They keep a shared
+/// frame of their own under `fresh`, so they still stack together again.
+priv fn release_saved_windows(mut ws: WorkspaceState, column: u64, fresh: ColumnId) {
+    let source = ws.columns[column].id
+    let live = ws.columns[column].windows.len()
+    while live > 0 {
+        live -= 1
+        close_frame_slot(mut ws, source, frame_slot(ws, source, live))
+    }
+    for col in mut ws.columns {
+        for win in mut col.windows {
+            if win.saved_placement is .Some(p) && p.column_id == source {
+                win.saved_placement = .Some(SavedPlacement { column_id: fresh, ..p })
+            }
+        }
+    }
+}
+
+// Geometry.
+
+priv fn main_px(o: OutputState) -> i64 {
+    match o.axis {
+        .Horizontal => o.width.to_i64(),
+        .Vertical => o.height.to_i64(),
+    }
+}
+
+priv fn cross_px(o: OutputState) -> i64 {
+    match o.axis {
+        .Horizontal => o.height.to_i64(),
+        .Vertical => o.width.to_i64(),
+    }
+}
+
+/// The gap in use: the requested one, unless the output is too small to keep a pixel between two.
+priv fn effective_gap(o: OutputState, gap_px: u32) -> i64 {
+    std.num.min(gap_px.to_i64(), (std.num.min(o.width, o.height).to_i64() - 1) / 2)
+}
+
+priv fn column_is_fullscreen(col: ColumnState) -> bool {
+    col.windows.any { w => w.fullscreen }
+}
+
+/// Ratios divide the view after gaps, so two halves and three gaps fill it exactly.
+priv fn column_main_px(col: ColumnState, view: i64, gap: i64) -> i64 {
+    if column_is_fullscreen(col) { return view }
+    let widest = view - 2 * gap
+    let wanted = match col.width_spec {
+        .Proportion { ratio } => {
+            let share = std.num.min(ratio.to_f64(), 1.0)
+            ((view - gap).to_f64() * share).to_i64() - gap
+        },
+        .FixedPx { px } => px.to_i64(),
+    }
+    std.num.clamp(wanted, 1i64, widest)
+}
+
+priv fn strip_spans(o: OutputState, ws: WorkspaceState, gap: i64) -> Vec<MainSpan> {
+    let view = main_px(o)
+    let spans: Vec<MainSpan> = []
+    let at = gap
+    for col in ws.columns {
+        let size = column_main_px(col, view, gap)
+        spans.push(MainSpan { start: at, size })
+        at += size + gap
+    }
+    spans
+}
+
+/// The stored camera, moved as little as needed to show the focused column and no needless void.
+priv fn resolve_camera(o: OutputState, ws: WorkspaceState, gap: i64) -> i64 {
+    let spans = strip_spans(o, ws, gap)
+    let .Some(f) = ws.focused_column else { return 0 }
+    if f >= spans.len() { return 0 }
+    let view = main_px(o)
+    let last = spans[spans.len() - 1]
+    let end = last.start + last.size + gap
+    let camera = std.num.clamp(ws.camera_main_px.to_i64(), 0i64, std.num.max(0i64, end - view))
+    let focus = spans[f]
+    // A full-view column sits flush with the output; any other keeps its gaps.
+    let margin = std.num.min(gap, (view - focus.size) / 2)
+    std.num.clamp(camera, focus.start + focus.size + margin - view, focus.start - margin)
+}
+
+priv fn project_rect(axis: ScrollAxis, along: MainSpan, across: MainSpan) -> PixelRect {
+    match axis {
+        .Horizontal => PixelRect {
+            x: layout_px(along.start),
+            y: layout_px(across.start),
+            w: along.size.to_u32(),
+            h: across.size.to_u32(),
+        },
+        .Vertical => PixelRect {
+            x: layout_px(across.start),
+            y: layout_px(along.start),
+            w: across.size.to_u32(),
+            h: along.size.to_u32(),
+        },
+    }
+}
+
+/// Splits a column's cross length evenly, giving spare pixels to the first windows. A crowded column
+/// narrows its gaps first. With more windows than pixels they run past the edge, never overlapping.
+priv fn cross_span(cross: i64, gap_px: i64, count: i64, slot: i64) -> MainSpan {
+    let gap = std.num.clamp((cross - count) / (count + 1), 0i64, gap_px)
+    let free = std.num.max(cross - gap * (count + 1), count)
+    let base = free / count
+    let spare = free % count
+    MainSpan {
+        start: gap + slot * (base + gap) + std.num.min(slot, spare),
+        size: if slot < spare { base + 1 } else { base },
+    }
+}
+
+priv fn workspace_geometry(o: OutputState, ws: WorkspaceState, gap_px: u32) -> Vec<(WinId, PixelRect)> {
+    let gap = effective_gap(o, gap_px)
+    let cross = cross_px(o)
+    let camera = resolve_camera(o, ws, gap)
+    let spans = strip_spans(o, ws, gap)
+    let out: Vec<(WinId, PixelRect)> = []
+    for i in 0..ws.columns.len() {
+        let col: view ColumnState = ws.columns[i]
+        let along = MainSpan { start: spans[i].start - camera, size: spans[i].size }
+        if column_is_fullscreen(col) {
+            for win in col.windows {
+                out.push((win.win_id, project_rect(o.axis, along, MainSpan { start: 0, size: cross })))
+            }
+        } else if col.tabbed {
+            if col.windows.get_view(col.focused_slot) is .Some(win) {
+                out.push((win.win_id, project_rect(o.axis, along, cross_span(cross, gap, 1, 0))))
+            }
+        } else {
+            let count = col.windows.len().to_i64()
+            for slot in 0..col.windows.len() {
+                let across = cross_span(cross, gap, count, slot.to_i64())
+                out.push((col.windows[slot].win_id, project_rect(o.axis, along, across)))
+            }
+        }
+    }
+    out
+}
+
+/// A logical length or offset in this output's physical pixels, rounded half up. Convert a popup's
+/// offset once with this, next to an already physical parent, and the two cannot drift apart.
+pub fn OutputState.to_physical_px(o: OutputState, logical: i32) -> i32 {
+    let scaled = logical.to_i64() * o.scale_x120.to_i64() + 60
+    let whole = scaled / 120
+    layout_px(if scaled % 120 < 0 { whole - 1 } else { whole })
+}
+
+/// Places a popup at an offset from its parent and slides it inside the output. A popup larger than
+/// the output is cut to it. Everything is in physical output-local pixels.
+pub fn resolve_popup_rect(
+    parent_rect: PixelRect,
+    rel_x: i32,
+    rel_y: i32,
+    popup_w: u32,
+    popup_h: u32,
+    output_w: u32,
+    output_h: u32,
+) -> PixelRect {
+    let w = std.num.min(popup_w, output_w)
+    let h = std.num.min(popup_h, output_h)
+    let x = std.num.clamp(parent_rect.x.to_i64() + rel_x.to_i64(), 0i64, (output_w - w).to_i64())
+    let y = std.num.clamp(parent_rect.y.to_i64() + rel_y.to_i64(), 0i64, (output_h - h).to_i64())
+    PixelRect { x: layout_px(x), y: layout_px(y), w, h }
+}
+
+// Lookup.
+
+priv fn output_index(l: LayoutState, id: OutputId) -> u64 fails { LayoutError } {
+    let .Some(i) = l.outputs.find_index { o => o.id == id } else { fail .UnknownOutput { output_id: id } }
+    i
+}
+
+/// Like `output_index`, and also refuses an output whose workspaces live elsewhere.
+priv fn holding_output(l: LayoutState, id: OutputId) -> u64 fails { LayoutError } {
+    let i = output_index(l, id)?
+    if l.outputs[i].workspaces.is_empty() { fail .OutputDisconnected { output_id: id } }
+    i
+}
+
+priv fn focused_output_index(l: LayoutState) -> u64 fails { LayoutError } {
+    let .Some(id) = l.focused_output else { fail .NoOutput }
+    holding_output(l, id)?
+}
+
+priv fn find_window(l: LayoutState, win_id: WinId) -> Option<WindowPath> {
+    for output in 0..l.outputs.len() {
+        let o: view OutputState = l.outputs[output]
+        for workspace in 0..o.workspaces.len() {
+            let ws: view WorkspaceState = o.workspaces[workspace]
+            for column in 0..ws.columns.len() {
+                if ws.columns[column].windows.find_index({ w => w.win_id == win_id }) is .Some(slot) {
+                    return .Some(WindowPath { output, workspace, column, slot })
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn window_path(l: LayoutState, win_id: WinId) -> WindowPath fails { LayoutError } {
+    let .Some(p) = find_window(l, win_id) else { fail .UnknownWindow { win_id } }
+    p
+}
+
+priv fn fresh_column(mut l: LayoutState) -> ColumnId {
+    let id = ColumnId { raw: l.next_column }
+    l.next_column += 1
+    id
+}
+
+// Workspace stack.
+
+/// Drops empty workspaces before the last one and makes sure the last one is empty. The active
+/// index stays, so closing a workspace shows the one that takes its place.
+priv fn compact_workspaces(mut l: LayoutState, output: u64) {
+    let i: u64 = 0
+    while i + 1 < l.outputs[output].workspaces.len() {
+        if !l.outputs[output].workspaces[i].columns.is_empty() {
+            i += 1
+        } else {
+            let _ = l.outputs[output].workspaces.try_remove(i)
+            if l.outputs[output].active_workspace > i { l.outputs[output].active_workspace -= 1 }
+        }
+    }
+    if i == l.outputs[output].workspaces.len() || !l.outputs[output].workspaces[i].columns.is_empty() {
+        l.outputs[output].workspaces.push(WorkspaceState { id: WorkspaceId { raw: l.next_workspace } })
+        l.next_workspace += 1
+    }
+    let last = l.outputs[output].workspaces.len() - 1
+    if l.outputs[output].active_workspace > last { l.outputs[output].active_workspace = last }
+}
+
+priv fn is_lent(l: LayoutState, id: WorkspaceId) -> bool {
+    l.outputs.any { o => o.eviction is .Some(e) && e.workspaces.contains(id) }
+}
+
+/// Lends every non-empty workspace of an unplugged output to `host`, before its trailing empty one.
+/// A workspace already lent by a third output stays that output's.
+priv fn lend_workspaces(mut l: LayoutState, from: u64, host: u64) {
+    let moving = std.mem.replace(mut l.outputs[from].workspaces, [])
+    let visible = l.outputs[from].active_workspace
+    let active: Option<WorkspaceId> = match moving.get_view(visible) {
+        .Some(ws) if !ws.columns.is_empty() => .Some(ws.id),
+        _ => .None,
+    }
+    let own: Vec<WorkspaceId> = []
+    for ws in moving {
+        if !ws.columns.is_empty() && !is_lent(l, ws.id) { own.push(ws.id) }
+    }
+    let shown = l.outputs[host].active_workspace
+    let shown_id = l.outputs[host].workspaces[shown].id
+    let at = l.outputs[host].workspaces.len() - 1
+    let next = at
+    for ws in move moving {
+        if ws.columns.is_empty() { continue }
+        layout_insert_at(mut l.outputs[host].workspaces, next, move ws)
+        next += 1
+    }
+    if shown == at { l.outputs[host].active_workspace = next }
+
+    let covered: Option<WorkspaceId> = .None
+    if l.focused_output is .Some(id) && id == l.outputs[from].id {
+        l.focused_output = .Some(l.outputs[host].id)
+        if active is .Some(id) && l.outputs[host].workspaces.find_index({ ws => ws.id == id }) is .Some(i) {
+            l.outputs[host].active_workspace = i
+            covered = .Some(shown_id)
+        }
+    }
+    l.outputs[from].active_workspace = 0
+    l.outputs[from].eviction = .Some(Eviction { workspaces: move own, active, covered })
+}
+
+/// Takes one lent workspace back from whichever output shows it. Returns whether it had the focus.
+priv fn reclaim_workspace(mut l: LayoutState, home: u64, id: WorkspaceId, covered: Option<WorkspaceId>) -> bool {
+    for host in 0..l.outputs.len() {
+        if host == home { continue }
+        let .Some(at) = l.outputs[host].workspaces.find_index { ws => ws.id == id } else { continue }
+        let .Some(ws) = l.outputs[host].workspaces.try_remove(at) else { return false }
+        let shown = l.outputs[host].active_workspace
+        let focused = shown == at && l.focused_output is .Some(o) && o == l.outputs[host].id
+        if shown > at {
+            l.outputs[host].active_workspace -= 1
+        } else if shown == at && covered is .Some(c) && l.outputs[host].workspaces.find_index({ w => w.id == c }) is .Some(i) {
+            l.outputs[host].active_workspace = i
+        }
+        l.outputs[home].workspaces.push(move ws)
+        compact_workspaces(mut l, host)
+        return focused
+    }
+    false
+}
+
+/// Gives a newly usable output the windows stranded on unplugged ones.
+priv fn adopt_stranded(mut l: LayoutState, host: u64) {
+    for from in 0..l.outputs.len() {
+        if from != host && !l.outputs[from].connected && !l.outputs[from].workspaces.is_empty() {
+            lend_workspaces(mut l, from, host)
+        }
+    }
+    compact_workspaces(mut l, host)
+}
+
+// Operations.
+
+pub fn LayoutState.new() -> LayoutState {
+    LayoutState { outputs: [], focused_output: .None, next_workspace: 1, next_column: 1 }
+}
+
+/// The window that has keyboard focus, if any.
+pub fn LayoutState.focused_window(l: LayoutState) -> Option<WinId> {
+    let .Some(id) = l.focused_output else { return .None }
+    let .Some(output) = l.outputs.find_index { o => o.id == id } else { return .None }
+    let .Some(ws) = l.outputs[output].workspaces.get_view(l.outputs[output].active_workspace) else { return .None }
+    let .Some(f) = ws.focused_column else { return .None }
+    let .Some(col) = ws.columns.get_view(f) else { return .None }
+    let .Some(win) = col.windows.get_view(col.focused_slot) else { return .None }
+    .Some(win.win_id)
+}
+
+/// Adds a monitor never seen before. The first output takes the focus.
+pub fn LayoutState.add_output(mut l: LayoutState, output_id: OutputId, info: MonitorInfo, axis: ScrollAxis) fails { LayoutError } {
+    layout_check_mode(info)?
+    for o in l.outputs {
+        if o.id == output_id || (o.connected && o.name == info.name) { fail .DuplicateOutput { output_id: o.id } }
+    }
+    l.outputs.push(OutputState {
+        id: output_id,
+        name: info.name.clone(),
+        edid_key: info.edid_key.clone(),
+        width: info.width,
+        height: info.height,
+        scale_x120: info.scale_x120,
+        axis,
+        active_workspace: 0,
+        workspaces: [],
+        connected: true,
+    })
+    let at = l.outputs.len() - 1
+    compact_workspaces(mut l, at)
+    if l.focused_output is .None { l.focused_output = .Some(output_id) }
+    adopt_stranded(mut l, at)
+}
+
+/// Unplugs an output. Its windows move to the focused output, or to the first connected one, until
+/// it returns. With no other output they stay where they are.
+pub fn LayoutState.disconnect_output(mut l: LayoutState, output_id: OutputId) fails { LayoutError } {
+    let from = output_index(l, output_id)?
+    if !l.outputs[from].connected { fail .OutputDisconnected { output_id } }
+    l.outputs[from].connected = false
+    let focused = l.outputs.find_index { o => o.connected && l.focused_output is .Some(id) && id == o.id }
+    let host = if focused is .Some(_) { focused } else { l.outputs.find_index { o => o.connected } }
+    if host is .Some(to) { lend_workspaces(mut l, from, to) }
+}
+
+/// The unplugged output this monitor is: by EDID, preferring the same connector among twins, or by
+/// connector name when either side has no EDID.
+priv fn match_monitor(l: LayoutState, info: MonitorInfo) -> Option<u64> {
+    let same_edid = l.outputs.find_index { o =>
+        !o.connected && info.edid_key != "" && o.edid_key == info.edid_key && o.name == info.name
+    }
+    if same_edid is .Some(_) { return same_edid }
+    let moved = l.outputs.find_index { o => !o.connected && info.edid_key != "" && o.edid_key == info.edid_key }
+    if moved is .Some(_) { return moved }
+    l.outputs.find_index { o => !o.connected && o.name == info.name && (info.edid_key == "" || o.edid_key == "") }
+}
+
+/// Plugs a known monitor back in and returns its id. It takes back its surviving workspaces and
+/// keeps its scroll axis; mode, scale and connector follow `info`. Focus stays on its window.
+pub fn LayoutState.reconnect_output(mut l: LayoutState, info: MonitorInfo) -> OutputId fails { LayoutError } {
+    layout_check_mode(info)?
+    for o in l.outputs {
+        if o.connected && o.name == info.name { fail .DuplicateOutput { output_id: o.id } }
+    }
+    let .Some(home) = match_monitor(l, info) else { fail .NoMatchingOutput }
+    let id = l.outputs[home].id
+    l.outputs[home].connected = true
+    l.outputs[home].name = info.name.clone()
+    if info.edid_key != "" { l.outputs[home].edid_key = info.edid_key.clone() }
+    l.outputs[home].width = info.width
+    l.outputs[home].height = info.height
+    l.outputs[home].scale_x120 = info.scale_x120
+
+    let eviction = std.mem.replace(mut l.outputs[home].eviction, .None)
+    if eviction is .Some(e) {
+        let show = e.active
+        for ws in e.workspaces {
+            if reclaim_workspace(mut l, home, ws, e.covered) {
+                l.focused_output = .Some(id)
+                show = .Some(ws)
+            }
+        }
+        compact_workspaces(mut l, home)
+        let trailing = l.outputs[home].workspaces.len() - 1
+        let shown = l.outputs[home].workspaces.find_index { ws => show is .Some(s) && s == ws.id }
+        l.outputs[home].active_workspace = shown ?? trailing
+    }
+    adopt_stranded(mut l, home)
+    id
+}
+
+/// Turns an output's strip. Columns, widths and focus carry over.
+pub fn LayoutState.set_output_axis(mut l: LayoutState, output_id: OutputId, axis: ScrollAxis) fails { LayoutError } {
+    let i = output_index(l, output_id)?
+    if l.outputs[i].axis == axis { return }
+    l.outputs[i].axis = axis
+    for ws in mut l.outputs[i].workspaces { ws.camera_main_px = 0 }
+}
+
+pub fn LayoutState.focus_output(mut l: LayoutState, output_id: OutputId) fails { LayoutError } {
+    let _ = holding_output(l, output_id)?
+    l.focused_output = .Some(output_id)
+}
+
+/// Opens a window in its own column after the focused one of the output's active workspace, and
+/// focuses it there. The focused output does not change.
+pub fn LayoutState.map_window(mut l: LayoutState, output_id: OutputId, win_id: WinId, width_spec: ColumnWidthSpec) fails { LayoutError } {
+    let output = holding_output(l, output_id)?
+    layout_check_width(width_spec)?
+    if find_window(l, win_id) is .Some(_) { fail .DuplicateWindow { win_id } }
+    let col = ColumnState { id: fresh_column(mut l), width_spec, windows: [TiledWindowState { win_id }] }
+    let active = l.outputs[output].active_workspace
+    let at = insert_after_focus(mut l.outputs[output].workspaces[active], move col)
+    l.outputs[output].workspaces[active].focused_column = .Some(at)
+    compact_workspaces(mut l, output)
+}
+
+pub fn LayoutState.unmap_window(mut l: LayoutState, win_id: WinId) fails { LayoutError } {
+    let p = window_path(l, win_id)?
+    let _ = take_window(mut l.outputs[p.output].workspaces[p.workspace], p.column, p.slot)
+    compact_workspaces(mut l, p.output)
+}
+
+/// Moves focus along the strip, stopping at its ends.
+pub fn LayoutState.focus_column_delta(mut l: LayoutState, delta: i32) fails { LayoutError } {
+    let output = focused_output_index(l)?
+    let active = l.outputs[output].active_workspace
+    let .Some(f) = l.outputs[output].workspaces[active].focused_column else { return }
+    let len = l.outputs[output].workspaces[active].columns.len()
+    l.outputs[output].workspaces[active].focused_column = .Some(layout_step_index(f, delta, len))
+}
+
+/// Moves focus inside the focused column, or changes its visible tab, stopping at its ends.
+pub fn LayoutState.focus_window_in_column_delta(mut l: LayoutState, delta: i32) fails { LayoutError } {
+    let output = focused_output_index(l)?
+    let active = l.outputs[output].active_workspace
+    let .Some(f) = l.outputs[output].workspaces[active].focused_column else { return }
+    let slot = l.outputs[output].workspaces[active].columns[f].focused_slot
+    let len = l.outputs[output].workspaces[active].columns[f].windows.len()
+    l.outputs[output].workspaces[active].columns[f].focused_slot = layout_step_index(slot, delta, len)
+}
+
+/// Switches the focused output's workspace, stopping at the first and at the trailing empty one.
+pub fn LayoutState.focus_workspace_delta(mut l: LayoutState, delta: i32) fails { LayoutError } {
+    let output = focused_output_index(l)?
+    let len = l.outputs[output].workspaces.len()
+    l.outputs[output].active_workspace = layout_step_index(l.outputs[output].active_workspace, delta, len)
+}
+
+/// Stacks the next column's first window at the end of the focused column. Focus stays. Does
+/// nothing without a next column.
+pub fn LayoutState.consume_into_column(mut l: LayoutState) fails { LayoutError } {
+    let output = focused_output_index(l)?
+    let active = l.outputs[output].active_workspace
+    let .Some(f) = l.outputs[output].workspaces[active].focused_column else { return }
+    if f + 1 >= l.outputs[output].workspaces[active].columns.len() { return }
+    for at in f..f + 2 {
+        for win in l.outputs[output].workspaces[active].columns[at].windows {
+            if win.fullscreen { fail .FullscreenColumn { win_id: win.win_id } }
+        }
+    }
+    let .Some(win) = take_window(mut l.outputs[output].workspaces[active], f + 1, 0) else { return }
+    l.outputs[output].workspaces[active].columns[f].windows.push(win)
+}
+
+/// Moves the focused column's last window to a column of its own after it. Focus stays on the
+/// column. Does nothing for a single window.
+pub fn LayoutState.expel_from_column(mut l: LayoutState) fails { LayoutError } {
+    let output = focused_output_index(l)?
+    let active = l.outputs[output].active_workspace
+    let .Some(f) = l.outputs[output].workspaces[active].focused_column else { return }
+    let len = l.outputs[output].workspaces[active].columns[f].windows.len()
+    if len < 2 { return }
+    let width_spec = l.outputs[output].workspaces[active].columns[f].width_spec
+    let .Some(win) = take_window(mut l.outputs[output].workspaces[active], f, len - 1) else { return }
+    let col = ColumnState { id: fresh_column(mut l), width_spec, windows: [win] }
+    let _ = insert_after_focus(mut l.outputs[output].workspaces[active], move col)
+}
+
+/// Switches the focused column between stacked and tabbed. A tabbed column shows its focused window.
+pub fn LayoutState.toggle_column_tabbed(mut l: LayoutState) fails { LayoutError } {
+    let output = focused_output_index(l)?
+    let active = l.outputs[output].active_workspace
+    let .Some(f) = l.outputs[output].workspaces[active].focused_column else { return }
+    let tabbed = l.outputs[output].workspaces[active].columns[f].tabbed
+    l.outputs[output].workspaces[active].columns[f].tabbed = !tabbed
+}
+
+/// Gives a window the whole output, or returns it to its exact workspace, column, slot and width.
+/// The workspace keeps the same focused window either way.
+pub fn LayoutState.toggle_fullscreen(mut l: LayoutState, win_id: WinId) fails { LayoutError } {
+    let p = window_path(l, win_id)?
+    if l.outputs[p.output].workspaces[p.workspace].columns[p.column].windows[p.slot].fullscreen {
+        leave_fullscreen(mut l.outputs[p.output].workspaces[p.workspace], p.column)
+    } else {
+        let fresh = fresh_column(mut l)
+        enter_fullscreen(mut l.outputs[p.output].workspaces[p.workspace], p.column, p.slot, fresh)
+    }
+}
+
+/// Moves a window's whole column after the focused one of the target's active workspace and focuses
+/// it there. Input focus follows only when the column had it. A fullscreen window stays fullscreen
+/// and later leaves it in the new place.
+pub fn LayoutState.move_column_to_output(mut l: LayoutState, win_id: WinId, target_output: OutputId) fails { LayoutError } {
+    let p = window_path(l, win_id)?
+    let target = holding_output(l, target_output)?
+    if target == p.output { return }
+    let had_focus = l.focused_output is .Some(id)
+        && id == l.outputs[p.output].id
+        && l.outputs[p.output].active_workspace == p.workspace
+        && l.outputs[p.output].workspaces[p.workspace].focused_column is .Some(f)
+        && f == p.column
+    let active = l.outputs[target].active_workspace
+    let target_ws = l.outputs[target].workspaces[active].id
+    let column_id = l.outputs[p.output].workspaces[p.workspace].columns[p.column].id
+    let win = l.outputs[p.output].workspaces[p.workspace].columns[p.column].windows[p.slot]
+    if win.saved_placement is .Some(saved) {
+        close_frame_slot(mut l.outputs[p.output].workspaces[p.workspace], saved.column_id, saved.slot_index)
+        l.outputs[p.output].workspaces[p.workspace].columns[p.column].windows[p.slot].saved_placement = .Some(SavedPlacement {
+            workspace_id: target_ws,
+            column_id,
+            slot_index: 0,
+            width_spec: saved.width_spec,
+        })
+    } else if saved_slots(l.outputs[p.output].workspaces[p.workspace], column_id).len() > 0 {
+        let fresh = fresh_column(mut l)
+        release_saved_windows(mut l.outputs[p.output].workspaces[p.workspace], p.column, fresh)
+    }
+    let .Some(col) = take_column(mut l.outputs[p.output].workspaces[p.workspace], p.column) else { return }
+    let at = insert_after_focus(mut l.outputs[target].workspaces[active], move col)
+    l.outputs[target].workspaces[active].focused_column = .Some(at)
+    if had_focus { l.focused_output = .Some(target_output) }
+    compact_workspaces(mut l, p.output)
+    compact_workspaces(mut l, target)
+}
+
+/// Stores the scroll position that `compute_geometry` shows for the active workspace, so the next
+/// focus change scrolls from there. Call it once per committed layout.
+pub fn LayoutState.settle_camera(mut l: LayoutState, output_id: OutputId, gap_px: u32) fails { LayoutError } {
+    let i = holding_output(l, output_id)?
+    let active = l.outputs[i].active_workspace
+    let gap = effective_gap(l.outputs[i], gap_px)
+    let camera = resolve_camera(l.outputs[i], l.outputs[i].workspaces[active], gap)
+    l.outputs[i].workspaces[active].camera_main_px = layout_px(camera)
+}
+
+/// Rectangles of the active workspace's windows, in strip order, with the focused column in view.
+/// They never overlap: a tabbed column yields only its visible window. Windows scrolled out of view
+/// are included.
+pub fn LayoutState.compute_geometry(l: LayoutState, output_id: OutputId, gap_px: u32) -> Vec<(WinId, PixelRect)> fails { LayoutError } {
+    let i = holding_output(l, output_id)?
+    let o: view OutputState = l.outputs[i]
+    let .Some(ws) = o.workspaces.get_view(o.active_workspace) else { return [] }
+    workspace_geometry(o, ws, gap_px)
+}
