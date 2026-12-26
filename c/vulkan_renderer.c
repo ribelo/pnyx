@@ -3,6 +3,7 @@
 #include "bleed_renderer_abi.h"
 #include <vulkan/vulkan.h>
 #include <drm_fourcc.h>
+#include <xf86drm.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -187,6 +188,7 @@ typedef struct {
     VkPhysicalDeviceProperties props;
     uint32_t family;
     bool cpu, lost, dma, sync;
+    int render_fd;
     uint64_t generation;
     Buffer *buffers;
     VkDevice dev;
@@ -231,8 +233,8 @@ static int select_gpu(Renderer *r, bool software) {
         bool cpu=p.properties.deviceType==VK_PHYSICAL_DEVICE_TYPE_CPU;
         if (p.properties.apiVersion<VK_API_VERSION_1_3 || (software && !cpu)) continue;
         int score=1;
+        char path[128];
         if (!cpu) {
-            char path[128];
             snprintf(path,sizeof(path),"/dev/dri/by-path/pci-%04x:%02x:%02x.%u-render",
                      pci.pciDomain,pci.pciBus,pci.pciDevice,pci.pciFunction);
             struct stat s;
@@ -245,6 +247,10 @@ static int select_gpu(Renderer *r, bool software) {
         uint32_t count=COUNT(queues);
         vkGetPhysicalDeviceQueueFamilyProperties(list[i],&count,queues);
         for (uint32_t j=0;j<count;j++) if (queues[j].queueFlags & VK_QUEUE_GRAPHICS_BIT) {
+            int fd=cpu ? -1 : open(path,O_RDWR|O_CLOEXEC);
+            if (!cpu && fd<0) break;
+            if (r->render_fd>=0) close(r->render_fd);
+            r->render_fd=fd;
             r->gpu=list[i]; r->props=p.properties; r->family=j; r->cpu=cpu; best=score;
             break;
         }
@@ -659,6 +665,7 @@ void bleed_vk_close(Renderer *r) {
         r->buffers=b->next;
         release_buffer(r,b);
     }
+    if (r->render_fd>=0) close(r->render_fd);
     vkDestroyInstance(r->instance,NULL);
     free(r);
 }
@@ -666,6 +673,7 @@ void bleed_vk_close(Renderer *r) {
 Renderer *bleed_vk_open(bool software, int *rc) {
     Renderer *r=calloc(1,sizeof(*r));
     if (!r) { *rc=OOM; return NULL; }
+    r->render_fd=-1;
     *rc=select_gpu(r,software);
     if (!*rc) *rc=bleed_vk_reset_device(r);
     if (*rc) { bleed_vk_close(r); return NULL; }
@@ -733,8 +741,10 @@ int bleed_vk_import_dmabuf(Renderer *r, uint64_t id, uint32_t w, uint32_t h, uin
                            uint64_t mod, uint32_t usage, int fd, uint32_t stride, uint32_t offset, uint64_t bytes) {
     if (mod==DRM_FORMAT_MOD_INVALID || !r->dma) return MODIFIER;
     struct stat s;
+    if (fd<0 || fstat(fd,&s) || s.st_size<=0) return INVALID;
+    if (!bytes) bytes=s.st_size; // Wayland supplies no allocation size; include alignment padding.
     if (!extent(r,w,h) || stride<4*w || usage>2 || (uint64_t)(h-1)*stride+offset+4*w>bytes ||
-        fd<0 || fstat(fd,&s) || s.st_size<0 || (uint64_t)s.st_size<bytes) return INVALID;
+        (uint64_t)s.st_size<bytes) return INVALID;
     return retain(r,(Buffer){.id=id,.width=w,.height=h,.fourcc=fourcc,.modifier=mod,.usage=usage,
                   .fd=fd,.stride=stride,.offset=offset,.bytes=bytes},NULL);
 }
@@ -980,4 +990,59 @@ int bleed_vk_read_capture(int fd, uint8_t *bytes, size_t len) {
         n+=count;
     }
     return OK;
+}
+
+uint64_t bleed_vk_render_node_rdev(Renderer *r) {
+    struct stat s;
+    return r->render_fd>=0 && !fstat(r->render_fd,&s) ? s.st_rdev : 0;
+}
+
+size_t bleed_vk_supported_dmabuf_modifiers(Renderer *r, uint32_t fourcc, uint64_t *out, size_t cap) {
+    if (!r->dma) return 0;
+    VkFormat format;
+    switch (fourcc) {
+        case DRM_FORMAT_XRGB8888: case DRM_FORMAT_ARGB8888: format=VK_FORMAT_B8G8R8A8_UNORM; break;
+        case DRM_FORMAT_XBGR8888: case DRM_FORMAT_ABGR8888: format=RGBA; break;
+        default: return 0;
+    }
+    VkDrmFormatModifierPropertiesListEXT list={ST(DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT)};
+    VkFormatProperties2 p={ST(FORMAT_PROPERTIES_2),.pNext=&list};
+    vkGetPhysicalDeviceFormatProperties2(r->gpu,format,&p);
+    if (!cap) return list.drmFormatModifierCount;
+    list.pDrmFormatModifierProperties=calloc(list.drmFormatModifierCount,sizeof(VkDrmFormatModifierPropertiesEXT));
+    if (!list.pDrmFormatModifierProperties) return 0;
+    vkGetPhysicalDeviceFormatProperties2(r->gpu,format,&p);
+    size_t n=0;
+    for (unsigned i=0;i<list.drmFormatModifierCount && n<cap;i++) {
+        Buffer b={.modifier=list.pDrmFormatModifierProperties[i].drmFormatModifier,.usage=1};
+        VkImageCreateInfo ci={ST(IMAGE_CREATE_INFO),.format=format,.imageType=VK_IMAGE_TYPE_2D,
+                              .usage=VK_IMAGE_USAGE_SAMPLED_BIT};
+        if (check_modifier(r,&b,&ci)==OK) out[n++]=b.modifier;
+    }
+    free(list.pDrmFormatModifierProperties);
+    return n;
+}
+
+// The kernel keeps the point alive past handle destruction. Input fds are borrowed.
+int bleed_vk_syncobj_arm_eventfd(Renderer *r, int timeline, uint64_t point) {
+    int fd=r->render_fd;
+    uint32_t obj;
+    if (fd<0 || drmSyncobjFDToHandle(fd,timeline,&obj)) return -1;
+    int ev=eventfd(0,EFD_NONBLOCK|EFD_CLOEXEC);
+    if (ev>=0 && drmSyncobjEventfd(fd,obj,point,ev,0)) { close(ev); ev=-1; }
+    drmSyncobjDestroy(fd,obj);
+    return ev;
+}
+
+int bleed_vk_syncobj_signal_from_syncfd(Renderer *r, int timeline, uint64_t point, int sync_fd) {
+    int fd=r->render_fd, rc=-1;
+    uint32_t dst, src;
+    if (fd<0 || drmSyncobjFDToHandle(fd,timeline,&dst)) return -1;
+    if (sync_fd<0) rc=drmSyncobjTimelineSignal(fd,&dst,&point,1);
+    else if (!drmSyncobjCreate(fd,0,&src)) {
+        if (!drmSyncobjImportSyncFile(fd,src,sync_fd)) rc=drmSyncobjTransfer(fd,dst,point,src,0,0);
+        drmSyncobjDestroy(fd,src);
+    }
+    drmSyncobjDestroy(fd,dst);
+    return rc ? -1 : 0;
 }

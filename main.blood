@@ -1,4 +1,4 @@
-/// `bleed` CLI entry point (M0 bringup: version, FFI library probe, ABI header, doctor self-check).
+/// `bleed` CLI: nested or headless desktop, MCP and diagnostics.
 namespace bleed
 
 priv fn format_vulkan_version(packed: u32) -> str {
@@ -303,9 +303,48 @@ priv fn resolve_mcp_socket(args: Vec<str>) -> str needs { std.sys.Env } {
     "$runtime_dir/bleed-ctl.sock"
 }
 
-/// CLI dispatch: `--version`, `probe`, `probe-header`, `doctor`, and `mcp`.
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Unix } fails { std.sys.IoError } {
+/// Parse the two live desktop modes before opening any sockets.
+priv fn runtime_args(args: Vec<str>) -> Option<RuntimeConfig> {
+    let cfg = RuntimeConfig { nested: args[0] == "--nested" }
+    let i: u64 = 1
+    while i < args.len() {
+        let flag = args[i]
+        i += 1
+        if flag == "--software" { cfg.prefer_software = true; continue }
+        let .Some(value) = args.get_cloned(i) else { return .None }
+        if value.is_empty() { return .None }
+        match flag {
+            "--socket-dir" => cfg.socket_dir = value.clone(),
+            "--socket" => cfg.human_socket = value.clone(),
+            "--agent-socket" => cfg.agent_socket = .Some(value.clone()),
+            "--control-socket" => cfg.control_socket = value.clone(),
+            "--config" => cfg.config_path = .Some(value.clone()),
+            "--width" | "--height" => {
+                let size = std.num.parse_u64(value) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+                if size == 0 || size > 16384 { return .None }
+                if flag == "--width" { cfg.width = size.to_u32() } else { cfg.height = size.to_u32() }
+            }
+            _ => return .None,
+        }
+        i += 1
+    }
+    .Some(cfg)
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Signals } fails { std.sys.IoError } {
     let args = std.os.args()
+    if args.len() > 0 && args[0] is "--nested" | "--headless" {
+        let .Some(cfg) = runtime_args(args) else { std.sys.Stdio.eprintln("invalid compositor arguments"); return 2 }
+        std.sys.Process.ignore_sigpipe()
+        provide { BleedVk, bwl.ScmSys } {
+            run_bleed_compositor(cfg) catch {
+                std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("bleed: $kind"); return 1 }
+                ConfigError { message, path } => { std.sys.Stdio.eprintln("bleed: $path: $message"); return 1 }
+                _ => { std.sys.Stdio.eprintln("bleed: Wayland or Vulkan runtime failed"); return 1 }
+            }
+        }
+        return 0
+    }
     if args.len() > 0 && (args[0] == "--version" || args[0] == "-V") {
         std.sys.Stdio.write_out("bleed 0.0.1-dev\n")?
         return 0
@@ -359,6 +398,6 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Uni
         }
         return 0
     }
-    std.sys.Stdio.write_out("bleed 0.0.1-dev (use --version, probe, probe-header, doctor, or mcp [--socket PATH])\n")?
+    std.sys.Stdio.write_out("bleed 0.0.1-dev (use --version, probe, probe-header, doctor, or mcp [--socket PATH])\nbleed (--nested | --headless) [--socket-dir DIR] [--socket NAME] [--agent-socket NAME] [--control-socket PATH] [--config FILE] [--software] [--width PX] [--height PX]\n")?
     0
 }

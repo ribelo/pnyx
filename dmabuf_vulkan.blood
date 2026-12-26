@@ -1,0 +1,81 @@
+/// Wayland imports share the renderer cache. Output 1 is the human desktop;
+/// scratch targets are reused across captures, never allocated per window.
+namespace bleed
+
+priv const GPU_BASE: u64 = 0x4000_0000_0000_0000
+priv const READBACK_OUTPUT: u64 = 3
+
+priv fn submit_frame(mut state: RendererState, draws: OutputDrawList) -> RenderSubmission
+    needs { Renderer } fails { RendererError } {
+    Renderer.submit_output(mut state, draws) catch {
+        RendererError.DeviceLost => {
+            // reset rebuilds every retained SHM descriptor and duplicated dma-buf.
+            Renderer.reset_device(mut state)?
+            Renderer.submit_output(mut state, draws)?
+        }
+        e => fail e
+    }
+}
+
+priv fn read_frame(mut state: RendererState, draws: OutputDrawList) -> Vec<u8>
+    needs { Renderer, BleedVk } fails { RendererError } {
+    let h = draws.header
+    let .Some(crop) = gpu.DeviceBox.new(0, 0, h.width, h.height) else { fail .ReadbackFailed }
+    let cap = Renderer.request_capture(mut state, CaptureRequest { output: OutputId { raw: h.output_id }, crop })?
+    defer cap.close_fds()
+    if !BleedVk.poll(cap.fence_fd, 5000) { fail .ReadbackFailed }
+    cap.read_rgba8()?
+}
+
+priv fn gpu_readback(raw: u64, width: u32, height: u32) -> Vec<u8>
+    needs { Renderer, BleedVk } fails { RendererError } {
+    let state = RendererState.new([])?
+    let draws = build_window_offscreen_scene(OutputId { raw: READBACK_OUTPUT }, WinId { raw }, width, height, raw, false) catch { _ => fail .ReadbackFailed }
+    let submission = submit_frame(mut state, draws)?
+    BleedVk.close_fd(submission.sync_fd)
+    read_frame(mut state, draws)?
+}
+
+pub layer DmabufBackend.Vulkan(handle: RendererHandle): bwl.DmabufBackend needs { BleedVk } {
+    let next: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex(GPU_BASE)
+
+    fn main_device() -> Option<u64> {
+        let dev = BleedVk.render_node_rdev(handle.raw())
+        if dev == 0 { .None } else { .Some(dev) }
+    }
+    fn supported_formats() -> Vec<bwl.DmabufFormat> {
+        let formats: Vec<bwl.DmabufFormat> = []
+        for format in [bwl.DRM_FORMAT_ARGB8888, bwl.DRM_FORMAT_XRGB8888, bwl.DRM_FORMAT_ABGR8888, bwl.DRM_FORMAT_XBGR8888] {
+            let empty: Vec<u64> = []
+            let capacity = BleedVk.supported_dmabuf_modifiers(handle.raw(), format, mut empty)
+            if capacity == 0 { continue }
+            let mods = Vec.filled<u64>(capacity, 0)
+            let n = BleedVk.supported_dmabuf_modifiers(handle.raw(), format, mut mods)
+            for modifier in mods[0..n] { formats.push(bwl.DmabufFormat { format, modifier }) }
+        }
+        formats
+    }
+    fn import_buffer(spec: bwl.DmabufSpec) -> bwl.DmabufId fails { bwl.DmabufError } {
+        if spec.flags != 0 { fail .UnsupportedFormat }
+        if spec.planes.len() != 1 { fail .InvalidPlane }
+        let plane = spec.planes[0]
+        if plane.plane_idx != 0 || plane.fd < 0 { fail .InvalidPlane }
+        let raw = std.sync.Shared.with_mutex(next) { mut id =>
+            let current = id
+            id += 1
+            current
+        }
+        let rc = BleedVk.import_dmabuf(handle.raw(), raw, spec.width, spec.height, spec.format,
+            plane.modifier, 0, plane.fd, plane.stride, plane.offset, 0)
+        if rc != 0 { fail .ImportFailed { detail: "Vulkan import: $rc" } }
+        bwl.DmabufId { raw }
+    }
+    fn readback_rgba(id: bwl.DmabufId, width: u32, height: u32) -> Vec<u8> fails { bwl.DmabufError } {
+        provide { Renderer.Vulkan(handle) } {
+            gpu_readback(id.raw, width, height) catch { _ => fail .ReadbackFailed { detail: "Vulkan capture" } }
+        }
+    }
+    fn release_buffer(id: bwl.DmabufId) {
+        let _ = BleedVk.retire(handle.raw(), id.raw)
+    }
+}

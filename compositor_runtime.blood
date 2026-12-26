@@ -1,0 +1,919 @@
+/// One Wayland server and one poller. Only World 1 participates in the desktop
+/// layout. Agent surfaces never enter the human focus chain or output draws.
+namespace bleed
+
+pub struct RuntimeConfig {
+    pub nested: bool = true
+    pub socket_dir: str = ""
+    pub human_socket: str = "bleed-0"
+    pub agent_socket: Option<str> = .None
+    pub control_socket: str = ""
+    pub width: u32 = 1280
+    pub height: u32 = 800
+    pub scale_x120: u32 = 120
+    pub prefer_software: bool = false
+    pub config_path: Option<str> = .None
+    pub max_frames: Option<u64> = .None
+}
+
+priv const DESKTOP: OutputId = OutputId { raw: 1 }
+priv const HOST_TOKEN: std.sys.Token = std.sys.Token { raw: 0x7400_0000_0000_0000 }
+priv const HUMAN: bwl.WorldId = bwl.WorldId { raw: 1 }
+priv const AGENT: bwl.WorldId = bwl.WorldId { raw: 2 }
+
+priv struct LiveWindow {
+    priv id: WinId
+    priv world: u64
+    priv buffer: u64 = 0
+    priv width: u32 = 0
+    priv height: u32 = 0
+    priv rect: PixelRect
+    priv blocked: Vec<BlockOut> = []
+}
+
+@derive(Copy)
+priv struct PointerPos { priv x: f64 = 0.0, priv y: f64 = 0.0 }
+
+@derive(Copy)
+priv struct Drag {
+    priv id: WinId
+    priv initial: PixelRect
+    priv pos: PointerPos
+    priv edges: u32
+}
+
+pub linear struct BleedRuntime {
+    priv c: bwl.Compositor
+    priv children: Vec<std.sys.IoChild>
+    priv config: BleedConfig
+    priv worlds: Vec<ControlWorldInfo>
+    priv renderer: RendererState
+    priv device_name: str
+    priv layout: LayoutState
+    priv floats: FloatingLayerState = FloatingLayerState.new()
+    priv keys: KeybindEngine = KeybindEngine.new()
+    priv camera: SpringTrack
+    priv zoom: CameraZoomTrack
+    priv factor: f32 = 1.0
+    priv overview: bool = false
+    priv windows: Vec<LiveWindow> = []
+    priv focus: Option<WinId> = .None
+    priv agent_focus: Option<WinId> = .None
+    priv pointer: PointerPos = PointerPos {}
+    priv agent_pointer: PointerPos = PointerPos {}
+    priv drag: Option<Drag> = .None
+    priv mods: ModMask = ModMask {}
+    priv events: Vec<ControlEvent> = []
+    priv releases: Vec<(u32, i32, u64)> = []
+    priv hud: Vec<HudHitRect> = []
+    priv hits: Vec<(WinId, PixelRect)> = []
+    priv dirty: bool = true
+    priv can_present: bool = true
+    priv done: bool = false
+    priv seq: u64 = 0
+    priv now: u64 = 0
+}
+
+priv fn surface_of(id: WinId) -> bwl.SurfaceId { bwl.SurfaceId { raw: id.raw } }
+
+priv fn BleedRuntime.ms(r: BleedRuntime) -> u32 { ((r.now / 1_000_000) & 0xffff_ffff).to_u32() }
+
+priv fn BleedRuntime.record(mut r: BleedRuntime, move event: ControlEvent) {
+    if r.events.len() >= 4096 { r.events = r.events.slice(2048, 4096) }
+    r.events.push(move event)
+}
+
+priv fn active_ws(layout: LayoutState) -> WorkspaceId {
+    let o: view OutputState = layout.outputs[0]
+    o.workspaces[o.active_workspace].id
+}
+
+priv fn BleedRuntime.is_float(r: BleedRuntime, id: WinId) -> bool {
+    r.floats.windows.any { w => w.win_id == id }
+}
+
+priv fn BleedRuntime.reflow(mut r: BleedRuntime) needs { bwl.SocketIo } fails { LayoutError } {
+    r.dirty = true
+    r.floats.sync_with_layout(r.layout)
+    r.layout.settle_camera(DESKTOP, SCENE_GAP)?
+    let ws = active_ws(r.layout)
+    let active = r.layout.outputs[0].active_workspace
+    let camera = r.layout.outputs[0].workspaces[active].camera_main_px
+    r.camera.retarget(r.now, camera.to_f32())
+    let geometry = r.layout.compute_geometry(DESKTOP, SCENE_GAP)?
+    let focused = r.layout.focused_window()
+    let full = scene_fullscreen(r.layout.outputs[0].workspaces[active], r.config.fullscreen_float_policy)
+    let visible = r.floats.visible_on(DESKTOP, ws, full)
+    for w in visible { geometry.push((w.win_id, w.rect)) }
+    if r.floats.focus_layer_for(ws) is .Floating || focused.is_none() {
+        for w in visible {
+            focused = .Some(w.win_id)
+            if focused == r.floats.focused_floating { break }
+        }
+    }
+    for win in mut r.windows {
+        if win.world != 1 { continue }
+        let surface = surface_of(win.id)
+        let fullscreen = false
+        if full is .Some(ctx) { fullscreen = ctx.win_id == win.id }
+        r.c.set_window_states(surface, bwl.WindowStates { activated: focused == .Some(win.id), fullscreen }) ?? ()
+        for (id, rect) in geometry {
+            if id != win.id { continue }
+            if rect.w != win.rect.w || rect.h != win.rect.h { r.c.resize_window(surface, rect.w, rect.h) ?? () }
+            win.rect = rect
+        }
+    }
+    if focused != r.focus {
+        r.focus = focused
+        if focused is .Some(id) { r.c.focus_surface(surface_of(id)) ?? () }
+        let win_id = focused.map { move id => id.raw }
+        r.record(.FocusChanged { win_id, world_id: 1 })
+    }
+}
+
+priv fn BleedRuntime.select_window(mut r: BleedRuntime, id: WinId) needs { bwl.SocketIo } fails { LayoutError } {
+    if r.is_float(id) {
+        let ws = active_ws(r.layout)
+        r.floats.focus_floating(r.layout, id, ws)?
+        r.floats.set_focus_layer(r.layout, ws, .Floating)?
+    } else {
+        let p = window_path(r.layout, id)?
+        r.layout.outputs[0].active_workspace = p.workspace
+        r.layout.outputs[0].workspaces[p.workspace].focused_column = .Some(p.column)
+        r.layout.outputs[0].workspaces[p.workspace].columns[p.column].focused_slot = p.slot
+        r.floats.set_focus_layer(r.layout, active_ws(r.layout), .Tiled)?
+    }
+    r.reflow()?
+}
+
+priv fn BleedRuntime.map_surface(mut r: BleedRuntime, surface: bwl.SurfaceId, client: bwl.ClientId, app_id: str, title: str)
+    needs { bwl.SocketIo } fails { LayoutError } {
+    let .Some(home) = r.c.client_world(client) else { return }
+    let id = WinId { raw: surface.raw }
+    if r.windows.any({ w => w.id == id }) { return }
+    let info = WindowMatchInfo { app_id: app_id.clone(), title: title.clone(), output_name: if home == HUMAN { "BLEED-1" } else { "AGENT-1" } }
+    let blocked: Vec<BlockOut> = []
+    let floating = false
+    let pinned = false
+    for rule in r.config.window_rules {
+        if !rule.matcher.matches(info) { continue }
+        floating = floating || rule.floating || rule.pinned
+        pinned = pinned || rule.pinned
+        for kind in rule.block_out { if !blocked.contains(kind) { blocked.push(kind) } }
+    }
+    let rect = PixelRect { x: 0, y: 0, w: 0, h: 0 }
+    if home == HUMAN {
+        if floating {
+            let w = r.layout.outputs[0].width
+            let h = r.layout.outputs[0].height
+            let ws = active_ws(r.layout)
+            r.floats.add_floating(r.layout, FloatingWindow {
+                win_id: id, output_id: DESKTOP, workspace_id: if pinned { .None } else { .Some(ws) }, pinned,
+                rect: PixelRect { x: (w / 4).to_i32(), y: (h / 4).to_i32(), w: std.num.max(1, w / 2), h: std.num.max(1, h / 2) },
+            })?
+        } else {
+            let _ = r.layout.map_window_with_rules(DESKTOP, id, info, r.config.window_rules, .Proportion { ratio: 0.5 })?
+        }
+    } else {
+        rect = PixelRect { x: 0, y: 0, w: 1280, h: 800 }
+        r.c.resize_window(surface, 1280, 800) ?? ()
+        r.agent_focus = .Some(id)
+        r.c.focus_surface(surface) ?? ()
+    }
+    r.windows.push(LiveWindow { id, world: home.raw, rect, blocked })
+    r.record(.WindowMapped { win_id: id.raw, world_id: home.raw, app_id: app_id.clone() })
+    if home == HUMAN { r.select_window(id)? }
+}
+
+priv fn BleedRuntime.unmap_surface(mut r: BleedRuntime, surface: bwl.SurfaceId) needs { Renderer, bwl.SocketIo } {
+    let id = WinId { raw: surface.raw }
+    let .Some(i) = r.windows.find_index({ w => w.id == id }) else { return }
+    let world = r.windows[i].world
+    let buffer = r.windows[i].buffer
+    if buffer != 0 && buffer < GPU_BASE { Renderer.retire_buffer(mut r.renderer, buffer) ?? () }
+    r.windows.retain { w => w.id != id }
+    r.record(.WindowUnmapped { win_id: id.raw, world_id: world })
+    if world == 1 {
+        if r.is_float(id) { r.floats.remove_floating(r.layout, id) ?? () } else { r.layout.unmap_window(id) ?? () }
+        r.floats.on_parent_closed(r.layout, id)
+        r.reflow() ?? ()
+    } else if r.agent_focus == .Some(id) {
+        r.agent_focus = .None
+        for w in r.windows { if w.world == 2 { r.agent_focus = .Some(w.id) } }
+    }
+}
+
+priv fn BleedRuntime.damage(mut r: BleedRuntime, surface: bwl.SurfaceId)
+    needs { Renderer, bwl.ScmSys, bwl.DmabufBackend } fails { RendererError } {
+    let .Some(i) = r.windows.find_index({ w => w.id.raw == surface.raw }) else { return }
+    if r.windows[i].world == 1 { r.dirty = true }
+    let old = r.windows[i].buffer
+    let snapshot = r.c.window_snapshot(surface)
+    let tree = snapshot is .Some(s) && (s.popup_count != 0 || s.subsurface_count != 0)
+    if !tree && r.c.surface_buffer(surface) is .Some(.Gpu { handle, width, height, .. }) {
+        if old != 0 && old < GPU_BASE { Renderer.retire_buffer(mut r.renderer, old)? }
+        r.windows[i].buffer = handle.raw
+        r.windows[i].width = width
+        r.windows[i].height = height
+        return
+    }
+    let .Ok(shot) = try r.c.capture_window(surface, true) else { return }
+    if old != 0 && old < GPU_BASE { Renderer.retire_buffer(mut r.renderer, old)? }
+    r.windows[i].buffer = 0
+    let width = shot.canvas.width
+    let height = shot.canvas.height
+    let desc: ImportedBufferDesc = .Shm { width, height, pixels: shot.canvas.rgba }
+    Renderer.import_buffer(mut r.renderer, surface.raw, desc) catch {
+        RendererError.DeviceLost => {
+            Renderer.reset_device(mut r.renderer)?
+            Renderer.import_buffer(mut r.renderer, surface.raw, desc)?
+        }
+        e => fail e
+    }
+    r.windows[i].buffer = surface.raw
+    r.windows[i].width = width
+    r.windows[i].height = height
+}
+
+priv fn BleedRuntime.spawn(mut r: BleedRuntime, world: u64, argv: Vec<str>)
+    needs { std.sys.Process, std.sys.Env } fails { ControlError } {
+    if argv.is_empty() || argv[0].is_empty() { fail .InvalidParams { detail: "empty argv" } }
+    let .Some(index) = r.worlds.find_index({ w => w.world_id == world }) else { fail .UnknownWorld { world_id: world } }
+    let path = r.worlds[index].socket_path
+    let env: Vec<str> = ["WAYLAND_DISPLAY=$path"]
+    for (key, value) in std.sys.Env.vars() {
+        if key != "WAYLAND_DISPLAY" && key != "WAYLAND_SOCKET" && key != "DISPLAY" { env.push("$key=$value") }
+    }
+    let cmd = std.sys.argv_command(argv)
+    cmd.env = .Some(move env)
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true }) catch {
+        e => fail .BackendFailed { detail: "spawn: $e" }
+    }
+    r.children.push_linear(move child)
+}
+
+priv fn BleedRuntime.toggle_float(mut r: BleedRuntime, id: WinId) needs { bwl.SocketIo } fails { LayoutError } {
+    if r.is_float(id) {
+        r.floats.remove_floating(r.layout, id)?
+        r.layout.map_window(DESKTOP, id, .Proportion { ratio: 0.5 })?
+    } else {
+        let .Some(i) = r.windows.find_index({ w => w.id == id }) else { fail .UnknownWindow { win_id: id } }
+        r.layout.unmap_window(id)?
+        r.floats.sync_with_layout(r.layout)
+        r.floats.add_floating(r.layout, FloatingWindow {
+            win_id: id, output_id: DESKTOP, workspace_id: .Some(active_ws(r.layout)), rect: r.windows[i].rect,
+        })?
+    }
+    r.select_window(id)?
+}
+
+priv fn BleedRuntime.manage(mut r: BleedRuntime, action: ControlAction) needs { bwl.SocketIo } fails { LayoutError } {
+    match action {
+        .FocusNext | .FocusPrev => {
+            r.layout.focus_column_delta(if action is .FocusNext { 1 } else { -1 })?
+            r.floats.set_focus_layer(r.layout, active_ws(r.layout), .Tiled)?
+        }
+        .WorkspaceNext | .WorkspacePrev => r.layout.focus_workspace_delta(if action is .WorkspaceNext { 1 } else { -1 })?
+        .ToggleOverview => {
+            r.overview = !r.overview
+            r.record(.OverviewToggled { active: r.overview })
+            r.zoom.retarget(r.now, if r.overview { 0.90 } else { r.factor })
+        }
+        .ZoomSet { factor } => {
+            r.factor = factor
+            r.zoom.retarget(r.now, factor)
+        }
+        _ => {
+            let .Some(id) = r.focus else { return }
+            match action {
+                .ToggleFloating => return r.toggle_float(id)?,
+                .TogglePinned => {
+                    if !r.is_float(id) { r.toggle_float(id)? }
+                    r.floats.toggle_pinned(r.layout, id, active_ws(r.layout))?
+                }
+                .ToggleFullscreen => {
+                    if r.is_float(id) { r.toggle_float(id)? }
+                    r.layout.toggle_fullscreen(id)?
+                }
+                .CloseWindow => r.c.close_window(surface_of(id)) ?? (),
+                _ => (),
+            }
+        }
+    }
+    r.reflow()?
+}
+
+priv fn BleedRuntime.action(mut r: BleedRuntime, action: ControlAction)
+    needs { bwl.SocketIo, std.sys.Env, std.sys.Process } fails { ControlError } {
+    if action is .Spawn { world_id, argv } { return r.spawn(world_id, argv)? }
+    if action is .ZoomSet { factor } && !(factor > 0.0 && factor <= 64.0) { fail .InvalidParams { detail: "invalid zoom factor" } }
+    r.manage(action) catch { e => fail .BackendFailed { detail: "$e" } }
+}
+
+priv fn BleedRuntime.bound(mut r: BleedRuntime, action: BindAction) needs { bwl.SocketIo, std.sys.Env, std.sys.Process } {
+    let control: ControlAction = match action {
+        .FocusNext => .FocusNext, .FocusPrev => .FocusPrev,
+        .WorkspaceNext => .WorkspaceNext, .WorkspacePrev => .WorkspacePrev,
+        .ToggleOverview => .ToggleOverview, .ToggleFullscreen => .ToggleFullscreen,
+        .ToggleFloating => .ToggleFloating, .TogglePinned => .TogglePinned,
+        .CloseWindow => .CloseWindow,
+        .Spawn { argv } => .Spawn { world_id: 1, argv: argv.clone() },
+        .ToggleScratch { name } => {
+            let _ = r.floats.toggle_scratchpad(r.layout, name, DESKTOP, active_ws(r.layout)) ?? false
+            return r.reflow() ?? ()
+        }
+        _ => return,
+    }
+    r.action(control) ?? ()
+}
+
+priv fn evdev_name(code: u32) -> str {
+    let row: str = match code {
+        1 => return "Escape", 14 => return "BackSpace", 15 => return "Tab", 28 => return "Return", 57 => return "Space",
+        103 => return "Up", 105 => return "Left", 106 => return "Right", 108 => return "Down",
+        102 => return "Home", 107 => return "End", 104 => return "Page_Up", 109 => return "Page_Down",
+        111 => return "Delete", 12 => return "minus", 13 => return "equal",
+        _ => "  1234567890    QWERTYUIOP    ASDFGHJKL     ZXCVBNM",
+    }
+    let i = code.to_u64()
+    if i < row.len() && row.byte(i) != 32 { return row[i..i+1].clone() }
+    if code >= 59 && code <= 68 { let n = code - 58; return "F$n" }
+    if code == 87 { return "F11" }
+    if code == 88 { return "F12" }
+    "evdev-$code"
+}
+
+priv fn contains_point(rect: PixelRect, pos: PointerPos) -> bool {
+    pos.x >= rect.x.to_f64() && pos.y >= rect.y.to_f64() && pos.x < rect.x.to_f64() + rect.w.to_f64() && pos.y < rect.y.to_f64() + rect.h.to_f64()
+}
+
+priv fn BleedRuntime.drag_to(mut r: BleedRuntime, drag: Drag) needs { bwl.SocketIo } {
+    let dx = (r.pointer.x - drag.pos.x).round().to_i64()
+    let dy = (r.pointer.y - drag.pos.y).round().to_i64()
+    let rect = drag.initial
+    if drag.edges == 0 {
+        rect.x = layout_px(rect.x.to_i64() + dx)
+        rect.y = layout_px(rect.y.to_i64() + dy)
+    } else {
+        let w = rect.w.to_i64()
+        let h = rect.h.to_i64()
+        if drag.edges & 12 != 0 { rect.w = std.num.clamp(w + (if drag.edges & 4 != 0 { -dx } else { dx }), 1, 16384).to_u32() }
+        if drag.edges & 3 != 0 { rect.h = std.num.clamp(h + (if drag.edges & 1 != 0 { -dy } else { dy }), 1, 16384).to_u32() }
+        if drag.edges & 4 != 0 { rect.x = layout_px(rect.x.to_i64() + w - rect.w.to_i64()) }
+        if drag.edges & 1 != 0 { rect.y = layout_px(rect.y.to_i64() + h - rect.h.to_i64()) }
+    }
+    for w in mut r.floats.windows { if w.win_id == drag.id { w.rect = rect } }
+    r.reflow() ?? ()
+}
+
+priv fn BleedRuntime.pointer_event(mut r: BleedRuntime, event: bwl.ClientEvent) needs { bwl.SocketIo } fails { bwl.CompositorError } {
+    let pos = r.pointer
+    if r.drag is .Some(drag) {
+        if event is .PointerButton { pressed: false, .. } { r.drag = .None }
+        else { r.drag_to(drag); return }
+    }
+    for hit in r.hud {
+        if !contains_point(hit.rect, pos) { continue }
+        if event is .PointerButton { pressed: true, .. } {
+            r.keys.active_submap = .None
+            r.dirty = true
+        }
+        return
+    }
+    let time = r.ms()
+    let which: Option<(WinId, PixelRect)> = .None
+    for (id, rect) in r.hits { if contains_point(rect, pos) { which = .Some((id, rect)) } }
+    let .Some((id, rect)) = which else { return r.c.leave_pointer(HUMAN)? }
+    let surface = surface_of(id)
+    let .Some(win) = r.c.window_snapshot(surface) else { return }
+    let x = bwl.Fixed.from_f64((pos.x - rect.x.to_f64()) * win.width.to_f64() / rect.w.to_f64())
+    let y = bwl.Fixed.from_f64((pos.y - rect.y.to_f64()) * win.height.to_f64() / rect.h.to_f64())
+    match event {
+        .PointerButton { button, pressed, .. } => {
+            if pressed {
+                r.select_window(id) ?? ()
+                if r.overview { r.manage(.ToggleOverview) ?? (); return }
+            }
+            r.c.inject_pointer_button(surface, time, button, pressed, x, y)?
+        }
+        .PointerScroll { dx, dy, .. } => r.c.inject_pointer_scroll(surface, time, dx, dy, x, y)?
+        _ => r.c.inject_pointer_move(surface, time, x, y)?,
+    }
+}
+
+priv fn BleedRuntime.input(mut r: BleedRuntime, req: ControlInputRequest) needs { bwl.SocketIo } fails { ControlError } {
+    let world = match req {
+        .PointerMotion { world_id, .. } | .PointerButton { world_id, .. } | .Text { world_id, .. } | .Key { world_id, .. } => world_id
+    }
+    if !(r.worlds.any { w => w.world_id == world }) { fail .UnknownWorld { world_id: world } }
+    let time = r.ms()
+    let focus = if world == 1 { r.focus } else { r.agent_focus }
+    if req is .PointerMotion { x, y, .. } {
+        if !(x.abs() <= 8_000_000.0 && y.abs() <= 8_000_000.0) { fail .InvalidParams { detail: "invalid coordinates" } }
+        if world == 1 { r.pointer = PointerPos { x, y } } else { r.agent_pointer = PointerPos { x, y } }
+    }
+    let sx = bwl.Fixed.from_f64(r.agent_pointer.x)
+    let sy = bwl.Fixed.from_f64(r.agent_pointer.y)
+    try {
+        if world == 1 {
+            if req is .PointerMotion { .. } { return r.pointer_event(.PointerMotion { time_ms: time, sx, sy })? }
+            if req is .PointerButton { button, pressed, .. } { return r.pointer_event(.PointerButton { time_ms: time, button, pressed })? }
+        }
+        let .Some(id) = focus else { fail ControlError.InvalidParams { detail: "no focused window" } }
+        let surface = surface_of(id)
+        match req {
+            .Key { keycode, pressed, .. } => r.c.inject_key(surface, time, keycode, pressed)?,
+            .Text { text, .. } => {
+                if !r.c.inject_text(surface, text)? { fail ControlError.InvalidParams { detail: "text input not active" } }
+            }
+            .PointerMotion { .. } => r.c.inject_pointer_move(surface, time, sx, sy)?,
+            .PointerButton { button, pressed, .. } => r.c.inject_pointer_button(surface, time, button, pressed, sx, sy)?,
+        }
+    } catch {
+        _ => fail .BackendFailed { detail: "input delivery failed" }
+    }
+}
+
+priv fn desktop_output(width: u32, height: u32, scale_x120: u32) -> bwl.OutputDescriptor {
+    bwl.OutputDescriptor { id: 1, name: "BLEED-1", width, height, scale_x120 }
+}
+
+priv fn BleedRuntime.host_event(mut r: BleedRuntime, event: bwl.ClientEvent)
+    needs { bwl.SocketIo, std.sys.Env, std.sys.Process } {
+    let time = r.ms()
+    match event {
+        .CloseRequested | .Disconnected => r.done = true,
+        .FrameDone { .. } => r.can_present = true,
+        .Configured { width, height, .. } => {
+            let w = if width == 0 { r.layout.outputs[0].width } else { width }
+            let h = if height == 0 { r.layout.outputs[0].height } else { height }
+            let output = desktop_output(w, h, r.layout.outputs[0].scale_x120)
+            if (try r.c.apply_output_change(HUMAN, .Updated { output })).is_err() { return }
+            r.layout.outputs[0].width = w
+            r.layout.outputs[0].height = h
+            r.reflow() ?? ()
+        }
+        .Key { key, pressed, .. } => {
+            let phase: KeyPhase = if pressed { .Press } else { .Release }
+            match r.keys.on_key(r.config, r.mods, evdev_name(key), phase) {
+                .Consumed { actions, .. } => {
+                    r.dirty = true
+                    for action in actions { r.bound(action) }
+                }
+                .PassToClient => {
+                    if r.focus is .Some(id) { r.c.inject_key(surface_of(id), time, key, pressed) ?? () }
+                }
+                .SwallowedRelease => (),
+            }
+        }
+        .Modifiers { depressed, latched, locked, group } => {
+            let mask = depressed | latched
+            r.mods.bits = ((mask & 1) | ((mask & 12) >> 1) | ((mask & 64) >> 3)).to_u8()
+            if r.focus is .Some(id) { r.c.inject_modifiers(surface_of(id), bwl.ModifierState { depressed, latched, locked, group }) ?? () }
+        }
+        .KeyboardLeave => {
+            r.mods.bits = 0
+            if r.focus is .Some(id) { r.c.inject_modifiers(surface_of(id), bwl.ModifierState { depressed: 0, latched: 0, locked: 0, group: 0 }) ?? () }
+        }
+        .PointerEnter { sx, sy } | .PointerMotion { sx, sy, .. } => {
+            r.pointer = PointerPos { x: sx.to_f64(), y: sy.to_f64() }
+            r.pointer_event(event) ?? ()
+        }
+        .PointerButton { .. } | .PointerScroll { .. } => r.pointer_event(event) ?? (),
+        .PointerLeave => r.c.leave_pointer(HUMAN) ?? (),
+    }
+}
+
+priv fn BleedRuntime.desktop_event(mut r: BleedRuntime, event: bwl.DesktopEvent, mut poller: std.sys.Poller, raw: u64)
+    needs { bwl.SocketIo, BleedVk, std.sys.Poll } {
+    match event {
+        .SyncAcquireWanted { surface, commit_seq, timeline, fd, point } => {
+            let efd = BleedVk.syncobj_arm_eventfd(raw, fd, point)
+            if efd < 0 { r.c.reject_timeline(mut poller, timeline); return }
+            let watched: Option<()> = try r.c.watch_sync_eventfd(mut poller, surface, commit_seq, efd)
+            if watched.is_none() {
+                BleedVk.close_fd(efd)
+                r.c.reject_timeline(mut poller, timeline)
+            }
+        }
+        .SyncReleaseDue { timeline, fd, point, .. } => r.releases.push((timeline, fd, point)),
+        .ActivationRequested { surface, .. } => r.select_window(WinId { raw: surface.raw }) ?? (),
+        .FullscreenRequested { surface, enabled, .. } | .MaximizeRequested { surface, enabled } => {
+            let id = WinId { raw: surface.raw }
+            if (try r.select_window(id)).is_err() { return }
+            if r.is_float(id) && enabled { r.toggle_float(id) ?? () }
+            if (try window_path(r.layout, id)) is .Ok(p) {
+                if r.layout.outputs[0].workspaces[p.workspace].columns[p.column].windows[p.slot].fullscreen != enabled {
+                    r.manage(.ToggleFullscreen) ?? ()
+                }
+            }
+        }
+        .MoveRequested { surface, .. } | .ResizeRequested { surface, .. } => {
+            let id = WinId { raw: surface.raw }
+            if (try r.select_window(id)).is_err() { return }
+            if !r.is_float(id) { r.toggle_float(id) ?? () }
+            let edges = if event is .ResizeRequested { edges: value, .. } { value } else { 0u32 }
+            for w in r.floats.windows {
+                if w.win_id == id { r.drag = .Some(Drag { id, initial: w.rect, pos: r.pointer, edges }) }
+            }
+        }
+        _ => (),
+    }
+}
+
+priv fn BleedRuntime.pump(mut r: BleedRuntime, mut poller: std.sys.Poller, raw: u64) -> bwl.ClientPollReady
+    needs { std.sys.Process, std.sys.Poll, std.sys.Clock, std.sys.Fs, bwl.ScmSys, bwl.SocketIo, bwl.DmabufBackend, Renderer, BleedVk }
+    fails { std.sys.IoError, RendererError, LayoutError } {
+    let events: Vec<bwl.CompositorEvent> = []
+    let ready = bwl.ClientPollReady {}
+    r.c.step(mut poller, .Some(if r.dirty && r.can_present { 0 } else { 8_000_000 }), r.ms(), mut events)?
+    r.now = std.sys.Clock.now()
+    let damaged: Set<bwl.SurfaceId> = Set.new()
+    for event in events {
+        match event {
+            .WindowMapped { surface, client, app_id, title } => {
+                r.map_surface(surface, client, app_id, title)?
+                let _ = damaged.insert(surface)
+            }
+            .WindowDamaged { surface, .. } => { let _ = damaged.insert(surface) }
+            .WindowUnmapped { surface, .. } => r.unmap_surface(surface),
+            .External { event: poll } => {
+                if poll.token == HOST_TOKEN {
+                    ready = bwl.ClientPollReady { readable: poll.readable, writable: poll.writable, hangup: poll.error || poll.hangup }
+                }
+            }
+            _ => (),
+        }
+    }
+    for event in r.c.take_desktop_events() { r.desktop_event(event, mut poller, raw) }
+    for surface in damaged.items_view() { r.damage(surface)? }
+    let tracked = std.mem.replace(mut r.children, Vec.new_linear<std.sys.IoChild>())
+    for child in move tracked {
+        if (child.try_wait() ?? .None).is_some() { std.sys.IoChild.abort(move child) }
+        else { r.children.push_linear(move child) }
+    }
+    ready
+}
+
+priv fn BleedRuntime.scene(r: BleedRuntime, redaction: Option<BlockOut>) -> BuiltScene fails { LayoutError } {
+    let windows: Vec<WindowRenderMeta> = []
+    for w in r.windows {
+        if w.world != 1 || w.buffer == 0 { continue }
+        windows.push(WindowRenderMeta { win_id: w.id, world_id: WorldId { raw: 1 }, buffer_id: w.buffer, block_out: w.blocked.clone() })
+    }
+    let hud_banners: Vec<HudBannerSpec> = []
+    if r.keys.active_submap is .Some(name) {
+        hud_banners.push(HudBannerSpec { text: name.clone(), bg_rgba8: 0x232934ff, fg_rgba8: 0xffffffff,
+            buttons: [HudButtonSpec { label: "Exit", bg_rgba8: 0x485362ff, fg_rgba8: 0xffffffff }] })
+    }
+    build_output_scene(r.layout, r.floats, SceneBuildInput {
+        output_id: DESKTOP, windows, hud_banners, camera_main_px: r.camera.sample_px(r.now),
+        zoom_factor: r.zoom.sample(r.now), overview_active: r.overview, fullscreen_policy: r.config.fullscreen_float_policy, redaction,
+    })?
+}
+
+priv fn BleedRuntime.render(mut r: BleedRuntime, mut poller: std.sys.Poller, raw: u64, nested: bool) -> Option<bwl.PixelCanvas>
+    needs { Renderer, BleedVk, bwl.SocketIo, std.sys.Poll } fails { LayoutError, RendererError } {
+    // Timeline fds belong to bwl until the next step. Submit a queue barrier
+    // even while the host is withholding frame callbacks, never a stale present.
+    let present = r.dirty && r.can_present
+    if !present && r.releases.is_empty() { return .None }
+    let scene = r.scene(.None)?
+    let sub = submit_frame(mut r.renderer, scene.draws)?
+    defer BleedVk.close_fd(sub.sync_fd)
+    for (timeline, fd, point) in r.releases {
+        if BleedVk.syncobj_signal_from_syncfd(raw, fd, point, sub.sync_fd) != 0 { r.c.reject_timeline(mut poller, timeline) }
+    }
+    r.releases.clear()
+    if !present { return .None }
+    r.seq += 1
+    r.hud = scene.hud_hits
+    r.hits.clear()
+    for q in scene.draws.quads {
+        for w in r.windows {
+            if w.world == 1 && w.buffer == q.buffer_id { r.hits.push((w.id, PixelRect { x: q.x, y: q.y, w: q.width, h: q.height })) }
+        }
+    }
+    for w in r.windows {
+        if w.world != 1 { continue }
+        let surface = surface_of(w.id)
+        let visible = r.hits.any { h => h.0 == w.id }
+        r.c.set_window_visible(surface, visible) ?? ()
+        if r.c.surface_commit(surface) is .Some(commit) {
+            if visible {
+                r.c.present_commit(surface, commit, .Presented { tv_sec: r.now / 1_000_000_000, tv_nsec: (r.now % 1_000_000_000).to_u32(), refresh_ns: 16_666_667, seq: r.seq, flags: 0 })
+            } else { r.c.present_commit(surface, commit, .Discarded) }
+        }
+    }
+    let time = r.ms()
+    r.c.notify_vblank(HUMAN, time)
+    r.dirty = r.camera.is_active(r.now) || r.zoom.is_active(r.now)
+    r.record(.FrameRendered { output_id: 1, seq: r.seq })
+    if !nested { return .None }
+    r.can_present = false
+    let rgba = read_frame(mut r.renderer, scene.draws)?
+    .Some(bwl.PixelCanvas { width: scene.draws.header.width, height: scene.draws.header.height, rgba })
+}
+
+priv fn BleedRuntime.status(r: BleedRuntime) -> ControlStatus needs { Renderer } {
+    let worlds = r.worlds.clone()
+    for world in mut worlds {
+        for w in r.windows { if w.world == world.world_id { world.window_count += 1 } }
+    }
+    let o: view OutputState = r.layout.outputs[0]
+    let outputs: Vec<ControlOutputInfo> = [ControlOutputInfo { output_id: 1, name: o.name.clone(), width: o.width, height: o.height,
+        scale_x120: o.scale_x120, active_workspace: active_ws(r.layout).raw }]
+    if worlds.len() > 1 { outputs.push(ControlOutputInfo { output_id: 2, name: "AGENT-1", width: 1280, height: 800, scale_x120: 120, active_workspace: 0 }) }
+    ControlStatus { worlds, outputs, overview_active: r.overview, zoom_factor: r.factor, device_name: r.device_name.clone(),
+        device_gen: Renderer.counters(r.renderer).device_gen }
+}
+
+priv fn BleedRuntime.list(r: BleedRuntime) -> Vec<ControlWindowInfo> {
+    let windows: Vec<ControlWindowInfo> = []
+    for w in r.windows {
+        let .Some(snap) = r.c.window_snapshot(surface_of(w.id)) else { continue }
+        let pinned = false
+        let fullscreen = false
+        let workspace_id: Option<u64> = .None
+        if find_window(r.layout, w.id) is .Some(p) {
+            let ws: view WorkspaceState = r.layout.outputs[0].workspaces[p.workspace]
+            workspace_id = .Some(ws.id.raw)
+            fullscreen = ws.columns[p.column].windows[p.slot].fullscreen
+        }
+        for f in r.floats.windows {
+            if f.win_id == w.id {
+                pinned = f.pinned
+                if f.workspace_id is .Some(ws) { workspace_id = .Some(ws.raw) }
+            }
+        }
+        let focus = if w.world == 1 { r.focus } else { r.agent_focus }
+        let occluded = !(r.hits.any { h => h.0 == w.id })
+        windows.push(ControlWindowInfo { win_id: w.id.raw, world_id: w.world, output_id: w.world, workspace_id,
+            app_id: snap.app_id, title: snap.title, rect: w.rect, focused: focus == .Some(w.id), floating: r.is_float(w.id), pinned, fullscreen, occluded })
+    }
+    windows
+}
+
+priv fn BleedRuntime.shot_draws(r: BleedRuntime, target: ControlShotTarget) -> OutputDrawList fails { ControlError } {
+    match target {
+        .Window { win_id, redaction } => {
+            let .Some(i) = r.windows.find_index({ w => w.id.raw == win_id }) else { fail .UnknownWindow { win_id } }
+            let w: view LiveWindow = r.windows[i]
+            if w.buffer == 0 { fail .CaptureFailed { detail: "no content" } }
+            let blocked = redaction is .Some(kind) && w.blocked.contains(kind)
+            build_window_offscreen_scene(OutputId { raw: READBACK_OUTPUT }, w.id, w.width, w.height, w.buffer, blocked) catch {
+                _ => fail .CaptureFailed { detail: "invalid window scene" }
+            }
+        }
+        .Output { output_id, redaction } => {
+            if output_id == 1 {
+                let scene = r.scene(redaction) catch { _ => fail .CaptureFailed { detail: "invalid output scene" } }
+                scene.draws.header.output_id = 4
+                return scene.draws
+            }
+            if output_id != 2 || r.worlds.len() < 2 { fail .UnknownOutput { output_id } }
+            let d = OutputDrawList { header: OutputDrawHeader { output_id, width: 1280, height: 800, rect_count: 1, quad_count: 0, glyph_count: 0 },
+                rects: [DrawRect { x: 0, y: 0, width: 1280, height: 800, rgba8: 0x11151cff, z: 0 }] }
+            for w in r.windows {
+                if w.world != 2 || w.buffer == 0 { continue }
+                if redaction is .Some(kind) && w.blocked.contains(kind) {
+                    d.rects.push(DrawRect { x: 0, y: 0, width: 1280, height: 800, rgba8: BLOCKED_RGBA, z: d.header.rect_count + d.header.quad_count })
+                    d.header.rect_count += 1
+                } else {
+                    d.quads.push(DrawQuad { x: 0, y: 0, width: 1280, height: 800, buffer_id: w.buffer, opacity: 255, z: d.header.rect_count + d.header.quad_count })
+                    d.header.quad_count += 1
+                }
+            }
+            d
+        }
+    }
+}
+
+priv fn BleedRuntime.shot(mut r: BleedRuntime, target: ControlShotTarget, format: str) -> ControlShotOutput
+    needs { Renderer, BleedVk } fails { ControlError } {
+    if format != "png" && format != "rgba8" { fail .InvalidParams { detail: "expected png or rgba8" } }
+    let draws = r.shot_draws(target)?
+    let width = draws.header.width
+    let height = draws.header.height
+    let sub = submit_frame(mut r.renderer, draws) catch { e => fail .CaptureFailed { detail: "submit: $e" } }
+    BleedVk.close_fd(sub.sync_fd)
+    let pixels = read_frame(mut r.renderer, draws) catch { e => fail .CaptureFailed { detail: "read: $e" } }
+    let blake3_hex = std.enc.hex_str(std.hash.blake3(pixels))
+    let encoded = if format == "png" {
+        image.png_encode(image.Image { w: width, h: height, pixels }) catch { _ => fail .CaptureFailed { detail: "PNG encoding failed" } }
+    } else { move pixels }
+    ControlShotOutput { width, height, stride: width * 4, format: format.clone(), blake3_hex,
+        bytes_base64: .Some(std.enc.base64_str(encoded, .Standard)) }
+}
+
+// The simulation backend has no access to the poller or live linear handles.
+// Share its wire schema and errors; execute batches in order on the owner thread.
+priv fn BleedRuntime.call(mut r: BleedRuntime, req: jsonrpc.Request, mut out: std.bytes.Bytes)
+    needs { Renderer, BleedVk, bwl.SocketIo, std.sys.Env, std.sys.Process } fails { ControlError } {
+    match req.method {
+        "status" => jsonrpc.encode_result_into(req.id, r.status(), mut out),
+        "windows" => jsonrpc.encode_result_into(req.id, r.list(), mut out),
+        "input" => {
+            r.input(control_params(req)?)?
+            jsonrpc.encode_result_null_into(req.id, mut out)
+        }
+        "action" => {
+            let p: ControlActionParams = control_params(req)?
+            r.action(p.action)?
+            jsonrpc.encode_result_null_into(req.id, mut out)
+        }
+        "shot" => {
+            let p: ControlShotParams = control_params(req)?
+            jsonrpc.encode_result_into(req.id, r.shot(p.target, p.format)?, mut out)
+        }
+        "subscribe" | "events" => jsonrpc.encode_result_into(req.id, ControlEventsResult { events: std.mem.take(mut r.events) }, mut out),
+        _ => jsonrpc.encode_error_into(req.id, jsonrpc.RpcError.method_not_found_name(req.method), mut out),
+    }
+}
+
+priv fn BleedRuntime.reply(mut r: BleedRuntime, line: str, mut out: std.bytes.Bytes)
+    needs { Renderer, BleedVk, bwl.SocketIo, std.sys.Env, std.sys.Process } {
+    let incoming = jsonrpc.parse_incoming(line) catch {
+        jsonrpc.Error { code, message, .. } => return jsonrpc.encode_error_into(.Null, jsonrpc.RpcError.new(code, message), mut out)
+    }
+    let batch = incoming is .Batch { .. }
+    let items: Vec<jsonrpc.IncomingItem> = match move incoming {
+        .Single { item } => [item], .Batch { items } => items,
+    }
+    for item in move items {
+        if item is .Notification { notification } {
+            let ignored = std.bytes.Bytes.new()
+            r.call(jsonrpc.Request { id: .Null, method: notification.method.clone(), params: notification.params.clone() }, mut ignored) ?? ()
+            continue
+        }
+        if batch { out.push_byte(if out.len() == 0 { '[' } else { ',' }) }
+        match move item {
+            .Invalid { id, error } => jsonrpc.encode_error_into(id, error, mut out),
+            .Request { request } => r.call(request, mut out) catch {
+                e => jsonrpc.encode_error_into(request.id, control_error_to_rpc(e), mut out)
+            }
+            .Notification { .. } => (),
+        }
+    }
+    if batch && out.len() != 0 { out.push_byte(']') }
+}
+
+priv linear struct ControlPeer {
+    priv fd: std.os.Fd
+    priv rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv sent: u64 = 0
+}
+
+priv fn ControlPeer.advance(mut peer: ControlPeer, mut r: BleedRuntime) -> bool
+    needs { std.sys.Net, Renderer, BleedVk, bwl.SocketIo, std.sys.Env, std.sys.Process } {
+    if peer.tx.len() == 0 {
+        let n = std.sys.Net.recv_upto(peer.fd, mut peer.rx, CONTROL_READ_CHUNK) catch { e => return e.kind is .WouldBlock }
+        if n == 0 || peer.rx.len() > 1_048_576 { return false }
+        let end = std.bytes.find_byte(peer.rx, 0, peer.rx.len(), '\n')
+        if end == peer.rx.len() { return true }
+        let line = std.text.from_utf8_slice(peer.rx.view_of()[0..end]) catch { std.Malformed { .. } => return false }
+        r.reply(line, mut peer.tx)
+        if peer.tx.len() == 0 { return false }
+        peer.tx.push_byte('\n')
+    }
+    let sent = std.sys.Net.send_from(peer.fd, peer.tx, peer.sent) catch { e => return e.kind is .WouldBlock }
+    peer.sent += sent
+    sent > 0 && peer.sent < peer.tx.len()
+}
+
+priv fn close_peer(move peer: ControlPeer) needs { std.sys.Net } {
+    let ControlPeer { fd, .. } = move peer
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn BleedRuntime.controls(mut r: BleedRuntime, listener: std.os.Fd, mut peers: Vec<ControlPeer>)
+    needs { std.sys.Net, Renderer, BleedVk, bwl.SocketIo, std.sys.Env, std.sys.Process } {
+    for _ in 0..32 {
+        let fd = std.sys.Net.accept_nonblocking(listener) catch { std.sys.IoError { .. } => break }
+        peers.push_linear(ControlPeer { fd })
+    }
+    let current = std.mem.replace(mut peers, Vec.new_linear<ControlPeer>())
+    for peer in move current {
+        if peer.advance(mut r) { peers.push_linear(move peer) } else { close_peer(move peer) }
+    }
+}
+
+priv fn socket_path(dir: str, name: str) -> str {
+    if name.contains("/") { name.clone() } else { std.path.join(dir, name) }
+}
+
+priv fn control_listener(path: str) -> std.os.Fd needs { std.sys.Fs, std.sys.Net, std.sys.Unix } fails { std.sys.IoError } {
+    if (try std.sys.Fs.lstat(path)) is .Ok(st) && st.mode & 0xf000 == 0xc000 {
+        match (try std.sys.Unix.connect(path)) {
+            .Ok(fd) => std.sys.Net.close_quiet(move fd),
+            .Err(e) => if e.kind == std.sys.io_of(std.os.ECONNREFUSED, "").kind { std.sys.Fs.remove(path)? },
+        }
+    }
+    std.sys.Unix.listen(path, 64)?
+}
+
+priv fn close_runtime(move r: BleedRuntime, mut poller: std.sys.Poller)
+    needs { Renderer, std.sys.Poll, std.sys.Fs, std.sys.Process, bwl.SocketIo, bwl.DmabufBackend } {
+    for w in r.windows {
+        if w.buffer != 0 && w.buffer < GPU_BASE { Renderer.retire_buffer(mut r.renderer, w.buffer) ?? () }
+    }
+    let BleedRuntime { c, children, .. } = move r
+    bwl.Compositor.close(move c, mut poller)
+    Vec.drain_with(move children) { move child => std.sys.IoChild.abort(move child) }
+}
+
+priv fn start_runtime(cfg: RuntimeConfig, handle: RendererHandle, mut poller: std.sys.Poller, dir: str) -> BleedRuntime
+    needs { std.sys.Random, std.sys.Fs, std.sys.Poll, bwl.SocketIo, bwl.DmabufBackend, BleedVk }
+    fails { ConfigError, RendererError, std.sys.IoError, std.Malformed, bwl.CompositorError, LayoutError } {
+    let config = if cfg.config_path is .Some(path) { parse_bleed_config(std.sys.Fs.read_text(path)?)? } else { default_bleed_config() }
+    let layout = LayoutState.new()
+    layout.add_output(DESKTOP, MonitorInfo { name: "BLEED-1", width: cfg.width, height: cfg.height, scale_x120: cfg.scale_x120 }, .Horizontal)?
+    let device_name = handle.device_name()?
+    let renderer = RendererState.new([])?
+    let c = bwl.Compositor.new(bwl.CompositorConfig { socket_dir: dir.clone(), desktop_protocols: true,
+        explicit_sync: BleedVk.render_node_rdev(handle.raw()) != 0 })?
+    errdefer bwl.Compositor.close(move c, mut poller)
+    let human = socket_path(dir, cfg.human_socket)
+    c.add_world(mut poller, bwl.WorldConfig { id: HUMAN, kind: .Human, socket_name: human.clone(), seat_name: "seat0",
+        focus_policy: .SingleActive, hidden_pacing: .HiddenHuman {}, globals: bwl.GlobalScopePolicy.human(),
+        initial_outputs: [desktop_output(cfg.width, cfg.height, cfg.scale_x120)] })?
+    let worlds: Vec<ControlWorldInfo> = [ControlWorldInfo { world_id: 1, kind: "Human", socket_path: human, window_count: 0 }]
+    if cfg.agent_socket is .Some(name) {
+        let agent = socket_path(dir, name)
+        c.add_world(mut poller, bwl.WorldConfig { id: AGENT, kind: .Agent, socket_name: agent.clone(), seat_name: "agent0",
+            focus_policy: .PerClientSpoofed, visible_pacing: .TimerPaced {}, hidden_pacing: .TimerPaced {}, globals: bwl.GlobalScopePolicy.agent(),
+            initial_outputs: [bwl.OutputDescriptor { id: 2, name: "AGENT-1", width: 1280, height: 800, synthetic: true }] })?
+        worlds.push(ControlWorldInfo { world_id: 2, kind: "Agent", socket_path: agent, window_count: 0 })
+    }
+    let spring = motion.Spring { duration: 0.26, bounce: 0.0 }
+    BleedRuntime { c, children: Vec.new_linear<std.sys.IoChild>(), worlds, config, renderer, layout, device_name,
+        camera: SpringTrack.at_rest(spring, 0.0), zoom: CameraZoomTrack.at_rest(spring, 1.0) }
+}
+
+priv fn drive_runtime(cfg: RuntimeConfig, handle: RendererHandle, signals: std.sys.SignalWatcher, stop: std.sync.Atomic<bool>)
+    needs { std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Signals, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process,
+        bwl.ScmSys, bwl.SocketIo, bwl.DmabufBackend, Renderer, BleedVk }
+    fails { ConfigError, RendererError, std.sys.IoError, std.Malformed, bwl.CompositorError, bwl.ClientError, LayoutError } {
+    let dir = if cfg.socket_dir.is_empty() { std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/tmp" } else { cfg.socket_dir.clone() }
+    let path = if cfg.control_socket.is_empty() { std.path.join(dir, "bleed-ctl.sock") } else { socket_path(dir, cfg.control_socket) }
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    let r = start_runtime(cfg, handle, mut poller, dir)?
+    defer close_runtime(move r, mut poller)
+    let listener = control_listener(path)?
+    defer { std.sys.Net.close_quiet(move listener); std.sys.Fs.remove(path) ?? () }
+    std.sys.Net.set_nonblocking(listener, true)?
+    let peers = Vec.new_linear<ControlPeer>()
+    defer Vec.drain_with(move peers) { move peer => close_peer(move peer) }
+    let hosts = Vec.new_linear<bwl.WaylandWindow>()
+    defer Vec.drain_with(move hosts) { move w => bwl.WaylandWindow.close(move w, mut poller) }
+    if cfg.nested {
+        hosts.push_linear(bwl.WaylandWindow.connect_env(bwl.ClientWindowConfig { title: "bleed", app_id: "bleed", width: cfg.width, height: cfg.height }, mut poller, HOST_TOKEN)?)
+    }
+    while !r.done && !stop.load(std.sync.Ordering.Acquire) {
+        if cfg.max_frames is .Some(n) && r.seq >= n { break }
+        if std.sys.Signals.try_recv(signals)?.is_some() { break }
+        let ready = r.pump(mut poller, handle.raw())?
+        let host_events: Vec<bwl.ClientEvent> = []
+        if cfg.nested {
+            let host = hosts.pop_linear() catch { std.NotFound { .. } => break }
+            errdefer bwl.WaylandWindow.close(move host, mut poller)
+            host.step_ready(mut poller, ready, mut host_events)?
+            hosts.push_linear(move host)
+            for event in host_events { r.host_event(event) }
+        }
+        if r.done { break }
+        r.controls(listener, mut peers)
+        if cfg.max_frames.is_some() { r.dirty = true }
+        if r.render(mut poller, handle.raw(), cfg.nested)? is .Some(canvas) {
+            let host = hosts.pop_linear() catch { std.NotFound { .. } => break }
+            errdefer bwl.WaylandWindow.close(move host, mut poller)
+            host.present_rgba(canvas)?
+            hosts.push_linear(move host)
+        }
+    }
+}
+
+priv fn run_until(cfg: RuntimeConfig, stop: std.sync.Atomic<bool>)
+    needs { BleedVk, bwl.ScmSys, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Signals, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process }
+    fails { ConfigError, RendererError, std.sys.IoError, std.Malformed, bwl.CompositorError, bwl.ClientError, LayoutError } {
+    // Linux signal masks are inherited by the threads created by the ICD.
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer { std.sys.Signals.close(move signals) ?? () }
+    provide { bwl.SocketIo.Live } {
+        let handle = RendererHandle.open_vulkan(cfg.prefer_software)?
+        defer RendererHandle.close_vulkan(move handle)
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle) } {
+            drive_runtime(cfg, handle, signals, stop)?
+        }
+    }
+}
+
+/// Run until the nested host closes, SIGINT/SIGTERM arrives or max_frames is reached.
+pub fn run_bleed_compositor(cfg: RuntimeConfig)
+    needs { BleedVk, bwl.ScmSys, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Signals, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process }
+    fails { ConfigError, RendererError, std.sys.IoError, std.Malformed, bwl.CompositorError, bwl.ClientError, LayoutError } {
+    let stop = std.sync.Atomic.new(false)
+    run_until(cfg, stop)?
+}
