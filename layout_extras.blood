@@ -1,0 +1,458 @@
+/// Floating windows, scratchpads, overview drag and drop, and spring tracks over the tiled layout.
+///
+/// Every state operation is total: a bad id fails with `LayoutError` and leaves the state unchanged.
+/// Rectangles are physical and output-local, as in `layout_engine`.
+namespace bleed
+
+// Floating layer.
+
+/// Which layer of a workspace has keyboard focus.
+@derive(Copy, std.Eq, std.Show)
+pub enum FocusLayer {
+    Tiled
+    Floating
+}
+
+/// What floats above a fullscreen tiled window.
+@derive(Copy, std.Eq, std.Show)
+pub enum FullscreenFloatPolicy {
+    HideAll
+    KeepPinned
+}
+
+/// A pinned window has no workspace and shows on every workspace of `output_id`. Any other window
+/// shows only on its workspace, wherever that workspace is.
+@derive(std.Eq, std.Show)
+pub struct FloatingWindow {
+    pub win_id: WinId
+    pub output_id: OutputId
+    pub workspace_id: Option<WorkspaceId>
+    pub pinned: bool = false
+    /// The window this one is a dialog of.
+    pub parent_win: Option<WinId> = .None
+    pub rect: PixelRect
+}
+
+/// A named window that toggles in and out of view. While `visible` it is also in
+/// `FloatingLayerState.windows`, whose rectangle is the live one; `rect` is where it shows next.
+pub struct ScratchpadSlot {
+    pub name: str
+    pub win_id: WinId
+    pub visible: bool = false
+    pub rect: PixelRect
+}
+
+pub struct FloatingLayerState {
+    /// Back to front.
+    pub windows: Vec<FloatingWindow> = []
+    pub scratchpads: Vec<ScratchpadSlot> = []
+    /// Absent means `Tiled`.
+    pub workspace_focus_layer: Map<WorkspaceId, FocusLayer> = Map.new()
+    /// Always one of `windows`.
+    pub focused_floating: Option<WinId> = .None
+}
+
+priv fn floating_index(f: FloatingLayerState, win_id: WinId) -> Option<u64> {
+    f.windows.find_index { w => w.win_id == win_id }
+}
+
+priv fn shows_on(w: FloatingWindow, output_id: OutputId, workspace_id: WorkspaceId) -> bool {
+    if w.pinned { w.output_id == output_id } else { w.workspace_id == .Some(workspace_id) }
+}
+
+/// Puts a window on top. One that opens on a workspace takes that workspace's focus; a pinned one
+/// belongs to none and takes nothing.
+priv fn place_floating(mut f: FloatingLayerState, move win: FloatingWindow) {
+    if win.workspace_id is .Some(ws) {
+        f.focused_floating = .Some(win.win_id)
+        f.workspace_focus_layer.insert(ws, .Floating)
+    }
+    f.windows.push(move win)
+}
+
+/// Hands on the focus of a window that has left the place `gone` describes: to its floating parent,
+/// else to the topmost window there. A workspace left with nothing floating goes back to `Tiled`.
+priv fn release_floating_focus(mut f: FloatingLayerState, gone: FloatingWindow) {
+    if f.focused_floating == .Some(gone.win_id) {
+        let heir: Option<WinId> = .None
+        for w in f.windows {
+            let near = if gone.workspace_id is .Some(ws) { shows_on(w, gone.output_id, ws) } else { w.output_id == gone.output_id }
+            if near { heir = .Some(w.win_id) }
+        }
+        if gone.parent_win is .Some(parent) {
+            if floating_index(f, parent) is .Some(_) {
+                heir = .Some(parent)
+            } else if gone.workspace_id is .Some(ws) {
+                f.workspace_focus_layer.insert(ws, .Tiled)
+            }
+        }
+        f.focused_floating = heir
+    }
+    if f.windows.any({ w => w.pinned && w.output_id == gone.output_id }) { return }
+    for ws in f.workspace_focus_layer.keys() {
+        let left = gone.pinned || gone.workspace_id == .Some(ws)
+        if left && !f.windows.any({ w => w.workspace_id == .Some(ws) }) { f.workspace_focus_layer.insert(ws, .Tiled) }
+    }
+}
+
+priv fn take_floating(mut f: FloatingLayerState, win_id: WinId) -> Option<FloatingWindow> {
+    let .Some(at) = floating_index(f, win_id) else { return .None }
+    let .Some(gone) = f.windows.try_remove(at) else { return .None }
+    release_floating_focus(mut f, gone)
+    .Some(move gone)
+}
+
+/// Refuses a window that already floats or waits in a scratchpad.
+priv fn check_new_floating(f: FloatingLayerState, win_id: WinId) fails { LayoutError } {
+    if floating_index(f, win_id) is .Some(_) || f.scratchpads.any({ s => s.win_id == win_id }) {
+        fail .DuplicateWindow { win_id }
+    }
+}
+
+pub fn FloatingLayerState.new() -> FloatingLayerState { FloatingLayerState {} }
+
+/// Floats a window on top of the others. A window without a workspace is pinned, and a pinned one
+/// drops its workspace. Unless pinned, it takes the focus of its workspace.
+pub fn FloatingLayerState.add_floating(mut f: FloatingLayerState, move win: FloatingWindow) fails { LayoutError } {
+    check_new_floating(f, win.win_id)?
+    let pinned = win.pinned || win.workspace_id is .None
+    place_floating(mut f, FloatingWindow { pinned, workspace_id: if pinned { .None } else { win.workspace_id }, ..win })
+}
+
+/// Floats a dialog centered over its parent and slid inside the output. A dialog larger than the
+/// output is cut to it.
+pub fn FloatingLayerState.add_modal_dialog(
+    mut f: FloatingLayerState,
+    win_id: WinId,
+    output_id: OutputId,
+    workspace_id: WorkspaceId,
+    parent_win: WinId,
+    parent_rect: PixelRect,
+    dialog_w: u32,
+    dialog_h: u32,
+    output_w: u32,
+    output_h: u32,
+) fails { LayoutError } {
+    check_new_floating(f, win_id)?
+    if parent_win == win_id { fail .DuplicateWindow { win_id } }
+    if output_w == 0 || output_h == 0 { fail .InvalidMode }
+    let rel_x = layout_px((parent_rect.w.to_i64() - std.num.min(dialog_w, output_w).to_i64()) / 2)
+    let rel_y = layout_px((parent_rect.h.to_i64() - std.num.min(dialog_h, output_h).to_i64()) / 2)
+    place_floating(mut f, FloatingWindow {
+        win_id,
+        output_id,
+        workspace_id: .Some(workspace_id),
+        parent_win: .Some(parent_win),
+        rect: resolve_popup_rect(parent_rect, rel_x, rel_y, dialog_w, dialog_h, output_w, output_h),
+    })
+}
+
+/// Forgets a window that closed or went back to tiling, along with its scratchpad, shown or not.
+pub fn FloatingLayerState.remove_floating(mut f: FloatingLayerState, win_id: WinId) fails { LayoutError } {
+    let slot = f.scratchpads.find_index { s => s.win_id == win_id }
+    if slot is .Some(at) { let _ = f.scratchpads.try_remove(at) }
+    if take_floating(mut f, win_id) is .None && slot is .None { fail .UnknownWindow { win_id } }
+}
+
+/// Pins a window to every workspace of its output, or drops it onto `active_workspace`. Its place
+/// in the stack and its focus stay.
+pub fn FloatingLayerState.toggle_pinned(mut f: FloatingLayerState, win_id: WinId, active_workspace: WorkspaceId) fails { LayoutError } {
+    let .Some(at) = floating_index(f, win_id) else { fail .UnknownWindow { win_id } }
+    let was = f.windows[at].clone()
+    f.windows[at].pinned = !was.pinned
+    f.windows[at].workspace_id = if was.pinned { .Some(active_workspace) } else { .None }
+    if !was.pinned { return }
+    // The workspaces it no longer covers may have nothing left to focus.
+    let focused = f.focused_floating
+    f.focused_floating = .None
+    release_floating_focus(mut f, was)
+    f.focused_floating = focused
+}
+
+/// The windows to draw on an output showing `workspace_id`, back to front. `fullscreen` is the policy
+/// to apply when a tiled window there is fullscreen, and `.None` when none is.
+pub fn FloatingLayerState.visible_on(
+    f: FloatingLayerState,
+    output_id: OutputId,
+    workspace_id: WorkspaceId,
+    fullscreen: Option<FullscreenFloatPolicy>,
+) -> Vec<FloatingWindow> {
+    f.windows.filter { w =>
+        let kept = match fullscreen {
+            .None => true,
+            .Some(.KeepPinned) => w.pinned,
+            .Some(.HideAll) => false,
+        }
+        kept && shows_on(w, output_id, workspace_id)
+    }
+}
+
+/// Names a window as a scratchpad and hides it until the first toggle, also when it floats now.
+/// A name or a window that is taken fails with `DuplicateWindow` of its holder.
+pub fn FloatingLayerState.register_scratchpad(mut f: FloatingLayerState, name: str, win_id: WinId, rect: PixelRect) fails { LayoutError } {
+    for s in f.scratchpads {
+        if s.name == name || s.win_id == win_id { fail .DuplicateWindow { win_id: s.win_id } }
+    }
+    let _ = take_floating(mut f, win_id)
+    f.scratchpads.push(ScratchpadSlot { name: name.clone(), win_id, rect })
+}
+
+/// Hides a scratchpad shown on this workspace, or brings it here on top from wherever it is, and
+/// returns whether it is now visible. It keeps its last rectangle, and its pin while it is shown.
+/// An unknown name fails with `UnknownWindow` of id 0.
+pub fn FloatingLayerState.toggle_scratchpad(
+    mut f: FloatingLayerState,
+    name: str,
+    output_id: OutputId,
+    workspace_id: WorkspaceId,
+) -> bool fails { LayoutError } {
+    let .Some(at) = f.scratchpads.find_index { s => s.name == name } else { fail .UnknownWindow { win_id: WinId { raw: 0 } } }
+    let win_id = f.scratchpads[at].win_id
+    let shown = take_floating(mut f, win_id)
+    let pinned = false
+    if shown is .Some(w) {
+        f.scratchpads[at].rect = w.rect
+        if shows_on(w, output_id, workspace_id) {
+            f.scratchpads[at].visible = false
+            return false
+        }
+        pinned = w.pinned
+    }
+    f.scratchpads[at].visible = true
+    place_floating(mut f, FloatingWindow {
+        win_id,
+        output_id,
+        workspace_id: if pinned { .None } else { .Some(workspace_id) },
+        pinned,
+        rect: f.scratchpads[at].rect,
+    })
+    true
+}
+
+pub fn FloatingLayerState.set_focus_layer(mut f: FloatingLayerState, workspace_id: WorkspaceId, layer: FocusLayer) {
+    f.workspace_focus_layer.insert(workspace_id, layer)
+}
+
+/// The layer that had focus when the workspace was last used.
+pub fn FloatingLayerState.focus_layer_for(f: FloatingLayerState, workspace_id: WorkspaceId) -> FocusLayer {
+    f.workspace_focus_layer.lookup(workspace_id) ?? .Tiled
+}
+
+// Overview drag and drop.
+
+/// Where a drag in the overview would land. `index` is the position the dragged item ends up at.
+@derive(Copy, std.Eq, std.Show)
+pub enum OverviewDropTarget {
+    ColumnSlot { output_id: OutputId, workspace_id: WorkspaceId, index: u64 }
+    WorkspaceSlot { output_id: OutputId, index: u64 }
+}
+
+priv fn workspace_index(o: OutputState, id: WorkspaceId) -> Option<u64> {
+    o.workspaces.find_index { ws => ws.id == id }
+}
+
+/// Shows a workspace the output holds; any other id leaves the output as it is.
+priv fn show_workspace(mut o: OutputState, id: WorkspaceId) {
+    if workspace_index(o, id) is .Some(at) { o.active_workspace = at }
+}
+
+/// Readies a column to leave its workspace: a fullscreen window will leave fullscreen in its new
+/// place, and fullscreen windows that came from the column stay behind without it.
+priv fn detach_column(mut layout: LayoutState, p: WindowPath, target_workspace: WorkspaceId) {
+    let column_id = layout.outputs[p.output].workspaces[p.workspace].columns[p.column].id
+    let win = layout.outputs[p.output].workspaces[p.workspace].columns[p.column].windows[p.slot]
+    if win.saved_placement is .Some(saved) {
+        close_frame_slot(mut layout.outputs[p.output].workspaces[p.workspace], saved.column_id, saved.slot_index)
+        layout.outputs[p.output].workspaces[p.workspace].columns[p.column].windows[p.slot].saved_placement = .Some(SavedPlacement {
+            workspace_id: target_workspace,
+            column_id,
+            slot_index: 0,
+            width_spec: saved.width_spec,
+        })
+    } else if !saved_slots(layout.outputs[p.output].workspaces[p.workspace], column_id).is_empty() {
+        let fresh = fresh_column(mut layout)
+        release_saved_windows(mut layout.outputs[p.output].workspaces[p.workspace], p.column, fresh)
+    }
+}
+
+/// Reorders one column. The workspace keeps its focused column, wherever that ends up.
+priv fn reorder_column(mut ws: WorkspaceState, from: u64, target_index: u64) {
+    let focus = ws.focused_column
+    let camera = ws.camera_main_px
+    let .Some(col) = take_column(mut ws, from) else { return }
+    let at = std.num.min(target_index, ws.columns.len())
+    layout_insert_at(mut ws.columns, at, move col)
+    ws.camera_main_px = camera
+    let .Some(f) = focus else { return }
+    ws.focused_column = .Some(if f == from {
+        at
+    } else {
+        let without = if f > from { f - 1 } else { f }
+        if without >= at { without + 1 } else { without }
+    })
+}
+
+/// Moves a window's whole column to `target_index` of a workspace, or to its end when that is
+/// further. In another workspace it becomes the focused column, and input focus follows only when
+/// the column had it. Fails with `NoMatchingOutput` when the output does not hold the workspace.
+pub fn overview_move_column(
+    mut layout: LayoutState,
+    win_id: WinId,
+    target_output: OutputId,
+    target_workspace: WorkspaceId,
+    target_index: u64,
+) fails { LayoutError } {
+    let p = window_path(layout, win_id)?
+    let target = holding_output(layout, target_output)?
+    let .Some(to) = workspace_index(layout.outputs[target], target_workspace) else { fail .NoMatchingOutput }
+    if target == p.output && to == p.workspace {
+        reorder_column(mut layout.outputs[target].workspaces[to], p.column, target_index)
+        return
+    }
+    let had_focus = layout.focused_output == .Some(layout.outputs[p.output].id)
+        && layout.outputs[p.output].active_workspace == p.workspace
+        && layout.outputs[p.output].workspaces[p.workspace].focused_column == .Some(p.column)
+    detach_column(mut layout, p, target_workspace)
+    let .Some(col) = take_column(mut layout.outputs[p.output].workspaces[p.workspace], p.column) else { return }
+    let at = std.num.min(target_index, layout.outputs[target].workspaces[to].columns.len())
+    layout_insert_at(mut layout.outputs[target].workspaces[to].columns, at, move col)
+    layout.outputs[target].workspaces[to].focused_column = .Some(at)
+    compact_workspaces(mut layout, p.output)
+    compact_workspaces(mut layout, target)
+    if had_focus {
+        layout.focused_output = .Some(target_output)
+        show_workspace(mut layout.outputs[target], target_workspace)
+    }
+}
+
+/// Ends the claim of an unplugged output on a workspace that was given a new home by hand.
+priv fn end_lease(mut layout: LayoutState, id: WorkspaceId) {
+    for o in mut layout.outputs {
+        let lease = std.mem.replace(mut o.eviction, .None)
+        if lease is .Some(e) {
+            let kept = e.workspaces.filter { ws => ws != id }
+            let active = if e.active == .Some(id) { kept.get_cloned(0) } else { e.active }
+            o.eviction = .Some(Eviction { workspaces: move kept, active, covered: e.covered })
+        }
+    }
+}
+
+/// Moves a workspace with everything in it to `target_index` of an output, or just before its
+/// trailing empty workspace when that is further. Both outputs keep showing what they showed, but a
+/// workspace with the input focus keeps it and is shown where it lands. On another output it stays
+/// for good, also when an unplugged monitor had lent it. The trailing empty workspace does not move.
+/// Fails with `NoMatchingOutput` when no output holds the workspace.
+pub fn overview_move_workspace(
+    mut layout: LayoutState,
+    workspace_id: WorkspaceId,
+    target_output: OutputId,
+    target_index: u64,
+) fails { LayoutError } {
+    let target = holding_output(layout, target_output)?
+    let .Some(source) = layout.outputs.find_index { o => workspace_index(o, workspace_id) is .Some(_) } else { fail .NoMatchingOutput }
+    let .Some(from) = workspace_index(layout.outputs[source], workspace_id) else { fail .NoMatchingOutput }
+    if layout.outputs[source].workspaces[from].columns.is_empty() { return }
+    let was_shown = layout.outputs[source].active_workspace == from
+    let had_focus = was_shown && layout.focused_output == .Some(layout.outputs[source].id)
+    let source_shows = layout.outputs[source].workspaces[layout.outputs[source].active_workspace].id
+    let target_shows = layout.outputs[target].workspaces[layout.outputs[target].active_workspace].id
+    let turned = layout.outputs[source].axis != layout.outputs[target].axis
+
+    let .Some(ws) = layout.outputs[source].workspaces.try_remove(from) else { return }
+    if turned { ws.camera_main_px = 0 }
+    let at = std.num.min(target_index, layout.outputs[target].workspaces.len() - 1)
+    layout_insert_at(mut layout.outputs[target].workspaces, at, move ws)
+    // Only a filled workspace moved, so both outputs still end in their empty one. The index stays
+    // when the shown workspace left, so the one that takes its place is shown.
+    show_workspace(mut layout.outputs[source], source_shows)
+    show_workspace(mut layout.outputs[target], target_shows)
+    if source == target { return }
+    end_lease(mut layout, workspace_id)
+    if had_focus {
+        layout.focused_output = .Some(target_output)
+        show_workspace(mut layout.outputs[target], workspace_id)
+    }
+}
+
+// Springs.
+
+/// A pixel track is settled within a quarter pixel of its target.
+priv const SETTLE_PX: f32 = 0.25
+
+/// The same quarter pixel for a zoom, at the far edge of an 8192 px output, in log units.
+priv const SETTLE_LOG_ZOOM: f32 = 0.000_030_517_578
+
+/// One animated number, in physical pixels unless its owner says otherwise. A pure function of the
+/// clock: sampling never changes it, and a clock behind `start_ns` reads as the start.
+@derive(Copy)
+pub struct SpringTrack {
+    pub spring: motion.Spring
+    pub segment: motion.Segment
+    pub start_ns: u64
+    /// Seconds after `start_ns` from which the track is at its target and needs no more frames.
+    pub settle_s: f32
+}
+
+priv fn start_track(spring: motion.Spring, segment: motion.Segment, start_ns: u64, eps: f32) -> SpringTrack {
+    SpringTrack { spring, segment, start_ns, settle_s: motion.settle_after(segment, eps) }
+}
+
+/// Seconds to sample the segment at. A settled track is past its end, exactly on the target.
+priv fn track_seconds(track: SpringTrack, now_ns: u64) -> f32 {
+    if now_ns <= track.start_ns { return if track.settle_s > 0.0 { 0.0 } else { motion.MAX_SETTLE } }
+    let elapsed = ((now_ns - track.start_ns).to_f64() / 1.0e9).to_f32()
+    if elapsed >= track.settle_s { motion.MAX_SETTLE } else { elapsed }
+}
+
+priv fn retarget_track(mut track: SpringTrack, now_ns: u64, target: f32, eps: f32) {
+    let segment = motion.retarget_at(track.spring, track.segment, track_seconds(track, now_ns), target)
+    track = start_track(track.spring, segment, now_ns, eps)
+}
+
+pub fn SpringTrack.at_rest(spring: motion.Spring, x: f32) -> SpringTrack {
+    start_track(spring, motion.segment(spring, x, 0.0, x), 0, SETTLE_PX)
+}
+
+/// Heads for a new target from the current position and velocity. A target that is not finite stops
+/// the track where it is.
+pub fn SpringTrack.retarget(mut track: SpringTrack, now_ns: u64, target: f32) {
+    retarget_track(mut track, now_ns, target, SETTLE_PX)
+}
+
+/// Takes over from a gesture that let go at `x0` moving at `v0` pixels a second.
+pub fn SpringTrack.fling(mut track: SpringTrack, now_ns: u64, x0: f32, v0: f32, target: f32) {
+    track = start_track(track.spring, motion.segment(track.spring, x0, v0, target), now_ns, SETTLE_PX)
+}
+
+/// The position on the physical pixel grid, and exactly the rounded target once settled.
+pub fn SpringTrack.sample_px(track: SpringTrack, now_ns: u64) -> i32 {
+    layout_px(motion.pose(track.segment, track_seconds(track, now_ns)).x.round().to_f64().to_i64())
+}
+
+/// Whether another frame is needed.
+pub fn SpringTrack.is_active(track: SpringTrack, now_ns: u64) -> bool {
+    track.settle_s > 0.0 && track_seconds(track, now_ns) < track.settle_s
+}
+
+/// A zoom that changes by equal ratios in equal parts of its motion, so zooming in and out look
+/// alike. `zoom` holds the natural logarithm of the factor; drive it only through this type, which
+/// settles far finer than a pixel track.
+@derive(Copy)
+pub struct CameraZoomTrack { pub zoom: SpringTrack }
+
+/// A factor that is not positive and finite reads as 1.
+pub fn CameraZoomTrack.at_rest(spring: motion.Spring, factor: f32) -> CameraZoomTrack {
+    CameraZoomTrack { zoom: SpringTrack.at_rest(spring, factor.ln()) }
+}
+
+/// Heads for a new factor from the current one. A factor that is not positive and finite stops the
+/// zoom where it is.
+pub fn CameraZoomTrack.retarget(mut track: CameraZoomTrack, now_ns: u64, factor: f32) {
+    retarget_track(mut track.zoom, now_ns, factor.ln(), SETTLE_LOG_ZOOM)
+}
+
+pub fn CameraZoomTrack.sample(track: CameraZoomTrack, now_ns: u64) -> f32 {
+    motion.pose(track.zoom.segment, track_seconds(track.zoom, now_ns)).x.exp()
+}
+
+pub fn CameraZoomTrack.is_active(track: CameraZoomTrack, now_ns: u64) -> bool { track.zoom.is_active(now_ns) }

@@ -44,7 +44,51 @@ priv fn run_contract_self_check() -> bool fails { LayoutError } {
     let _ = InotifyFd.into_raw(move h3)
     InotifyFd.close_noop(InotifyFd.from_raw(r3))
     if !run_layout_self_check()? { return false }
+    if !run_layout_extras_self_check()? { return false }
     run_hw_contract_self_check()
+}
+
+priv fn run_layout_extras_self_check() -> bool fails { LayoutError } {
+    let state = LayoutState.new()
+    let dp4 = OutputId { raw: 1 }
+    let hdmi2 = OutputId { raw: 2 }
+    state.add_output(dp4, MonitorInfo { name: "DP-4", edid_key: "BNQ-RD320U", width: 3840, height: 2160, scale_x120: 180 }, .Horizontal)?
+    state.add_output(hdmi2, MonitorInfo { name: "HDMI-A-2", edid_key: "SEC-1080P", width: 1920, height: 1080, scale_x120: 120 }, .Horizontal)?
+    let w1 = WinId { raw: 20 }
+    state.map_window(dp4, w1, .Proportion { ratio: 0.5 })?
+    let ws_src = state.outputs[0].workspaces[0].id
+    let ws_dst = state.outputs[1].workspaces[0].id
+    overview_move_column(mut state, w1, hdmi2, ws_dst, 0)?
+    overview_move_workspace(mut state, ws_dst, dp4, 0)?
+
+    let fl = FloatingLayerState.new()
+    let fw = WinId { raw: 30 }
+    let dlg = WinId { raw: 31 }
+    let scratch = WinId { raw: 32 }
+    fl.add_floating(FloatingWindow { win_id: fw, output_id: dp4, workspace_id: .Some(ws_src), rect: PixelRect { x: 40, y: 40, w: 600, h: 400 } })?
+    fl.toggle_pinned(fw, ws_src)?
+    fl.add_modal_dialog(dlg, dp4, ws_src, fw, PixelRect { x: 40, y: 40, w: 600, h: 400 }, 300, 200, 3840, 2160)?
+    fl.set_focus_layer(ws_src, .Floating)
+    if !(fl.focus_layer_for(ws_src) is .Floating) { return false }
+    if fl.visible_on(dp4, ws_src, .Some(.KeepPinned)).is_empty() { return false }
+    fl.register_scratchpad("term", scratch, PixelRect { x: 100, y: 100, w: 900, h: 600 })?
+    if !fl.toggle_scratchpad("term", dp4, ws_src)? { return false }
+    fl.remove_floating(dlg)?
+    fl.remove_floating(fw)?
+    fl.remove_floating(scratch)?
+
+    let spring = motion.Spring { duration: 0.25f32, bounce: 0.0f32 }
+    let tr = SpringTrack.at_rest(spring, 0.0f32)
+    tr.retarget(0, 640.0f32)
+    tr.fling(16_000_000, 100.0f32, 400.0f32, 640.0f32)
+    let _ = tr.is_active(16_000_000)
+    if tr.sample_px(2_000_000_000) != 640 { return false }
+
+    let zoom = CameraZoomTrack.at_rest(spring, 1.0f32)
+    zoom.retarget(0, 2.0f32)
+    let _ = zoom.is_active(16_000_000)
+    let z_end = zoom.sample(2_000_000_000)
+    z_end > 1.99f32 && z_end < 2.01f32
 }
 
 priv fn run_hw_contract_self_check() -> bool {
