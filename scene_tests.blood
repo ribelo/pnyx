@@ -1,0 +1,237 @@
+namespace bleed
+
+priv const SCENE_OUT: OutputId = OutputId { raw: 42 }
+
+priv fn scene_layout() -> LayoutState fails { LayoutError } {
+    let l = LayoutState.new()
+    l.add_output(SCENE_OUT, MonitorInfo { name: "nested", width: 800, height: 600 }, .Horizontal)?
+    l.map_window(SCENE_OUT, WinId { raw: 1 }, .FixedPx { px: 360 })?
+    l
+}
+
+priv fn scene_meta(raw: u64) -> WindowRenderMeta {
+    WindowRenderMeta { win_id: WinId { raw }, buffer_id: 100 + raw, world_id: WorldId { raw: 1 } }
+}
+
+test "scene applies zoom around the output center without clipping texture coordinates" {
+    let l = scene_layout()?
+    let f = FloatingLayerState.new()
+    let input = SceneBuildInput { output_id: SCENE_OUT, windows: [scene_meta(1)] }
+    let before = build_output_scene(l, f, input)?
+    input.zoom_factor = 2.0
+    let after = build_output_scene(l, f, input)?
+    let a = before.draws.quads[0]
+    let b = after.draws.quads[0]
+    assert b.x == a.x * 2 - 400
+    assert b.y == a.y * 2 - 300
+    assert b.width == a.width * 2
+    assert b.height == a.height * 2
+}
+
+priv fn assert_scene_header(d: OutputDrawList) {
+    assert d.header.output_id == SCENE_OUT.raw
+    assert d.header.width == 800
+    assert d.header.height == 600
+    assert d.header.rect_count.to_u64() == d.rects.len()
+    assert d.header.quad_count.to_u64() == d.quads.len()
+    assert d.header.glyph_count.to_u64() == d.glyphs.len()
+    assert d.rects[0] == DrawRect { x: 0, y: 0, width: 800, height: 600, rgba8: 0x11151cff, z: 0 }
+    for i in 1..d.rects.len() { assert d.rects[i - 1].z < d.rects[i].z }
+    for i in 1..d.quads.len() { assert d.quads[i - 1].z < d.quads[i].z }
+    for i in 1..d.glyphs.len() { assert d.glyphs[i - 1].z <= d.glyphs[i].z }
+}
+
+priv fn scene_float(raw: u64, workspace_id: Option<WorkspaceId>) -> FloatingWindow {
+    FloatingWindow {
+        win_id: WinId { raw }, output_id: SCENE_OUT, workspace_id
+        rect: PixelRect { x: 100, y: 120, w: 240, h: 180 }
+    }
+}
+
+test "tiled content precedes floats and fullscreen retains the modal family above pinned windows" {
+    let l = scene_layout()?
+    let f = FloatingLayerState.new()
+    let ws = l.outputs[0].workspaces[0].id
+    let parent = WinId { raw: 1 }
+    f.add_floating(l, scene_float(2, .Some(ws)))?
+    f.add_floating(l, scene_float(3, .None))?
+    let input = SceneBuildInput { output_id: SCENE_OUT, windows: [scene_meta(1), scene_meta(2), scene_meta(3), scene_meta(4)] }
+    let normal = build_output_scene(l, f, input)?
+    assert_scene_header(normal.draws)
+    assert normal.draws.quads.len() == 3
+    assert normal.draws.quads[0].buffer_id == 101
+    assert normal.draws.quads[1].buffer_id == 102
+    assert normal.draws.quads[2].buffer_id == 103
+    l.toggle_fullscreen(parent)?
+    let full = PixelRect { x: 0, y: 0, w: 800, h: 600 }
+    f.add_modal_dialog(l, WinId { raw: 4 }, SCENE_OUT, ws, parent, full, 120, 80)?
+    let kept = build_output_scene(l, f, input)?
+    assert_scene_header(kept.draws)
+    assert kept.draws.quads.len() == 3
+    assert kept.draws.quads[0].buffer_id == 101
+    assert kept.draws.quads[0].x == 0
+    assert kept.draws.quads[0].width == 800
+    assert kept.draws.quads[1].buffer_id == 103
+    assert kept.draws.quads[2].buffer_id == 104
+    assert kept.draws.quads[2].x == 340
+    assert kept.draws.quads[2].y == 260
+    input.fullscreen_policy = .HideAll
+    let hidden = build_output_scene(l, f, input)?
+    assert hidden.draws.quads.len() == 2
+    assert hidden.draws.quads[1].buffer_id == 104
+}
+
+test "overview samples live neighbor buffers and scales an entire strip into the active card" {
+    let l = scene_layout()?
+    let f = FloatingLayerState.new()
+    for raw in 2u64..=3 {
+        l.focus_workspace_delta(1)?
+        l.map_window(SCENE_OUT, WinId { raw }, .FixedPx { px: 360 })?
+    }
+    l.focus_workspace_delta(-1)?
+    let input = SceneBuildInput { output_id: SCENE_OUT, windows: [scene_meta(1), scene_meta(2), scene_meta(3)] }
+    let normal = build_output_scene(l, f, input)?
+    assert normal.draws.quads.len() == 1
+    assert normal.draws.quads[0].buffer_id == 102
+    input.overview_active = true
+    let cards = build_output_scene(l, f, input)?
+    assert_scene_header(cards.draws)
+    assert cards.draws.quads.len() == 3
+    let above = cards.draws.quads[0]
+    let below = cards.draws.quads[1]
+    let active = cards.draws.quads[2]
+    assert above.buffer_id == 101
+    assert below.buffer_id == 103
+    assert active.buffer_id == 102
+    assert active.width < normal.draws.quads[0].width
+    assert active.width > above.width
+    assert above.y >= 0
+    assert above.y + above.height.to_i32() < active.y
+    assert active.y + active.height.to_i32() < below.y
+    assert below.y + below.height.to_i32() <= 600
+    assert cards.draws.rects.any({ r => r.rgba8 == FOCUS_RGBA && r.width > active.width })
+}
+
+test "a moving vertical camera culls the hidden tile but not its offscreen capture or overview thumbnail" {
+    let l = scene_layout()?
+    l.set_output_axis(SCENE_OUT, .Vertical)?
+    l.map_window(SCENE_OUT, WinId { raw: 2 }, .FixedPx { px: 520 })?
+    let input = SceneBuildInput { output_id: SCENE_OUT, windows: [scene_meta(1), scene_meta(2)], camera_main_px: 370 }
+    let f = FloatingLayerState.new()
+    let output = build_output_scene(l, f, input)?
+    assert output.draws.quads.len() == 1
+    assert output.draws.quads[0].buffer_id == 102
+    assert output.draws.quads[0].y == 6
+    let win = build_window_offscreen_scene(SCENE_OUT, WinId { raw: 1 }, 1650, 960, 101, false)?
+    assert win.header == OutputDrawHeader { output_id: 42, width: 1650, height: 960, rect_count: 0, quad_count: 1, glyph_count: 0 }
+    assert win.quads == [DrawQuad { buffer_id: 101, x: 0, y: 0, width: 1650, height: 960, opacity: 255, z: 0 }]
+    input.overview_active = true
+    let overview = build_output_scene(l, f, input)?
+    assert overview.draws.quads.len() == 2
+    assert overview.draws.quads[0].buffer_id == 101
+    assert overview.draws.quads[0].y >= 0
+}
+
+test "capture excludes blocked buffer IDs from metadata, layout rules and aliases even in overview" {
+    let l = scene_layout()?
+    let f = FloatingLayerState.new()
+    let rules = [WindowRule { matcher: .AppId { exact: "hidden" }, block_out: [.Agent] }]
+    let _ = l.map_window_with_rules(SCENE_OUT, WinId { raw: 2 }, WindowMatchInfo { app_id: "hidden" }, rules, .FixedPx { px: 140 })?
+    f.add_floating(l, scene_float(3, .None))?
+    f.add_floating(l, scene_float(4, .None))?
+    let alias = scene_meta(4)
+    alias.buffer_id = 102
+    let meta = scene_meta(3)
+    meta.block_out = [.Agent, .Screencast]
+    meta.opacity = 32
+    let input = SceneBuildInput { output_id: SCENE_OUT, windows: [scene_meta(1), scene_meta(2), move meta, move alias] }
+    let unblocked = build_output_scene(l, f, input)?
+    assert unblocked.draws.quads.len() == 4
+    assert unblocked.draws.quads[2].opacity == 32
+    input.redaction = .Some(.Screencast)
+    let cast = build_output_scene(l, f, input)?
+    assert cast.draws.quads.len() == 3
+    assert !cast.draws.quads.any({ q => q.buffer_id == 103 })
+    input.redaction = .Some(.Agent)
+    for overview in [false, true] {
+        input.overview_active = overview
+        let agent = build_output_scene(l, f, input)?
+        assert_scene_header(agent.draws)
+        assert agent.draws.quads.len() == 1
+        assert agent.draws.quads[0].buffer_id == 101
+        assert !agent.draws.quads.any({ q => q.buffer_id == 102 || q.buffer_id == 103 })
+        // Both pinned windows also appear in the trailing workspace thumbnail.
+        let count: u64 = if overview { 5 } else { 3 }
+        assert agent.draws.rects.filter({ r => r.rgba8 == BLOCKED_RGBA }).len() == count
+    }
+    let win = build_window_offscreen_scene(SCENE_OUT, WinId { raw: 2 }, 640, 480, 102, true)?
+    assert win.quads.is_empty()
+    assert win.header.quad_count == 0
+    assert win.header.rect_count == 1
+    assert win.rects == [DrawRect { x: 0, y: 0, width: 640, height: 480, rgba8: BLOCKED_RGBA, z: 0 }]
+    assert (BLOCKED_RGBA & 255) == 255
+}
+
+test "HUD cells follow Unicode scalars and clamp both nonprintable and non-ASCII glyphs" {
+    let glyphs: Vec<HudGlyphQuad> = []
+    let end = push_hud_text(mut glyphs, " ~ą\nA", -3, 5, 2, 0xdeadbeef, 13)
+    assert end == 77
+    assert glyphs.len() == 5
+    assert glyphs[0].glyph_index == 32
+    assert glyphs[1].glyph_index == 126
+    assert glyphs[2].glyph_index == 63
+    assert glyphs[3].glyph_index == 63
+    assert glyphs[4] == HudGlyphQuad { x: 61, y: 5, width: 16, height: 16, glyph_index: 65, rgba8: 0xdeadbeef, z: 13 }
+}
+
+test "HUD hits match rendered buttons above cursor ripples, frame and agent content" {
+    let l = scene_layout()?
+    let f = FloatingLayerState.new()
+    let meta = scene_meta(1)
+    meta.is_agent_world = true
+    let ghost = GhostCursorSpec { world_id: WorldId { raw: 2 }, x: 350, y: 190, rgba8: 0xcaacaaff, ripple_radius_px: 20 }
+    let yes = HudButtonSpec { label: "Yes", bg_rgba8: 0x223344ff, fg_rgba8: 0xffeeeeff }
+    let no = HudButtonSpec { label: "No", bg_rgba8: 0x443322ff, fg_rgba8: 0xffeeeeff }
+    let ask = HudBannerSpec { text: "Ask", bg_rgba8: 0x333333ff, fg_rgba8: 0xeeeeeeff, buttons: [move yes, move no] }
+    let input = SceneBuildInput { output_id: SCENE_OUT, windows: [move meta], ghost_cursors: [ghost], hud_banners: [ask.clone(), move ask] }
+    let scene = build_output_scene(l, f, input)?
+    let d: view OutputDrawList = scene.draws
+    assert_scene_header(d)
+    assert d.rects[1].rgba8 == AGENT_RGBA
+    assert d.rects[2].rgba8 == FOCUS_RGBA
+    assert d.rects[2].z < d.quads[0].z
+    assert d.quads[0].z < d.rects[3].z
+    assert d.rects[3].width == 41
+    assert d.rects[4].width == 21
+    assert d.rects[5].width == 7
+    for i in 3..=5 {
+        let r = d.rects[i]
+        assert r.x + r.width.to_i32() / 2 == 350
+        assert r.y + r.height.to_i32() / 2 == 190
+    }
+    assert d.rects[6].y == 0
+    assert d.rects[6].z < d.glyphs[0].z
+    assert d.glyphs.len() == 16
+    assert scene.hud_hits.len() == 4
+    for i in 0..scene.hud_hits.len() {
+        let hit = scene.hud_hits[i]
+        assert hit.banner_index == i / 2
+        assert hit.button_index == i % 2
+        let r = hit.rect
+        assert r.y == (i / 2).to_i32() * 40 + 4
+        let bg: u32 = if i % 2 == 0 { 0x223344ff } else { 0x443322ff }
+        assert d.rects.any({ b => b.rgba8 == bg && b.x == r.x && b.y == r.y && b.width == r.w && b.height == r.h })
+        assert d.glyphs.any({ g => g.x == r.x + 8 && g.y == r.y + 8 && g.rgba8 == 0xffeeeeff })
+    }
+}
+
+test "scene rejects invalid extents or zoom and ambiguous window metadata" {
+    let l = scene_layout()?
+    let f = FloatingLayerState.new()
+    let input = SceneBuildInput { output_id: SCENE_OUT, zoom_factor: 0.0 }
+    assert (try build_output_scene(l, f, input)) is .Err(.InvalidMode)
+    input.zoom_factor = 1.0
+    input.windows = [scene_meta(1), scene_meta(1)]
+    assert (try build_output_scene(l, f, input)) is .Err(.DuplicateWindow { .. })
+    assert (try build_window_offscreen_scene(SCENE_OUT, WinId { raw: 4 }, 0, 3, 91, false)) is .Err(.InvalidMode)
+}

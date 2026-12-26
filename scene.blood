@@ -1,0 +1,356 @@
+/// Output-local, physical pixel draw lists. All buffer ownership stays in Renderer.
+namespace bleed
+
+pub struct WindowRenderMeta {
+    pub win_id: WinId
+    pub buffer_id: u64
+    pub world_id: WorldId
+    pub is_agent_world: bool = false
+    pub opacity: u32 = 255
+    pub block_out: Vec<BlockOut> = []
+}
+
+pub struct HudButtonSpec {
+    pub label: str
+    pub bg_rgba8: u32
+    pub fg_rgba8: u32
+}
+
+pub struct HudBannerSpec {
+    pub text: str
+    pub bg_rgba8: u32
+    pub fg_rgba8: u32
+    pub buttons: Vec<HudButtonSpec> = []
+}
+
+/// Coordinates are already projected onto this output, like the HUD.
+@derive(Copy)
+pub struct GhostCursorSpec {
+    pub world_id: WorldId
+    pub x: i32
+    pub y: i32
+    pub rgba8: u32
+    pub ripple_radius_px: u32 = 0
+}
+
+pub struct SceneBuildInput {
+    pub output_id: OutputId
+    /// Sampled position of the viewport in the active strip, not a delta.
+    pub camera_main_px: i32 = 0
+    /// Sample CameraZoomTrack in log space once per frame. This is its linear multiplier.
+    pub zoom_factor: f32 = 1.0
+    pub overview_active: bool = false
+    pub fullscreen_policy: FullscreenFloatPolicy = .KeepPinned
+    pub windows: Vec<WindowRenderMeta> = []
+    pub hud_banners: Vec<HudBannerSpec> = []
+    pub ghost_cursors: Vec<GhostCursorSpec> = []
+    pub redaction: Option<BlockOut> = .None
+    pub bg_rgba8: u32 = 0x11151cff
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct HudHitRect {
+    pub banner_index: u64
+    pub button_index: u64
+    pub rect: PixelRect
+}
+
+pub struct BuiltScene {
+    pub draws: OutputDrawList
+    pub hud_hits: Vec<HudHitRect> = []
+}
+
+priv const SCENE_GAP: u32 = 8
+priv const FOCUS_RGBA: u32 = 0x98b5caff
+priv const AGENT_RGBA: u32 = 0xad7786ff
+priv const BLOCKED_RGBA: u32 = 0x242931ff
+
+priv fn new_draws(output_id: OutputId, width: u32, height: u32) -> OutputDrawList fails { LayoutError } {
+    if width == 0 || height == 0 { fail .InvalidMode }
+    OutputDrawList { header: OutputDrawHeader {
+        output_id: output_id.raw, width, height, rect_count: 0, quad_count: 0, glyph_count: 0
+    } }
+}
+
+priv fn OutputDrawList.finish(mut d: OutputDrawList) fails { LayoutError } {
+    let limit = std.u32.MAX.to_u64()
+    if d.rects.len() > limit || d.quads.len() > limit || d.glyphs.len() > limit { fail .InvalidMode }
+    d.header.rect_count = d.rects.len().to_u32()
+    d.header.quad_count = d.quads.len().to_u32()
+    d.header.glyph_count = d.glyphs.len().to_u32()
+}
+
+/// One back-to-front sequence shared by all three ABI arrays.
+priv fn OutputDrawList.next_z(d: OutputDrawList) -> u32 {
+    std.num.min(d.rects.len() + d.quads.len() + d.glyphs.len(), std.u32.MAX.to_u64()).to_u32()
+}
+
+priv fn OutputDrawList.solid(mut d: OutputDrawList, r: PixelRect, rgba8: u32) {
+    let z = d.next_z()
+    d.rects.push(DrawRect { x: r.x, y: r.y, width: r.w, height: r.h, rgba8, z })
+}
+
+priv fn OutputDrawList.content(mut d: OutputDrawList, r: PixelRect, buffer_id: u64, opacity: u32, redacted: bool) {
+    if redacted {
+        d.solid(r, BLOCKED_RGBA)
+        return
+    }
+    let z = d.next_z()
+    d.quads.push(DrawQuad { buffer_id, x: r.x, y: r.y, width: r.w, height: r.h, opacity: std.num.min(opacity, 255), z })
+}
+
+/// Capture uses the selected window's retained buffer and native extent, never its
+/// screen rectangle. The caller resolves the window and its redaction policy first.
+pub fn build_window_offscreen_scene(
+    output_id: OutputId, win_id: WinId, width: u32, height: u32, buffer_id: u64, redacted: bool,
+) -> OutputDrawList fails { LayoutError } {
+    let _ = win_id
+    let draws = new_draws(output_id, width, height)?
+    draws.content(PixelRect { x: 0, y: 0, w: width, h: height }, buffer_id, 255, redacted)
+    draws.finish()?
+    draws
+}
+
+/// The layout engine projects at its settled camera. Replace only that translation
+/// with the live spring sample, retaining tab, axis, fullscreen and gap handling.
+priv fn LayoutState.project_workspace(
+    layout: LayoutState, output_id: OutputId, workspace_id: WorkspaceId, camera: Option<i32>,
+) -> Vec<(WinId, PixelRect)> fails { LayoutError } {
+    let o: view OutputState = layout.outputs[holding_output(layout, output_id)?]
+    let .Some(index) = workspace_index(o, workspace_id) else { fail .UnknownWorkspace { workspace_id } }
+    let ws: view WorkspaceState = o.workspaces[index]
+    let tiles = workspace_geometry(o, ws, SCENE_GAP)
+    let .Some(sample) = camera else { return tiles }
+    let delta = resolve_camera(o, ws, effective_gap(o, SCENE_GAP)) - sample.to_i64()
+    if delta == 0 { return tiles }
+    for (_, rect) in mut tiles {
+        match o.axis {
+            .Horizontal => rect.x = layout_px(rect.x.to_i64() + delta),
+            .Vertical => rect.y = layout_px(rect.y.to_i64() + delta),
+        }
+    }
+    tiles
+}
+
+@derive(Copy)
+priv struct SceneTransform {
+    priv origin: math.Vec2
+    priv center: math.Vec2
+    priv scale: f64
+}
+
+priv fn scene_edge(start: i32, origin: f32, center: f32, scale: f64) -> i32 {
+    let v = center.to_f64() + (start.to_f64() - origin.to_f64()) * scale
+    std.num.clamp(v.round(), std.i32.MIN.to_f64(), std.i32.MAX.to_f64()).to_i32()
+}
+
+priv fn scene_extent(size: u32, scale: f64) -> u32 {
+    std.num.clamp((size.to_f64() * scale).round(), 1.0, std.u32.MAX.to_f64()).to_u32()
+}
+
+priv fn SceneTransform.apply(t: SceneTransform, r: PixelRect) -> PixelRect {
+    PixelRect {
+        x: scene_edge(r.x, t.origin.x, t.center.x, t.scale)
+        y: scene_edge(r.y, t.origin.y, t.center.y, t.scale)
+        w: scene_extent(r.w, t.scale), h: scene_extent(r.h, t.scale)
+    }
+}
+
+/// Fit the whole strip, not just the current viewport, in an overview card. The
+/// active card and its two neighbors stack across the scrolling axis. Keep the
+/// output center fixed when applying the magnifier to the resulting arrangement.
+priv fn scene_transform(o: OutputState, tiles: [(WinId, PixelRect)], offset: i32, input: SceneBuildInput) -> SceneTransform {
+    let size = math.Vec2.new(o.width.to_f32(), o.height.to_f32())
+    let center = size.scale(0.5)
+    let zoom = input.zoom_factor.to_f64()
+    if !input.overview_active { return SceneTransform { origin: center, center, scale: zoom } }
+    let left: i64 = 0
+    let top: i64 = 0
+    let right = o.width.to_i64()
+    let bottom = o.height.to_i64()
+    for (_, r) in tiles {
+        left = std.num.min(left, r.x.to_i64())
+        top = std.num.min(top, r.y.to_i64())
+        right = std.num.max(right, r.x.to_i64() + r.w.to_i64())
+        bottom = std.num.max(bottom, r.y.to_i64() + r.h.to_i64())
+    }
+    let origin = math.Vec2.new((left + right).to_f32(), (top + bottom).to_f32()).scale(0.5)
+    let cross: f32 = if offset == 0 { 0.46 } else { 0.21 }
+    let horizontal = o.axis is .Horizontal
+    let card = if horizontal { math.Vec2.new(0.94, cross) } else { math.Vec2.new(cross, 0.94) }
+    let bounds = card.mul(size)
+    let fit = std.num.min(bounds.x.to_f64() / (right - left).to_f64(), bounds.y.to_f64() / (bottom - top).to_f64())
+    let step = if horizontal { math.Vec2.new(0.0, size.y) } else { math.Vec2.new(size.x, 0.0) }
+    let shift = step.scale(0.37 * offset.to_f32()).scale(input.zoom_factor)
+    SceneTransform { origin, center: center.add(shift), scale: fit * zoom }
+}
+
+priv fn padded(r: PixelRect, pad: u32) -> PixelRect {
+    PixelRect {
+        x: layout_px(r.x.to_i64() - pad.to_i64()), y: layout_px(r.y.to_i64() - pad.to_i64())
+        w: r.w.saturating_add(2 * pad), h: r.h.saturating_add(2 * pad)
+    }
+}
+
+/// Block buffer aliases too, including a protected window outside the visible set.
+priv struct SceneBuffers {
+    priv indices: Map<WinId, u64> = Map.new()
+    priv blocked: Set<u64> = Set.new()
+}
+
+priv fn scene_buffers(layout: LayoutState, input: SceneBuildInput) -> SceneBuffers fails { LayoutError } {
+    let buffers = SceneBuffers {}
+    for i in 0..input.windows.len() {
+        let meta: view WindowRenderMeta = input.windows[i]
+        if buffers.indices.contains(meta.win_id) { fail .DuplicateWindow { win_id: meta.win_id } }
+        buffers.indices.insert(meta.win_id, i)
+        if input.redaction is .Some(kind) {
+            // Floating windows do not have a tiled record. Their rules live in metadata.
+            if meta.block_out.contains(kind) || (layout.is_blocked_from(meta.win_id, kind) ?? false) {
+                let _ = buffers.blocked.insert(meta.buffer_id)
+            }
+        }
+    }
+    buffers
+}
+
+priv fn draw_window(
+    mut d: OutputDrawList, input: SceneBuildInput, buffers: SceneBuffers, id: WinId, r: PixelRect, focused: bool,
+) {
+    // Unmapped buffers have no content yet. Cull only completely invisible quads:
+    // clipping a partial one here would rescale its texture rather than crop it.
+    let .Some(index) = buffers.indices.lookup(id) else { return }
+    if r.x.to_i64() >= d.header.width.to_i64() || r.y.to_i64() >= d.header.height.to_i64()
+        || r.x.to_i64() + r.w.to_i64() <= 0 || r.y.to_i64() + r.h.to_i64() <= 0 { return }
+    let meta: view WindowRenderMeta = input.windows[index]
+    if meta.is_agent_world { d.solid(padded(r, 4), AGENT_RGBA) }
+    if focused { d.solid(padded(r, 2), FOCUS_RGBA) }
+    d.content(r, meta.buffer_id, meta.opacity, buffers.blocked.contains(meta.buffer_id))
+}
+
+priv fn scene_fullscreen(ws: WorkspaceState, policy: FullscreenFloatPolicy) -> Option<FullscreenContext> {
+    let .Some(index) = ws.focused_column else { return .None }
+    let .Some(col) = ws.columns.get_view(index) else { return .None }
+    let .Some(win) = col.windows.get_view(col.focused_slot) else { return .None }
+    if win.fullscreen { .Some(FullscreenContext { win_id: win.win_id, policy }) } else { .None }
+}
+
+priv fn draw_workspace(
+    mut draws: OutputDrawList, layout: LayoutState, floats: FloatingLayerState, input: SceneBuildInput,
+    buffers: SceneBuffers, o: OutputState, index: u64,
+) fails { LayoutError } {
+    let ws: view WorkspaceState = o.workspaces[index]
+    let active = index == o.active_workspace
+    let fullscreen = scene_fullscreen(ws, input.fullscreen_policy)
+    let camera: Option<i32> = if active && fullscreen is .None { .Some(input.camera_main_px) } else { .None }
+    let tiles = layout.project_workspace(o.id, ws.id, camera)?
+    let offset: i32 = if active { 0 } else if index < o.active_workspace { -1 } else { 1 }
+    let t = scene_transform(o, tiles, offset, input)
+    if input.overview_active {
+        let frame = t.apply(PixelRect { x: 0, y: 0, w: o.width, h: o.height })
+        draws.solid(padded(frame, 3), if active { FOCUS_RGBA } else { 0x404853ff })
+        draws.solid(frame, input.bg_rgba8)
+    }
+    let visible = floats.visible_on(o.id, ws.id, fullscreen)
+    let focus: Option<WinId> = .None
+    if active && layout.focused_output == .Some(o.id) {
+        focus = layout.focused_window()
+        if floats.focus_layer_for(ws.id) is .Floating && !visible.is_empty() {
+            focus = .Some(visible[visible.len() - 1].win_id)
+            if visible.any({ w => floats.focused_floating == .Some(w.win_id) }) { focus = floats.focused_floating }
+        }
+    }
+    for (id, rect) in tiles { draw_window(mut draws, input, buffers, id, t.apply(rect), focus == .Some(id)) }
+    for w in visible { draw_window(mut draws, input, buffers, w.win_id, t.apply(w.rect), focus == .Some(w.win_id)) }
+}
+
+/// The atlas uses ASCII codes as cell indices. Each Unicode scalar outside
+/// printable ASCII consumes one replacement cell, not one cell per UTF-8 byte.
+pub fn push_hud_text(
+    mut glyphs: Vec<HudGlyphQuad>, text: str, x: i32, y: i32, scale: u32, rgba8: u32, z: u32,
+) -> i32 {
+    let cell = scale.saturating_mul(8)
+    let pen = x
+    for c in text.chars() {
+        let glyph_index: u32 = if c >= 32 && c <= 126 { c } else { 63 }
+        glyphs.push(HudGlyphQuad { x: pen, y, width: cell, height: cell, glyph_index, rgba8, z })
+        pen = layout_px(pen.to_i64() + cell.to_i64())
+    }
+    pen
+}
+
+priv fn OutputDrawList.label(mut d: OutputDrawList, text: str, x: i32, y: i32, rgba8: u32, cells: u32) -> i32 {
+    let z = d.next_z()
+    let at: u64 = 0
+    for _ in 0..cells.to_u64() {
+        if at == text.len() { break }
+        at += 1
+        while !text.is_char_boundary(at) { at += 1 }
+    }
+    push_hud_text(mut d.glyphs, text[0..at], x, y, 2, rgba8, z)
+}
+
+/// Wrap buttons onto new rows instead of placing hits outside the output.
+priv fn draw_hud(mut scene: BuiltScene, banners: Vec<HudBannerSpec>) {
+    let width = scene.draws.header.width
+    let margin = std.num.min(8u32, width / 4)
+    let room = width - 2 * margin
+    let y: i32 = 0
+    for i in 0..banners.len() {
+        let b: view HudBannerSpec = banners[i]
+        let row = PixelRect { x: 0, y, w: width, h: 40 }
+        scene.draws.solid(row, b.bg_rgba8)
+        let x = scene.draws.label(b.text, margin.to_i32(), y.saturating_add(12), b.fg_rgba8, room / 16).to_u32() + 16
+        for j in 0..b.buttons.len() {
+            let button: view HudButtonSpec = b.buttons[j]
+            let w = std.num.min(room, 16u32)
+            for _ in button.label.chars() {
+                w = std.num.min(room, w + 16)
+                if w == room { break }
+            }
+            if x + w > width - margin {
+                y = y.saturating_add(40)
+                scene.draws.solid(PixelRect { y, ..row }, b.bg_rgba8)
+                x = margin
+            }
+            let rect = PixelRect { x: x.to_i32(), y: y.saturating_add(4), w, h: 32 }
+            scene.draws.solid(rect, button.bg_rgba8)
+            scene.hud_hits.push(HudHitRect { banner_index: i, button_index: j, rect })
+            let _ = scene.draws.label(button.label, rect.x + 8, y.saturating_add(12), button.fg_rgba8, w.saturating_sub(16) / 16)
+            x += w + 8
+        }
+        y = y.saturating_add(40)
+    }
+}
+
+priv fn draw_ghost(mut d: OutputDrawList, ghost: GhostCursorSpec) {
+    let point = PixelRect { x: ghost.x, y: ghost.y, w: 1, h: 1 }
+    if ghost.ripple_radius_px > 0 {
+        let radius = std.num.min(ghost.ripple_radius_px, std.i32.MAX.to_u32())
+        let tint = color.from_rgba_u32(ghost.rgba8)
+        d.solid(padded(point, radius), color.to_rgba_u32(tint.rgb().with_alpha(tint.a * 0.18)))
+        d.solid(padded(point, radius / 2), color.to_rgba_u32(tint.rgb().with_alpha(tint.a * 0.36)))
+    }
+    d.solid(padded(point, 3), ghost.rgba8)
+}
+
+/// Build a fresh list for each output or redacted capture. No sampling or
+/// readback of a previously rendered, potentially unredacted frame.
+pub fn build_output_scene(layout: LayoutState, floats: FloatingLayerState, input: SceneBuildInput) -> BuiltScene fails { LayoutError } {
+    let o: view OutputState = layout.outputs[holding_output(layout, input.output_id)?]
+    if !o.connected { fail .OutputDisconnected { output_id: o.id } }
+    if !(input.zoom_factor > 0.0 && input.zoom_factor <= std.f32.MAX) { fail .InvalidMode }
+    let scene = BuiltScene { draws: new_draws(o.id, o.width, o.height)? }
+    scene.draws.solid(PixelRect { x: 0, y: 0, w: o.width, h: o.height }, input.bg_rgba8)
+    let buffers = scene_buffers(layout, input)?
+    if o.active_workspace >= o.workspaces.len() { fail .InvalidMode }
+    if input.overview_active {
+        if o.active_workspace > 0 { draw_workspace(mut scene.draws, layout, floats, input, buffers, o, o.active_workspace - 1)? }
+        if o.active_workspace + 1 < o.workspaces.len() { draw_workspace(mut scene.draws, layout, floats, input, buffers, o, o.active_workspace + 1)? }
+    }
+    draw_workspace(mut scene.draws, layout, floats, input, buffers, o, o.active_workspace)?
+    for ghost in input.ghost_cursors { draw_ghost(mut scene.draws, ghost) }
+    draw_hud(mut scene, input.hud_banners)
+    scene.draws.finish()?
+    scene
+}

@@ -1,0 +1,98 @@
+namespace bleed
+
+priv fn control_fixture() -> ControlSimState {
+    ControlSimState {
+        status: ControlStatus {
+            worlds: [ControlWorldInfo { world_id: 8, kind: "agent", socket_path: "wayland-8", window_count: 1 }]
+            outputs: [ControlOutputInfo { output_id: 6, name: "DP-1", width: 800, height: 600, scale_x120: 150, active_workspace: 2 }]
+            overview_active: false, zoom_factor: 1.0, device_name: "sim", device_gen: 3
+        }
+        windows: [ControlWindowInfo {
+            win_id: 17, world_id: 8, output_id: 6, workspace_id: .None, app_id: "foot", title: "żółw"
+            rect: PixelRect { x: -7, y: 25, w: 230, h: 110 }
+            focused: true, floating: true, pinned: true, fullscreen: false, occluded: false
+        }]
+        events: [.FocusChanged { win_id: .Some(17), world_id: 8 }]
+    }
+}
+
+test "control snapshots preserve signed rectangles, UTF-8 titles and fractional output scale" {
+    let state = control_fixture()
+    provide { ControlBackend.Sim } {
+        let status = ControlBackend.status(state)
+        let back = std.json.decode<ControlStatus>(std.json.encode(status))?
+        assert back.worlds == state.status.worlds
+        assert back.outputs == state.status.outputs
+        assert back.device_gen == 3
+        assert back.device_name == "sim"
+        assert back.zoom_factor == 1.0
+        assert !back.overview_active
+        let windows = ControlBackend.list_windows(state)
+        let wire = std.json.encode(windows)
+        assert wire.contains(r#""rect":{"x":-7,"y":25,"w":230,"h":110}"#)
+        assert std.json.decode<Vec<ControlWindowInfo>>(wire)? == state.windows
+    }
+}
+
+test "control shot fixtures never substitute an unredacted response or the wrong format" {
+    let state = control_fixture()
+    let target: ControlShotTarget = .Window { win_id: 17, redaction: .Some(.Agent) }
+    let output: ControlShotTarget = .Output { output_id: 6 }
+    let reply = ControlShotOutput { width: 1, height: 1, stride: 4, format: "rgba8", blake3_hex: "test", bytes_base64: .Some("AAAA/w==") }
+    state.replies.push((target, reply.clone()))
+    let wire = std.json.encode(target)
+    assert wire == r#"{"Window":{"win_id":17,"redaction":"Agent"}}"#
+    assert std.json.decode<ControlShotTarget>(wire)? == target
+    assert std.json.decode<ControlShotTarget>(r#"{"Output":{"output_id":6}}"#)? == output
+    assert (try std.json.decode<ControlShotTarget>(r#"{"Window":{"win_id":17,"redaction":"Bad"}}"#)).is_err()
+    provide { ControlBackend.Sim } {
+        let shot = ControlBackend.shot(mut state, target, "rgba8")?
+        assert std.json.decode<ControlShotOutput>(std.json.encode(shot))? == reply
+        assert (try ControlBackend.shot(mut state, target, "png")).is_err()
+        assert (try ControlBackend.shot(mut state, .Window { win_id: 17 }, "rgba8")).is_err()
+        assert (try ControlBackend.shot(mut state, .Window { win_id: 88 }, "rgba8")) is .Err(.UnknownWindow { win_id: 88 })
+        assert (try ControlBackend.shot(mut state, .Output { output_id: 11 }, "rgba8")) is .Err(.UnknownOutput { output_id: 11 })
+        assert state.shots.len() == 1
+    }
+}
+
+test "control input and actions preserve payloads in order and drain events only once" {
+    let state = control_fixture()
+    let inputs: Vec<ControlInputRequest> = [
+        .Key { world_id: 8, keycode: 38, pressed: true }
+        .PointerMotion { world_id: 8, x: -8.5, y: 26.75 }
+        .PointerButton { world_id: 8, button: 272, pressed: false }
+        .Text { world_id: 8, text: "a\\b\n" }
+    ]
+    let actions: Vec<ControlAction> = [.FocusNext, .ToggleOverview, .ZoomSet { factor: 2.5 }, .Spawn { world_id: 8, argv: ["foot", "-e", "sh"] }]
+    provide { ControlBackend.Sim } {
+        for req in std.json.decode<Vec<ControlInputRequest>>(std.json.encode(inputs))? { ControlBackend.send_input(mut state, req)? }
+        for act in std.json.decode<Vec<ControlAction>>(std.json.encode(actions))? { ControlBackend.run_action(mut state, act)? }
+        assert std.json.encode(state.inputs) == std.json.encode(inputs)
+        assert std.json.encode(state.actions) == std.json.encode(actions)
+        let status = ControlBackend.status(state)
+        assert status.overview_active
+        assert status.zoom_factor == 2.5
+        let events = ControlBackend.drain_events(mut state)
+        assert events == [.FocusChanged { win_id: .Some(17), world_id: 8 }, .OverviewToggled { active: true }]
+        assert std.json.decode<Vec<ControlEvent>>(std.json.encode(events))? == events
+        assert ControlBackend.drain_events(mut state).is_empty()
+    }
+}
+
+test "control failures do not mutate the simulated backend" {
+    let state = control_fixture()
+    provide { ControlBackend.Sim } {
+        assert (try ControlBackend.send_input(mut state, .Text { world_id: 2, text: "no" })) is .Err(.UnknownWorld { world_id: 2 })
+        assert (try ControlBackend.run_action(mut state, .ZoomSet { factor: 0.0 })).is_err()
+        let err: ControlError = .BlockedByTakeover { client_id: 91 }
+        state.failure = .Some(std.json.decode<ControlError>(std.json.encode(err))?)
+        assert (try ControlBackend.run_action(mut state, .ToggleOverview)) == .Err(err.clone())
+        assert (try ControlBackend.send_input(mut state, .Text { world_id: 8, text: "no" })) == .Err(err.clone())
+        assert (try ControlBackend.shot(mut state, .Window { win_id: 17 }, "rgba8")) == .Err(err.clone())
+        assert state.actions.is_empty()
+        assert state.inputs.is_empty()
+        assert state.shots.is_empty()
+        assert !state.status.overview_active
+    }
+}
