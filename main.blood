@@ -125,8 +125,29 @@ priv fn run_layout_self_check() -> bool fails { LayoutError } {
 
     let w1 = WinId { raw: 10 }
     let w2 = WinId { raw: 11 }
+    let w3 = WinId { raw: 12 }
     state.map_window(dp4, w1, .Proportion { ratio: 0.5 })?
     state.map_window(dp4, w2, .Proportion { ratio: 0.5 })?
+    if state.focused_window() != .Some(w2) { return false }
+
+    let rule = WindowRule {
+        matcher: .AppId { exact: "org.secret.vault" },
+        default_width: .Some(.FixedPx { px: 900 }),
+        target_output: .Some(dp4),
+        block_out: [.Agent, .Screencast],
+    }
+    let placed_out = state.map_window_with_rules(
+        hdmi2,
+        w3,
+        WindowMatchInfo { app_id: "org.secret.vault", title: "Vault", output_name: "DP-4" },
+        [rule],
+        .Proportion { ratio: 0.5 },
+    )?
+    if placed_out != dp4 { return false }
+    if !state.is_blocked_from(w3, .Agent)? || !state.is_blocked_from(w3, .Screencast)? { return false }
+    if state.is_blocked_from(w1, .Agent)? { return false }
+    state.unmap_window(w3)?
+
     state.focus_column_delta(-1)?
     state.consume_into_column()?
     state.focus_window_in_column_delta(1)?
@@ -140,17 +161,44 @@ priv fn run_layout_self_check() -> bool fails { LayoutError } {
     state.focus_workspace_delta(-1)?
     state.settle_camera(dp4, 12)?
     let geom = state.compute_geometry(dp4, 12)?
-    if geom.is_empty() { return false }
+    if geom.len() != 1 || geom[0].0 != w1 { return false }
+    let root = geom[0].1
     let scaled = state.outputs[0].to_physical_px(20)
-    let popup = resolve_popup_rect(geom[0].1, scaled, scaled, 320, 200, 3840, 2160)
-    if popup.w != 320 || popup.h != 200 { return false }
-    state.disconnect_output(hdmi2)?
+    if scaled != 30 || state.outputs[0].to_physical_px(-7) != -state.outputs[0].to_physical_px(7) { return false }
+    let popup = resolve_popup_rect(root, scaled, scaled, 320, 200, 3840, 2160)
+    if popup.x != root.x + 30 || popup.y != root.y + 30 || popup.w != 320 || popup.h != 200 { return false }
+    let sub = resolve_subsurface_rect(
+        state.outputs[0],
+        root,
+        [SubsurfaceOffset { rel_x: 10, rel_y: 4 }, SubsurfaceOffset { rel_x: 10, rel_y: 6 }],
+        100,
+        50,
+    )
+    if sub.x != root.x + 30 || sub.y != root.y + 15 || sub.w != 150 || sub.h != 75 { return false }
+    let anchored = resolve_anchored_popup(
+        state.outputs[0],
+        root,
+        PopupAnchor { anchor_rect: PixelRect { x: 10, y: 10, w: 40, h: 20 }, offset_x: 0, offset_y: 0, popup_w: 100, popup_h: 60 },
+    )
+    if anchored.w != 150 || anchored.h != 90 || anchored.x < 0 || anchored.y < 0 { return false }
+
+    // Debounced disconnect: cancel within grace, then expire past grace, then reconnect.
+    state.request_disconnect_output(hdmi2, 1000)?
+    state.tick_hotplug(2000)
+    if !state.outputs[1].connected { return false }
+    state.tick_hotplug(2600)
+    if state.outputs[1].connected { return false }
     let reconnected = state.reconnect_output(MonitorInfo { name: "HDMI-A-2", edid_key: "SEC-1080P", width: 1920, height: 1080, scale_x120: 120 })?
-    if reconnected != hdmi2 { return false }
-    let _ = state.focused_window()
+    if reconnected != hdmi2 || !state.outputs[1].connected { return false }
+
+    // Immediate disconnect + reconnect path.
+    state.disconnect_output(hdmi2)?
+    let reconnected2 = state.reconnect_output(MonitorInfo { name: "HDMI-A-2", edid_key: "SEC-1080P", width: 1920, height: 1080, scale_x120: 120 })?
+    if reconnected2 != hdmi2 { return false }
+    if state.focused_window() != .Some(w1) { return false }
     state.unmap_window(w1)?
     state.unmap_window(w2)?
-    true
+    state.focused_window() == .None
 }
 
 /// CLI dispatch: `--version`, `probe`, `probe-header`, and `doctor`.

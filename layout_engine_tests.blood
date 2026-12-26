@@ -265,6 +265,46 @@ test "windows of one column leave fullscreen in any order and keep their slots" 
     }
 }
 
+test "a background column shows the same tab after a fullscreen round trip" {
+    for focused in 0..3 {
+        let l = test_layout(1)?
+        for win in 1..=4 { l.map_window(oid(1), wid(win), HALF)? }
+        l.focus_column_delta(-3)?
+        l.consume_into_column()?
+        l.consume_into_column()?
+        l.toggle_column_tabbed()?
+        l.focus_window_in_column_delta(focused.to_i32())?
+        l.focus_column_delta(1)?
+        let before = layout_key(l)
+        for win in 1..=3 {
+            l.toggle_fullscreen(wid(win))?
+            assert l.focused_window() == .Some(wid(4))
+            l.toggle_fullscreen(wid(win))?
+            assert l.outputs[0].workspaces[0].columns[0].focused_slot == focused
+            assert layout_key(l) == before
+        }
+    }
+}
+
+test "a tab chosen while another window is fullscreen stays chosen" {
+    let l = test_layout(1)?
+    for win in 1..=4 { l.map_window(oid(1), wid(win), HALF)? }
+    l.focus_column_delta(-3)?
+    l.consume_into_column()?
+    l.consume_into_column()?
+    l.toggle_fullscreen(wid(1))?
+    l.focus_column_delta(-1)?
+    // Leaving fullscreen into the column in use does not move the user either.
+    let picked = l.clone()
+    l.toggle_fullscreen(wid(1))?
+    assert output_text(l, 1) == "@[1 2* 3][4]|"
+
+    picked.focus_window_in_column_delta(1)?
+    picked.focus_column_delta(9)?
+    picked.toggle_fullscreen(wid(1))?
+    assert picked.outputs[0].workspaces[0].columns[0].focused_slot == 2
+}
+
 test "a lone tabbed window unfullscreens to its own width, id and mode" {
     let l = test_layout(1)?
     l.map_window(oid(1), wid(1), .FixedPx { px: 500 })?
@@ -303,12 +343,17 @@ test "a column moves between landscape and portrait outputs with its windows and
     assert l.focused_window() == .Some(wid(2))
     assert rect_of(l, 2, 0, 2)? == rect(0, 960, 540, 960)
     assert rect_of(l, 2, 0, 3)? == rect(540, 960, 540, 960)
-    // A background column leaves the input focus alone.
+    // A background column leaves the input focus alone, also when it arrives beside it.
     l.move_column_to_output(wid(1), oid(2))?
     assert output_text(l, 1) == "@"
-    assert output_text(l, 2) == "@[4][2 3][1*]|"
+    assert output_text(l, 2) == "@[4][2* 3][1]|"
+    assert l.focused_window() == .Some(wid(2))
     l.move_column_to_output(wid(1), oid(2))?
-    assert output_text(l, 2) == "@[4][2 3][1*]|"
+    assert output_text(l, 2) == "@[4][2* 3][1]|"
+    // In an empty workspace it is the only thing to focus, but the input stays where it was.
+    l.move_column_to_output(wid(1), oid(1))?
+    assert output_text(l, 1) == "@[1*]|"
+    assert l.focused_window() == .Some(wid(2))
 }
 
 test "a moved fullscreen window leaves fullscreen where it is, and so do those left behind" {
@@ -327,7 +372,7 @@ test "a moved fullscreen window leaves fullscreen where it is, and so do those l
     l.move_column_to_output(wid(2), oid(2))?
     l.toggle_fullscreen(wid(3))?
     assert output_text(l, 1) == "@[3*]|"
-    assert output_text(l, 2) == "@[1][2*]|"
+    assert output_text(l, 2) == "@[1*][2]|"
 }
 
 test "unplugging lends workspaces to the other output and replugging returns them by EDID" {
@@ -392,6 +437,72 @@ test "a night with every monitor asleep loses no window and no home" {
     l.add_output(oid(9), MonitorInfo { name: "DP-9", width: 1920, height: 1080 }, .Horizontal)?
     assert output_text(l, 9) == "@[1][3*]|[2*]|"
     assert l.focused_window() == .Some(wid(3))
+}
+
+test "a monitor that returns within the grace finds nothing moved" {
+    let l = test_layout(2)?
+    for win in 1..=4 { l.map_window(oid(1), wid(win), HALF)? }
+    l.map_window(oid(2), wid(5), HALF)?
+    l.settle_camera(oid(1), 16)?
+    let before = layout_key(l)
+    let ids = l.outputs[0].workspaces.map { ws => ws.id }
+    let next_workspace = l.next_workspace
+    let rects = l.compute_geometry(oid(1), 16)?
+    l.request_disconnect_output(oid(1), 10_000)?
+    assert l.outputs[0].pending_disconnect_deadline_ms == .Some(11_500)
+    // A second report does not extend the wait, and the output works until it ends.
+    l.request_disconnect_output(oid(1), 11_000)?
+    l.tick_hotplug(11_499)
+    assert l.outputs[0].connected && l.compute_geometry(oid(1), 16)? == rects
+    assert l.reconnect_output(test_monitor(1))? == oid(1)
+    assert layout_key(l) == before
+    assert l.outputs[0].workspaces.map({ ws => ws.id }) == ids && l.next_workspace == next_workspace
+    l.tick_hotplug(std.u64.MAX)
+    assert layout_key(l) == before
+}
+
+test "a monitor gone past the grace lends its workspaces and later reclaims them" {
+    let l = test_layout(2)?
+    l.map_window(oid(1), wid(1), HALF)?
+    l.map_window(oid(2), wid(2), HALF)?
+    let before = layout_key(l)
+    l.request_disconnect_output(oid(1), 10_000)?
+    l.tick_hotplug(11_500)
+    assert !l.outputs[0].connected && l.outputs[0].pending_disconnect_deadline_ms is .None
+    assert output_text(l, 2) == "[2*]|@[1*]|"
+    assert (try l.request_disconnect_output(oid(1), 12_000)).err() == .Some(.OutputDisconnected { output_id: oid(1) })
+    assert (try l.request_disconnect_output(oid(9), 12_000)).err() == .Some(.UnknownOutput { output_id: oid(9) })
+    assert l.reconnect_output(test_monitor(1))? == oid(1)
+    assert layout_key(l) == before
+}
+
+test "sleep takes every monitor, one lasting longer than the grace, and all windows come home" {
+    let l = test_layout(3)?
+    for win in 1..=3 { l.map_window(oid(win), wid(win), HALF)? }
+    let before = layout_key(l)
+    for raw in 1..=2 { l.request_disconnect_output(oid(raw), 0)? }
+    l.request_disconnect_output(oid(3), 900)?
+    // The windows go straight to the monitor that may stay.
+    l.tick_hotplug(1500)
+    assert output_text(l, 3) == "[3*]|@[1*]|[2*]|"
+    l.tick_hotplug(2400)
+    assert !l.outputs.any({ o => o.connected })
+    assert layout_windows(l) == [1, 2, 3]
+    for raw in 1..=3 { assert l.reconnect_output(test_monitor(raw))? == oid(raw) }
+    assert layout_key(l) == before
+}
+
+test "another monitor can take the connector of one that dropped out" {
+    let l = test_layout(1)?
+    l.map_window(oid(1), wid(1), HALF)?
+    l.disconnect_grace_ms = 200
+    l.request_disconnect_output(oid(1), std.u64.MAX - 5)?
+    assert l.outputs[0].pending_disconnect_deadline_ms == .Some(std.u64.MAX)
+    let swapped = MonitorInfo { name: "DP-4", edid_key: "OTHER", width: 800, height: 600 }
+    assert (try l.reconnect_output(swapped)).err() == .Some(.NoMatchingOutput)
+    l.add_output(oid(2), swapped, .Horizontal)?
+    l.tick_hotplug(std.u64.MAX)
+    assert output_text(l, 2) == "@[1*]|"
 }
 
 test "monitors match by EDID, then by connector only when an EDID is missing" {
@@ -459,8 +570,6 @@ test "popup offsets land on the same pixel wherever the parent sits on a scaled 
     let l = test_layout(1)?
     let o: view OutputState = l.outputs[0]
     assert o.to_physical_px(7) == 11
-    assert o.to_physical_px(-7) == -10
-    assert o.to_physical_px(-1) == -1
     let offset = o.to_physical_px(7)
     for x in 0i32..50i32 {
         let parent = PixelRect { x, y: 0, w: 300, h: 300 }
@@ -468,7 +577,211 @@ test "popup offsets land on the same pixel wherever the parent sits on a scaled 
     }
 }
 
-// The state machine. Every invariant is a predicate on a single state, so each reachable state also
+priv fn scaled_output(scale_x120: u32) -> OutputState fails { LayoutError } {
+    let l = LayoutState.new()
+    l.add_output(oid(1), MonitorInfo { name: "DP-1", width: 1920, height: 1080, scale_x120 }, .Horizontal)?
+    l.outputs[0].clone()
+}
+
+test "logical lengths scale the same in both directions at every scale" {
+    for scale in [120u32, 150u32, 180u32, 240u32] {
+        let o = scaled_output(scale)?
+        for v in 0i32..500i32 {
+            assert o.to_physical_px(-v) == -o.to_physical_px(v)
+            assert (o.to_physical_px(v) * 120 - v * scale.to_i32()).abs() <= 60
+        }
+        assert o.to_physical_px(std.i32.MAX) == std.i32.MAX
+        assert o.to_physical_px(std.i32.MIN) == std.i32.MIN
+    }
+    assert scaled_output(180)?.to_physical_px(-7) == -11
+    assert scaled_output(std.u32.MAX)?.to_physical_px(std.i32.MIN) == std.i32.MIN
+}
+
+test "nested subsurfaces land where one offset of the same length would, at every scale" {
+    let root = PixelRect { x: 13, y: -7, w: 900, h: 700 }
+    let expected: Vec<(u32, PixelRect)> = [
+        (120, PixelRect { x: 16, y: -10, w: 101, h: 51 }),
+        (150, PixelRect { x: 17, y: -11, w: 126, h: 64 }),
+        (180, PixelRect { x: 18, y: -12, w: 152, h: 77 }),
+        (240, PixelRect { x: 19, y: -13, w: 202, h: 102 }),
+    ]
+    let step = SubsurfaceOffset { rel_x: 1, rel_y: -1 }
+    for item in expected {
+        let o = scaled_output(item.0)?
+        assert resolve_subsurface_rect(o, root, [step, step, step], 101, 51) == item.1
+        // Rounding each link would drift by up to half a pixel a level.
+        let chain: Vec<SubsurfaceOffset> = []
+        for depth in 1i32..40i32 {
+            chain.push(step)
+            let flat = SubsurfaceOffset { rel_x: depth, rel_y: -depth }
+            assert resolve_subsurface_rect(o, root, chain, 101, 51) == resolve_subsurface_rect(o, root, [flat], 101, 51)
+        }
+        assert resolve_subsurface_rect(o, root, [], 0, 0) == PixelRect { x: 13, y: -7, w: 0, h: 0 }
+    }
+    let far = SubsurfaceOffset { rel_x: std.i32.MAX, rel_y: std.i32.MIN }
+    let lost = resolve_subsurface_rect(scaled_output(std.u32.MAX)?, root, [far, far], std.u32.MAX, 1)
+    assert lost.x == std.i32.MAX && lost.y == std.i32.MIN && lost.w == std.i32.MAX.to_u32()
+}
+
+test "a menu opens below its anchor, flips when that does not fit, and slides as a last resort" {
+    // Logical: a 40x20 button at (10, 30) in a parent at physical (100, 100), with a 200x100 menu.
+    let button = PixelRect { x: 10, y: 30, w: 40, h: 20 }
+    let menu = PopupAnchor { anchor_rect: button, offset_x: 3, offset_y: 5, popup_w: 200, popup_h: 100 }
+    for scale in [120u32, 150u32, 180u32, 240u32] {
+        let o = scaled_output(scale)?
+        let w = o.to_physical_px(200)
+        let h = o.to_physical_px(100)
+        let near = PixelRect { x: 100, y: 100, w: 400, h: 300 }
+        let open = resolve_anchored_popup(o, near, menu)
+        assert open == PixelRect { x: 100 + o.to_physical_px(13), y: 100 + o.to_physical_px(55), w: w.to_u32(), h: h.to_u32() }
+
+        // In the far corner both axes flip: right edges align and the menu ends above the button.
+        let corner = PixelRect { x: 1800, y: 1000, w: 400, h: 300 }
+        let flipped = resolve_anchored_popup(o, corner, menu)
+        assert flipped.x + w == 1800 + o.to_physical_px(47)
+        assert flipped.y + h == 1000 + o.to_physical_px(25)
+
+        let slid = resolve_anchored_popup(o, corner, PopupAnchor { flip_x: false, flip_y: false, ..menu })
+        assert slid.x + w == 1920 && slid.y + h == 1080
+
+        // Neither side fits a menu nearly as tall as the output.
+        let tall = resolve_anchored_popup(o, near, PopupAnchor { popup_h: 1070 * 120 / scale, ..menu })
+        assert tall.y >= 0 && tall.y + tall.h.to_i32() == 1080
+
+        let huge = resolve_anchored_popup(o, near, PopupAnchor { popup_w: std.u32.MAX, popup_h: 5000, ..menu })
+        assert huge == PixelRect { x: 0, y: 0, w: 1920, h: 1080 }
+
+        // An offset of the anchor's width and minus its height is a submenu, which flips to the left.
+        let sub = PopupAnchor { offset_x: 40, offset_y: -20, ..menu }
+        assert resolve_anchored_popup(o, near, sub).x == 100 + o.to_physical_px(50)
+        assert resolve_anchored_popup(o, near, sub).y == 100 + o.to_physical_px(30)
+        assert resolve_anchored_popup(o, corner, sub).x + w == 1800 + o.to_physical_px(10)
+    }
+}
+
+test "an anchored popup always lies inside the output" {
+    let outputs = [scaled_output(120)?, scaled_output(150)?, scaled_output(180)?, scaled_output(240)?]
+    verify.property(.{ name: "anchored_popup", seed: 3873, trials: 5000 }) { mut t =>
+        let o: view OutputState = outputs[t.pick(4)]
+        let parent = PixelRect {
+            x: t.int_span(-4000, 4000).to_i32(),
+            y: t.int_span(-4000, 4000).to_i32(),
+            w: 100,
+            h: 100,
+        }
+        let anchor = PopupAnchor {
+            anchor_rect: PixelRect { x: t.int_span(-900, 900).to_i32(), y: t.int_span(-900, 900).to_i32(), w: t.pick(300).to_u32(), h: t.pick(300).to_u32() },
+            offset_x: t.int_span(-99, 99).to_i32(),
+            offset_y: t.int_span(-99, 99).to_i32(),
+            popup_w: t.pick(3000).to_u32(),
+            popup_h: t.pick(3000).to_u32(),
+            flip_x: t.bool(),
+            flip_y: t.bool(),
+        }
+        let r = resolve_anchored_popup(o, parent, anchor)
+        r.x >= 0 && r.y >= 0 && r.x.to_u32() + r.w <= o.width && r.y.to_u32() + r.h <= o.height
+    }
+}
+
+test "each selector routes a window by its own metadata" {
+    let cases: Vec<(WindowPredicate, WindowMatchInfo)> = [
+        (.AppId { exact: "mpv" }, WindowMatchInfo { app_id: "mpv" }),
+        (.AppIdPrefix { prefix: "org.gnome." }, WindowMatchInfo { app_id: "org.gnome.Maps" }),
+        (.TitleContains { needle: "Picture-in" }, WindowMatchInfo { title: "Picture-in-Picture" }),
+        (.Output { name: "HDMI-A-2" }, WindowMatchInfo { output_name: "HDMI-A-2" }),
+        // No output in the metadata means the one the window would open on.
+        (.Output { name: "DP-4" }, WindowMatchInfo { app_id: "any" }),
+        (.SpawnToken { token: "launch-7" }, WindowMatchInfo { spawn_token: "launch-7" }),
+        (.AllOf { items: [.AppId { exact: "a" }, .TitleContains { needle: "b" }] }, WindowMatchInfo { app_id: "a", title: "abc" }),
+        (.AnyOf { items: [.AppId { exact: "a" }, .TitleContains { needle: "b" }] }, WindowMatchInfo { title: "abc" }),
+    ]
+    for case in cases {
+        let l = test_layout(2)?
+        let rules = [WindowRule { matcher: case.0.clone(), target_output: .Some(oid(2)) }]
+        assert l.map_window_with_rules(oid(1), wid(1), case.1, rules, HALF)? == oid(2)
+        assert output_text(l, 2) == "@[1*]|"
+        let other = WindowMatchInfo { app_id: "x", title: "x", output_name: "x", spawn_token: "x" }
+        assert l.map_window_with_rules(oid(1), wid(2), other, rules, HALF)? == oid(1)
+        assert output_text(l, 1) == "@[2*]|"
+        assert l.focused_window() == .Some(wid(2))
+    }
+}
+
+test "later rules win on place and width, a workspace beats an output, and flags add up" {
+    let l = test_layout(2)?
+    l.map_window(oid(1), wid(1), HALF)?
+    l.focus_workspace_delta(1)?
+    l.map_window(oid(1), wid(2), HALF)?
+    let first = l.outputs[0].workspaces[0].id
+    let all: WindowPredicate = .AllOf { items: [] }
+    let rules = [
+        WindowRule { matcher: all.clone(), default_width: .Some(.FixedPx { px: 300 }), target_workspace: .Some(first), block_out: [.Agent] },
+        WindowRule { matcher: .AppId { exact: "never" }, default_width: .Some(.FixedPx { px: 1 }), block_out: [.Screencast] },
+        WindowRule { matcher: move all, default_width: .Some(.FixedPx { px: 640 }), target_output: .Some(oid(2)), block_out: [.Agent] },
+    ]
+    assert l.map_window_with_rules(oid(1), wid(3), WindowMatchInfo { app_id: "app" }, rules, HALF)? == oid(1)
+    assert output_text(l, 1) == "[1][3*]|@[2*]|"
+    assert l.focused_window() == .Some(wid(2))
+    assert l.outputs[0].workspaces[0].columns[1].width_spec is .FixedPx { px } && px == 640
+    assert l.outputs[0].workspaces[0].columns[1].windows[0].block_out == [BlockOut.Agent]
+
+    // The workspace closes: the rule falls back to its output, then to the default one.
+    l.unmap_window(wid(1))?
+    l.unmap_window(wid(3))?
+    assert l.map_window_with_rules(oid(1), wid(3), WindowMatchInfo {}, rules, HALF)? == oid(2)
+    l.disconnect_output(oid(2))?
+    assert l.map_window_with_rules(oid(1), wid(4), WindowMatchInfo {}, rules, HALF)? == oid(1)
+    assert l.map_window_with_rules(oid(1), wid(5), WindowMatchInfo {}, [], .FixedPx { px: 77 })? == oid(1)
+    assert output_text(l, 1) == "@[2][4][5*]|[3*]|"
+    assert l.outputs[0].workspaces[0].columns[2].width_spec is .FixedPx { px } && px == 77
+
+    let before = layout_key(l)
+    assert (try l.map_window_with_rules(oid(9), wid(6), WindowMatchInfo {}, rules, HALF)).err() == .Some(.UnknownOutput { output_id: oid(9) })
+    assert (try l.map_window_with_rules(oid(2), wid(6), WindowMatchInfo {}, [], HALF)).err() == .Some(.OutputDisconnected { output_id: oid(2) })
+    assert (try l.map_window_with_rules(oid(1), wid(5), WindowMatchInfo {}, rules, HALF)).err() == .Some(.DuplicateWindow { win_id: wid(5) })
+    let bad = [WindowRule { matcher: .AllOf { items: [] }, default_width: .Some(.FixedPx { px: 0 }) }]
+    assert (try l.map_window_with_rules(oid(1), wid(6), WindowMatchInfo {}, bad, HALF)).err() == .Some(.InvalidWidth)
+    assert layout_key(l) == before
+}
+
+test "a window blocked from screencasts or agents stays blocked wherever it goes" {
+    let l = test_layout(2)?
+    let rules = [
+        WindowRule { matcher: .AppId { exact: "vault" }, block_out: [.Screencast, .Agent] },
+        WindowRule { matcher: .TitleContains { needle: "private" }, block_out: [.Screencast] },
+        WindowRule { matcher: .SpawnToken { token: "human" }, block_out: [.Agent] },
+    ]
+    let _ = l.map_window_with_rules(oid(1), wid(1), WindowMatchInfo { app_id: "vault", title: "private" }, rules, HALF)?
+    let _ = l.map_window_with_rules(oid(1), wid(2), WindowMatchInfo { title: "a private chat" }, rules, HALF)?
+    let _ = l.map_window_with_rules(oid(1), wid(3), WindowMatchInfo { spawn_token: "human" }, rules, HALF)?
+    l.map_window(oid(1), wid(4), HALF)?
+    let expected = [(1u64, true, true), (2u64, true, false), (3u64, false, true), (4u64, false, false)]
+    for stage in 0..5 {
+        for item in expected {
+            assert l.is_blocked_from(wid(item.0), .Screencast)? == item.1
+            assert l.is_blocked_from(wid(item.0), .Agent)? == item.2
+        }
+        match stage {
+            0 => {
+                l.focus_column_delta(-3)?
+                l.consume_into_column()?
+                l.consume_into_column()?
+            },
+            1 => {
+                for win in 1..=3 { l.toggle_fullscreen(wid(win))? }
+            },
+            2 => l.move_column_to_output(wid(1), oid(2))?,
+            3 => {
+                for win in 1..=3 { l.toggle_fullscreen(wid(win))? }
+                l.disconnect_output(oid(1))?
+            },
+            _ => {},
+        }
+    }
+    assert (try l.is_blocked_from(wid(9), .Agent)).err() == .Some(.UnknownWindow { win_id: wid(9) })
+}
+
+// The state machine.// The state machine. Every invariant is a predicate on a single state, so each reachable state also
 // answers for the operations it could take next: a fullscreen round trip and an unplug round trip.
 
 @derive(Copy, std.Eq)
@@ -480,6 +793,10 @@ priv enum LayoutFault {
     LoseFocus
     DropConsumed
     CloneWindow
+    OverlapRects
+    WrongWidth
+    ForgetLent
+    LateCancel
 }
 
 @derive(Copy)
@@ -496,7 +813,11 @@ priv enum LayoutAct {
     ToggleFullscreen { win: u64 }
     MoveColumn { win: u64, output: u64 }
     Rotate { output: u64 }
+    /// Unplugs at once, or plugs back in what is gone or going.
     Plug { output: u64 }
+    DropOut { output: u64 }
+    /// The grace of every dropped-out output runs out.
+    Expire
     Settle { output: u64 }
 }
 
@@ -522,6 +843,11 @@ priv struct LayoutModel {
     priv windows: u64
     priv outputs: u64
     priv rotate: bool = false
+    /// Monitors also drop out, with a grace.
+    priv hotplug: bool = false
+    /// Every window is equally wide and named by position. The engine only compares window ids for
+    /// equality, so one state stands for all its renamings.
+    priv alike: bool = false
     priv guided: bool = false
     priv fault: LayoutFault = .None
 }
@@ -546,7 +872,7 @@ priv fn holds_workspace(l: LayoutState, id: WorkspaceId) -> bool {
 /// Everything a layout holds, with workspace and column ids renamed in order of appearance. Ids are
 /// only ever compared for equality, so two layouts with one key behave the same.
 priv fn layout_key(l: LayoutState) -> Vec<u64> {
-    let key: Vec<u64> = []
+    let key: Vec<u64> = Vec.with_capacity(128)
     let spaces: Vec<u64> = []
     let columns: Vec<u64> = []
     key.push(match l.focused_output { .Some(id) => id.raw + 1, .None => 0 })
@@ -556,6 +882,7 @@ priv fn layout_key(l: LayoutState) -> Vec<u64> {
     for o in l.outputs {
         key.push(o.id.raw)
         key.push(if o.connected { 1 } else { 0 })
+        key.push(o.pending_disconnect_deadline_ms ?? 0)
         key.push(if o.axis is .Vertical { 1 } else { 0 })
         key.push(o.width.to_u64() * 65536 + o.height.to_u64())
         key.push(o.active_workspace)
@@ -582,10 +909,12 @@ priv fn layout_key(l: LayoutState) -> Vec<u64> {
                 for win in col.windows {
                     key.push(win.win_id.raw)
                     key.push(if win.fullscreen { 1 } else { 0 })
+                    for kind in win.block_out { key.push(if kind is .Agent { 9_000_003 } else { 9_000_004 }) }
                     if win.saved_placement is .Some(p) {
                         key.push(label_of(mut spaces, p.workspace_id.raw))
                         key.push(label_of(mut columns, p.column_id.raw))
                         key.push(p.slot_index)
+                        key.push(if p.was_focused_slot { 1 } else { 0 })
                         key.push(width_key(p.width_spec))
                     }
                 }
@@ -595,19 +924,18 @@ priv fn layout_key(l: LayoutState) -> Vec<u64> {
     key
 }
 
-/// `layout_key` without the slot memory of columns that are not focused. A window that leaves and
-/// returns to a background column cannot tell that column it was its focused one.
-priv fn placement_key(l: LayoutState) -> Vec<u64> {
-    let flat = l.clone()
-    for o in mut flat.outputs {
+priv fn name_windows_by_position(mut l: LayoutState) {
+    let next: u64 = 1
+    for o in mut l.outputs {
         for ws in mut o.workspaces {
-            let focus = ws.focused_column
-            for c in 0..ws.columns.len() {
-                if !(focus is .Some(f) && f == c) { ws.columns[c].focused_slot = 0 }
+            for col in mut ws.columns {
+                for win in mut col.windows {
+                    win.win_id = wid(next)
+                    next += 1
+                }
             }
         }
     }
-    layout_key(flat)
 }
 
 priv fn layout_windows(l: LayoutState) -> Vec<u64> {
@@ -639,13 +967,14 @@ test "rects_overlap sees shared pixels and not shared edges" {
     assert !rects_overlap(a, PixelRect { x: 0, y: 10, w: 10, h: 1 })
 }
 
-/// No overlap, no hidden or empty stacked window, everything inside the cross edges, and the
-/// focused window wholly on screen.
-priv fn geometry_holds(o: OutputState, ws: WorkspaceState, gap_px: u32) -> bool {
+/// Names what is wrong with a workspace's rectangles, or "": windows that overlap, a stacked window
+/// missing or empty, one past the cross edges, or a focused one not wholly on screen.
+priv fn geometry_fault(o: OutputState, ws: WorkspaceState, gap_px: u32, fault: LayoutFault) -> str {
     let rects = workspace_geometry(o, ws, gap_px)
+    if fault is .OverlapRects && rects.len() > 1 { rects[1].1.x -= gap_px.to_i32() + 1 }
     let expected: u64 = 0
     for col in ws.columns { expected += if col.tabbed { 1 } else { col.windows.len() } }
-    if rects.len() != expected { return false }
+    if rects.len() != expected { return "missing" }
     let focused: Option<WinId> = .None
     if ws.focused_column is .Some(f) {
         focused = .Some(ws.columns[f].windows[ws.columns[f].focused_slot].win_id)
@@ -653,17 +982,17 @@ priv fn geometry_holds(o: OutputState, ws: WorkspaceState, gap_px: u32) -> bool 
     let seen_focus = focused is .None
     for i in 0..rects.len() {
         let r = rects[i].1
-        if r.w == 0 || r.h == 0 { return false }
+        if r.w == 0 || r.h == 0 { return "empty" }
         let inside_x = r.x >= 0 && r.x.to_i64() + r.w.to_i64() <= o.width.to_i64()
         let inside_y = r.y >= 0 && r.y.to_i64() + r.h.to_i64() <= o.height.to_i64()
         let inside_cross = if o.axis is .Horizontal { inside_y } else { inside_x }
-        if !inside_cross { return false }
+        if !inside_cross { return "bounds" }
         if focused is .Some(id) && id == rects[i].0 { seen_focus = inside_x && inside_y }
         for j in 0..i {
-            if rects_overlap(r, rects[j].1) { return false }
+            if rects_overlap(r, rects[j].1) { return "overlap" }
         }
     }
-    seen_focus
+    if seen_focus { "" } else { "offscreen" }
 }
 
 priv fn focus_holds(l: LayoutState) -> bool {
@@ -688,6 +1017,7 @@ priv fn workspaces_hold(l: LayoutState) -> bool {
     let ids: Vec<u64> = []
     for o in l.outputs {
         if o.connected && o.workspaces.is_empty() { return false }
+        if !o.connected && o.pending_disconnect_deadline_ms is .Some(_) { return false }
         if !o.connected && plugged && !o.workspaces.is_empty() { return false }
         if (o.eviction is .Some(_)) != o.workspaces.is_empty() { return false }
         for w in 0..o.workspaces.len() {
@@ -742,7 +1072,7 @@ priv fn find_state(l: LayoutState, win: u64) -> Option<TiledWindowState> {
         for ws in o.workspaces {
             for col in ws.columns {
                 for w in col.windows {
-                    if w.win_id.raw == win { return .Some(w) }
+                    if w.win_id.raw == win { return .Some(w.clone()) }
                 }
             }
         }
@@ -750,14 +1080,20 @@ priv fn find_state(l: LayoutState, win: u64) -> Option<TiledWindowState> {
     .None
 }
 
-/// Toggling fullscreen twice gives back every tiled window's exact layout, and a fullscreen window
-/// always leaves to its saved column and slot.
-priv fn fullscreen_returns(l: LayoutState) -> bool {
-    let before = placement_key(l)
+priv fn toggled(mut l: LayoutState, win: u64, fault: LayoutFault) -> bool {
+    let ok = (try l.toggle_fullscreen(wid(win))).is_ok()
+    plant_fault(mut l, .ToggleFullscreen { win }, fault)
+    ok
+}
+
+/// Toggling fullscreen twice gives back the exact layout, visible tabs included, and a fullscreen
+/// window always leaves to its saved column, slot and width.
+priv fn fullscreen_returns(l: LayoutState, fault: LayoutFault) -> bool {
+    let before = layout_key(l)
     for win in layout_windows(l) {
         let .Some(was) = find_state(l, win) else { return false }
         let next = l.clone()
-        if (try next.toggle_fullscreen(wid(win))).is_err() { return false }
+        if !toggled(mut next, win, fault) { return false }
         if next.focused_window() != l.focused_window() { return false }
         let .Some(mid) = find_state(next, win) else { return false }
         if mid.fullscreen == was.fullscreen { return false }
@@ -766,31 +1102,57 @@ priv fn fullscreen_returns(l: LayoutState) -> bool {
             let ws: view WorkspaceState = next.outputs[at.output].workspaces[at.workspace]
             if ws.id != p.workspace_id || ws.columns[at.column].id != p.column_id { return false }
             if frame_slot(ws, p.column_id, at.slot) != p.slot_index { return false }
+            if width_key(ws.columns[at.column].width_spec) != width_key(p.width_spec) { return false }
         }
         for o in next.outputs {
             for ws in o.workspaces {
-                if !geometry_holds(o, ws, 16) { return false }
+                if geometry_fault(o, ws, 16, .None) != "" { return false }
             }
         }
         if was.fullscreen { continue }
-        if (try next.toggle_fullscreen(wid(win))).is_err() { return false }
-        if placement_key(next) != before { return false }
+        if !toggled(mut next, win, fault) { return false }
+        if layout_key(next) != before { return false }
     }
     true
 }
 
 /// With every monitor plugged in, unplugging and replugging any one of them changes nothing. Only
 /// the focus of an output that showed no window stays where the unplug sent it.
-priv fn replug_returns(l: LayoutState) -> bool {
-    if l.outputs.len() < 2 || l.outputs.any({ o => !o.connected }) { return true }
+priv fn replug_returns(l: LayoutState, fault: LayoutFault) -> bool {
+    if l.outputs.len() < 2 || l.outputs.any({ o => awaits_monitor(o) }) { return true }
     let before = layout_key(l)
     for i in 0..l.outputs.len() {
         let next = l.clone()
         if (try next.disconnect_output(l.outputs[i].id)).is_err() { return false }
+        plant_fault(mut next, .Plug { output: l.outputs[i].id.raw }, fault)
         if l.focused_window() is .Some(_) && next.focused_window() != l.focused_window() { return false }
         if (try next.reconnect_output(test_monitor(l.outputs[i].id.raw))).ok() != .Some(l.outputs[i].id) { return false }
         if l.focused_window() is .None { next.focused_output = l.focused_output }
         if layout_key(next) != before { return false }
+    }
+    true
+}
+
+/// A drop-out changes nothing until its grace ends, whoever else is gone or going, and then does
+/// exactly what an unplug does.
+priv fn grace_holds(l: LayoutState, fault: LayoutFault) -> bool {
+    let before = layout_key(l)
+    for o in l.outputs {
+        if awaits_monitor(o) { continue }
+        let next = l.clone()
+        if (try next.request_disconnect_output(o.id, 5000)).is_err() { return false }
+        if fault is .LateCancel { next.tick_hotplug(6500) } else { next.tick_hotplug(0) }
+        let gone = next.clone()
+        if (try next.reconnect_output(test_monitor(o.id.raw))).ok() != .Some(o.id) { return false }
+        if layout_key(next) != before || next.next_workspace != l.next_workspace { return false }
+
+        for i in 0..gone.outputs.len() {
+            if gone.outputs[i].id != o.id { gone.outputs[i].pending_disconnect_deadline_ms = .None }
+        }
+        let cut = l.clone()
+        for other in mut cut.outputs { other.pending_disconnect_deadline_ms = .None }
+        gone.tick_hotplug(6500)
+        if (try cut.disconnect_output(o.id)).is_err() || layout_key(cut) != layout_key(gone) { return false }
     }
     true
 }
@@ -810,6 +1172,8 @@ priv fn act_name(a: LayoutAct) -> str {
         .MoveColumn { win, output } => "move column of $win to $output",
         .Rotate { output } => "rotate $output",
         .Plug { output } => "plug or unplug $output",
+        .DropOut { output } => "drop out $output",
+        .Expire => "expire",
         .Settle { output } => "settle $output",
     }
 }
@@ -832,12 +1196,14 @@ priv fn apply_act(mut l: LayoutState, a: LayoutAct) fails { LayoutError } {
             l.set_output_axis(oid(output), if turned { .Horizontal } else { .Vertical })?
         },
         .Plug { output } => {
-            if l.outputs.any({ o => o.id.raw == output && o.connected }) {
+            if l.outputs.any({ o => o.id.raw == output && !awaits_monitor(o) }) {
                 l.disconnect_output(oid(output))?
             } else {
                 let _ = l.reconnect_output(test_monitor(output))?
             }
         },
+        .DropOut { output } => l.request_disconnect_output(oid(output), 0)?,
+        .Expire => l.tick_hotplug(1500),
         .Settle { output } => l.settle_camera(oid(output), 16)?,
     }
 }
@@ -848,12 +1214,18 @@ priv fn plant_fault(mut l: LayoutState, a: LayoutAct, fault: LayoutFault) {
     let unmapped = a is .Unmap { win: _ }
     for o in mut l.outputs {
         if fault is .ForgetHome { o.eviction = .None }
+        if fault is .ForgetLent && a is .Plug { output: _ } && o.eviction is .Some(_) {
+            o.eviction = .Some(Eviction { workspaces: [], active: .None, covered: .None })
+        }
         if fault is .KeepEmptyWorkspace && unmapped { o.workspaces.push(WorkspaceState { id: WorkspaceId { raw: 9999 } }) }
         for ws in mut o.workspaces {
             if fault is .LoseFocus && unmapped && ws.columns.len() > 0 { ws.focused_column = .Some(ws.columns.len()) }
             for col in mut ws.columns {
                 if fault is .DropConsumed && a is .Consume && col.windows.len() > 1 { let _ = col.windows.try_pop() }
-                if fault is .CloneWindow && a is .Expel { col.windows.push(col.windows[0]) }
+                if fault is .CloneWindow && a is .Expel { col.windows.push(col.windows[0].clone()) }
+                if fault is .WrongWidth && a is .ToggleFullscreen { win: _ } && !col.windows[0].fullscreen {
+                    col.width_spec = .FixedPx { px: 1 }
+                }
                 for win in mut col.windows {
                     if fault is .ForgetSlot && win.saved_placement is .Some(p) {
                         win.saved_placement = .Some(SavedPlacement { slot_index: 0, ..p })
@@ -875,7 +1247,11 @@ priv fn start_walk(m: LayoutModel) -> LayoutWalk {
 /// Windows appear and vanish only by map and unmap, and a refused operation changes nothing.
 priv fn walk_step(m: LayoutModel, s: LayoutWalk, a: LayoutAct) -> LayoutWalk {
     let next = s.layout.clone()
-    let refused = (try apply_act(mut next, a)).is_err()
+    let refused = if m.alike && a is .Map { win, output } {
+        (try next.map_window(oid(output), wid(win), .FixedPx { px: 700 })).is_err()
+    } else {
+        (try apply_act(mut next, a)).is_err()
+    }
     if !refused { plant_fault(mut next, a, m.fault) }
     let want = layout_windows(s.layout)
     if !refused && a is .Map { win, output: _ } {
@@ -883,18 +1259,22 @@ priv fn walk_step(m: LayoutModel, s: LayoutWalk, a: LayoutAct) -> LayoutWalk {
         want.sort()
     }
     if !refused && a is .Unmap { win } { want.retain { w => w != win } }
-    let key = layout_key(next)
-    let broken = if refused && key != s.key {
+    let broken = if refused && layout_key(next) != s.key {
         "refused"
     } else if layout_windows(next) != want {
         "windows"
     } else {
         ""
     }
+    if m.alike { name_windows_by_position(mut next) }
+    let key = layout_key(next)
     LayoutWalk { layout: next, key, broken }
 }
 
-priv fn broken_invariants(s: LayoutWalk) -> Vec<str> {
+priv fn broken_invariants(s: LayoutWalk) -> Vec<str> { model_faults(LayoutModel { windows: 0, outputs: 0 }, s) }
+
+/// `broken_invariants`, seen through the model's planted fault and with its hotplug checks.
+priv fn model_faults(m: LayoutModel, s: LayoutWalk) -> Vec<str> {
     if s.broken != "" { return [s.broken.clone()] }
     let l: view LayoutState = s.layout
     // The later checks index by focus, so a broken focus answers alone.
@@ -907,13 +1287,17 @@ priv fn broken_invariants(s: LayoutWalk) -> Vec<str> {
     if !workspaces_hold(l) { out.push("workspaces") }
     for o in l.outputs {
         for ws in o.workspaces {
-            if !geometry_holds(o, ws, 0) || !geometry_holds(o, ws, 16) { out.push("geometry") }
+            for gap in [0u32, 16u32] {
+                let bad = geometry_fault(o, ws, gap, m.fault)
+                if bad != "" { out.push(bad) }
+            }
         }
     }
     if out.is_empty() {
         if !saved_placements_hold(l) { out.push("saved") }
-        if !fullscreen_returns(l) { out.push("fullscreen") }
-        if !replug_returns(l) { out.push("replug") }
+        if !fullscreen_returns(l, m.fault) { out.push("fullscreen") }
+        if !replug_returns(l, m.fault) { out.push("replug") }
+        if m.hotplug && !grace_holds(l, m.fault) { out.push("grace") }
     }
     out
 }
@@ -933,6 +1317,10 @@ impl verify.Model<LayoutWalk, LayoutAct> for LayoutModel {
                 out.push(.Unmap { win })
                 out.push(.ToggleFullscreen { win })
             }
+        }
+        if m.hotplug {
+            for output in 1..=m.outputs { out.push(.DropOut { output }) }
+            out.push(.Expire)
         }
         if m.guided {
             for _ in 0..4 { out.push(.Consume) }
@@ -956,8 +1344,8 @@ impl verify.Model<LayoutWalk, LayoutAct> for LayoutModel {
 
     fn step(m: Self, s: LayoutWalk, a: LayoutAct) -> Option<LayoutWalk> { .Some(walk_step(m, s, a)) }
 
-    fn check(_m: Self, s: LayoutWalk, mut broken: Vec<verify.FailureId>) {
-        for name in broken_invariants(s) { broken.push(verify.FailureId.invariant(name, .Custom("layout"))) }
+    fn check(m: Self, s: LayoutWalk, mut broken: Vec<verify.FailureId>) {
+        for name in model_faults(m, s) { broken.push(verify.FailureId.invariant(name, .Custom("layout"))) }
     }
 }
 
@@ -969,32 +1357,51 @@ priv fn layout_spec(m: LayoutModel) -> verify.Spec<LayoutModel, LayoutWalk, Layo
     verify.spec<LayoutModel, LayoutWalk, LayoutAct>(m)
 }
 
+@timeout(secs: 180)
 test "every reachable layout of two windows on two rotating, unpluggable outputs holds" {
-    let space = layout_spec(LayoutModel { windows: 2, outputs: 2, rotate: true }).explore(.{ name: "layout_2x2" })
-    assert space.is_exhausted() && space.states_len() > 1000
+    let space = layout_spec(LayoutModel { windows: 2, outputs: 2, rotate: true, alike: true }).explore(.{ name: "layout_2x2" })
+    assert space.is_exhausted() && space.states_len() > 50_000
 }
 
+@timeout(secs: 180)
+test "every reachable layout of two windows of different widths on two outputs holds" {
+    let space = layout_spec(LayoutModel { windows: 2, outputs: 2 }).explore(.{ name: "layout_2x2_mixed" })
+    assert space.is_exhausted() && space.states_len() > 20_000
+}
+
+@timeout(secs: 180)
 test "every reachable layout of three windows on one output holds" {
-    let space = layout_spec(LayoutModel { windows: 3, outputs: 1 }).explore(.{ name: "layout_3x1" })
+    let space = layout_spec(LayoutModel { windows: 3, outputs: 1, alike: true }).explore(.{ name: "layout_3x1" })
+    assert space.is_exhausted() && space.states_len() > 20_000
+}
+
+@timeout(secs: 180)
+test "every reachable layout of a window on three outputs that drop out, expire and return holds" {
+    let space = layout_spec(LayoutModel { windows: 1, outputs: 3, hotplug: true }).explore(.{ name: "layout_hotplug" })
     assert space.is_exhausted() && space.states_len() > 1000
 }
 
+@timeout(secs: 180)
 test "long random sessions of six windows on three outputs hold after every step" {
-    layout_spec(LayoutModel { windows: 6, outputs: 3, rotate: true, guided: true })
+    layout_spec(LayoutModel { windows: 6, outputs: 3, rotate: true, hotplug: true, guided: true })
         .campaign(.{ name: "layout_6x3", seed: 1071, trials: 2000, max_steps: 128 })
 }
 
 priv fn fault_proof(fault: LayoutFault) -> verify.Proof<LayoutAct> {
-    layout_spec(LayoutModel { windows: 2, outputs: 2, fault }).try_explore(.{ name: "layout_fault", max_states: .Some(20_000) }).verdict
+    layout_spec(LayoutModel { windows: 2, outputs: 2, hotplug: fault is .LateCancel, fault }).try_explore(.{ name: "layout_fault", max_states: .Some(20_000) }).verdict
 }
 
 test "the invariants catch a planted bug of each kind" {
     verify.assert_all_break([
-        verify.breaks("slot forgotten on fullscreen", fault_proof(.ForgetSlot), op: .Some("saved")),
-        verify.breaks("home forgotten on unplug", fault_proof(.ForgetHome), op: .Some("workspaces")),
+        verify.breaks("slot forgotten on fullscreen", fault_proof(.ForgetSlot), op: .Some("fullscreen")),
+        verify.breaks("home forgotten on unplug", fault_proof(.ForgetHome), op: .Some("replug")),
         verify.breaks("second empty workspace", fault_proof(.KeepEmptyWorkspace), op: .Some("workspaces")),
         verify.breaks("focus past the end", fault_proof(.LoseFocus), op: .Some("focus")),
         verify.breaks("window lost on consume", fault_proof(.DropConsumed), op: .Some("windows")),
         verify.breaks("window duplicated on expel", fault_proof(.CloneWindow), op: .Some("windows")),
+        verify.breaks("rectangles one pixel too close", fault_proof(.OverlapRects), op: .Some("overlap")),
+        verify.breaks("wrong width out of fullscreen", fault_proof(.WrongWidth), op: .Some("fullscreen")),
+        verify.breaks("lent workspaces forgotten", fault_proof(.ForgetLent), op: .Some("replug")),
+        verify.breaks("eviction inside the grace", fault_proof(.LateCancel), op: .Some("grace")),
     ])
 }

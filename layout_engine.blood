@@ -36,14 +36,18 @@ pub struct SavedPlacement {
     pub column_id: ColumnId
     pub slot_index: u64
     pub width_spec: ColumnWidthSpec
+    /// The window was its column's focused slot, so a tabbed column shows it again.
+    pub was_focused_slot: bool = true
 }
 
 /// `saved_placement` is present exactly while `fullscreen` is set.
-@derive(Copy, std.Show)
+@derive(std.Show)
 pub struct TiledWindowState {
     pub win_id: WinId
     pub fullscreen: bool = false
     pub saved_placement: Option<SavedPlacement> = .None
+    /// Who must not see the window, from the rules it opened under. No kind repeats.
+    pub block_out: Vec<BlockOut> = []
 }
 
 /// Never empty. A fullscreen window is always the only window of its column.
@@ -90,6 +94,8 @@ pub struct OutputState {
     pub workspaces: Vec<WorkspaceState>
     pub connected: bool
     pub eviction: Option<Eviction> = .None
+    /// When a reported unplug takes effect. Until then the output is connected and works as before.
+    pub pending_disconnect_deadline_ms: Option<u64> = .None
 }
 
 /// What hotplug reports about a monitor. An empty `edid_key` means it has no usable EDID.
@@ -108,6 +114,8 @@ pub struct LayoutState {
     /// Fresh ids are never reused.
     pub next_workspace: u64
     pub next_column: u64
+    /// How long a monitor may drop out, as in sleep or a link reset, before its workspaces move.
+    pub disconnect_grace_ms: u64 = 1500
 }
 
 @derive(Copy)
@@ -246,22 +254,22 @@ priv fn enter_fullscreen(mut ws: WorkspaceState, column: u64, slot: u64, fresh: 
         column_id: source,
         slot_index: frame_slot(ws, source, slot),
         width_spec: ws.columns[column].width_spec,
+        was_focused_slot: ws.columns[column].focused_slot == slot,
     }
     let tabbed = ws.columns[column].tabbed
-    let had_focus = ws.columns[column].focused_slot == slot
     let .Some(win) = take_slot(mut ws.columns[column], slot) else { return }
     let own = ColumnState {
         id: fresh,
         width_spec: saved.width_spec,
         tabbed,
-        windows: [TiledWindowState { win_id: win.win_id, fullscreen: true, saved_placement: .Some(saved) }],
+        windows: [TiledWindowState { fullscreen: true, saved_placement: .Some(saved), ..win }],
     }
     if ws.columns[column].windows.is_empty() {
         ws.columns[column] = own
         return
     }
     layout_insert_at(mut ws.columns, column + 1, move own)
-    if ws.focused_column is .Some(f) && (f > column || (f == column && had_focus)) {
+    if ws.focused_column is .Some(f) && (f > column || (f == column && saved.was_focused_slot)) {
         ws.focused_column = .Some(f + 1)
     }
 }
@@ -269,31 +277,41 @@ priv fn enter_fullscreen(mut ws: WorkspaceState, column: u64, slot: u64, fresh: 
 /// Returns a fullscreen window to its saved column, or rebuilds that column in place when every
 /// other window has left it.
 priv fn leave_fullscreen(mut ws: WorkspaceState, column: u64) {
-    let win = ws.columns[column].windows[0]
-    let .Some(saved) = win.saved_placement else { return }
-    let restored = TiledWindowState { win_id: win.win_id }
-    let home = ws.columns.find_index { c => c.id == saved.column_id }
-    let .Some(found) = home else {
+    let .Some(saved) = ws.columns[column].windows[0].saved_placement else { return }
+    ws.columns[column].windows[0].fullscreen = false
+    ws.columns[column].windows[0].saved_placement = .None
+    let home = ws.columns.find_index { c => c.id == saved.column_id } ?? column
+    if home == column {
         ws.columns[column].id = saved.column_id
         ws.columns[column].width_spec = saved.width_spec
-        ws.columns[column].windows = [restored]
-        return
-    }
-    if found == column {
-        ws.columns[column].width_spec = saved.width_spec
-        ws.columns[column].windows = [restored]
         return
     }
     let had_focus = ws.focused_column is .Some(f) && f == column
     let slot = saved.slot_index - saved_slots(ws, saved.column_id).count { s => s < saved.slot_index }
-    let _ = take_column(mut ws, column)
-    let at = if found > column { found - 1 } else { found }
-    layout_insert_at(mut ws.columns[at].windows, slot, restored)
+    let .Some(own) = take_column(mut ws, column) else { return }
+    let .Some(win) = own.windows.try_pop() else { return }
+    let at = if home > column { home - 1 } else { home }
+    layout_insert_at(mut ws.columns[at].windows, slot, move win)
+    // A column in use keeps the slot the user is on.
+    let in_use = ws.focused_column is .Some(f) && f == at
     if had_focus {
         ws.focused_column = .Some(at)
         ws.columns[at].focused_slot = slot
+    } else if saved.was_focused_slot && !in_use {
+        ws.columns[at].focused_slot = slot
     } else if ws.columns[at].focused_slot >= slot {
         ws.columns[at].focused_slot += 1
+    }
+}
+
+/// A slot chosen by hand outlives the return of a fullscreen window that had been the focused one.
+priv fn drop_slot_claims(mut ws: WorkspaceState, column_id: ColumnId) {
+    for col in mut ws.columns {
+        for win in mut col.windows {
+            if win.saved_placement is .Some(p) && p.column_id == column_id {
+                win.saved_placement = .Some(SavedPlacement { was_focused_slot: false, ..p })
+            }
+        }
     }
 }
 
@@ -439,12 +457,103 @@ priv fn workspace_geometry(o: OutputState, ws: WorkspaceState, gap_px: u32) -> V
     out
 }
 
-/// A logical length or offset in this output's physical pixels, rounded half up. Convert a popup's
-/// offset once with this, next to an already physical parent, and the two cannot drift apart.
+/// Rounds half away from zero, so a length and its negative stay the same length.
+priv fn scale_px(scale_x120: u32, logical: i64) -> i64 {
+    // Within i32 the product cannot overflow.
+    let scaled = layout_px(logical).to_i64() * scale_x120.to_i64()
+    if scaled < 0 { (scaled - 60) / 120 } else { (scaled + 60) / 120 }
+}
+
+priv fn scale_len(scale_x120: u32, logical: u32) -> u32 {
+    layout_px(scale_px(scale_x120, logical.to_i64())).to_u32()
+}
+
+/// A logical length or offset in this output's physical pixels, rounded half away from zero. Sum
+/// logical offsets first and convert once: rounded parts do not add up to the rounded whole.
 pub fn OutputState.to_physical_px(o: OutputState, logical: i32) -> i32 {
-    let scaled = logical.to_i64() * o.scale_x120.to_i64() + 60
-    let whole = scaled / 120
-    layout_px(if scaled % 120 < 0 { whole - 1 } else { whole })
+    layout_px(scale_px(o.scale_x120, logical.to_i64()))
+}
+
+/// A subsurface's logical position relative to its parent surface.
+@derive(Copy, std.Eq, std.Show)
+pub struct SubsurfaceOffset {
+    pub rel_x: i32
+    pub rel_y: i32
+}
+
+/// The physical rectangle of a surface nested in others, given the physical one of the root surface
+/// and the offsets from the root's child down to it. The size matches the buffer that
+/// `wp_fractional_scale_v1` asks for, so it is drawn without resampling.
+pub fn resolve_subsurface_rect(
+    o: OutputState,
+    root_rect: PixelRect,
+    chain: [SubsurfaceOffset],
+    width_logical: u32,
+    height_logical: u32,
+) -> PixelRect {
+    let x: i64 = 0
+    let y: i64 = 0
+    for link in chain {
+        x += link.rel_x.to_i64()
+        y += link.rel_y.to_i64()
+    }
+    PixelRect {
+        x: layout_px(root_rect.x.to_i64() + scale_px(o.scale_x120, x)),
+        y: layout_px(root_rect.y.to_i64() + scale_px(o.scale_x120, y)),
+        w: scale_len(o.scale_x120, width_logical),
+        h: scale_len(o.scale_x120, height_logical),
+    }
+}
+
+/// A menu's place, in its parent surface's logical coordinates. It opens below `anchor_rect` with
+/// left edges aligned, then moves by the offset. Flipped in x it aligns right edges and in y it opens
+/// above, each with the offset mirrored. An offset of the anchor's width makes it a submenu.
+@derive(Copy, std.Eq, std.Show)
+pub struct PopupAnchor {
+    pub anchor_rect: PixelRect
+    pub offset_x: i32
+    pub offset_y: i32
+    pub popup_w: u32
+    pub popup_h: u32
+    pub flip_x: bool = true
+    pub flip_y: bool = true
+}
+
+/// One axis of a popup: where it was asked for, else flipped if that fits whole, else slid inside.
+priv fn popup_start(asked: i64, flipped: Option<i64>, size: i64, limit: i64) -> i64 {
+    if asked >= 0 && asked + size <= limit { return asked }
+    if flipped is .Some(f) && f >= 0 && f + size <= limit { return f }
+    std.num.clamp(asked, 0i64, limit - size)
+}
+
+/// Places an anchored popup next to a physical parent rectangle, inside the output. A popup larger
+/// than the output is cut to it.
+pub fn resolve_anchored_popup(o: OutputState, parent_rect: PixelRect, anchor: PopupAnchor) -> PixelRect {
+    let w = std.num.min(scale_len(o.scale_x120, anchor.popup_w), o.width)
+    let h = std.num.min(scale_len(o.scale_x120, anchor.popup_h), o.height)
+    let left = anchor.anchor_rect.x.to_i64()
+    let top = anchor.anchor_rect.y.to_i64()
+    let right = left + anchor.anchor_rect.w.to_i64()
+    let bottom = top + anchor.anchor_rect.h.to_i64()
+    let dx = anchor.offset_x.to_i64()
+    let dy = anchor.offset_y.to_i64()
+    let px = parent_rect.x.to_i64()
+    let py = parent_rect.y.to_i64()
+    let mirror_x = px + scale_px(o.scale_x120, right - dx) - w.to_i64()
+    let mirror_y = py + scale_px(o.scale_x120, top - dy) - h.to_i64()
+    let x = popup_start(
+        px + scale_px(o.scale_x120, left + dx),
+        if anchor.flip_x { .Some(mirror_x) } else { .None },
+        w.to_i64(),
+        o.width.to_i64(),
+    )
+    let y = popup_start(
+        py + scale_px(o.scale_x120, bottom + dy),
+        if anchor.flip_y { .Some(mirror_y) } else { .None },
+        h.to_i64(),
+        o.height.to_i64(),
+    )
+    PixelRect { x: layout_px(x), y: layout_px(y), w, h }
 }
 
 /// Places a popup at an offset from its parent and slides it inside the output. A popup larger than
@@ -608,6 +717,11 @@ pub fn LayoutState.new() -> LayoutState {
     LayoutState { outputs: [], focused_output: .None, next_workspace: 1, next_column: 1 }
 }
 
+/// Whether a monitor may take this output over or its connector name: it is gone, or going.
+priv fn awaits_monitor(o: OutputState) -> bool {
+    !o.connected || o.pending_disconnect_deadline_ms is .Some(_)
+}
+
 /// The window that has keyboard focus, if any.
 pub fn LayoutState.focused_window(l: LayoutState) -> Option<WinId> {
     let .Some(id) = l.focused_output else { return .None }
@@ -623,7 +737,7 @@ pub fn LayoutState.focused_window(l: LayoutState) -> Option<WinId> {
 pub fn LayoutState.add_output(mut l: LayoutState, output_id: OutputId, info: MonitorInfo, axis: ScrollAxis) fails { LayoutError } {
     layout_check_mode(info)?
     for o in l.outputs {
-        if o.id == output_id || (o.connected && o.name == info.name) { fail .DuplicateOutput { output_id: o.id } }
+        if o.id == output_id || (!awaits_monitor(o) && o.name == info.name) { fail .DuplicateOutput { output_id: o.id } }
     }
     l.outputs.push(OutputState {
         id: output_id,
@@ -643,44 +757,84 @@ pub fn LayoutState.add_output(mut l: LayoutState, output_id: OutputId, info: Mon
     adopt_stranded(mut l, at)
 }
 
-/// Unplugs an output. Its windows move to the focused output, or to the first connected one, until
-/// it returns. With no other output they stay where they are.
+/// The output to lend workspaces to: the connected one that stays longest, so windows move once. The
+/// focused one wins a tie, else the first.
+priv fn pick_host(l: LayoutState) -> Option<u64> {
+    let host: Option<u64> = .None
+    let stays: u64 = 0
+    for i in 0..l.outputs.len() {
+        if !l.outputs[i].connected { continue }
+        let until = l.outputs[i].pending_disconnect_deadline_ms ?? std.u64.MAX
+        if host is .None || until > stays || (until == stays && l.focused_output == .Some(l.outputs[i].id)) {
+            host = .Some(i)
+            stays = until
+        }
+    }
+    host
+}
+
+priv fn unplug(mut l: LayoutState, from: u64) {
+    l.outputs[from].connected = false
+    l.outputs[from].pending_disconnect_deadline_ms = .None
+    if pick_host(l) is .Some(host) { lend_workspaces(mut l, from, host) }
+}
+
+/// Unplugs an output at once, for a removal that is known to be meant. Its windows move to the
+/// focused output, or to the first connected one, until it returns. With no other output they stay
+/// where they are.
 pub fn LayoutState.disconnect_output(mut l: LayoutState, output_id: OutputId) fails { LayoutError } {
     let from = output_index(l, output_id)?
     if !l.outputs[from].connected { fail .OutputDisconnected { output_id } }
-    l.outputs[from].connected = false
-    let focused = l.outputs.find_index { o => o.connected && l.focused_output is .Some(id) && id == o.id }
-    let host = if focused is .Some(_) { focused } else { l.outputs.find_index { o => o.connected } }
-    if host is .Some(to) { lend_workspaces(mut l, from, to) }
+    unplug(mut l, from)
 }
 
-/// The unplugged output this monitor is: by EDID, preferring the same connector among twins, or by
+/// Notes that a monitor dropped out. Nothing moves until `disconnect_grace_ms` has passed without
+/// `reconnect_output`; `tick_hotplug` then unplugs it. A repeated report keeps the first deadline.
+/// `now_ms` is any monotonic clock, the same one for both calls.
+pub fn LayoutState.request_disconnect_output(mut l: LayoutState, output_id: OutputId, now_ms: u64) fails { LayoutError } {
+    let i = output_index(l, output_id)?
+    if !l.outputs[i].connected { fail .OutputDisconnected { output_id } }
+    if l.outputs[i].pending_disconnect_deadline_ms is .Some(_) { return }
+    let grace = std.num.min(l.disconnect_grace_ms, std.u64.MAX - now_ms)
+    l.outputs[i].pending_disconnect_deadline_ms = .Some(now_ms + grace)
+}
+
+/// Unplugs every output whose grace has run out. Call it at the earliest pending deadline or later.
+pub fn LayoutState.tick_hotplug(mut l: LayoutState, now_ms: u64) {
+    for i in 0..l.outputs.len() {
+        if l.outputs[i].pending_disconnect_deadline_ms is .Some(deadline) && now_ms >= deadline { unplug(mut l, i) }
+    }
+}
+
+/// The unplugged or dropped-out output this monitor is: by EDID, preferring the same connector among twins, or by
 /// connector name when either side has no EDID.
 priv fn match_monitor(l: LayoutState, info: MonitorInfo) -> Option<u64> {
     let same_edid = l.outputs.find_index { o =>
-        !o.connected && info.edid_key != "" && o.edid_key == info.edid_key && o.name == info.name
+        awaits_monitor(o) && info.edid_key != "" && o.edid_key == info.edid_key && o.name == info.name
     }
     if same_edid is .Some(_) { return same_edid }
-    let moved = l.outputs.find_index { o => !o.connected && info.edid_key != "" && o.edid_key == info.edid_key }
+    let moved = l.outputs.find_index { o => awaits_monitor(o) && info.edid_key != "" && o.edid_key == info.edid_key }
     if moved is .Some(_) { return moved }
-    l.outputs.find_index { o => !o.connected && o.name == info.name && (info.edid_key == "" || o.edid_key == "") }
+    l.outputs.find_index { o => awaits_monitor(o) && o.name == info.name && (info.edid_key == "" || o.edid_key == "") }
 }
 
 /// Plugs a known monitor back in and returns its id. It takes back its surviving workspaces and
-/// keeps its scroll axis; mode, scale and connector follow `info`. Focus stays on its window.
+/// keeps its scroll axis; mode, scale and connector follow `info`. Focus stays on its window. Within
+/// the grace of a requested disconnect nothing had moved, and nothing does.
 pub fn LayoutState.reconnect_output(mut l: LayoutState, info: MonitorInfo) -> OutputId fails { LayoutError } {
     layout_check_mode(info)?
     for o in l.outputs {
-        if o.connected && o.name == info.name { fail .DuplicateOutput { output_id: o.id } }
+        if !awaits_monitor(o) && o.name == info.name { fail .DuplicateOutput { output_id: o.id } }
     }
     let .Some(home) = match_monitor(l, info) else { fail .NoMatchingOutput }
     let id = l.outputs[home].id
-    l.outputs[home].connected = true
     l.outputs[home].name = info.name.clone()
     if info.edid_key != "" { l.outputs[home].edid_key = info.edid_key.clone() }
     l.outputs[home].width = info.width
     l.outputs[home].height = info.height
     l.outputs[home].scale_x120 = info.scale_x120
+    l.outputs[home].pending_disconnect_deadline_ms = .None
+    l.outputs[home].connected = true
 
     let eviction = std.mem.replace(mut l.outputs[home].eviction, .None)
     if eviction is .Some(e) {
@@ -713,17 +867,78 @@ pub fn LayoutState.focus_output(mut l: LayoutState, output_id: OutputId) fails {
     l.focused_output = .Some(output_id)
 }
 
+/// Opens a window in a column of its own, focused in its workspace. Changes nothing on failure.
+priv fn open_window(mut l: LayoutState, at: WindowPath, move win: TiledWindowState, width_spec: ColumnWidthSpec) fails { LayoutError } {
+    layout_check_width(width_spec)?
+    if find_window(l, win.win_id) is .Some(_) { fail .DuplicateWindow { win_id: win.win_id } }
+    let col = ColumnState { id: fresh_column(mut l), width_spec, windows: [move win] }
+    let column = insert_after_focus(mut l.outputs[at.output].workspaces[at.workspace], move col)
+    l.outputs[at.output].workspaces[at.workspace].focused_column = .Some(column)
+    compact_workspaces(mut l, at.output)
+}
+
 /// Opens a window in its own column after the focused one of the output's active workspace, and
 /// focuses it there. The focused output does not change.
 pub fn LayoutState.map_window(mut l: LayoutState, output_id: OutputId, win_id: WinId, width_spec: ColumnWidthSpec) fails { LayoutError } {
     let output = holding_output(l, output_id)?
-    layout_check_width(width_spec)?
-    if find_window(l, win_id) is .Some(_) { fail .DuplicateWindow { win_id } }
-    let col = ColumnState { id: fresh_column(mut l), width_spec, windows: [TiledWindowState { win_id }] }
-    let active = l.outputs[output].active_workspace
-    let at = insert_after_focus(mut l.outputs[output].workspaces[active], move col)
-    l.outputs[output].workspaces[active].focused_column = .Some(at)
-    compact_workspaces(mut l, output)
+    let at = WindowPath { output, workspace: l.outputs[output].active_workspace, column: 0, slot: 0 }
+    open_window(mut l, at, TiledWindowState { win_id }, width_spec)?
+}
+
+/// Opens a window where the matching rules say and returns the output it landed on. An empty
+/// `info.output_name` matches as the default output's name.
+///
+/// Every matching rule applies in order: a later width or target replaces an earlier one, and
+/// `block_out` flags add up. A target workspace wins over a target output, and is not switched to. A
+/// target that is gone or unplugged gives way to the next best, last the default output, so a stale
+/// rule cannot lose a window. `floating` and `pinned` are for the floating layer and ignored here.
+pub fn LayoutState.map_window_with_rules(
+    mut l: LayoutState,
+    default_output: OutputId,
+    win_id: WinId,
+    info: WindowMatchInfo,
+    rules: [WindowRule],
+    fallback_width: ColumnWidthSpec,
+) -> OutputId fails { LayoutError } {
+    let fallback = output_index(l, default_output)?
+    let seen = info.clone()
+    if seen.output_name == "" { seen.output_name = l.outputs[fallback].name.clone() }
+    let width_spec = fallback_width
+    let block_out: Vec<BlockOut> = []
+    let to_output: Option<OutputId> = .None
+    let to_workspace: Option<WorkspaceId> = .None
+    for rule in rules {
+        if !rule.matcher.matches(seen) { continue }
+        if rule.default_width is .Some(w) { width_spec = w }
+        if rule.target_output is .Some(o) { to_output = .Some(o) }
+        if rule.target_workspace is .Some(ws) { to_workspace = .Some(ws) }
+        for kind in rule.block_out {
+            if !block_out.contains(kind) { block_out.push(kind) }
+        }
+    }
+    let at: Option<WindowPath> = .None
+    for output in 0..l.outputs.len() {
+        let o: view OutputState = l.outputs[output]
+        if o.workspaces.is_empty() { continue }
+        if to_workspace is .Some(id) && o.workspaces.find_index({ ws => ws.id == id }) is .Some(workspace) {
+            at = .Some(WindowPath { output, workspace, column: 0, slot: 0 })
+            break
+        }
+        if to_output == .Some(o.id) { at = .Some(WindowPath { output, workspace: o.active_workspace, column: 0, slot: 0 }) }
+    }
+    if at is .None {
+        let output = holding_output(l, default_output)?
+        at = .Some(WindowPath { output, workspace: l.outputs[output].active_workspace, column: 0, slot: 0 })
+    }
+    let .Some(place) = at else { fail .NoOutput }
+    open_window(mut l, place, TiledWindowState { win_id, block_out: move block_out }, width_spec)?
+    l.outputs[place.output].id
+}
+
+/// Whether a window must be left out of screencasts or hidden from agents.
+pub fn LayoutState.is_blocked_from(l: LayoutState, win_id: WinId, kind: BlockOut) -> bool fails { LayoutError } {
+    let p = window_path(l, win_id)?
+    l.outputs[p.output].workspaces[p.workspace].columns[p.column].windows[p.slot].block_out.contains(kind)
 }
 
 pub fn LayoutState.unmap_window(mut l: LayoutState, win_id: WinId) fails { LayoutError } {
@@ -748,7 +963,11 @@ pub fn LayoutState.focus_window_in_column_delta(mut l: LayoutState, delta: i32) 
     let .Some(f) = l.outputs[output].workspaces[active].focused_column else { return }
     let slot = l.outputs[output].workspaces[active].columns[f].focused_slot
     let len = l.outputs[output].workspaces[active].columns[f].windows.len()
-    l.outputs[output].workspaces[active].columns[f].focused_slot = layout_step_index(slot, delta, len)
+    let next = layout_step_index(slot, delta, len)
+    if next == slot { return }
+    let column_id = l.outputs[output].workspaces[active].columns[f].id
+    l.outputs[output].workspaces[active].columns[f].focused_slot = next
+    drop_slot_claims(mut l.outputs[output].workspaces[active], column_id)
 }
 
 /// Switches the focused output's workspace, stopping at the first and at the trailing empty one.
@@ -771,7 +990,7 @@ pub fn LayoutState.consume_into_column(mut l: LayoutState) fails { LayoutError }
         }
     }
     let .Some(win) = take_window(mut l.outputs[output].workspaces[active], f + 1, 0) else { return }
-    l.outputs[output].workspaces[active].columns[f].windows.push(win)
+    l.outputs[output].workspaces[active].columns[f].windows.push(move win)
 }
 
 /// Moves the focused column's last window to a column of its own after it. Focus stays on the
@@ -784,7 +1003,7 @@ pub fn LayoutState.expel_from_column(mut l: LayoutState) fails { LayoutError } {
     if len < 2 { return }
     let width_spec = l.outputs[output].workspaces[active].columns[f].width_spec
     let .Some(win) = take_window(mut l.outputs[output].workspaces[active], f, len - 1) else { return }
-    let col = ColumnState { id: fresh_column(mut l), width_spec, windows: [win] }
+    let col = ColumnState { id: fresh_column(mut l), width_spec, windows: [move win] }
     let _ = insert_after_focus(mut l.outputs[output].workspaces[active], move col)
 }
 
@@ -809,9 +1028,9 @@ pub fn LayoutState.toggle_fullscreen(mut l: LayoutState, win_id: WinId) fails { 
     }
 }
 
-/// Moves a window's whole column after the focused one of the target's active workspace and focuses
-/// it there. Input focus follows only when the column had it. A fullscreen window stays fullscreen
-/// and later leaves it in the new place.
+/// Moves a window's whole column after the focused one of the target's active workspace. A column with
+/// the input focus keeps it there; any other leaves the target's focus alone, unless the workspace
+/// was empty. A fullscreen window stays fullscreen and later leaves it in the new place.
 pub fn LayoutState.move_column_to_output(mut l: LayoutState, win_id: WinId, target_output: OutputId) fails { LayoutError } {
     let p = window_path(l, win_id)?
     let target = holding_output(l, target_output)?
@@ -824,8 +1043,8 @@ pub fn LayoutState.move_column_to_output(mut l: LayoutState, win_id: WinId, targ
     let active = l.outputs[target].active_workspace
     let target_ws = l.outputs[target].workspaces[active].id
     let column_id = l.outputs[p.output].workspaces[p.workspace].columns[p.column].id
-    let win = l.outputs[p.output].workspaces[p.workspace].columns[p.column].windows[p.slot]
-    if win.saved_placement is .Some(saved) {
+    let placement = l.outputs[p.output].workspaces[p.workspace].columns[p.column].windows[p.slot].saved_placement
+    if placement is .Some(saved) {
         close_frame_slot(mut l.outputs[p.output].workspaces[p.workspace], saved.column_id, saved.slot_index)
         l.outputs[p.output].workspaces[p.workspace].columns[p.column].windows[p.slot].saved_placement = .Some(SavedPlacement {
             workspace_id: target_ws,
@@ -839,7 +1058,9 @@ pub fn LayoutState.move_column_to_output(mut l: LayoutState, win_id: WinId, targ
     }
     let .Some(col) = take_column(mut l.outputs[p.output].workspaces[p.workspace], p.column) else { return }
     let at = insert_after_focus(mut l.outputs[target].workspaces[active], move col)
-    l.outputs[target].workspaces[active].focused_column = .Some(at)
+    if had_focus || l.outputs[target].workspaces[active].focused_column is .None {
+        l.outputs[target].workspaces[active].focused_column = .Some(at)
+    }
     if had_focus { l.focused_output = .Some(target_output) }
     compact_workspaces(mut l, p.output)
     compact_workspaces(mut l, target)
