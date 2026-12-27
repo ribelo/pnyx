@@ -1,0 +1,675 @@
+/// Compositional checks: four independent layout graphs and Desk x Stub.
+namespace bleed
+
+priv fn tid(raw: u64) -> TileId { TileId { raw } }
+priv fn one_tile(raw: u64) -> Tile { Tile { id: tid(raw), members: [wid(raw)] } }
+
+test "swallow chains survive an intermediate exit and independent group edits" {
+    let t = one_tile(1)
+    assert t.add_member(wid(2))
+    assert t.swallow(wid(1), wid(3))
+    assert t.swallow(wid(3), wid(4))
+    assert t.swallow(wid(2), wid(5))
+    assert !t.add_member(wid(1))
+    assert t.remove_member(wid(3)) == (true, false)
+    assert t.remove_member(wid(4)) == (true, false)
+    assert t.members == [wid(1), wid(5)] && t.active == 1
+    assert t.unswallow(wid(5)) == .Some(wid(2))
+    t.cycle_member(-3)
+    assert t.active_window() == .Some(wid(1)) && t.swallowed.is_empty()
+}
+
+priv fn law_kinds() -> Vec<LayoutKind> { [.Scrolling, .Dwindle, .Master, .Monocle] }
+priv fn law_view() -> PixelRect { PixelRect { x: -72, y: 33, w: 960, h: 540 } }
+
+test "all algorithms select a surviving focus on close" {
+    for kind in law_kinds() {
+        let l = WorkspaceLayout.from_tiles(kind, [one_tile(1), one_tile(2)], .Some(tid(1)))
+        l.set_viewport(law_view(), 5)
+        assert l.navigate(tid(1), .Right) == .Tile(tid(2))
+        assert l.remove(tid(1)) == .Some(one_tile(1))
+        assert l.focused_tile() == .Some(tid(2)) && l.arrange(law_view(), 5).len() == 1
+    }
+}
+
+test "group transfers and close preserve nested swallows through all layouts" {
+    for kind in law_kinds() {
+        let l = WorkspaceLayout.from_tiles(kind, [one_tile(1), one_tile(2)], .Some(tid(1)))
+        assert l.swallow(wid(1), wid(3)) && l.swallow(wid(3), wid(4))
+        assert l.op(.None, .GroupAdd { target: tid(2), win: wid(4) }) == .Some(tid(2))
+        assert l.tiles().len() == 1 && l.find_window(wid(1)) == .Some(tid(2))
+        assert l.unmap_window(wid(4)) == (true, .Some(tid(2)))
+        let _ = l.op(.None, .Unswallow { child: wid(3) })
+        assert l.tiles()[0].members == [wid(2), wid(1)]
+    }
+}
+
+priv fn same_tiles(a: Vec<Tile>, b: Vec<Tile>) -> bool {
+    if a.len() != b.len() { return false }
+    for t in a { if !b.contains(t) { return false } }
+    true
+}
+
+@derive(Copy, std.Show)
+priv enum LawFault { Clean, LoseSwitch, Leak, Overlap, NoRestore }
+
+priv fn placement_fault(l: WorkspaceLayout, r: PixelRect, gap: u32, fault: LawFault) -> str {
+    let ts = l.tiles()
+    let ps = l.arrange(r, gap)
+    if fault is .Overlap && ps.len() > 1 { ps[1].rect = ps[0].rect }
+    let drawn: Set<TileId> = Set.new()
+    for i in 0..ps.len() {
+        let p = ps[i]
+        let a = p.rect
+        if !drawn.insert(p.tile_id) || a.w == 0 || a.h == 0 { return "placement" }
+        let .Some(j) = tile_index(ts, p.tile_id) else { return "missing" }
+        if ts[j].minimized || ts[j].active_window() != .Some(p.win_id) { return "visibility" }
+        if ts[j].pseudotile is .Some((w, h)) && (a.w > std.num.max(1u32, w) || a.h > std.num.max(1u32, h)) { return "pseudo" }
+        if l.kind() is .Scrolling { continue }
+        if a.x < r.x || a.y < r.y || a.x.to_i64() + a.w.to_i64() > r.x.to_i64() + r.w.to_i64()
+            || a.y.to_i64() + a.h.to_i64() > r.y.to_i64() + r.h.to_i64() { return "outside" }
+        for k in 0..i { if rects_overlap(ps[k].rect, a) { return "overlap" } }
+    }
+    if r.w == 0 || r.h == 0 {
+        if !ps.is_empty() { return "zero" }
+    } else if visible_count(ts) > 0 && ps.is_empty() { return "blank" }
+    if r == law_view() && gap == 4 && !(l.kind() is .Scrolling) {
+        let n = visible_count(ts)
+        let count = if l.kind() is .Monocle { std.num.min(n, 1u64) } else { n }
+        if ps.len() != count { return "coverage" }
+    }
+    ""
+}
+
+priv fn directions() -> Vec<Direction> { [.Left, .Right, .Up, .Down] }
+
+priv fn layout_laws(l: WorkspaceLayout, fault: LawFault) -> str {
+    let ts = l.tiles()
+    let ids: Set<TileId> = Set.new()
+    let wins: Set<WinId> = Set.new()
+    for t in ts {
+        if !ids.insert(t.id) || t.active >= t.members.len() { return "tile" }
+        for w in t.members { if !wins.insert(w) || l.find_window(w) != .Some(t.id) { return "window" } }
+        for p in t.swallowed { if !wins.insert(p.parent) || !t.contains_window(p.child) { return "chain" } }
+        if t.minimized { continue }
+        for dir in directions() {
+            let at = t.id
+            let seen: Set<TileId> = Set.new()
+            while true {
+                if !seen.insert(at) { return "cycle" }
+                let result = l.navigate(at, dir)
+                if result is .Edge(edge) {
+                    if edge != dir { return "direction" }
+                    break
+                }
+                let .Tile(id) = result else { return "navigation" }
+                let .Some(i) = tile_index(ts, id) else { return "dead" }
+                if ts[i].minimized { return "hidden" }
+                at = id
+            }
+        }
+        let .Some(parent) = t.active_window() else { return "empty" }
+        let trial = l.clone()
+        if !trial.swallow(parent, wid(99)) { return "swallow" }
+        if !(fault is .NoRestore) {
+            if trial.unmap_window(wid(99)) != (true, .Some(t.id)) { return "restore" }
+        }
+        if trial != l { return "restore" }
+    }
+    let focus = l.focused_tile()
+    if focus is .Some(f) {
+        let .Some(i) = tile_index(ts, f) else { return "focus" }
+        if ts[i].minimized { return "focus" }
+    } else if visible_count(ts) > 0 { return "focus" }
+    let trial = l.clone()
+    let extra = trial.insert(one_tile(77), focus)
+    if trial.tiles().len() != ts.len() + 1 || trial.remove(extra) != .Some(one_tile(77)) { return "insert" }
+    if fault is .Leak { let _ = trial.insert(one_tile(77), focus) }
+    if !same_tiles(ts, trial.tiles()) { return "remove" }
+    for kind in law_kinds() {
+        let next = WorkspaceLayout.from_tiles(kind, ts, focus)
+        if fault is .LoseSwitch && !ts.is_empty() { let _ = next.remove(ts[0].id) }
+        if !same_tiles(ts, next.tiles()) || next.focused_tile() != focus || next.kind() != kind { return "switch" }
+    }
+    for r in [law_view(), PixelRect { x: 0, y: 1, w: 0, h: 2 }, PixelRect { x: 0, y: 0, w: 1, h: 1 }] {
+        for gap in [4u32, std.u32.MAX] {
+            let bad = placement_fault(l, r, gap, fault)
+            if bad != "" { return bad }
+        }
+    }
+    ""
+}
+
+// The depth belongs to the state. Every trace of up to four input operations
+// from two tiles is explored, including unbounded allocator ids within that bound.
+@derive(std.Eq)
+priv struct LawWalk { priv layout: WorkspaceLayout, priv depth: u32 = 0 }
+impl std.Hash for LawWalk {
+    fn hash(s: Self) -> u64 { std.text.show(s.layout).hash() }
+}
+
+@derive(Copy)
+priv struct LawModel { priv kind: LayoutKind, priv fault: LawFault }
+@derive(Copy, std.Show)
+priv enum LawAct { Open, Close, Minimize, Pseudo, Cycle, Child, Focus, Move, Shape, Resize }
+
+priv fn law_start(kind: LayoutKind) -> WorkspaceLayout {
+    let group = one_tile(1)
+    group.width_spec = .FixedPx { px: 360 }
+    group.block_out = [.Agent]
+    let _ = group.add_member(wid(7))
+    let _ = group.swallow(wid(1), wid(8))
+    WorkspaceLayout.from_tiles(kind, [move group, one_tile(2)], .Some(tid(1)))
+}
+
+impl verify.Model<LawWalk, LawAct> for LawModel {
+    fn init(m: Self, mut out: Vec<LawWalk>) { out.push(LawWalk { layout: law_start(m.kind) }) }
+    fn actions(_m: Self, s: LawWalk, mut out: Vec<LawAct>) {
+        if s.depth >= 4 { return }
+        out.push(.Open)
+        out.push(.Close)
+        out.push(.Minimize)
+        out.push(.Pseudo)
+        out.push(.Cycle)
+        out.push(.Child)
+        out.push(.Focus)
+        out.push(.Move)
+        out.push(.Shape)
+        out.push(.Resize)
+    }
+    fn step(m: Self, s: LawWalk, a: LawAct) -> Option<LawWalk> {
+        let l = s.layout.clone()
+        let focus = l.focused_tile()
+        match a {
+            .Open => { let _ = l.insert(one_tile(3), focus) },
+            .Close => { if focus is .Some(id) { let _ = l.remove(id) } },
+            .Minimize => { let _ = l.op(.Some(tid(2)), .ToggleMinimize) },
+            .Pseudo => { let _ = l.op(focus, .TogglePseudotile { width: 73, height: 23 }) },
+            .Cycle => { let _ = l.op(focus, .GroupCycle { delta: -1 }) },
+            .Child => { let _ = l.unmap_window(wid(8)) },
+            .Focus => { let _ = l.op(focus, .FocusDir(.Right)) },
+            .Move => { let _ = l.op(focus, .MoveDir(.Right)) },
+            .Shape => {
+                let op: LayoutOp = match m.kind {
+                    .Scrolling => .ConsumeIntoColumn,
+                    .Master => .IncMasterCount(1),
+                    .Dwindle => .ToggleSplit,
+                    .Monocle => .MoveDir(.Left),
+                }
+                let _ = l.op(focus, op)
+            },
+            .Resize => { let _ = l.op(focus, .ResizeDelta { dw: 0.1, dh: -0.1 }) },
+        }
+        .Some(LawWalk { layout: move l, depth: s.depth + 1 })
+    }
+    fn check(m: Self, s: LawWalk, mut broken: Vec<verify.FailureId>) {
+        let bad = layout_laws(s.layout, m.fault)
+        if bad != "" { broken.push(verify.FailureId.invariant(bad, .Custom("layout_laws"))) }
+    }
+}
+
+priv fn law_proof(kind: LayoutKind, fault: LawFault) -> verify.Proof<LawAct> needs { std.sys.Stdio } {
+    let run = verify.spec<LawModel, LawWalk, LawAct>(LawModel { kind, fault }).try_explore(.{ name: "layout_laws" })
+    std.sys.Stdio.eprintln("$kind $fault states=${run.space.states_len()} edges=${run.space.generated_edges()}")
+    run.verdict
+}
+
+test "layout_laws independent finite graphs" {
+    provide { std.sys.Host } {
+        for kind in law_kinds() { law_proof(kind, .Clean).assert_proved() }
+    }
+}
+
+test "layout_laws reject lossy switches, leaks, overlapping slots and missing parents" {
+    provide { std.sys.Host } {
+        verify.assert_all_break([
+            verify.breaks("lost tile", law_proof(.Scrolling, .LoseSwitch), op: .Some("switch")),
+            verify.breaks("removed tile leaked", law_proof(.Monocle, .Leak), op: .Some("remove")),
+            verify.breaks("overlap", law_proof(.Master, .Overlap), op: .Some("overlap")),
+            verify.breaks("lost parent", law_proof(.Dwindle, .NoRestore), op: .Some("restore")),
+        ])
+    }
+}
+
+test "workspace algorithms stay behind the boundary" {
+    provide { std.sys.Host } {
+        let files = std.sys.Fs.list(".")?
+        let checked: u64 = 0
+        for f in files {
+            if !f.name.ends_with(".blood") || f.name == "workspace_layout.blood" || f.name == "layout_laws_tests.blood" { continue }
+            let code = std.sys.Fs.read_text(f.name)?.replace(" ", "").replace("\n", "").replace("\t", "")
+            for pattern in [".Scrolling(", ".Dwindle(", ".Master(", ".Monocle("] { assert !code.contains(pattern) }
+            checked += 1
+        }
+        assert checked > 0
+    }
+}
+
+// Desk x Stub. Two live slots in the entire system. A and B stand for any
+// distinct algorithms: the only observable switch contract here is from_tiles.
+// This quotient keeps the desk graph independent of the four algorithm graphs.
+@derive(std.Eq, std.Show)
+priv struct StubLayout {
+    priv kind: LayoutKind = .Scrolling
+    priv slots: Vec<Tile> = []
+}
+
+priv fn StubLayout.from_tiles(kind: LayoutKind, tiles: Vec<Tile>) -> StubLayout {
+    StubLayout { kind, slots: tiles.clone() }
+}
+
+priv fn StubLayout.navigate(l: StubLayout, id: TileId, dir: Direction) -> NavResult {
+    if l.slots.len() == 2 && lateral(dir) {
+        if dir is .Right && l.slots[0].id == id { return .Tile(l.slots[1].id) }
+        if dir is .Left && l.slots[1].id == id { return .Tile(l.slots[0].id) }
+    }
+    .Edge(dir)
+}
+
+@derive(std.Eq, std.Show)
+priv struct StubWorkspace {
+    priv layout: StubLayout = StubLayout {}
+    priv floats: Vec<Tile> = []
+}
+
+priv fn StubWorkspace.empty(ws: StubWorkspace) -> bool { ws.layout.slots.is_empty() && ws.floats.is_empty() }
+
+@derive(std.Eq, std.Show)
+priv struct StubDesk {
+    priv policy: WorkspacePolicy
+    priv heads: Vec<Vec<StubWorkspace>>
+    priv focus: TileId
+}
+
+priv fn stub_start(policy: WorkspacePolicy) -> StubDesk {
+    let ws = StubWorkspace { layout: StubLayout.from_tiles(.Scrolling, [one_tile(1), one_tile(2)]) }
+    let second: Vec<StubWorkspace> = [StubWorkspace {}]
+    if policy is .Static { second.push(StubWorkspace {}) }
+    StubDesk { policy, heads: [[move ws, StubWorkspace {}], move second], focus: tid(1) }
+}
+
+priv fn StubDesk.compact(mut d: StubDesk) {
+    if d.policy is .Static { return }
+    for head in mut d.heads {
+        head.retain { ws => !ws.empty() }
+        head.push(StubWorkspace {})
+    }
+}
+
+@derive(Copy)
+priv struct StubPos { priv h: u64, priv w: u64, priv floating: bool, priv i: u64 }
+
+priv fn StubDesk.locate(d: StubDesk, id: TileId) -> Option<StubPos> {
+    for h in 0..d.heads.len() {
+        for w in 0..d.heads[h].len() {
+            let ws: view StubWorkspace = d.heads[h][w]
+            if tile_index(ws.layout.slots, id) is .Some(i) { return .Some(StubPos { h, w, floating: false, i }) }
+            if tile_index(ws.floats, id) is .Some(i) { return .Some(StubPos { h, w, floating: true, i }) }
+        }
+    }
+    .None
+}
+
+priv fn StubDesk.detach(mut d: StubDesk, p: StubPos) -> Option<Tile> {
+    if p.floating { return d.heads[p.h][p.w].floats.try_remove(p.i) }
+    d.heads[p.h][p.w].layout.slots.try_remove(p.i)
+}
+
+priv fn StubDesk.put(mut d: StubDesk, h: u64, w: u64, floating: bool, move t: Tile) {
+    if floating { d.heads[h][w].floats.push(move t) }
+    else { d.heads[h][w].layout.slots.push(move t) }
+}
+
+priv fn StubDesk.cross(mut d: StubDesk, p: StubPos, dir: Direction, transfer: bool) {
+    let h = p.h
+    let w = p.w
+    if lateral(dir) {
+        h = if dir is .Left { 0u64 } else { 1u64 }
+        if p.h == h { return }
+        w = 0
+    } else {
+        w = layout_step_index(w, if dir is .Up { -1i32 } else { 1i32 }, d.heads[h].len())
+        if p.w == w { return }
+    }
+    if transfer {
+        if d.detach(p) is .Some(t) { d.put(h, w, p.floating, move t) }
+        d.compact()
+    } else {
+        let ws: view StubWorkspace = d.heads[h][w]
+        if !ws.layout.slots.is_empty() { d.focus = ws.layout.slots[0].id }
+        else if !ws.floats.is_empty() { d.focus = ws.floats[0].id }
+    }
+}
+
+@derive(Copy, std.Show)
+priv enum StubAction { Switch, Float, Swallow, Focus(Direction), Transfer(Direction) }
+
+priv fn StubDesk.apply(mut d: StubDesk, a: StubAction) {
+    let .Some(p) = d.locate(d.focus) else { return }
+    let h = p.h
+    let w = p.w
+    match a {
+        .Switch => {
+            let kind: LayoutKind = if d.heads[h][w].layout.kind is .Scrolling { .Master } else { .Scrolling }
+            d.heads[h][w].layout = StubLayout.from_tiles(kind, d.heads[h][w].layout.slots)
+        },
+        .Float => { if d.detach(p) is .Some(t) { d.put(h, w, !p.floating, move t) } },
+        .Swallow => {
+            let .Some(tile) = d.detach(p) else { return }
+            let t = tile.clone()
+            let child = wid(t.id.raw + 2)
+            if t.swallowed.is_empty() { let _ = t.swallow(wid(t.id.raw), child) }
+            else { let _ = t.remove_member(child) }
+            if p.floating { layout_insert_at(mut d.heads[h][w].floats, p.i, move t) }
+            else { layout_insert_at(mut d.heads[h][w].layout.slots, p.i, move t) }
+        },
+        .Focus(dir) | .Transfer(dir) => {
+            let transfer = a is .Transfer(_)
+            let nav = d.heads[h][w].layout.navigate(d.focus, dir)
+            match nav {
+                .Tile(id) => {
+                    if transfer { d.heads[h][w].layout.slots.swap(0, 1) }
+                    else { d.focus = id }
+                },
+                .Edge(edge) => d.cross(p, edge, transfer),
+            }
+        },
+    }
+}
+
+/// Live client lifetimes win over snapshots. Keep the saved switch, floating
+/// layer, order and focus for survivors, without resurrecting closed children.
+priv fn stub_rebase(snapshot: StubDesk, live: StubDesk) -> StubDesk {
+    let d = snapshot.clone()
+    for head in mut d.heads {
+        for ws in mut head {
+            ws.layout.slots.retain { t => live.locate(t.id).is_some() }
+            ws.floats.retain { t => live.locate(t.id).is_some() }
+        }
+    }
+    for h in 0..live.heads.len() {
+        for w in 0..live.heads[h].len() {
+            let ws: view StubWorkspace = live.heads[h][w]
+            for t in ws.layout.slots {
+                if d.locate(t.id) is .Some(p) {
+                    if p.floating { d.heads[p.h][p.w].floats[p.i] = t.clone() }
+                    else { d.heads[p.h][p.w].layout.slots[p.i] = t.clone() }
+                } else { d.put(h, std.num.min(w, d.heads[h].len() - 1), false, t.clone()) }
+            }
+            for t in ws.floats {
+                if d.locate(t.id) is .Some(p) {
+                    if p.floating { d.heads[p.h][p.w].floats[p.i] = t.clone() }
+                    else { d.heads[p.h][p.w].layout.slots[p.i] = t.clone() }
+                } else { d.put(h, std.num.min(w, d.heads[h].len() - 1), true, t.clone()) }
+            }
+        }
+    }
+    d.compact()
+    if d.locate(d.focus).is_none() { d.focus = live.focus }
+    d
+}
+
+@derive(std.Eq)
+priv struct StubRing {
+    priv past: Vec<StubDesk> = []
+    priv future: Vec<StubDesk> = []
+}
+
+priv fn stub_push(mut side: Vec<StubDesk>, d: StubDesk) {
+    if side.len() == 2 { let _ = side.try_remove(0) }
+    side.push(d.clone())
+}
+
+priv fn StubRing.record(mut r: StubRing, before: StubDesk) {
+    stub_push(mut r.past, before)
+    r.future.clear()
+}
+
+priv fn StubRing.travel(mut r: StubRing, live: StubDesk, undo: bool) -> StubDesk {
+    let saved = if undo { try r.past.pop() } else { try r.future.pop() }
+    let .Ok(s) = saved else { return live.clone() }
+    if undo { stub_push(mut r.future, live) } else { stub_push(mut r.past, live) }
+    s.clone()
+}
+
+priv fn desk_stub_fault(d: StubDesk) -> str {
+    if d.heads.len() != 2 || d.locate(d.focus).is_none() { return "focus" }
+    let ids: Set<TileId> = Set.new()
+    let wins: Set<WinId> = Set.new()
+    for head in d.heads {
+        if head.is_empty() || (d.policy is .Static && head.len() != 2) { return "policy" }
+        for w in 0..head.len() {
+            let ws: view StubWorkspace = head[w]
+            if d.policy is .Dynamic && ws.empty() != (w + 1 == head.len()) { return "policy" }
+            for layer in [ws.layout.slots.clone(), ws.floats.clone()] {
+                for t in layer {
+                    if !ids.insert(t.id) || !t.contains_window(wid(t.id.raw)) || t.members.len() != 1 { return "ownership" }
+                    for win in t.members { if !wins.insert(win) { return "duplicate" } }
+                    for pair in t.swallowed { if !wins.insert(pair.parent) || !t.members.contains(pair.child) { return "swallow" } }
+                }
+            }
+        }
+    }
+    if ids.len() != 2 || !ids.contains(tid(1)) || !ids.contains(tid(2)) { return "stranded" }
+    ""
+}
+
+// Check transition laws before state interning. History is quantified locally,
+// not multiplied into the reachable graph of topology and client states.
+priv fn desk_edge_fault(before: StubDesk, after: StubDesk, a: StubAction, corrupt: bool) -> str {
+    let bad = desk_stub_fault(after)
+    if bad != "" { return bad }
+    let .Some(p) = before.locate(before.focus) else { return "source" }
+    let .Some(q) = after.locate(after.focus) else { return "target" }
+    if !(a is .Focus(_)) && before.focus != after.focus { return "focus" }
+    if a is .Float && (p.h != q.h || p.w != q.w || p.floating == q.floating) { return "floating" }
+    if a is .Switch {
+        let x: view StubWorkspace = before.heads[p.h][p.w]
+        let y: view StubWorkspace = after.heads[q.h][q.w]
+        if x.floats != y.floats || x.layout.slots != y.layout.slots || x.layout.kind == y.layout.kind { return "switch" }
+    }
+    if a is .Swallow {
+        if p.floating != q.floating || p.h != q.h || p.w != q.w || p.i != q.i { return "swallow" }
+        let restored = after.clone()
+        restored.apply(.Swallow)
+        if before == after || restored != before { return "swallow" }
+    }
+    if a is .Focus(_) || a is .Transfer(_) {
+        let dir = match a { .Focus(x) | .Transfer(x) => x, _ => Direction.Left }
+        let nav = before.heads[p.h][p.w].layout.navigate(before.focus, dir)
+        if nav is .Tile(next) && a is .Focus(_) && after.focus != next { return "local" }
+        if nav is .Edge(edge) {
+            let h = p.h.to_i64() + (if edge is .Left { -1i64 } else if edge is .Right { 1i64 } else { 0i64 })
+            let w = if lateral(edge) { 0i64 } else { p.w.to_i64() + (if edge is .Up { -1i64 } else { 1i64 }) }
+            if h < 0 || h >= 2 || w < 0 || w >= before.heads[h.to_u64()].len().to_i64() {
+                if before != after { return "boundary" }
+            } else if a is .Focus(_) && before.heads[h.to_u64()][w.to_u64()].empty() {
+                if before != after { return "empty" }
+            } else {
+                let expected = w.to_u64()
+                if before.policy is .Dynamic && a is .Transfer(.Down) {
+                    let src: view StubWorkspace = before.heads[p.h][p.w]
+                    if src.layout.slots.len() + src.floats.len() == 1 { expected -= 1 }
+                }
+                if h.to_u64() != q.h || expected != q.w { return "cross" }
+            }
+        }
+    }
+    let ring = StubRing {}
+    ring.record(before)
+    let back = ring.travel(after, true)
+    if corrupt && a is .Switch { back.focus = tid(99) }
+    if back != before || ring.travel(back, false) != after { return "history" }
+    let rebased = stub_rebase(before, after)
+    if a is .Swallow {
+        if rebased != after { return "live-child" }
+    } else if rebased != before { return "rebase" }
+    ""
+}
+
+@derive(std.Eq)
+priv struct StubWalk { priv desk: StubDesk, priv fault: str = "" }
+impl std.Hash for StubWalk {
+    fn hash(s: Self) -> u64 { std.text.show(s.desk).hash() }
+}
+@derive(Copy)
+priv struct DeskStubModel { priv corrupt: bool }
+impl verify.Model<StubWalk, StubAction> for DeskStubModel {
+    fn init(_m: Self, mut out: Vec<StubWalk>) {
+        for policy in [WorkspacePolicy.Dynamic, WorkspacePolicy.Static] { out.push(StubWalk { desk: stub_start(policy) }) }
+    }
+    fn actions(_m: Self, _s: StubWalk, mut out: Vec<StubAction>) {
+        out.push(.Switch)
+        out.push(.Float)
+        out.push(.Swallow)
+        for dir in directions() { out.push(.Focus(dir)); out.push(.Transfer(dir)) }
+    }
+    fn step(m: Self, s: StubWalk, a: StubAction) -> Option<StubWalk> {
+        let desk = s.desk.clone()
+        desk.apply(a)
+        let fault = desk_edge_fault(s.desk, desk, a, m.corrupt)
+        .Some(StubWalk { desk: move desk, fault: move fault })
+    }
+    fn check(_m: Self, s: StubWalk, mut broken: Vec<verify.FailureId>) {
+        if s.fault != "" { broken.push(verify.FailureId.invariant(s.fault, .Custom("desk_stub"))) }
+    }
+}
+
+test "Desk x Stub exhausts both workspace policies and catches corrupt undo" {
+    provide { std.sys.Host } {
+        for corrupt in [false, true] {
+            let run = verify.spec<DeskStubModel, StubWalk, StubAction>(DeskStubModel { corrupt }).try_explore(.{ name: "desk_stub" })
+            std.sys.Stdio.eprintln("Desk corrupt=$corrupt states=${run.space.states_len()} edges=${run.space.generated_edges()}")
+            if corrupt { verify.assert_all_break([verify.breaks("wrong snapshot", run.verdict, op: .Some("history"))]) }
+            else { run.verdict.assert_proved() }
+        }
+    }
+}
+
+test "scrolling keeps the selected tab, expels to the right and settles the camera on both axes" {
+    for axis in [ScrollAxis.Horizontal, ScrollAxis.Vertical] {
+        let l = WorkspaceLayout.new(.Scrolling, axis)
+        for id in 1..=4 { let _ = l.insert(one_tile(id), .None) }
+        let r = law_view()
+        l.set_viewport(r, 0)
+        let ps = l.arrange(r, 0)
+        if axis is .Horizontal { assert ps[0].rect.x == r.x - 960 && ps[3].rect.x == r.x + 480 }
+        else { assert ps[0].rect.y == r.y - 540 && ps[3].rect.y == r.y + 270 }
+        let _ = l.op(.Some(tid(1)), .ConsumeIntoColumn)
+        let _ = l.op(.None, .ToggleColumnTabbed)
+        assert l.arrange(r, 0).len() == 3
+        assert l.op(.None, .FocusDir(.Down)) == .Some(tid(2))
+        assert l.arrange(r, 0)[0].win_id == wid(2)
+        assert l.move_tile(tid(2), .Down) == .Some(.Down)
+        let _ = l.op(.None, .ExpelFromColumn)
+        assert l.arrange(r, 0).len() == 4 && l.navigate(tid(2), .Left) == .Tile(tid(1))
+        assert l.resize(tid(1), 0.25, 0.25)
+        assert l.tiles()[0].width_spec == .Proportion { ratio: 0.75 }
+    }
+}
+
+test "dwindle splits the focused leaf by aspect and compacts after interior collapse" {
+    let l = WorkspaceLayout.new(.Dwindle)
+    let r = law_view()
+    l.set_viewport(r, 0)
+    let _ = l.insert(one_tile(1), .None)
+    let _ = l.insert(one_tile(2), .Some(tid(1)))
+    let _ = l.insert(one_tile(3), .Some(tid(1)))
+    assert l.navigate(tid(1), .Down) == .Tile(tid(3))
+    assert l.navigate(tid(3), .Right) == .Tile(tid(2))
+    assert l.resize(tid(3), 0.1, 0.1)
+    let _ = l.op(.None, .ToggleSplit)
+    assert l.navigate(tid(1), .Right) == .Tile(tid(3))
+    assert l.move_tile(tid(3), .Right).is_none()
+    assert l.navigate(tid(3), .Right) == .Edge(.Right)
+    let _ = l.remove(tid(3))
+    assert l.arrange(r, 0).len() == 2
+    let .Dwindle(d) = l else { assert false; return }
+    assert d.nodes.len() == 3 && d.root == .Some(0)
+}
+
+test "master rotates, swaps and promotes in order without dropping configured count" {
+    let l = WorkspaceLayout.from_tiles(.Master, [one_tile(1), one_tile(2), one_tile(3)], .Some(tid(3)))
+    let _ = l.op(.None, .SwapMaster)
+    assert l.tiles()[0].id == tid(3)
+    for (orientation, dir) in [(MasterOrientation.Left, Direction.Right), (.Right, .Left), (.Top, .Down), (.Bottom, .Up)] {
+        l.set_master_orientation(orientation)
+        assert l.navigate(tid(3), dir) is .Tile(_)
+        assert placement_fault(l, law_view(), 4, .Clean) == ""
+    }
+    let _ = l.op(.None, .SetMasterFactor(2.0))
+    let _ = l.op(.None, .IncMasterCount(1))
+    let _ = l.remove(tid(3))
+    let .Master(m) = l else { assert false; return }
+    assert m.masters.len() == 2 && m.slaves.is_empty() && m.master_factor == 0.85
+    assert m.masters[0].id == tid(2) && m.masters[1].id == tid(1)
+}
+
+test "monocle skips minimized slots and centers the clamped pseudotile" {
+    let l = WorkspaceLayout.from_tiles(.Monocle, [one_tile(1), one_tile(2), one_tile(3)], .Some(tid(2)))
+    assert l.op(.None, .ToggleMinimize) == .Some(tid(1))
+    assert l.navigate(tid(1), .Right) == .Tile(tid(3))
+    assert l.move_tile(tid(1), .Right).is_none()
+    assert l.navigate(tid(1), .Down) == .Edge(.Down)
+    let _ = l.op(.None, .TogglePseudotile { width: 100, height: 10000 })
+    let ps = l.arrange(law_view(), 10)
+    assert ps.len() == 1 && ps[0].rect == PixelRect { x: 358, y: 43, w: 100, h: 520 }
+}
+
+test "all sixteen switches preserve the entire grouped tile snapshot" {
+    for kind in law_kinds() {
+        let l = law_start(kind)
+        let _ = l.op(.Some(tid(2)), .ToggleMinimize)
+        let _ = l.op(.Some(tid(1)), .TogglePseudotile { width: 11, height: 22 })
+        for target in law_kinds() {
+            let next = WorkspaceLayout.from_tiles(target, l.tiles(), l.focused_tile())
+            assert next.kind() == target && next.focused_tile() == .Some(tid(1))
+            assert same_tiles(l.tiles(), next.tiles())
+        }
+    }
+}
+
+test "randomized viewports, large gaps, splits and minimization never emit invalid pixels" {
+    verify.property(.{ name: "layout_pixels", seed: 14501, trials: 2000 }) { mut tape =>
+        let kinds = law_kinds()
+        let l = WorkspaceLayout.new(kinds[tape.pick(4)], test_axis(tape.pick(2)))
+        let r = PixelRect { x: -300, y: 3, w: tape.pick(800).to_u32(), h: tape.pick(800).to_u32() }
+        let gap = tape.pick(10000).to_u32()
+        l.set_viewport(r, gap)
+        let count = tape.pick(10) + 1
+        for i in 1..=count {
+            let t = one_tile(i)
+            t.minimized = tape.pick(4) == 0
+            t.pseudotile = .Some((tape.pick(600).to_u32(), tape.pick(600).to_u32()))
+            let _ = l.insert(t, .Some(tid(tape.pick(i) + 1)))
+        }
+        let _ = l.remove(tid(tape.pick(count) + 1))
+        placement_fault(l, r, gap, .Clean) == ""
+    }
+}
+
+test "Desk ring spans switches and floating while rebase respects a later live swallow" {
+    let ring = StubRing {}
+    let d = stub_start(.Dynamic)
+    ring.record(d)
+    d.apply(.Switch)
+    let switched = d.clone()
+    ring.record(d)
+    d.apply(.Float)
+    let floated = d.clone()
+    let back = ring.travel(d, true)
+    assert back == switched
+    let first = ring.travel(back, true)
+    assert first == stub_start(.Dynamic)
+    let again = ring.travel(first, false)
+    assert ring.travel(again, false) == floated
+    d.apply(.Swallow)
+    let expected = first.clone()
+    expected.apply(.Swallow)
+    assert stub_rebase(first, d) == expected
+    let _ = d.heads[0][0].floats.try_remove(0)
+    d.focus = tid(2)
+    let rebased = stub_rebase(first, d)
+    assert rebased.locate(tid(1)).is_none() && rebased.focus == tid(2)
+    assert stub_rebase(rebased, floated).locate(tid(1)).is_some()
+}

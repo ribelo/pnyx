@@ -87,3 +87,102 @@ pub struct WindowRule {
     pub pinned: bool = false
     pub block_out: Vec<BlockOut> = []
 }
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub struct TileId { pub raw: u64 }
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub enum Direction { Left, Right, Up, Down }
+
+@derive(Copy, std.Eq, std.Show)
+pub enum NavResult { Tile(TileId), Edge(Direction) }
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub enum WorkspacePolicy { Dynamic, Static }
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub enum LayoutKind { Scrolling, Dwindle, Master, Monocle }
+
+@derive(Copy, std.Eq, std.Show)
+pub enum MasterOrientation { Left, Right, Top, Bottom }
+
+@derive(Copy, std.Eq, std.Show)
+pub struct SwallowPair { pub parent: WinId, pub child: WinId }
+
+/// One stable placement, independent of both its current client and its algorithm.
+/// Only visible chain heads occupy member slots. Hidden parents still own their ids.
+@derive(std.Eq, std.Show)
+pub struct Tile {
+    pub id: TileId
+    pub members: Vec<WinId>
+    pub active: u64 = 0
+    pub minimized: bool = false
+    pub pseudotile: Option<(u32, u32)> = .None
+    pub swallowed: Vec<SwallowPair> = []
+    pub width_spec: ColumnWidthSpec = .Proportion { ratio: 0.5 }
+    pub block_out: Vec<BlockOut> = []
+}
+
+pub fn Tile.active_window(t: Tile) -> Option<WinId> { t.members.get_cloned(t.active) }
+
+pub fn Tile.contains_window(t: Tile, win: WinId) -> bool {
+    t.members.contains(win) || (t.swallowed.any { p => p.parent == win })
+}
+
+pub fn Tile.swallow(mut t: Tile, parent: WinId, child: WinId) -> bool {
+    if t.contains_window(child) { return false }
+    for i in 0..t.members.len() {
+        if t.members[i] != parent { continue }
+        t.swallowed.push(SwallowPair { parent, child })
+        t.members[i] = child
+        return true
+    }
+    false
+}
+
+pub fn Tile.unswallow(mut t: Tile, child: WinId) -> Option<WinId> {
+    for i in 0..t.members.len() {
+        if t.members[i] != child { continue }
+        for j in 0..t.swallowed.len() {
+            if t.swallowed[j].child != child { continue }
+            let parent = t.swallowed[j].parent
+            let _ = t.swallowed.try_remove(j)
+            t.members[i] = parent
+            return .Some(parent)
+        }
+    }
+    .None
+}
+
+pub fn Tile.add_member(mut t: Tile, win: WinId) -> bool {
+    if t.contains_window(win) { return false }
+    t.active = t.members.len()
+    t.members.push(win)
+    true
+}
+
+/// If an intermediate parent exits first, splice it out of its own chain only.
+pub fn Tile.remove_member(mut t: Tile, win: WinId) -> (bool, bool) {
+    if t.unswallow(win).is_some() { return (true, false) }
+    for i in 0..t.members.len() {
+        if t.members[i] != win { continue }
+        let _ = t.members.try_remove(i)
+        if t.active > 0 && (t.active > i || t.active == t.members.len()) { t.active -= 1 }
+        return (true, t.members.is_empty())
+    }
+    for i in 0..t.swallowed.len() {
+        if t.swallowed[i].parent != win { continue }
+        let child = t.swallowed[i].child
+        let _ = t.swallowed.try_remove(i)
+        for pair in mut t.swallowed {
+            if pair.child == win { pair.child = child }
+        }
+        return (true, false)
+    }
+    (false, false)
+}
+
+pub fn Tile.cycle_member(mut t: Tile, delta: i32) {
+    let n = t.members.len().to_i64()
+    if n > 0 { t.active = ((t.active.to_i64() + delta.to_i64() % n + n) % n).to_u64() }
+}

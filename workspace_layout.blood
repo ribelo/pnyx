@@ -1,0 +1,864 @@
+/// Plane A. Only this module dispatches on the workspace algorithm. Desk owns
+/// crossing, output topology, floats and history; a layout sees just its tiles.
+namespace bleed
+
+@derive(Copy, std.Eq, std.Show)
+pub enum LayoutOp {
+    FocusDir(Direction)
+    MoveDir(Direction)
+    ResizeDelta { dw: f32, dh: f32 }
+    GroupAdd { target: TileId, win: WinId }
+    GroupRemove { win: WinId }
+    GroupCycle { delta: i32 }
+    ConsumeIntoColumn
+    ExpelFromColumn
+    ToggleColumnTabbed
+    ToggleSplit
+    SwapMaster
+    IncMasterCount(i32)
+    SetMasterFactor(f32)
+    ToggleMinimize
+    TogglePseudotile { width: u32, height: u32 }
+    Swallow { parent: WinId, child: WinId }
+    Unswallow { child: WinId }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct TilePlacement { pub tile_id: TileId, pub win_id: WinId, pub rect: PixelRect }
+
+@derive(std.Eq, std.Show)
+pub struct ScrollingColumn {
+    pub id: ColumnId
+    pub width_spec: ColumnWidthSpec
+    pub tabbed: bool = false
+    pub tiles: Vec<Tile>
+    pub focused_slot: u64 = 0
+}
+
+@derive(std.Eq, std.Show)
+pub struct ScrollingLayout {
+    pub columns: Vec<ScrollingColumn> = []
+    pub axis: ScrollAxis = .Horizontal
+    pub camera_main_px: i32 = 0
+    pub next_column: u64 = 1
+    pub focused: Option<TileId> = .None
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct DwindleSplit {
+    pub horizontal: bool
+    pub ratio: f32 = 0.5
+    pub first: u64
+    pub second: u64
+}
+
+@derive(std.Eq, std.Show)
+pub enum DwindleNode { Leaf(Tile), Split(DwindleSplit) }
+
+/// The geometry used for input is explicit: arrange is a read, not a hidden
+/// write. Before Desk supplies an output, use landscape logical coordinates.
+@derive(Copy, std.Eq, std.Show)
+priv struct InputView {
+    priv rect: PixelRect = PixelRect { x: 0, y: 0, w: 1920, h: 1080 }
+    priv gap: u32 = 0
+}
+
+@derive(std.Eq, std.Show)
+pub struct DwindleLayout {
+    pub nodes: Vec<DwindleNode> = []
+    pub root: Option<u64> = .None
+    pub preserve_split: bool = true
+    pub focused: Option<TileId> = .None
+    priv input: InputView = InputView {}
+}
+
+@derive(std.Eq, std.Show)
+pub struct MasterLayout {
+    pub masters: Vec<Tile> = []
+    pub slaves: Vec<Tile> = []
+    pub master_count: u32 = 1
+    pub master_factor: f32 = 0.55
+    pub orientation: MasterOrientation = .Left
+    pub focused: Option<TileId> = .None
+    priv input: InputView = InputView {}
+}
+
+@derive(std.Eq, std.Show)
+pub struct MonocleLayout {
+    pub tiles: Vec<Tile> = []
+    pub active: u64 = 0
+}
+
+@derive(std.Eq, std.Show)
+pub enum WorkspaceLayout {
+    Scrolling(ScrollingLayout)
+    Dwindle(DwindleLayout)
+    Master(MasterLayout)
+    Monocle(MonocleLayout)
+}
+
+pub fn WorkspaceLayout.new(kind: LayoutKind, axis: ScrollAxis = .Horizontal) -> WorkspaceLayout {
+    match kind {
+        .Scrolling => .Scrolling(ScrollingLayout { axis }),
+        .Dwindle => .Dwindle(DwindleLayout {}),
+        .Master => .Master(MasterLayout {}),
+        .Monocle => .Monocle(MonocleLayout {}),
+    }
+}
+
+pub fn WorkspaceLayout.kind(l: WorkspaceLayout) -> LayoutKind {
+    match l {
+        .Scrolling(_) => .Scrolling,
+        .Dwindle(_) => .Dwindle,
+        .Master(_) => .Master,
+        .Monocle(_) => .Monocle,
+    }
+}
+
+priv fn tile_index(ts: Vec<Tile>, id: TileId) -> Option<u64> {
+    for i in 0..ts.len() { if ts[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn after_tile(ts: Vec<Tile>, focus: Option<TileId>) -> u64 {
+    if focus is .Some(id) && tile_index(ts, id) is .Some(i) { return i + 1 }
+    ts.len()
+}
+
+priv fn visible_slot(ts: Vec<Tile>, preferred: u64) -> Option<u64> {
+    if preferred < ts.len() && !ts[preferred].minimized { return .Some(preferred) }
+    for i in 0..ts.len() { if !ts[i].minimized { return .Some(i) } }
+    .None
+}
+
+priv fn visible_count(ts: Vec<Tile>) -> u64 {
+    let n: u64 = 0
+    for t in ts { if !t.minimized { n += 1 } }
+    n
+}
+
+priv fn backwards(dir: Direction) -> bool { dir is .Left || dir is .Up }
+priv fn lateral(dir: Direction) -> bool { dir is .Left || dir is .Right }
+
+priv fn stack_nav(ts: Vec<Tile>, i: u64, dir: Direction) -> NavResult {
+    let j = i
+    while true {
+        if backwards(dir) {
+            if j == 0 { break }
+            j -= 1
+        } else {
+            j += 1
+            if j >= ts.len() { break }
+        }
+        if !ts[j].minimized { return .Tile(ts[j].id) }
+    }
+    .Edge(dir)
+}
+
+// A zero extent is a real empty slot, never a request for a fabricated pixel.
+priv fn axis_slice(r: PixelRect, x_axis: bool, at: i64, size: i64) -> PixelRect {
+    if x_axis { return PixelRect { x: layout_px(r.x.to_i64() + at), w: size.to_u32(), ..r } }
+    PixelRect { y: layout_px(r.y.to_i64() + at), h: size.to_u32(), ..r }
+}
+
+priv fn axis_len(r: PixelRect, x_axis: bool) -> i64 {
+    if x_axis { r.w.to_i64() } else { r.h.to_i64() }
+}
+
+priv fn outer_gap(r: PixelRect, gap: u32, count: u64) -> i64 {
+    let span = std.num.min(r.w, r.h).to_i64()
+    std.num.min(gap.to_i64(), std.num.max(0i64, span - count.to_i64()) / (std.num.max(count.to_i64(), 1i64) + 1))
+}
+
+priv fn inset_slot(r: PixelRect, g: i64) -> PixelRect {
+    axis_slice(axis_slice(r, true, g, r.w.to_i64() - 2 * g), false, g, r.h.to_i64() - 2 * g)
+}
+
+priv fn split_slot(r: PixelRect, horizontal: bool, ratio: f32, gap: i64) -> (PixelRect, PixelRect) {
+    let span = axis_len(r, horizontal)
+    let g = std.num.min(gap, std.num.max(0i64, span - 2))
+    let n = span - g
+    let a = if n < 2 { n } else { std.num.clamp((n.to_f64() * ratio.to_f64()).to_i64(), 1i64, n - 1) }
+    (axis_slice(r, horizontal, 0, a), axis_slice(r, horizontal, a + g, n - a))
+}
+
+priv fn place_tile(mut out: Vec<TilePlacement>, t: Tile, slot: PixelRect) {
+    if t.minimized || slot.w == 0 || slot.h == 0 { return }
+    let .Some(win_id) = t.active_window() else { return }
+    let rect = slot
+    if t.pseudotile is .Some(size) {
+        let (width, height) = size
+        let w = std.num.clamp(width, 1u32, slot.w)
+        let h = std.num.clamp(height, 1u32, slot.h)
+        rect = PixelRect { x: layout_px(slot.x.to_i64() + ((slot.w - w) / 2).to_i64()),
+            y: layout_px(slot.y.to_i64() + ((slot.h - h) / 2).to_i64()), w, h }
+    }
+    out.push(TilePlacement { tile_id: t.id, win_id, rect })
+}
+
+priv fn place_stack(mut out: Vec<TilePlacement>, ts: Vec<Tile>, r: PixelRect, horizontal: bool, gap: i64) {
+    let n = visible_count(ts).to_i64()
+    if n == 0 { return }
+    let span = axis_len(r, horizontal)
+    let g = if n == 1 { 0i64 } else { std.num.min(gap, std.num.max(0i64, span - n) / (n - 1)) }
+    let usable = span - g * (n - 1)
+    let i: i64 = 0
+    let at: i64 = 0
+    for t in ts {
+        if t.minimized { continue }
+        let size = usable / n + (if i < usable % n { 1i64 } else { 0i64 })
+        place_tile(mut out, t, axis_slice(r, horizontal, at, size))
+        at += size + g
+        i += 1
+    }
+}
+
+/// Only an overlapping perpendicular projection can share an edge. Prefer the
+/// nearest facing edge, breaking ties by distance between doubled centres.
+priv fn geometric_nav(ps: Vec<TilePlacement>, from: TileId, dir: Direction) -> NavResult {
+    let .Some(src) = ps.find({ p => p.tile_id == from }) else { return .Edge(dir) }
+    let a = src.rect
+    let x = lateral(dir)
+    let ax = if x { a.x.to_i64() } else { a.y.to_i64() }
+    let ay = if x { a.y.to_i64() } else { a.x.to_i64() }
+    let best = std.i64.MAX
+    let offset = std.i64.MAX
+    let result: NavResult = .Edge(dir)
+    for p in ps {
+        let b = p.rect
+        let bx = if x { b.x.to_i64() } else { b.y.to_i64() }
+        let by = if x { b.y.to_i64() } else { b.x.to_i64() }
+        let d = if backwards(dir) { ax - bx - axis_len(b, x) } else { bx - ax - axis_len(a, x) }
+        if d < 0 || ay >= by + axis_len(b, !x) || by >= ay + axis_len(a, !x) { continue }
+        let delta = 2 * (by - ay) + axis_len(b, !x) - axis_len(a, !x)
+        let distance = std.num.max(delta, -delta)
+        if d < best || (d == best && distance < offset) {
+            best = d
+            offset = distance
+            result = .Tile(p.tile_id)
+        }
+    }
+    result
+}
+
+// Scrolling. Keep ids and per-tile preferred widths while stacking.
+priv fn ScrollingLayout.locate(s: ScrollingLayout, id: TileId) -> Option<(u64, u64)> {
+    for i in 0..s.columns.len() {
+        if tile_index(s.columns[i].tiles, id) is .Some(j) { return .Some((i, j)) }
+    }
+    .None
+}
+
+priv fn ScrollingLayout.open(mut s: ScrollingLayout, t: Tile, at: u64) {
+    let id = ColumnId { raw: s.next_column }
+    s.next_column += 1
+    layout_insert_at(mut s.columns, at, ScrollingColumn { id, width_spec: t.width_spec, tiles: [t.clone()] })
+}
+
+priv fn ScrollingLayout.detach(mut s: ScrollingLayout, i: u64, j: u64) -> Option<Tile> {
+    let removed = s.columns[i].tiles.try_remove(j)
+    let n = s.columns[i].tiles.len()
+    let old = s.columns[i].focused_slot
+    if n == 0 { let _ = s.columns.try_remove(i) }
+    else if old > j || old == n { s.columns[i].focused_slot -= 1 }
+    removed
+}
+
+priv fn ScrollingLayout.column_op(mut s: ScrollingLayout, id: TileId, op: LayoutOp) {
+    let .Some((i, _)) = s.locate(id) else { return }
+    let n = s.columns[i].tiles.len()
+    match op {
+        .ToggleColumnTabbed => { s.columns[i].tabbed = !s.columns[i].tabbed },
+        .ConsumeIntoColumn if i + 1 < s.columns.len() => {
+            if s.detach(i + 1, 0) is .Some(t) { s.columns[i].tiles.push(move t) }
+        },
+        .ExpelFromColumn if n > 1 => {
+            if s.detach(i, n - 1) is .Some(t) { s.open(t, i + 1) }
+        },
+        _ => {},
+    }
+}
+
+priv fn ScrollingLayout.neighbor(s: ScrollingLayout, id: TileId, dir: Direction) -> NavResult {
+    let .Some((i, j)) = s.locate(id) else { return .Edge(dir) }
+    if !lateral(dir) { return stack_nav(s.columns[i].tiles, j, dir) }
+    let k = i
+    while true {
+        if backwards(dir) {
+            if k == 0 { break }
+            k -= 1
+        } else {
+            k += 1
+            if k >= s.columns.len() { break }
+        }
+        let col: view ScrollingColumn = s.columns[k]
+        if visible_slot(col.tiles, col.focused_slot) is .Some(slot) { return .Tile(col.tiles[slot].id) }
+    }
+    .Edge(dir)
+}
+
+priv fn ScrollingLayout.project(s: ScrollingLayout, r: PixelRect, gap: u32, mut out: Vec<TilePlacement>) -> i32 {
+    if r.w == 0 || r.h == 0 { return 0 }
+    let x = s.axis is .Horizontal
+    let g = outer_gap(r, gap, 1)
+    let view_px = axis_len(r, x)
+    let spans: Vec<MainSpan> = []
+    let at = g
+    let camera = s.camera_main_px.to_i64()
+    for c in s.columns {
+        if visible_slot(c.tiles, c.focused_slot).is_none() {
+            spans.push(MainSpan { start: at, size: 0 })
+            continue
+        }
+        let want = match c.width_spec {
+            .FixedPx { px } => px.to_i64(),
+            .Proportion { ratio } => ((view_px - g).to_f64() * std.num.clamp(ratio.to_f64(), 0.0, 1.0)).to_i64() - g,
+        }
+        let size = std.num.clamp(want, 1i64, view_px - 2 * g)
+        spans.push(MainSpan { start: at, size })
+        if s.focused is .Some(id) && tile_index(c.tiles, id).is_some() {
+            camera = std.num.clamp(camera, at + size + g - view_px, at - g)
+        }
+        at += size + g
+    }
+    camera = std.num.clamp(camera, 0i64, std.num.max(0i64, at - view_px))
+    for i in 0..spans.len() {
+        let span = spans[i]
+        if span.size == 0 { continue }
+        let col: view ScrollingColumn = s.columns[i]
+        let slot = axis_slice(axis_slice(r, !x, g, axis_len(r, !x) - 2 * g), x, span.start - camera, span.size)
+        if col.tabbed {
+            if visible_slot(col.tiles, col.focused_slot) is .Some(j) { place_tile(mut out, col.tiles[j], slot) }
+        } else { place_stack(mut out, col.tiles, slot, !x, g) }
+    }
+    layout_px(camera)
+}
+
+priv fn MasterLayout.balance(mut m: MasterLayout) {
+    while m.masters.len() > m.master_count.to_u64() {
+        let .Ok(t) = try m.masters.pop() else { break }
+        layout_insert_at(mut m.slaves, 0, move t)
+    }
+    while m.masters.len() < m.master_count.to_u64() {
+        let .Some(t) = m.slaves.try_remove(0) else { break }
+        m.masters.push(move t)
+    }
+}
+
+priv fn MasterLayout.project(m: MasterLayout, r: PixelRect, gap: u32, mut out: Vec<TilePlacement>) {
+    let a = visible_count(m.masters)
+    let b = visible_count(m.slaves)
+    let g = outer_gap(r, gap, a + b)
+    let slot = inset_slot(r, g)
+    let x = m.orientation is .Left || m.orientation is .Right
+    if a == 0 || b == 0 {
+        place_stack(mut out, m.masters, slot, !x, g)
+        place_stack(mut out, m.slaves, slot, !x, g)
+        return
+    }
+    let flipped = m.orientation is .Right || m.orientation is .Bottom
+    let ratio = if flipped { 1.0f32 - m.master_factor } else { m.master_factor }
+    let (first, second) = split_slot(slot, x, ratio, g)
+    place_stack(mut out, m.masters, if flipped { second } else { first }, !x, g)
+    place_stack(mut out, m.slaves, if flipped { first } else { second }, !x, g)
+}
+
+priv fn MasterLayout.exchange(mut m: MasterLayout, id: TileId) {
+    if m.masters.is_empty() || m.slaves.is_empty() { return }
+    let i = tile_index(m.slaves, id) ?? 0
+    let old = m.masters[0].clone()
+    m.masters[0] = m.slaves[i].clone()
+    m.slaves[i] = move old
+}
+
+// Dwindle. Parents precede children, so two linear passes suffice even on a
+// pathologically deep tree. The reverse pass also collapses hidden subtrees.
+priv fn DwindleLayout.leaf(d: DwindleLayout, id: TileId) -> Option<u64> {
+    for i in 0..d.nodes.len() { if d.nodes[i] is .Leaf(t) && t.id == id { return .Some(i) } }
+    .None
+}
+
+priv fn DwindleLayout.parent(d: DwindleLayout, i: u64) -> Option<(u64, DwindleSplit)> {
+    for j in 0..i {
+        if d.nodes[j] is .Split(s) && (s.first == i || s.second == i) { return .Some((j, s)) }
+    }
+    .None
+}
+
+priv fn DwindleLayout.slots(d: DwindleLayout, r: PixelRect, gap: u32) -> Vec<PixelRect> {
+    let .Some(root) = d.root else { return [] }
+    let n = d.nodes.len()
+    let count = Vec.filled<u64>(n, 0)
+    let i = n
+    while i > 0 {
+        i -= 1
+        count[i] = match d.nodes[i] {
+            .Leaf(t) => if t.minimized { 0u64 } else { 1u64 },
+            .Split(s) => count[s.first] + count[s.second],
+        }
+    }
+    let g = outer_gap(r, gap, count[root])
+    let slots = Vec.filled<PixelRect>(n, inset_slot(r, g))
+    for j in 0..n {
+        let .Split(s) = d.nodes[j] else { continue }
+        let slot = slots[j]
+        if count[s.first] == 0 || count[s.second] == 0 {
+            slots[s.first] = slot
+            slots[s.second] = slot
+        } else {
+            let x = if d.preserve_split { s.horizontal } else { slot.w >= slot.h }
+            let (a, b) = split_slot(slot, x, s.ratio, g)
+            slots[s.first] = a
+            slots[s.second] = b
+        }
+    }
+    slots
+}
+
+priv fn DwindleLayout.open(mut d: DwindleLayout, t: Tile, after: Option<TileId>) {
+    if d.nodes.is_empty() {
+        d.nodes.push(.Leaf(t.clone()))
+        d.root = .Some(0)
+        return
+    }
+    let i = d.nodes.len() - 1
+    if after is .Some(id) && d.leaf(id) is .Some(at) { i = at }
+    let slots = d.slots(d.input.rect, d.input.gap)
+    let horizontal = slots[i].w >= slots[i].h
+    let first = d.nodes.len()
+    let old = d.nodes[i].clone()
+    d.nodes[i] = .Split(DwindleSplit { horizontal, first, second: first + 1 })
+    d.nodes.push(move old)
+    d.nodes.push(.Leaf(t.clone()))
+}
+
+priv fn DwindleLayout.erase(mut d: DwindleLayout, i: u64) {
+    let _ = d.nodes.try_remove(i)
+    for node in mut d.nodes {
+        if node is .Split(split) {
+            let s = split
+            if s.first > i { s.first -= 1 }
+            if s.second > i { s.second -= 1 }
+            node = .Split(s)
+        }
+    }
+}
+
+priv fn DwindleLayout.close(mut d: DwindleLayout, id: TileId) {
+    let .Some(i) = d.leaf(id) else { return }
+    let .Some((p, s)) = d.parent(i) else { d.nodes.clear(); d.root = .None; return }
+    let sibling = if s.first == i { s.second } else { s.first }
+    d.nodes[p] = d.nodes[sibling].clone()
+    d.erase(std.num.max(i, sibling))
+    d.erase(std.num.min(i, sibling))
+}
+
+priv fn split_ratio(f: f32) -> f32 { std.num.clamp(f, 0.15f32, 0.85f32) }
+
+priv fn DwindleLayout.adjust(mut d: DwindleLayout, id: TileId, dw: f32, dh: f32) -> bool {
+    let .Some(at) = d.leaf(id) else { return false }
+    let i = at
+    let x_done = dw == 0.0
+    let y_done = dh == 0.0
+    let changed = false
+    while !x_done || !y_done {
+        let .Some((p, split)) = d.parent(i) else { break }
+        let s = split
+        if (s.horizontal && !x_done) || (!s.horizontal && !y_done) {
+            let delta = if s.horizontal { dw } else { dh }
+            s.ratio = split_ratio(s.ratio + (if i == s.first { delta } else { -delta }))
+            if s.ratio != split.ratio { changed = true }
+            d.nodes[p] = .Split(s)
+            if s.horizontal { x_done = true } else { y_done = true }
+        }
+        i = p
+    }
+    changed
+}
+
+pub fn WorkspaceLayout.tiles(l: WorkspaceLayout) -> Vec<Tile> {
+    let ts: Vec<Tile> = []
+    match l {
+        .Scrolling(s) => { for c in s.columns { for t in c.tiles { ts.push(t.clone()) } } },
+        .Dwindle(d) => { for node in d.nodes { if node is .Leaf(t) { ts.push(t.clone()) } } },
+        .Master(m) => {
+            for t in m.masters { ts.push(t.clone()) }
+            for t in m.slaves { ts.push(t.clone()) }
+        },
+        .Monocle(m) => { return m.tiles.clone() },
+    }
+    ts
+}
+
+pub fn WorkspaceLayout.find_window(l: WorkspaceLayout, win: WinId) -> Option<TileId> {
+    for t in l.tiles() { if t.contains_window(win) { return .Some(t.id) } }
+    .None
+}
+
+pub fn WorkspaceLayout.focused_tile(l: WorkspaceLayout) -> Option<TileId> {
+    match l {
+        .Scrolling(s) => s.focused,
+        .Dwindle(d) => d.focused,
+        .Master(m) => m.focused,
+        .Monocle(m) => {
+            if visible_slot(m.tiles, m.active) is .Some(i) { return .Some(m.tiles[i].id) }
+            .None
+        },
+    }
+}
+
+/// Repair focus on close/minimize and select the correct tab on external focus.
+pub fn WorkspaceLayout.focus(mut l: WorkspaceLayout, preferred: Option<TileId>) -> Option<TileId> {
+    let ts = l.tiles()
+    let chosen: Option<TileId> = .None
+    for t in ts {
+        if t.minimized { continue }
+        if chosen.is_none() || preferred == .Some(t.id) { chosen = .Some(t.id) }
+    }
+    let owned = std.mem.replace(mut l, WorkspaceLayout.new(.Monocle))
+    l = match move owned {
+        .Scrolling(s) => {
+            s.focused = chosen
+            if chosen is .Some(id) && s.locate(id) is .Some((i, j)) { s.columns[i].focused_slot = j }
+            .Scrolling(move s)
+        },
+        .Dwindle(d) => { d.focused = chosen; .Dwindle(move d) },
+        .Master(m) => { m.focused = chosen; .Master(move m) },
+        .Monocle(m) => {
+            m.active = 0
+            if chosen is .Some(id) && tile_index(m.tiles, id) is .Some(i) { m.active = i }
+            .Monocle(move m)
+        },
+    }
+    chosen
+}
+
+/// Inventory includes hidden parents. Replay each chain backwards: each link
+/// replaces a unique live head and cannot alias another member or form a cycle.
+priv fn accepts_tile(ts: Vec<Tile>, t: Tile) -> bool {
+    if t.active >= t.members.len() || tile_index(ts, t.id).is_some() { return false }
+    let heads: Set<WinId> = Set.new()
+    let all: Set<WinId> = Set.new()
+    for w in t.members { if !heads.insert(w) || !all.insert(w) { return false } }
+    let i = t.swallowed.len()
+    while i > 0 {
+        i -= 1
+        let p = t.swallowed[i]
+        if !heads.remove(p.child) || !all.insert(p.parent) { return false }
+        let _ = heads.insert(p.parent)
+    }
+    for saved in ts { for w in all.items_view() { if saved.contains_window(w) { return false } } }
+    true
+}
+
+pub fn WorkspaceLayout.insert(mut l: WorkspaceLayout, tile: Tile, focus_after: Option<TileId>) -> TileId {
+    if !accepts_tile(l.tiles(), tile) { return tile.id }
+    let previous = l.focused_tile()
+    let owned = std.mem.replace(mut l, WorkspaceLayout.new(.Monocle))
+    l = match move owned {
+        .Scrolling(s) => {
+            let at = s.columns.len()
+            if focus_after is .Some(id) && s.locate(id) is .Some((i, _)) { at = i + 1 }
+            s.open(tile, at)
+            .Scrolling(move s)
+        },
+        .Dwindle(d) => { d.open(tile, focus_after); .Dwindle(move d) },
+        .Master(m) => {
+            let at = after_tile(m.slaves, focus_after)
+            layout_insert_at(mut m.slaves, at, tile.clone())
+            m.balance()
+            .Master(move m)
+        },
+        .Monocle(m) => {
+            let at = after_tile(m.tiles, focus_after)
+            layout_insert_at(mut m.tiles, at, tile.clone())
+            .Monocle(move m)
+        },
+    }
+    let _ = l.focus(if tile.minimized { previous } else { .Some(tile.id) })
+    tile.id
+}
+
+pub fn WorkspaceLayout.from_tiles(kind: LayoutKind, tiles: Vec<Tile>, focused: Option<TileId>, axis: ScrollAxis = .Horizontal) -> WorkspaceLayout {
+    let l = WorkspaceLayout.new(kind, axis)
+    for t in tiles { let _ = l.insert(t, .None) }
+    let _ = l.focus(focused)
+    l
+}
+
+pub fn WorkspaceLayout.remove(mut l: WorkspaceLayout, tile: TileId) -> Option<Tile> {
+    let ts = l.tiles()
+    let .Some(index) = tile_index(ts, tile) else { return .None }
+    let preferred = l.focused_tile()
+    if preferred == .Some(tile) && index > 0 { preferred = .Some(ts[index - 1].id) }
+    let owned = std.mem.replace(mut l, WorkspaceLayout.new(.Monocle))
+    l = match move owned {
+        .Scrolling(s) => {
+            if s.locate(tile) is .Some((i, j)) { let _ = s.detach(i, j) }
+            .Scrolling(move s)
+        },
+        .Dwindle(d) => { d.close(tile); .Dwindle(move d) },
+        .Master(m) => {
+            if index < m.masters.len() { let _ = m.masters.try_remove(index) }
+            else { let _ = m.slaves.try_remove(index - m.masters.len()) }
+            m.balance()
+            .Master(move m)
+        },
+        .Monocle(m) => { let _ = m.tiles.try_remove(index); .Monocle(move m) },
+    }
+    let _ = l.focus(preferred)
+    ts.try_remove(index)
+}
+
+/// Settle scroll after input. For geometric layouts call before handling input
+/// on a resized output, so pointer, keyboard and split geometry agree.
+pub fn WorkspaceLayout.set_viewport(mut l: WorkspaceLayout, viewport: PixelRect, gap_px: u32) {
+    let input = InputView { rect: viewport, gap: gap_px }
+    let owned = std.mem.replace(mut l, WorkspaceLayout.new(.Monocle))
+    l = match move owned {
+        .Scrolling(s) => {
+            let scratch: Vec<TilePlacement> = []
+            s.camera_main_px = s.project(viewport, gap_px, mut scratch)
+            .Scrolling(move s)
+        },
+        .Dwindle(d) => { d.input = input; .Dwindle(move d) },
+        .Master(m) => { m.input = input; .Master(move m) },
+        .Monocle(m) => .Monocle(move m),
+    }
+}
+
+/// Keep orientation configuration behind the same boundary as input.
+pub fn WorkspaceLayout.set_master_orientation(mut l: WorkspaceLayout, orientation: MasterOrientation) {
+    let owned = std.mem.replace(mut l, WorkspaceLayout.new(.Monocle))
+    l = match move owned {
+        .Master(m) => { m.orientation = orientation; .Master(move m) },
+        other => move other,
+    }
+}
+
+pub fn WorkspaceLayout.arrange(l: WorkspaceLayout, viewport: PixelRect, gap_px: u32) -> Vec<TilePlacement> {
+    let out: Vec<TilePlacement> = []
+    if viewport.w == 0 || viewport.h == 0 { return out }
+    match l {
+        .Scrolling(s) => { let _ = s.project(viewport, gap_px, mut out) },
+        .Dwindle(d) => {
+            let slots = d.slots(viewport, gap_px)
+            for i in 0..d.nodes.len() { if d.nodes[i] is .Leaf(t) { place_tile(mut out, t, slots[i]) } }
+        },
+        .Master(m) => { m.project(viewport, gap_px, mut out) },
+        .Monocle(m) => {
+            if visible_slot(m.tiles, m.active) is .Some(i) {
+                place_tile(mut out, m.tiles[i], inset_slot(viewport, outer_gap(viewport, gap_px, 1)))
+            }
+        },
+    }
+    out
+}
+
+pub fn WorkspaceLayout.navigate(l: WorkspaceLayout, from: TileId, dir: Direction) -> NavResult {
+    match l {
+        .Scrolling(s) => s.neighbor(from, dir),
+        .Monocle(m) => {
+            let .Some(i) = tile_index(m.tiles, from) else { return .Edge(dir) }
+            stack_nav(m.tiles, i, dir)
+        },
+        .Dwindle(d) => geometric_nav(l.arrange(d.input.rect, d.input.gap), from, dir),
+        .Master(m) => geometric_nav(l.arrange(m.input.rect, m.input.gap), from, dir),
+    }
+}
+
+/// One structural edit path for all layouts. Replacement changes neither the
+/// shape of the tree nor its split ratios, column ids or master count.
+priv fn replace_slot(mut t: Tile, id: TileId, next: Tile, other: Option<Tile>) {
+    if t.id == id { t = next.clone() }
+    else if t.id == next.id && other is .Some(old) { t = old.clone() }
+}
+
+priv fn WorkspaceLayout.replace_tile(mut l: WorkspaceLayout, id: TileId, next: Tile, other: Option<Tile>) {
+    let owned = std.mem.replace(mut l, WorkspaceLayout.new(.Monocle))
+    l = match move owned {
+        .Scrolling(s) => {
+            for col in mut s.columns {
+                for t in mut col.tiles { replace_slot(mut t, id, next, other) }
+                if other.is_some() && col.tiles.len() == 1 { col.width_spec = col.tiles[0].width_spec }
+            }
+            .Scrolling(move s)
+        },
+        .Dwindle(d) => {
+            let a = d.leaf(id)
+            let b = d.leaf(next.id)
+            if a is .Some(i) { d.nodes[i] = .Leaf(next.clone()) }
+            if b is .Some(j) && other is .Some(old) { d.nodes[j] = .Leaf(old.clone()) }
+            .Dwindle(move d)
+        },
+        .Master(m) => {
+            for t in mut m.masters { replace_slot(mut t, id, next, other) }
+            for t in mut m.slaves { replace_slot(mut t, id, next, other) }
+            .Master(move m)
+        },
+        .Monocle(m) => {
+            for t in mut m.tiles { replace_slot(mut t, id, next, other) }
+            .Monocle(move m)
+        },
+    }
+}
+
+pub fn WorkspaceLayout.move_tile(mut l: WorkspaceLayout, tile: TileId, dir: Direction) -> Option<Direction> {
+    let .Tile(target) = l.navigate(tile, dir) else { return .Some(dir) }
+    let ts = l.tiles()
+    let .Some(i) = tile_index(ts, tile) else { return .Some(dir) }
+    let .Some(j) = tile_index(ts, target) else { return .Some(dir) }
+    l.replace_tile(tile, ts[j], .Some(ts[i].clone()))
+    let _ = l.focus(.Some(tile))
+    .None
+}
+
+/// Fractional deltas for ratios, physical pixels for FixedPx. Positive means
+/// grow the requested tile's side of its enclosing partition.
+pub fn WorkspaceLayout.resize(mut l: WorkspaceLayout, tile: TileId, dw: f32, dh: f32) -> bool {
+    if tile_index(l.tiles(), tile).is_none() { return false }
+    let changed = false
+    let owned = std.mem.replace(mut l, WorkspaceLayout.new(.Monocle))
+    l = match move owned {
+        .Scrolling(s) => {
+            if s.locate(tile) is .Some((i, _)) {
+                let delta = if s.axis is .Horizontal { dw } else { dh }
+                let old = s.columns[i].width_spec
+                let spec: ColumnWidthSpec = match old {
+                    .Proportion { ratio } => .Proportion { ratio: std.num.clamp(ratio + delta, 0.01f32, 1.0f32) },
+                    .FixedPx { px } => .FixedPx { px: std.num.clamp(px.to_f64() + delta.to_f64(), 1.0, std.i32.MAX.to_f64()).to_i32() },
+                }
+                changed = spec != old
+                s.columns[i].width_spec = spec
+                for t in mut s.columns[i].tiles { t.width_spec = spec }
+            }
+            .Scrolling(move s)
+        },
+        .Dwindle(d) => { changed = d.adjust(tile, dw, dh); .Dwindle(move d) },
+        .Master(m) => {
+            let delta = if m.orientation is .Left || m.orientation is .Right { dw } else { dh }
+            let factor = split_ratio(m.master_factor + (if tile_index(m.masters, tile).is_some() { delta } else { -delta }))
+            changed = m.master_factor != factor
+            m.master_factor = factor
+            .Master(move m)
+        },
+        .Monocle(m) => .Monocle(move m),
+    }
+    changed
+}
+
+pub fn WorkspaceLayout.swallow(mut l: WorkspaceLayout, parent: WinId, child: WinId) -> bool {
+    if l.find_window(child).is_some() { return false }
+    let ts = l.tiles()
+    for t in mut ts {
+        if t.swallow(parent, child) { l.replace_tile(t.id, t, .None); return true }
+    }
+    false
+}
+
+/// Returns (found, surviving container). A destroyed last slot leaves no tile;
+/// focused_tile() gives the successor in that case, not the removed identity.
+pub fn WorkspaceLayout.unmap_window(mut l: WorkspaceLayout, win: WinId) -> (bool, Option<TileId>) {
+    let ts = l.tiles()
+    for t in mut ts {
+        let (found, empty) = t.remove_member(win)
+        if !found { continue }
+        if empty { let _ = l.remove(t.id); return (true, .None) }
+        l.replace_tile(t.id, t, .None)
+        return (true, .Some(t.id))
+    }
+    (false, .None)
+}
+
+priv fn WorkspaceLayout.algorithm_op(mut l: WorkspaceLayout, focus: Option<TileId>, op: LayoutOp) {
+    let owned = std.mem.replace(mut l, WorkspaceLayout.new(.Monocle))
+    l = match move owned {
+        .Scrolling(s) => {
+            if focus is .Some(id) { s.column_op(id, op) }
+            .Scrolling(move s)
+        },
+        .Dwindle(d) => {
+            if op is .ToggleSplit && focus is .Some(id) && d.leaf(id) is .Some(i) && d.parent(i) is .Some((p, s)) {
+                d.nodes[p] = .Split(DwindleSplit { horizontal: !s.horizontal, ..s })
+                d.preserve_split = true
+            }
+            .Dwindle(move d)
+        },
+        .Master(m) => {
+            match op {
+                .SwapMaster => { if focus is .Some(id) { m.exchange(id) } },
+                .IncMasterCount(delta) => {
+                    m.master_count = std.num.clamp(m.master_count.to_i64() + delta.to_i64(), 1i64, std.u32.MAX.to_i64()).to_u32()
+                    m.balance()
+                },
+                .SetMasterFactor(f) => { m.master_factor = split_ratio(f) },
+                _ => {},
+            }
+            .Master(move m)
+        },
+        .Monocle(m) => .Monocle(move m),
+    }
+}
+
+/// GroupAdd accepts a fresh member or moves a mapped window. A swallowed
+/// chain moves as one member; it must not reveal a duplicate parent behind it.
+priv fn WorkspaceLayout.join(mut l: WorkspaceLayout, target: TileId, win: WinId) -> bool {
+    let ts = l.tiles()
+    let .Some(i) = tile_index(ts, target) else { return false }
+    let dest = ts[i].clone()
+    if !dest.add_member(win) { return false }
+    if l.find_window(win) is .Some(source) {
+        let .Some(j) = tile_index(ts, source) else { return false }
+        let src = ts[j].clone()
+        if !src.members.contains(win) { return false }
+        let head = win
+        let chain: Vec<SwallowPair> = []
+        while src.unswallow(head) is .Some(parent) {
+            layout_insert_at(mut chain, 0, SwallowPair { parent, child: head })
+            head = parent
+        }
+        for p in chain { dest.swallowed.push(p) }
+        let (_, empty) = src.remove_member(head)
+        if empty { let _ = l.remove(source) } else { l.replace_tile(source, src, .None) }
+    }
+    l.replace_tile(target, dest, .None)
+    true
+}
+
+/// Returns the new focus. Call navigate/move_tile directly when Desk wants to
+/// resolve edges rather than stop at the current workspace boundary.
+pub fn WorkspaceLayout.op(mut l: WorkspaceLayout, focused: Option<TileId>, op: LayoutOp) -> Option<TileId> {
+    let focus = if focused.is_some() { focused } else { l.focused_tile() }
+    match op {
+        .FocusDir(dir) => {
+            if focus is .Some(id) && l.navigate(id, dir) is .Tile(next) { focus = .Some(next) }
+        },
+        .MoveDir(dir) => { if focus is .Some(id) { let _ = l.move_tile(id, dir) } },
+        .ResizeDelta { dw, dh } => { if focus is .Some(id) { let _ = l.resize(id, dw, dh) } },
+        .Swallow { parent, child } => { let _ = l.swallow(parent, child) },
+        .Unswallow { child } => {
+            let ts = l.tiles()
+            for t in mut ts { if t.unswallow(child).is_some() { l.replace_tile(t.id, t, .None); break } }
+        },
+        .GroupAdd { target, win } => { if l.join(target, win) { focus = .Some(target) } },
+        .GroupRemove { win } => { let _ = l.unmap_window(win) },
+        .GroupCycle { .. } | .ToggleMinimize | .TogglePseudotile { .. } => {
+            let ts = l.tiles()
+            for t in mut ts {
+                if focus != .Some(t.id) { continue }
+                match op {
+                    .GroupCycle { delta } => t.cycle_member(delta),
+                    .ToggleMinimize => { t.minimized = !t.minimized },
+                    .TogglePseudotile { width, height } => {
+                        t.pseudotile = if t.pseudotile.is_some() { .None } else { .Some((width, height)) }
+                    },
+                    _ => {},
+                }
+                l.replace_tile(t.id, t, .None)
+                break
+            }
+        },
+        _ => l.algorithm_op(focus, op),
+    }
+    l.focus(focus)
+}
