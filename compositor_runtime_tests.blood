@@ -2000,8 +2000,11 @@ test "M22 two live clients commit atomically, dry-run writes nothing, late commi
                     wire_stage(mut rig.r,mut rig.poller,rig.raw,"$dir/$name-dry")?
                 }
                 let hello = kms_wire_request(mut rig,"hello","{}")?
-                assert hello.contains("handles.phonetic.v1")
-                assert kms_wire_request(mut rig,"hello",r#"{"wants":["stage.v1"]}"#)?.contains("stage.v1")
+                let negotiated = jsonrpc.parse_response(hello)?.decode_result<HelloReply>()?
+                assert negotiated.principal == "human" && negotiated.world_id == 1 && negotiated.capabilities == base_caps()
+                let rejected_hello = kms_wire_request(mut rig,"hello",r#"{"wants":["stage.v1"]}"#)?
+                assert rejected_hello.contains(r#""error":"#) && !rejected_hello.contains(r#""result":"#)
+                assert jsonrpc.parse_response(rejected_hello)?.error() is .Some(e) && e.code == -32602
                 assert kms_wire_request(mut rig,"scene_graph",r#"{"include":["bogus"]}"#)?.contains("-32602")
                 let _ = kms_wire_request(mut rig,"set_window_status",r#"{"handle":"amber","status":"building"}"#)?
                 let basic = kms_wire_request(mut rig,"scene_graph","{}")?
@@ -2028,6 +2031,9 @@ test "M22 two live clients commit atomically, dry-run writes nothing, late commi
                     let frame = frame_scene(mut rig.r,DESKTOP)?
                     crop_laggards(mut rig.r,mut frame)?
                     assert frame.film_views.len() == 1
+                    rig.r.dirty = true
+                    let _ = desktop_render(mut rig.r,mut rig.poller,rig.raw,false)?
+                    assert !rig.r.dirty
                     let cropped = frame.film_views[0]
                     assert cropped.src_rect == .Some(PixelRect { x: 0,y: 0,..cropped.rect })
                     assert cropped.rect.h < 800 && !(frame.draws.quads.any { q => q.buffer_id == rig.r.windows[1].buffer })
@@ -2124,10 +2130,90 @@ test "M22 spawn reservations follow exact activation in reverse order, ignore un
             assert rig.r.windows[2].info.spawn_token == first && rig.r.pending_tokens.is_empty()
             assert window_path(rig.r.layout,rig.r.windows[2].id)?.column == 0
             let _ = kms_wire_request(mut rig,"action",std.json.encode(spawn))?
+            let _ = kms_wire_request(mut rig,"action",std.json.encode(spawn))?
+            assert rig.r.pending_tokens.len() == 2 && rig.r.pending_tokens[1].column == rig.r.pending_tokens[0].column+1
             let until = rig.r.pending_tokens[0].expires
             assert until == rig.r.now + 30_000_000_000
             rig.r.now = until
             assert take_spawn_slot(mut rig.r,WinId { raw: 7 },1).is_none() && rig.r.pending_tokens.is_empty()
+        }
+    } }
+}
+
+@timeout(secs: 90)
+test "M22 mid-resize map stays visible and unmap, disconnect and DeviceLost release gates" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        provide { Renderer.Vulkan(handle),DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+            for path in ["map","unmap","disconnect","present","screencopy"] {
+                let dir = service_dir()?
+                defer { std.sys.Fs.remove_tree(dir) ?? () }
+                let rig = open_rig(handle,dir,"",false)?
+                defer close_rig(move rig)
+                let a = wire_peer(dir,"""
+                    window()
+                    shm(20,21,0xff334455)
+                    attach(10,21)
+                    stage('left')
+                    if '$path' == 'unmap':
+                        send(10,1,0,0,0)
+                        send(10,6)
+                        stage('gone')
+                    """)?
+                defer std.sys.IoChild.abort(move a)
+                wire_stage(mut rig.r,mut rig.poller,rig.raw,"$dir/left")?
+                let b = wire_peer(dir,"window()\nshm(20,21,0xff444444)\nattach(10,21)\nstage('right')")?
+                defer std.sys.IoChild.abort(move b)
+                wire_stage(mut rig.r,mut rig.poller,rig.raw,"$dir/right")?
+                let first = rig.r.windows[0].id
+                let second = rig.r.windows[1].id
+                let _ = desk_batch(mut rig.r,DeskBatch { timeout_ms: 250,ops: [BatchOp { target_win_id: .Some(first.raw),action: .ConsumeIntoColumn }] })?
+                assert rig.r.resize.members.len() == 2 && rig.r.c.commit_gate_armed(surface_of(second))
+                let deadline = rig.r.resize.deadline
+                if path == "map" {
+                    let c = wire_peer(dir,"window()\nshm(20,21,0xff446688)\nattach(10,21)\nstage('new')")?
+                    defer std.sys.IoChild.abort(move c)
+                    wire_stage(mut rig.r,mut rig.poller,rig.raw,"$dir/new")?
+                    let w = rig.r.windows[2].clone()
+                    assert shown_rect(rig.r,w).w > 0 && shown_rect(rig.r,w).h > 0 && !rig.r.c.commit_gate_armed(surface_of(w.id))
+                    assert !rig.r.resize.members.is_empty() && !(rig.r.resize.members.any { m => m.id == w.id || m.old_rect.w == 0 || m.old_rect.h == 0 })
+                    continue
+                }
+                if path == "unmap" || path == "disconnect" {
+                    std.sys.write_text("$dir/left.ok","")?
+                    if path == "unmap" { wire_stage(mut rig.r,mut rig.poller,rig.raw,"$dir/gone")? }
+                    else { while rig.r.windows.len() == 2 && rig.r.now < deadline { let _ = desktop_pump(mut rig.r,mut rig.poller,rig.raw)? } }
+                    assert rig.r.windows.len() == 1 && rig.r.now < deadline
+                } else {
+                    let generation = Renderer.counters(rig.r.renderer).device_gen
+                    if path == "screencopy" {
+                        let cast = wire_peer(dir,"""
+                            bind('wl_output',35)
+                            bind('zwlr_screencopy_manager_v1',70,3)
+                            fd=shm(71,72,0,1280,800)
+                            send(70,0,73,0,35)
+                            assert expect(73,0)[4:]==words(1280,800,5120)
+                            send(73,0,72)
+                            stage('queued')
+                            """)?
+                        defer std.sys.IoChild.abort(move cast)
+                        wire_stage(mut rig.r,mut rig.poller,rig.raw,"$dir/queued")?
+                        assert rig.r.casts.pending.len() == 1 && rig.r.resize.members.len() == 2
+                        provide { Renderer.LoseAt(handle,std.sync.Atomic.new(FaultAt.Capture.code())) } {
+                            finish_present(mut rig.r,generation)
+                        }
+                    } else {
+                        handle.inject_device_lost()
+                        rig.r.dirty = true
+                        let _ = desktop_render(mut rig.r,mut rig.poller,rig.raw,false)?
+                        finish_present(mut rig.r,generation)
+                    }
+                    assert Renderer.counters(rig.r.renderer).device_gen > generation
+                    assert rig.r.now < deadline
+                }
+                assert rig.r.resize.members.is_empty() && !rig.r.c.commit_gate_armed(surface_of(first)) && !rig.r.c.commit_gate_armed(surface_of(second))
+            }
         }
     } }
 }

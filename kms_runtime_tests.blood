@@ -836,3 +836,54 @@ test "M24 KMS heartbeat records exactly when due and film views reach the presen
         }
     } }
 }
+
+@timeout(secs: 60)
+test "M22 KMS scales late crops, preserves the frame on layer OOM and releases gates on pause" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+            let dir = service_dir()?
+            defer { std.sys.Fs.remove_tree(dir) ?? () }
+            let rig = open_rig(handle,dir,"",true)?
+            defer close_rig(move rig)
+            let a = wire_peer(dir,"window()\nshm(20,21,0xff444444)\nattach(10,21)\nstage('mapped')")?
+            defer std.sys.IoChild.abort(move a)
+            wire_stage(mut rig.r,mut rig.poller,rig.raw,"$dir/mapped")?
+            let id = rig.r.windows[0].id
+            let _ = desk_batch(mut rig.r,DeskBatch { ops: [BatchOp { action: .ToggleFullscreen }] })?
+            assert rig.r.resize.members.len() == 1
+            let serial = rig.r.resize.members[0].serial
+            let _ = desk_batch(mut rig.r,DeskBatch { ops: [BatchOp { action: .ToggleFullscreen }] })?
+            assert rig.r.resize.members.is_empty() && rig.r.windows[0].late_serial == .Some(serial)
+            let head = rig.k.heads[0].clone()
+            let built = kms_build(mut rig.r,head)?
+            assert built.graph.views.len() == 1 && built.draws.quads.is_empty()
+            let scaled = frame_scene(mut rig.r,head.id)?
+            let rect = rig.r.windows[0].rect
+            scaled.windows[0].rect = PixelRect { x: 7,y: 9,w: 2*rect.w,h: 2*rect.h }
+            crop_laggards(mut rig.r,mut scaled)?
+            let view = scaled.film_views[0]
+            let .Some(src) = view.src_rect else { assert false; return }
+            assert src.w == std.num.min(128,rect.w) && src.h == std.num.min(96,rect.h)
+            assert view.rect == PixelRect { x: 7,y: 9,w: 2*src.w,h: 2*src.h }
+            // Above the real 256 MiB LayerTex budget, rejected before allocation.
+            rig.r.windows[0].width = 8193
+            rig.r.windows[0].height = 8193
+            let w = rig.r.windows[0].clone()
+            assert (try layer_source(mut rig.r,w,.Window(id.raw),.None,0,0,[])) is .Err(.OutOfMemory)
+            let degraded = kms_build(mut rig.r,head)?
+            assert degraded.graph.views.is_empty() && degraded.draws.quads.any({ q => q.buffer_id == w.buffer })
+            rig.r.dirty = true
+            let _ = desktop_render(mut rig.r,mut rig.poller,rig.raw,false)?
+            assert !rig.r.dirty
+            rig.r.windows[0].width = 128
+            rig.r.windows[0].height = 96
+            let _ = desk_batch(mut rig.r,DeskBatch { ops: [BatchOp { action: .ToggleFullscreen }] })?
+            assert rig.r.c.commit_gate_armed(surface_of(id))
+            rig.k.seat.events.push(.Disable)
+            provide { Input.Scripted, SeatDriver(kms_test_node()) } { let _ = DisplayDriver.prepare(mut rig.k,mut rig.r)? }
+            assert rig.k.paused && rig.r.resize.members.is_empty() && !rig.r.c.commit_gate_armed(surface_of(id))
+        }
+    } }
+}

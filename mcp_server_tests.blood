@@ -300,3 +300,50 @@ test "M24 bleed_dvr tools replace and close sealed leases and bleed dvr CLI stre
         }
     }
 }
+
+@timeout(secs: 30)
+test "M22 common MCP dispatch forwards hello, scene_graph, batch and set_window_status" {
+    provide { std.sys.Unix.Live,std.sys.Net.Live,std.sys.SystemFs,std.sys.SystemEnv,std.tasks.PoolTasks,bwl.ScmSys,ControlFd } {
+        let dir = std.r#test.TempDir.with_prefix("mcp-semantic")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("ctl")?
+        let listener = std.sys.Unix.listen(path,8)?
+        defer std.sys.Net.close_quiet(move listener)
+        provide { ControlBackend.Socket(path) } {
+            scope {
+                let worker = fork {
+                    for method in ["hello","scene_graph","batch","set_window_status","batch"] {
+                        let fd = std.sys.Unix.accept(listener)?
+                        defer std.sys.Net.close_quiet(move fd)
+                        let got = std.bytes.Bytes.new()
+                        let _ = std.sys.Net.recv(fd,mut got)?
+                        let line = got.to_str() ?? ""
+                        assert line.contains("\"method\":\"$method\"")
+                        let reply = std.bytes.Bytes.new()
+                        let id: jsonrpc.Id = .Int { value: 1 }
+                        match method {
+                            "hello" => jsonrpc.encode_result_into(id,HelloReply { principal: "agent",world_id: 2,capabilities: base_caps() },mut reply),
+                            "scene_graph" => jsonrpc.encode_result_into(id,SceneReply {},mut reply),
+                            "batch" if line.contains("dry_run") => jsonrpc.encode_result_into(id,DeskBatchReply { changed: true,dry_run: true },mut reply),
+                            "batch" => jsonrpc.encode_error_into(id,control_error_to_rpc(.PendingPermission { req_id: 17 }),mut reply),
+                            _ => jsonrpc.encode_result_null_into(id,mut reply),
+                        }
+                        reply.push_byte('\n')
+                        std.sys.Net.send(fd,reply.to_str() ?? "")?
+                    }
+                }
+                let state = control_fixture()
+                state.dvr_socket = .Some(path.clone())
+                assert check_mcp_json(handle_bleed_mcp_call("bleed_hello","{}",mut state)).contains("scene_graph.v1")
+                assert check_mcp_json(handle_bleed_mcp_call("bleed_scene_graph","{}",mut state)) == r#"{"windows":[]}"#
+                let preview = r#"{"dry_run":true,"ops":[{"action":"ToggleFloating"}]}"#
+                assert check_mcp_json(handle_bleed_mcp_call("bleed_batch",preview,mut state)).contains(r#""dry_run":true"#)
+                let status = r#"{"handle":"amber","status":"busy"}"#
+                assert check_mcp_json(handle_bleed_mcp_call("bleed_set_window_status",status,mut state)) == r#"{"changed":true}"#
+                let ask = handle_bleed_mcp_call("bleed_batch",r#"{"ops":[{"action":"ToggleFloating"}]}"#,mut state)
+                assert ask.is_error() && ask.structured.is_some()
+                worker.join()?
+            }
+        }
+    }
+}

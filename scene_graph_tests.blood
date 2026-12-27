@@ -37,17 +37,43 @@ test "M22 spatial neighbors are local to the same workspace and World" {
     assert painting_fps(stamps,1_000_000_000) == 2
 }
 
-test "M22 capabilities follow config and reject unsupported wants" {
+test "M22 full handle pool reclaims the oldest unpinned retirement" {
+    let pool = HandlePool {}
+    for i in 0..2352u64 { assert allocate_handle(mut pool,WinId { raw: i+1 },[]) == spoken(i) }
+    let next = WinId { raw: 2353 }
+    let first = WinId { raw: 1 }
+    assert allocate_handle(mut pool,next,[]).is_empty()
+    retire_handle(mut pool,first)
+    assert allocate_handle(mut pool,next,[first]).is_empty()
+    retire_handle(mut pool,WinId { raw: 3 })
+    retire_handle(mut pool,WinId { raw: 2 })
+    assert allocate_handle(mut pool,next,[first]) == "cedar"
+    assert allocate_handle(mut pool,WinId { raw: 2354 },[]) == "amber"
+    assert allocate_handle(mut pool,WinId { raw: 2355 },[]) == "birch"
+    assert pool.retired.is_empty()
+}
+
+priv fn base_caps() -> Vec<str> {
+    ["actions.v1", "scene_graph.v1", "batch.commit_gate.v1", "handles.phonetic.v1", "undo.v1", "dry_run.v1"]
+}
+
+test "M22 capabilities follow principal and active DVR and reject unsupported wants" {
     let cfg = BleedConfig {}
-    cfg.dvr.enabled = false
-    cfg.agents.enabled = false
-    assert negotiate(cfg,[] )?.capabilities.len() == 6
-    let unknown: Vec<str> = ["world.freeze.v1"]
-    assert (try negotiate(cfg,unknown)).is_err()
-    cfg.dvr.enabled = true
+    let human = negotiate(cfg,1,true,[])?
+    assert human.capabilities == base_caps() && human.principal == "human" && human.world_id == 1
+    assert (try negotiate(cfg,1,false,["world.freeze.v1"])).is_err()
+    assert (try negotiate(cfg,1,true,["dvr.v1"])).is_err()
     cfg.agents.enabled = true
-    let wanted: Vec<str> = ["dvr.v1", "agents.v1"]
-    assert negotiate(cfg,wanted)?.capabilities.len() == 8
+    assert negotiate(cfg,2,false,[])?.capabilities == base_caps()
+    let expected = base_caps()
+    expected.push("dvr.v1")
+    let agent = negotiate(cfg,2,true,["dvr.v1"])?
+    assert agent.capabilities == expected && agent.principal == "agent" && agent.world_id == 2
+    assert (try negotiate(cfg,2,true,["agents.v1"])).is_err()
+    expected.push("agents.v1")
+    assert negotiate(cfg,1,true,["dvr.v1","agents.v1"])?.capabilities == expected
+    cfg.dvr.enabled = false
+    assert negotiate(cfg,2,true,[])?.capabilities == base_caps()
 }
 
 test "M22 transaction deadline caps at 250 ms and cannot slip on supersede" {

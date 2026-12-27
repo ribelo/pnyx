@@ -295,7 +295,7 @@ priv fn reflow(mut r: BleedRuntime, batch_ms: Option<u32> = .None) needs { bwl.S
             let surface = surface_of(id)
             let changed = rect.w != r.windows[j].rect.w || rect.h != r.windows[j].rect.h
             let serial: Option<u32> = if changed { r.c.resize_window(surface, rect.w, rect.h) ?? .None } else { .None }
-            if staging && r.windows[j].world == 1 && in_view(rect,o) && (rect.w != old.w || rect.h != old.h) {
+            if staging && r.windows[j].world == 1 && resize_participant(old, rect, o) {
                 if serial is .Some(n) && r.c.arm_commit_gate(surface, n) {
                     next.members.push(ResizeMember { id, surface, serial: n, old_rect: old, new_rect: rect })
                 } else if !changed && r.resize.members.find({ m => m.id == id }) is .Some(m) {
@@ -306,7 +306,7 @@ priv fn reflow(mut r: BleedRuntime, batch_ms: Option<u32> = .None) needs { bwl.S
         }
     }
     for m in r.resize.members {
-        if !(next.members.any { n => n.id == m.id }) { let _ = r.c.release_commit_gate(m.surface) }
+        if !(next.members.any { n => n.id == m.id }) { release_member(mut r, m) }
     }
     r.resize = move next
     sync_tile_springs(mut r)
@@ -385,21 +385,29 @@ priv fn human_output_name(r: BleedRuntime, id: WinId) -> Option<str> {
 /// Captures also consult the layout's copy of the redaction flags.
 priv fn sync_block_out(mut r: BleedRuntime, id: WinId) {
     let .Some(p) = find_window(r.layout, id) else { return }
-    for w in r.windows {
-        if w.id == id && r.layout.outputs[p.output].workspaces[p.workspace].columns[p.column].windows[p.slot].win_id == id {
-            r.layout.outputs[p.output].workspaces[p.workspace].columns[p.column].windows[p.slot].block_out = w.blocked.clone()
-            sync_columns(mut r.layout.outputs[p.output], p.workspace)
-        }
+    let tile: view TiledWindowState = r.layout.outputs[p.output].workspaces[p.workspace].columns[p.column].windows[p.slot]
+    // The projected win_id is the child. Keep the original parent's tile
+    // policy; the child's own block list travels with its buffer.
+    let owner = tile.win_id
+    for i in 0..tile.tile.swallowed.len() {
+        let pair = tile.tile.swallowed[tile.tile.swallowed.len()-1-i]
+        if pair.child == owner { owner = pair.parent }
     }
+    if owner != id { return }
+    let .Some(w) = r.windows.find({ w => w.id == id }) else { return }
+    if tile.block_out == w.blocked { return }
+    r.layout.outputs[p.output].workspaces[p.workspace].columns[p.column].windows[p.slot].block_out = w.blocked.clone()
+    sync_columns(mut r.layout.outputs[p.output], p.workspace)
 }
 
-priv fn refresh_rules(mut r: BleedRuntime, surface: bwl.SurfaceId, title: Option<str>, app: Option<str>) needs { bwl.SocketIo } {
+priv fn refresh_rules(mut r: BleedRuntime, surface: bwl.SurfaceId, title: Option<str>, app: Option<str>, token: Option<str> = .None) needs { bwl.SocketIo } {
     let id = WinId { raw: surface.raw }
     let .Some(i) = r.windows.find_index({ w => w.id == id }) else { return }
     let (was_float, was_pinned, _) = rule_properties(r.config.window_rules, r.windows[i].info)
     let info = r.windows[i].info.clone()
     if title is .Some(value) { info.title = value.clone() }
     if app is .Some(value) { info.app_id = value.clone() }
+    if token is .Some(value) { info.spawn_token = value.clone() }
     let world = r.windows[i].world
     if world != 1 { info.output_name = "AGENT-${world - 1}" }
     else if human_output_name(r, id) is .Some(name) { info.output_name = name.clone() }
@@ -411,11 +419,11 @@ priv fn refresh_rules(mut r: BleedRuntime, surface: bwl.SurfaceId, title: Option
     r.windows[i].info = move info
     r.dirty = true
     if world != 1 { return }
-    let toggle = was_float != floating && floating != r.floats.windows.any({ f => f.win_id == id })
+    let toggle = (was_float != floating || (token.is_some() && floating)) && floating != r.floats.windows.any({ f => f.win_id == id })
     if toggle {
         r.toggle_float(id) ?? ()
     }
-    if pinned != was_pinned && r.floats.windows.find({ f => f.win_id == id && f.pinned != pinned }) is .Some(f) {
+    if (pinned != was_pinned || (token.is_some() && pinned)) && r.floats.windows.find({ f => f.win_id == id && f.pinned != pinned }) is .Some(f) {
         r.floats.toggle_pinned(r.layout, id, output_workspace(r.layout, f.output_id)) ?? ()
         reflow(mut r) ?? ()
     }
@@ -539,7 +547,7 @@ priv fn BleedRuntime.spawn(mut r: BleedRuntime, world: u64, argv: Vec<str>)
     }
     let now = r.now
     r.pending_tokens.retain { t => t.expires > now }
-    let slot = reserve_slot(r.layout, world, token, now, if r.config.layout.window_swallow { r.focus } else { .None })
+    let slot = reserve_slot(r.layout, r.pending_tokens, world, token, now, if r.config.layout.window_swallow { r.focus } else { .None })
     r.pending_tokens.push(move slot)
     r.children.push_linear(move child)
 }
@@ -830,7 +838,7 @@ priv fn status_worlds(r: BleedRuntime, caller: u64) -> Vec<ControlWorldInfo> {
     for world in mut worlds {
         world.window_count = 0
         for w in r.windows {
-            if w.world == world.world_id && (caller == 1 || !w.blocked.contains(.Agent)) { world.window_count += 1 }
+            if w.world == world.world_id && (caller == 1 || !agent_hidden(r, w)) { world.window_count += 1 }
         }
     }
     worlds
@@ -1374,7 +1382,7 @@ priv fn capture_draws(r: BleedRuntime, target: ControlShotTarget) -> OutputDrawL
             let .Some(i) = r.windows.find_index({ w => w.id.raw == win_id }) else { fail .UnknownWindow { win_id } }
             let w: view LiveWindow = r.windows[i]
             if w.buffer == 0 { fail .CaptureFailed { detail: "no content" } }
-            let blocked = r.keys.locked || (redaction is .Some(kind) && w.blocked.contains(kind))
+            let blocked = layer_hidden(r,w,redaction)
             build_window_offscreen_scene(OutputId { raw: READBACK_OUTPUT }, w.id, w.width, w.height, w.buffer, blocked) catch {
                 _ => fail .CaptureFailed { detail: "invalid window scene" }
             }
@@ -1391,7 +1399,7 @@ priv fn capture_draws(r: BleedRuntime, target: ControlShotTarget) -> OutputDrawL
                 rects: [DrawRect { x: 0, y: 0, width: 1280, height: 800, rgba8: 0x11151cff, z: 0 }] }
             for w in r.windows {
                 if w.world != world || w.buffer == 0 { continue }
-                if r.keys.locked || (redaction is .Some(kind) && w.blocked.contains(kind)) {
+                if layer_hidden(r,w,redaction) {
                     d.rects.push(DrawRect { x: 0, y: 0, width: 1280, height: 800, rgba8: BLOCKED_RGBA, z: d.header.rect_count + d.header.quad_count })
                     d.header.rect_count += 1
                 } else {
@@ -1432,7 +1440,8 @@ priv fn runtime_rpc(mut r: BleedRuntime, mut k: KmsRuntime, req: jsonrpc.Request
     match req.method {
         "hello" => {
             let p: HelloParams = decode_control_json(req.params ?? "{}")?
-            return jsonrpc.encode_result_into(req.id, negotiate(r.config, p.wants)?, mut out)
+            let active = r.dvrs.any { d => !d.purge && (caller == 1 || d.capture.ring.world_id == caller) }
+            return jsonrpc.encode_result_into(req.id, negotiate(r.config, caller, active, p.wants)?, mut out)
         }
         "scene_graph" => {
             let p: SceneQuery = decode_control_json(req.params ?? "{}")?
@@ -1712,6 +1721,13 @@ priv fn load_user_shader(mut r: BleedRuntime, handle: RendererHandle, exe: str =
     r.shader_gen = .Some(Renderer.counters(r.renderer).device_gen)
 }
 
+// Capture can independently reset the renderer after presentation succeeds.
+priv fn finish_present(mut r: BleedRuntime, generation: u64) needs { Renderer, BleedVk, bwl.SocketIo, bwl.ScmSys } {
+    if Renderer.counters(r.renderer).device_gen != generation { release_resize(mut r) }
+    flush_screencopy(mut r)
+    if Renderer.counters(r.renderer).device_gen != generation { release_resize(mut r) }
+}
+
 priv fn drive_desktop(cfg: RuntimeConfig, handle: RendererHandle, signals: std.sys.SignalWatcher, stop: std.sync.Atomic<bool>)
     needs { DisplayDriver, Display, BleedHw, DesktopServices, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Signals, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process,
         bwl.ScmSys, bwl.SocketIo, bwl.DmabufBackend, Renderer, BleedVk }
@@ -1778,11 +1794,10 @@ priv fn drive_desktop(cfg: RuntimeConfig, handle: RendererHandle, signals: std.s
         desktop_controls(mut r, mut k, listener, mut peers)
         if cfg.max_frames.is_some() { r.dirty = true }
         DisplayDriver.present(mut k, mut r, handle.raw(), mut poller, mut releases, mut hosts)?
-        if Renderer.counters(r.renderer).device_gen != generation { release_resize(mut r) }
-        flush_screencopy(mut r)
+        finish_present(mut r, generation)
         DisplayDriver.release(k, mut r, handle.raw(), mut poller, mut releases)?
         flush_graveyard(handle) catch {
-            RendererError.DeviceLost => { reset_graph(mut r)?; flush_graveyard(handle)?; r.dirty = true }
+            RendererError.DeviceLost => { release_resize(mut r); reset_graph(mut r)?; flush_graveyard(handle)?; r.dirty = true }
             e => fail e,
         }
     }
@@ -1893,7 +1908,7 @@ priv fn queue_handoff(mut r: BleedRuntime, caller: u64, p: HandoffParams) -> u64
 priv fn deliver_handoffs(mut r: BleedRuntime) needs { bwl.SocketIo, bwl.ScmSys } {
     for request in std.mem.take(mut r.agents.queue.handoffs) {
         let .Some(id) = request.win_id else { continue }
-        if r.keys.locked || !(r.windows.any { w => w.id == id && w.world == request.world_id.raw && !w.blocked.contains(.Agent) }) { continue }
+        if r.keys.locked || !(r.windows.any { w => w.id == id && w.world == request.world_id.raw && !agent_hidden(r, w) }) { continue }
         let _ = rehome_transition(mut r, id, .None, true) ?? 0
     }
 }
@@ -2074,7 +2089,7 @@ priv fn step_batch(mut r: BleedRuntime, mut peer: ControlPeer, batch: ControlBat
     needs { BleedVk, bwl.SocketIo } fails { ControlError } {
     let .Some(w) = r.windows.find({ win => win.id == target && (win.world == batch.world_id || (peer.world == batch.world_id && win.world == 1 && batch.target_win_id == .Some(target.raw))) }) else { result.reason = .Some("target_lost"); return }
     result.damage_seq = w.damage_seq
-    if agent_client(r, target) != .Some(client) || (peer.world != 1 && w.blocked.contains(.Agent)) { result.reason = .Some("target_lost"); return }
+    if agent_client(r, target) != .Some(client) || (peer.world != 1 && agent_hidden(r, w)) { result.reason = .Some("target_lost"); return }
     if r.agents.controller.state.is_client_locked(client) { result.reason = .Some("takeover"); return }
     check_fresh(batch, w.damage_seq, w.history, w.rect, mut result)
     if result.reason.is_some() { return }
@@ -2451,11 +2466,12 @@ priv fn activate_slot(mut r: BleedRuntime, surface: bwl.SurfaceId, client: bwl.C
     for t in mut r.pending_tokens {
         if t.world == world.raw && t.token == token && t.claimed.is_none() { t.claimed = .Some(id); break }
     }
-    let .Some(i) = r.windows.find_index({ w => w.id == id && w.client == client }) else { return }
+    if !(r.windows.any { w => w.id == id && w.client == client }) { return }
     if take_spawn_slot(mut r, id, world.raw) is .Some(slot) {
-        r.windows[i].info.spawn_token = slot.token.clone()
+        refresh_rules(mut r, surface, .None, .None, .Some(slot.token.clone()))
         if world == HUMAN && !r.is_float(id) {
             place_slot(mut r.layout, id, slot) ?? ()
+            sync_block_out(mut r, id)
             if slot.opener is .Some(parent) { r.layout.swallow_window(parent, id) ?? () }
         }
     }

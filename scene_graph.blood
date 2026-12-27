@@ -32,6 +32,15 @@ priv fn allocate_handle(mut pool: HandlePool, id: WinId, pinned: Vec<WinId>) -> 
         pool.issued += 1
         return spoken(slot)
     }
+    // Quarantine cannot advance when the namespace is full. Reclaim the
+    // oldest retired name, but never a name referenced by a live Ask.
+    if pool.retired.find_index({ item => !pinned.contains(item.1) }) is .Some(i) {
+        let slot = pool.retired[i].0
+        let _ = pool.retired.try_remove(i)
+        pool.slots.insert(slot, id)
+        pool.issued += 1
+        return spoken(slot)
+    }
     ""
 }
 
@@ -44,16 +53,18 @@ priv fn retire_handle(mut pool: HandlePool, id: WinId) {
 @derive(std.Json)
 priv struct HelloParams { priv client: Option<str> = .None, priv wants: Vec<str> = [] }
 @derive(std.Json)
-priv struct HelloReply { priv capabilities: Vec<str> }
+priv struct HelloReply { priv principal: str, priv world_id: u64, priv capabilities: Vec<str> }
 
-priv fn negotiate(config: BleedConfig, wants: [str]) -> HelloReply fails { ControlError } {
+priv fn negotiate(config: BleedConfig, caller: u64, recorder_active: bool, wants: [str]) -> HelloReply fails { ControlError } {
     let caps: Vec<str> = ["actions.v1", "scene_graph.v1", "batch.commit_gate.v1", "handles.phonetic.v1", "undo.v1", "dry_run.v1"]
-    if config.dvr.enabled { caps.push("dvr.v1") }
-    if config.agents.enabled { caps.push("agents.v1") }
+    let human = caller == 1
+    let active = recorder_active || (human && !config.agents.sockets.is_empty())
+    if config.dvr.enabled && config.agents.enabled && active { caps.push("dvr.v1") }
+    if human && config.agents.enabled { caps.push("agents.v1") }
     for cap in wants {
         if !caps.contains(cap) { fail .InvalidParams { detail: "unsupported capability: $cap" } }
     }
-    HelloReply { capabilities: caps }
+    HelloReply { principal: if human { "human" } else { "agent" }, world_id: caller, capabilities: caps }
 }
 
 @derive(std.Json)
@@ -141,7 +152,7 @@ priv fn probe_clients(mut r: BleedRuntime) needs { bwl.SocketIo } {
 priv fn resolve_address(r: BleedRuntime, id: Option<u64>, handle: Option<str>) -> WinId fails { ControlError } {
     if id.is_some() == handle.is_some() { fail .InvalidParams { detail: "supply either a window ID or a handle" } }
     for w in r.windows {
-        if r.agents.caller != 1 && (w.blocked.contains(.Agent) || (w.world != r.agents.caller && w.world != 1)) { continue }
+        if r.agents.caller != 1 && (agent_hidden(r,w) || (w.world != r.agents.caller && w.world != 1)) { continue }
         if id == .Some(w.id.raw) || (handle is .Some(name) && !name.is_empty() && w.handle == name) { return w.id }
     }
     fail .UnknownWindow { win_id: id ?? 0 }
@@ -153,7 +164,7 @@ priv fn declare_status(mut r: BleedRuntime, p: WindowStatus) fails { ControlErro
     for w in mut r.windows {
         if w.id == id && (r.agents.caller == 1 || r.agents.caller == w.world) { w.status = p.status.clone(); return }
     }
-    fail .UnknownWindow { win_id: id.raw }
+    fail .UnknownWindow { win_id: p.win_id ?? 0 }
 }
 
 priv fn semantic_scene(mut r: BleedRuntime, p: SceneQuery) -> SceneReply fails { ControlError } {
@@ -179,7 +190,7 @@ priv fn semantic_scene(mut r: BleedRuntime, p: SceneQuery) -> SceneReply fails {
         let node = GraphWindow { win_id: item.win_id, handle: item.handle.clone(), world_id: item.world_id, output_id: item.output_id,
             workspace_id: item.workspace_id, app_id: item.app_id.clone(), title: item.title.clone(), focused: item.focused,
             rect: shown_rect(r, w), target_rect: w.rect, layout, status: w.status.clone(), idle_ms: r.now.saturating_sub(w.damage_at)/1_000_000,
-            ask_pending: r.agents.queue.pending.any({ a => a.request.win_id == .Some(w.id) }),
+            ask_pending: r.agents.queue.pending.any({ a => a.request.win_id == .Some(w.id) && (r.agents.caller == 1 || a.request.world_id.raw == r.agents.caller) }),
             anr: r.c.client_unresponsive(w.client, r.now, r.anr_timeout_ns) }
         if item.pinned { node.tags.push("pinned") }
         if item.occluded { node.tags.push("occluded") }
@@ -202,13 +213,16 @@ priv struct SpawnSlot {
     priv claimed: Option<WinId> = .None
 }
 
-priv fn reserve_slot(layout: LayoutState, world: u64, token: str, now: u64, opener: Option<WinId>) -> SpawnSlot {
+priv fn reserve_slot(layout: LayoutState, pending: [SpawnSlot], world: u64, token: str, now: u64, opener: Option<WinId>) -> SpawnSlot {
     let column = 0u64
     if (try focused_output_index(layout)) is .Ok(i) {
         let o: view OutputState = layout.outputs[i]
         if o.workspaces[o.active_workspace].focused_column is .Some(c) { column = c+1 }
     }
-    SpawnSlot { token: token.clone(), world, expires: now.saturating_add(30_000_000_000), output: home_output(layout), workspace: active_ws(layout), column, opener }
+    let output = home_output(layout)
+    let workspace = active_ws(layout)
+    while pending.any({ t => t.world == world && t.output == output && t.workspace == workspace && t.expires > now && t.column == column }) { column += 1 }
+    SpawnSlot { token: token.clone(), world, expires: now.saturating_add(30_000_000_000), output, workspace, column, opener }
 }
 
 priv fn take_spawn_slot(mut r: BleedRuntime, id: WinId, world: u64) -> Option<SpawnSlot> {
@@ -261,15 +275,21 @@ priv fn in_view(rect: PixelRect, o: OutputState) -> bool {
         rect.x.to_i64()+rect.w.to_i64() > 0 && rect.y.to_i64()+rect.h.to_i64() > 0
 }
 
+priv fn resize_participant(old: PixelRect, rect: PixelRect, o: OutputState) -> bool {
+    old.w > 0 && old.h > 0 && in_view(rect,o) && (old.w != rect.w || old.h != rect.h)
+}
+
+priv fn release_member(mut r: BleedRuntime, member: ResizeMember) {
+    let ready = r.c.commit_gate_ready(member.surface)
+    let _ = r.c.release_commit_gate(member.surface)
+    for w in mut r.windows {
+        if w.id == member.id { w.late_serial = if ready { .None } else { .Some(member.serial) } }
+    }
+}
+
 priv fn release_resize(mut r: BleedRuntime) {
     if r.resize.members.is_empty() { return }
-    for member in r.resize.members {
-        let ready = r.c.commit_gate_ready(member.surface)
-        let _ = r.c.release_commit_gate(member.surface)
-        for w in mut r.windows {
-            if w.id == member.id { w.late_serial = if ready { .None } else { .Some(member.serial) } }
-        }
-    }
+    for member in r.resize.members { release_member(mut r, member) }
     r.resize.members.clear()
     r.dirty = true
     sync_tile_springs(mut r)
@@ -325,7 +345,7 @@ priv fn preview_batch(r: BleedRuntime, mut desk: DeskSnapshot, mut reply: DeskBa
             let .Some(index) = r.windows.find_index({ w => w.id == id && w.world == 1 }) else { continue }
             let w: view LiveWindow = r.windows[index]
             let prior = shown_rect(r,w)
-            let gated = in_view(rect,o) && (prior.w != rect.w || prior.h != rect.h)
+            let gated = resize_participant(prior, rect, o)
             if gated { reply.gated_windows.push(id.raw) }
             reply.windows.push(BatchWindow { win_id: id.raw, rect: if gated { prior } else { rect }, target_rect: rect, focused: desk.focus == .Some(id) })
         }
@@ -337,7 +357,7 @@ priv fn desk_batch(mut r: BleedRuntime, p: DeskBatch) -> DeskBatchReply needs { 
     let start = DeskSnapshot { layout: r.layout.clone(), floats: r.floats.clone(), focus: r.focus }
     let desk = start.clone()
     let history = DeskUndoRing {}
-    let grants: Vec<str> = []
+    let targets: Vec<WinId> = []
     let caller = r.agents.caller
     for op in p.ops {
         let steps: Vec<BleedAction> = []
@@ -348,7 +368,7 @@ priv fn desk_batch(mut r: BleedRuntime, p: DeskBatch) -> DeskBatchReply needs { 
         let addressed = op.target_win_id.is_some() || op.target_handle.is_some()
         if addressed {
             let id = resolve_address(r, op.target_win_id, op.target_handle)?
-            target_desk(mut desk, id) catch { _ => fail .UnknownWindow { win_id: id.raw } }
+            target_desk(mut desk, id) catch { _ => fail .UnknownWindow { win_id: op.target_win_id ?? 0 } }
         }
         let explicit = false
         for step in steps {
@@ -362,9 +382,7 @@ priv fn desk_batch(mut r: BleedRuntime, p: DeskBatch) -> DeskBatchReply needs { 
             }
             if caller != 1 {
                 let .Some(id) = desk.focus else { fail .InvalidParams { detail: "no permission target" } }
-                let key = "batch:$caller:${id.raw}:${std.json.encode(step)}"
-                gate_action(mut r, .ManageHumanWindow, .Some(id), key, true)?
-                grants.push(key)
+                if !targets.contains(id) { targets.push(id) }
             }
             reduce_desk(mut desk, mut history, step) catch { e => fail .InvalidParams { detail: "$e" } }
         }
@@ -386,24 +404,39 @@ priv fn desk_batch(mut r: BleedRuntime, p: DeskBatch) -> DeskBatchReply needs { 
             if reply.windows.find({ v => v.win_id == w.id.raw }) is .Some(v) { changed = changed || v.target_rect != w.rect }
             else if was is .Some(a) && start.layout.outputs[a.output].active_workspace == a.workspace { changed = true }
             if !changed { continue }
-            let key = "batch-effect:$caller:${w.id.raw}"
-            gate_action(mut r, .ManageHumanWindow, .Some(w.id), key, true)?
-            grants.push(key)
+            if !targets.contains(w.id) { targets.push(w.id) }
         }
+        // Preflight every target including indirect effects before the first
+        // prompt. Keep earlier one-shot approvals until the whole batch runs.
+        let ops = std.json.encode(p.ops)
+        let grants: Vec<str> = []
+        let ask: Option<u64> = .None
+        for i in 0..targets.len() {
+            let id = targets[i]
+            let key = "batch:$caller:${id.raw}:$ops"
+            let ctx = agent_context(r.agents,r.config.agents,caller,key)
+            let (_, level) = gate_target(r,ctx,.ManageHumanWindow,.Some(id))?
+            if level == .Ask && ask.is_none() { ask = .Some(i) }
+            grants.push(move key)
+        }
+        if ask is .Some(i) { gate_action(mut r,.ManageHumanWindow,.Some(targets[i]),grants[i],p.dry_run)? }
         let allowed = control_windows(r)
         let saved = r.agents.queue.clone()
         let dirty = r.dirty
-        defer { r.agents.queue = move saved; r.dirty = dirty }
-        filter_agent_windows(mut r, mut allowed)?
+        let filtered = try filter_agent_windows(mut r, mut allowed)
+        r.agents.queue = move saved
+        r.dirty = dirty
+        if filtered is .Err(e) { fail e }
         reply.windows.retain { w => allowed.any({ a => a.win_id == w.win_id }) }
         reply.gated_windows.retain { id => allowed.any({ a => a.win_id == id }) }
+        if !p.dry_run { r.agents.queue.once.retain { item => item.request.world_id.raw != caller || !grants.contains(item.operation) } }
     }
     if p.dry_run { return reply }
-    r.agents.queue.once.retain { item => item.request.world_id.raw != caller || !grants.contains(item.operation) }
     if reply.changed {
         record_desk_group(mut r.undo, start, desk)
         r.layout = move desk.layout
         r.floats = move desk.floats
+        for w in r.windows { if w.world == 1 { sync_block_out(mut r,w.id) } }
         reflow(mut r, .Some(p.timeout_ms)) catch { e => fail .BackendFailed { detail: "$e" } }
     }
     reply.gated_windows.retain { id => r.resize.members.any({ member => member.id.raw == id }) }

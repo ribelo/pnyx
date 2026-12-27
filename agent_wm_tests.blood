@@ -1049,3 +1049,169 @@ test "M24 live TOML recycled World ID cannot inherit frames, thumbnails or film 
         }
     } }
 }
+
+priv fn LoopRig.agent_request(mut rig: LoopRig, socket: str, method: str, params: str) -> str
+    needs { DesktopServices, Display, Renderer, BleedVk, BleedHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend,
+        std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process }
+    fails { std.sys.IoError, RendererError, LayoutError, std.Malformed } {
+    let fd = control_send("${rig.dir}/$socket.ctl",method,params)?
+    defer std.sys.Net.close_quiet(move fd)
+    rig.listen(fd,200)?
+}
+
+@timeout(secs: 60)
+test "M22 Agent batch waits for one approval per target and scopes pending flags and hello" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+            let dir = service_dir()?
+            defer { std.sys.Fs.remove_tree(dir) ?? () }
+            let rig = open_rig(handle,dir,"[agents]\nenabled = true\nworlds = ['a','b']\n",false)?
+            defer close_rig(move rig)
+            let before = jsonrpc.parse_response(rig.agent_request("a","hello","{}")?)?.decode_result<HelloReply>()?
+            assert before.principal == "agent" && before.world_id == 2 && before.capabilities == base_caps()
+            reconcile_dvr(mut rig.r,handle)
+            defer close_dvr(mut rig.r,handle)
+            let expected = base_caps()
+            expected.push("dvr.v1")
+            let agent = jsonrpc.parse_response(rig.agent_request("a","hello","{}")?)?.decode_result<HelloReply>()?
+            assert agent.principal == "agent" && agent.world_id == 2 && agent.capabilities == expected
+            expected.push("agents.v1")
+            let human = jsonrpc.parse_response(rig.ask("hello","{}")?)?.decode_result<HelloReply>()?
+            assert human.principal == "human" && human.world_id == 1 && human.capabilities == expected
+            let a = wire_peer(dir,"window()\nshm(20,21,0xff343434)\nattach(10,21)\nstage('left')")?
+            defer std.sys.IoChild.abort(move a)
+            rig.until_file("$dir/left")?
+            let b = wire_peer(dir,"window()\nshm(20,21,0xff343434)\nattach(10,21)\nstage('right')")?
+            defer std.sys.IoChild.abort(move b)
+            rig.until_file("$dir/right")?
+            rig.r.config.agents.policy_table.human_mutation = .Ask
+            let start = rig.r.layout.clone()
+            let depth = rig.r.undo.past.len()
+            let next = rig.r.agents.queue.next
+            let op = DeskBatch { ops: [BatchOp { target_handle: .Some("amber"),action: .ConsumeIntoColumn }] }
+            let invalid = op.clone()
+            invalid.ops.push(BatchOp { target_handle: .Some("absent"),action: .ToggleFullscreen })
+            assert rig.agent_request("a","batch",std.json.encode(invalid))?.contains("error")
+            let preview = op.clone()
+            preview.dry_run = true
+            assert rig.agent_request("a","batch",std.json.encode(preview))?.contains("permission required")
+            assert rig.r.agents.queue.next == next && rig.r.agents.queue.pending.is_empty()
+            for i in 0..2u64 {
+                let reply = rig.agent_request("a","batch",std.json.encode(op))?
+                assert jsonrpc.parse_response(reply)?.error() is .Some(e) && e.code == ERR_PENDING_PERMISSION
+                assert rig.r.layout == start && rig.r.undo.past.len() == depth && rig.r.resize.members.is_empty()
+                assert rig.r.agents.queue.pending.len() == 1 && rig.r.agents.queue.once.len() == i
+                let req = rig.r.agents.queue.pending[0].request.clone()
+                assert req.req_id == next+i && req.world_id.raw == 2
+                for name in ["a","b"] {
+                    let graph = jsonrpc.parse_response(rig.agent_request(name,"scene_graph","{}")?)?.decode_result<SceneReply>()?
+                    assert graph.windows.len() == 2
+                    for w in graph.windows { assert w.ask_pending == (name == "a" && req.win_id == .Some(WinId { raw: w.win_id })) }
+                }
+                let decision = ControlActionParams { action: .ResolvePermission { decision: .AllowOnce } }
+                assert !rig.ask("action",std.json.encode(decision))?.contains("error")
+                assert rig.r.agents.queue.pending.is_empty() && rig.r.agents.queue.once.len() == i+1
+                let _ = rig.agent_request("a","batch",std.json.encode(preview))?
+                assert rig.r.layout == start && rig.r.agents.queue.once.len() == i+1 && rig.r.agents.queue.pending.is_empty()
+            }
+            let reply = jsonrpc.parse_response(rig.agent_request("a","batch",std.json.encode(op))?)?.decode_result<DeskBatchReply>()?
+            assert reply.changed && rig.r.layout != start && rig.r.undo.past.len() == depth+1
+            assert rig.r.agents.queue.once.is_empty() && rig.r.agents.queue.pending.is_empty()
+            rig.r.agents.caller = 2
+            assert (try declare_status(mut rig.r,WindowStatus { handle: .Some("amber"),status: .Some("no") })) is .Err(.UnknownWindow { win_id: 0 })
+        }
+    } }
+}
+
+@timeout(secs: 60)
+test "M22 post-map activation reapplies spawn rules and purges redacted Agent history" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+            for world in [1u64,2u64] {
+                let dir = service_dir()?
+                defer { std.sys.Fs.remove_tree(dir) ?? () }
+                let rig = open_rig(handle,dir,"[agents]\nenabled = true\nworlds = ['a']\n",false)?
+                defer close_rig(move rig)
+                reconcile_dvr(mut rig.r,handle)
+                defer close_dvr(mut rig.r,handle)
+                let spawn = ControlActionParams { action: .Spawn { world_id: world, argv: ["true"] } }
+                assert !rig.ask("action",std.json.encode(spawn))?.contains("error")
+                let token = rig.r.pending_tokens[0].token.clone()
+                rig.r.config.window_rules.push(WindowRule { matcher: .SpawnToken { token: token.clone() }, pinned: true, block_out: [.Agent] })
+                let client = wire_peer(dir,"""
+                    window()
+                    send(12,2,text('private title'))
+                    shm(20,21,0xffdd7799)
+                    attach(10,21)
+                    stage('mapped')
+                    bind('xdg_activation_v1',41)
+                    send(41,2,text('$token'),10)
+                    stage('activated')
+                    """,if world == 1 { "human" } else { "a" })?
+                defer std.sys.IoChild.abort(move client)
+                rig.until_file("$dir/mapped")?
+                let id = rig.r.windows[0].id
+                let shot: ControlShotTarget = .Window { win_id: id.raw,redaction: .Some(.Agent) }
+                assert capture_draws(rig.r,shot)?.quads.len() == 1
+                assert rig.agent_request("a","scene_graph","{}")?.contains("private title")
+                std.sys.write_text("$dir/mapped.ok","")?
+                rig.until_file("$dir/activated")?
+                assert rig.r.windows[0].info.spawn_token == token && rig.r.windows[0].blocked.contains(.Agent)
+                if world == 1 { assert rig.r.floats.windows[0].win_id == id && rig.r.floats.windows[0].pinned }
+                else { assert rig.r.dvrs[0].purge }
+                assert capture_draws(rig.r,shot)?.quads.is_empty()
+                let graph = jsonrpc.parse_response(rig.agent_request("a","scene_graph","{}")?)?.decode_result<SceneReply>()?
+                assert graph.windows.is_empty()
+                rig.r.agents.caller = 2
+                assert (try resolve_address(rig.r,.None,.Some("amber"))) is .Err(.UnknownWindow { win_id: 0 })
+                assert (try resolve_address(rig.r,.Some(id.raw),.None)).is_err()
+            }
+        }
+    } }
+}
+
+@timeout(secs: 60)
+test "M22 swallowed tiles retain parent redaction across batch sync, graph neighbors and direct capture" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+            let dir = service_dir()?
+            defer { std.sys.Fs.remove_tree(dir) ?? () }
+            let rig = open_rig(handle,dir,"[agents]\nenabled = true\nworlds = ['a']\n",false)?
+            defer close_rig(move rig)
+            rig.r.config.window_rules.push(WindowRule { matcher: .AppId { exact: "vault" }, block_out: [.Agent],floating: true })
+            let a = wire_peer(dir,"window()\nsend(12,3,text('vault'))\nshm(20,21,0xff343434)\nattach(10,21)\nstage('parent')")?
+            defer std.sys.IoChild.abort(move a)
+            rig.until_file("$dir/parent")?
+            let parent = rig.r.windows[0].id
+            assert rig.r.floats.windows[0].win_id == parent
+            let _ = desk_batch(mut rig.r,DeskBatch { ops: [BatchOp { action: .ToggleFloating }] })?
+            assert rig.r.layout.is_blocked_from(parent,.Agent)?
+            let b = wire_peer(dir,"window()\nsend(12,3,text('secret-app'))\nsend(12,2,text('secret-title'))\nshm(20,21,0xffdd7799)\nattach(10,21)\nstage('child')")?
+            defer std.sys.IoChild.abort(move b)
+            rig.until_file("$dir/child")?
+            let child = rig.r.windows[1].id
+            let c = wire_peer(dir,"window()\nshm(20,21,0xff112233)\nattach(10,21)\nstage('visible')")?
+            defer std.sys.IoChild.abort(move c)
+            rig.until_file("$dir/visible")?
+            let op: BleedAction = .SwallowWindow { parent_win_id: parent.raw, child_win_id: child.raw }
+            let _ = desk_batch(mut rig.r,DeskBatch { ops: [BatchOp { action: op }] })?
+            assert rig.r.layout.is_blocked_from(child,.Agent)? && rig.r.windows[1].blocked.is_empty()
+            let wire = rig.agent_request("a","scene_graph",r#"{"include":["neighbors"]}"#)?
+            let graph = jsonrpc.parse_response(wire)?.decode_result<SceneReply>()?
+            assert !wire.contains("secret-title") && !wire.contains("secret-app") && !wire.contains("birch")
+            assert graph.windows.len() == 1 && graph.windows[0].win_id == rig.r.windows[2].id.raw
+assert graph.windows[0].neighbors is .Some(n) && n.left.is_none() && n.right.is_none() && n.up.is_none() && n.down.is_none()
+            rig.r.agents.caller = 2
+            assert (try resolve_address(rig.r,.None,.Some("birch"))) is .Err(.UnknownWindow { win_id: 0 })
+            assert (try resolve_address(rig.r,.Some(child.raw),.None)).is_err()
+            let shot = agent_capture(mut rig.r,.Window { win_id: child.raw })?
+            assert capture_draws(rig.r,shot)?.quads.is_empty()
+        }
+    } }
+}
