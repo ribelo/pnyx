@@ -1,4 +1,4 @@
-/// `bleed` CLI: nested or headless desktop, MCP and diagnostics.
+/// `bleed` CLI: KMS, nested or headless desktop, MCP and diagnostics.
 namespace bleed
 
 priv fn format_vulkan_version(packed: u32) -> str {
@@ -331,8 +331,102 @@ priv fn runtime_args(args: Vec<str>) -> Option<RuntimeConfig> {
     .Some(cfg)
 }
 
+priv fn kms_pci(text: str) -> Option<(u32, u32, u32, u32)> {
+    if text.len() != 12 || text.byte(4) != ':' || text.byte(7) != ':' || text.byte(10) != '.' { return .None }
+    let fields: Vec<u32> = [0, 0, 0, 0]
+    let at: u64 = 0
+    for i in 0..12u64 {
+        if i == 4 || i == 7 || i == 10 { at += 1; continue }
+        let .Some(n) = std.enc.hex_nibble(text.byte(i)) else { return .None }
+        fields[at] = fields[at] * 16 + n.to_u32()
+    }
+    if fields[2] > 31 || fields[3] > 7 { return .None }
+    .Some((fields[0], fields[1], fields[2], fields[3]))
+}
+
+priv fn kms_node(text: str) -> DrmNode needs { BleedHw } fails { DisplayError } {
+    let .Some((domain, bus, dev, func)) = kms_pci(text) else { fail .InvalidArgument }
+    DrmNode.by_pci(domain, bus, dev, func)?
+}
+
+priv fn reserved_socket(path: str) -> bool {
+    path == "wayland-1" || path.ends_with("/wayland-1")
+}
+
+/// Resolve all socket names before any stale-socket cleanup or seat open.
+priv fn kms_args(args: Vec<str>) -> Option<KmsConfig> {
+    let cfg = KmsConfig {}
+    let i: u64 = 1
+    while i < args.len() {
+        let .Some(value) = args.get_cloned(i + 1) else { return .None }
+        if value.is_empty() { return .None }
+        match args[i] {
+            "--pci" => { if kms_pci(value).is_none() { return .None }; cfg.pci = value.clone() }
+            "--watchdog-ms" => {
+                let ms = std.num.parse_u64(value) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+                if ms == 0 || ms > std.u32.MAX.to_u64() { return .None }
+                cfg.watchdog_ms = ms.to_u32()
+            }
+            "--config" => cfg.desktop.config_path = .Some(value.clone()),
+            "--socket" => cfg.desktop.human_socket = value.clone(),
+            "--control-socket" => cfg.desktop.control_socket = value.clone(),
+            "--agent-socket" => cfg.desktop.agent_socket = .Some(value.clone()),
+            _ => return .None,
+        }
+        i += 2
+    }
+    if reserved_socket(cfg.desktop.human_socket) || reserved_socket(cfg.desktop.control_socket)
+        || reserved_socket(cfg.desktop.agent_socket ?? "") { return .None }
+    .Some(cfg)
+}
+
+priv fn kms_doctor() needs { BleedHw, Display, std.sys.Stdio } fails { DisplayError, InputError, std.sys.IoError } {
+    let cfg = KmsConfig {}
+    let abi_text = hw_abi_header()
+    if !abi_text.contains("BLEED_HW_ABI_H") || !abi_text.contains("HwConnectorC") || !abi_text.contains("HwInputEventC") { fail .InvalidArgument }
+    let keymap = xkb_keymap("pl", "")?
+    if !keymap.contains("Polish") || !(keymap.contains("aogonek") || keymap.contains("0x1b1")) { fail .InvalidConfig }
+    let input = InputHandle.open_path()?
+    defer InputHandle.close_live(move input)
+    provide { Input.Libinput(input) } {
+        if Input.poll_fd(InputState { poll_descriptor: -1 }) < 0 { fail .Unsupported }
+    }
+    let soft: u64 = 0
+    let hard: u64 = 0
+    if BleedHw.nofile(mut soft, mut hard) != 0 { fail .InvalidArgument }
+    let node = kms_node(cfg.pci)?
+    let device = DrmDevice.open_readonly(node)?
+    defer DrmDevice.close_readonly(move device)
+    let fd = device.raw().to_i32()
+    let w: u32 = 0
+    let h: u32 = 0
+    drm_status(BleedHw.drm_cursor_caps(fd, mut w, mut h))?
+    let async_cap = BleedHw.drm_has_cap(fd, 0x15)
+    std.sys.Stdio.write_out("hw_abi_bytes=${abi_text.len()} xkb=pl libinput=ok nofile=$soft/$hard\n")?
+    std.sys.Stdio.write_out("pci=${cfg.pci} card=${node.path} render=${node.identity.render_major}:${node.identity.render_minor} cursor=${w}x$h atomic_async_cap=$async_cap\n")?
+    let seen: Vec<u32> = []
+    for c in Display.enumerate_connectors(device, node.identity)? {
+        if !c.connected { continue }
+        let .Some(m) = kms_mode(c, OutputConfig { name: c.name.clone() }) else { fail .InvalidArgument }
+        if c.crtc_id == 0 || c.primary_plane_id == 0 || seen.contains(c.crtc_id) { fail .InvalidArgument }
+        seen.push(c.crtc_id)
+        std.sys.Stdio.write_out("connector=${c.name} mode=${m.width}x${m.height} refresh_mhz=${m.refresh_mhz} crtc=${c.crtc_id} primary=${c.primary_plane_id} cursor=${c.cursor_plane_id} modifiers=${c.scanout_modifiers.len()}\n")?
+    }
+}
+
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Signals } fails { std.sys.IoError } {
     let args = std.os.args()
+    if args.len() > 0 && args[0] == "--kms" {
+        let .Some(cfg) = kms_args(args) else { std.sys.Stdio.eprintln("invalid KMS arguments"); return 2 }
+        std.sys.Process.ignore_sigpipe()
+        provide { BleedHw, BleedVk, bwl.ScmSys } {
+            run_kms(cfg) catch {
+                ConfigError { path, message } => { std.sys.Stdio.eprintln("bleed: $path: $message"); return 1 }
+                _ => { std.sys.Stdio.eprintln("bleed KMS: seat, display or renderer failed"); return 1 }
+            }
+        }
+        return 0
+    }
     if args.len() > 0 && args[0] is "--nested" | "--headless" {
         let .Some(cfg) = runtime_args(args) else { std.sys.Stdio.eprintln("invalid compositor arguments"); return 2 }
         std.sys.Process.ignore_sigpipe()
@@ -394,10 +488,13 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Uni
             }
             let header_len = probe_abi_header().len()
             std.sys.Stdio.write_out("contracts_ok=$contracts_ok abi_header_bytes=$header_len vk_device=\"$vk_device\"\n")?
+            provide { BleedHw, Display.Drm } {
+                kms_doctor() catch { _ => { std.sys.Stdio.eprintln("bleed doctor hardware check failed"); return 1 } }
+            }
             if !contracts_ok || report.linked_mask != 0x7fu32 { return 1 }
         }
         return 0
     }
-    std.sys.Stdio.write_out("bleed 0.0.1-dev (use --version, probe, probe-header, doctor, or mcp [--socket PATH])\nbleed (--nested | --headless) [--socket-dir DIR] [--socket NAME] [--agent-socket NAME] [--control-socket PATH] [--config FILE] [--software] [--width PX] [--height PX]\n")?
+    std.sys.Stdio.write_out("bleed 0.0.1-dev (use --version, probe, probe-header, doctor, or mcp [--socket PATH])\nbleed --kms [--pci DDDD:BB:DD.F] [--watchdog-ms MS] [--socket NAME] [--agent-socket NAME] [--control-socket PATH] [--config FILE]\nbleed (--nested | --headless) [--socket-dir DIR] [--socket NAME] [--agent-socket NAME] [--control-socket PATH] [--config FILE] [--software] [--width PX] [--height PX]\n")?
     0
 }

@@ -1,0 +1,1008 @@
+#define _GNU_SOURCE
+#include "bleed_hw_abi.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
+#include <sys/wait.h>
+#include <sys/timerfd.h>
+#include <time.h>
+#include <unistd.h>
+#include <libinput.h>
+#include <libseat.h>
+#include <libudev.h>
+#include <xkbcommon/xkbcommon.h>
+#include <xf86drm.h>
+#include <xf86drmMode.h>
+#include <drm_fourcc.h>
+
+// Only the main loop controls the watchdog. Its borrowed fd must be cleared
+// before closing a card (the fd number may immediately be recycled).
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t wake = PTHREAD_COND_INITIALIZER;
+static pthread_t guard;
+static uint32_t timeout;
+static int master = -1;
+static struct timespec deadline;
+static void renew(void) {
+    clock_gettime(CLOCK_MONOTONIC, &deadline);
+    deadline.tv_nsec += (timeout % 1000) * 1000000L;
+    deadline.tv_sec += timeout / 1000 + deadline.tv_nsec / 1000000000L;
+    deadline.tv_nsec %= 1000000000L;
+}
+static void *watch(void *unused) {
+    (void)unused;
+    pthread_mutex_lock(&lock);
+    while (timeout) {
+        struct timespec until = deadline;
+        int rc = pthread_cond_clockwait(&wake, &lock, CLOCK_MONOTONIC, &until);
+        if (rc == ETIMEDOUT && timeout && deadline.tv_sec == until.tv_sec &&
+            deadline.tv_nsec == until.tv_nsec) {
+            if (master >= 0)
+                drmDropMaster(master);
+            _exit(124);
+        }
+    }
+    pthread_mutex_unlock(&lock);
+    return NULL;
+}
+int bleed_hw_watchdog_start(uint32_t ms, int fd) {
+    if (!ms)
+        return -EINVAL;
+    if (timeout)
+        return -EBUSY;
+    timeout = ms;
+    master = fd;
+    renew();
+    int rc = pthread_create(&guard, NULL, watch, NULL);
+    if (rc)
+        timeout = 0;
+    return -rc;
+}
+void bleed_hw_watchdog_set_drm_fd(int fd) {
+    pthread_mutex_lock(&lock);
+    master = fd;
+    pthread_mutex_unlock(&lock);
+}
+void bleed_hw_watchdog_kick(void) {
+    pthread_mutex_lock(&lock);
+    renew();
+    pthread_mutex_unlock(&lock);
+}
+void bleed_hw_watchdog_stop(void) {
+    if (!timeout)
+        return;
+    pthread_mutex_lock(&lock);
+    timeout = 0;
+    master = -1;
+    pthread_cond_signal(&wake);
+    pthread_mutex_unlock(&lock);
+    pthread_join(guard, NULL);
+}
+// Exercise the fatal path without forking into the Blood runtime.
+int bleed_hw_watchdog_child(bool heartbeat) {
+    if (timeout)
+        return -EBUSY;
+    pid_t pid = fork();
+    if (pid < 0)
+        return -errno;
+    if (!pid) {
+        // The healthy poll loop must survive beyond the initial deadline.
+        alarm(3);
+        if (bleed_hw_watchdog_start(heartbeat ? 300 : 100, -1))
+            _exit(125);
+        if (!heartbeat) {
+            for (;;)
+                pause();
+        }
+        int fd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC);
+        struct itimerspec pulse = {.it_interval.tv_nsec = 50000000, .it_value.tv_nsec = 50000000};
+        if (fd < 0 || timerfd_settime(fd, 0, &pulse, NULL))
+            _exit(126);
+        for (int i = 0; i < 8; i++) {
+            uint64_t ticks;
+            if (read(fd, &ticks, sizeof ticks) != sizeof ticks)
+                _exit(127);
+            bleed_hw_watchdog_kick();
+        }
+        bleed_hw_watchdog_stop();
+        _exit(0);
+    }
+    int status;
+    while (waitpid(pid, &status, 0) < 0)
+        if (errno != EINTR)
+            return -errno;
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -EINTR;
+}
+static rlim_t saved;
+static bool raised;
+int bleed_hw_raise_nofile(void) {
+    struct rlimit lim;
+    if (getrlimit(RLIMIT_NOFILE, &lim))
+        return -errno;
+    rlim_t orig = lim.rlim_cur;
+    if (lim.rlim_max == RLIM_INFINITY) {
+        FILE *f = fopen("/proc/sys/fs/nr_open", "re");
+        if (!f)
+            return -errno;
+        unsigned long n;
+        int ok = fscanf(f, "%lu", &n);
+        fclose(f);
+        if (ok != 1)
+            return -EINVAL;
+        if (n > orig)
+            lim.rlim_cur = n;
+    } else
+        lim.rlim_cur = lim.rlim_max;
+    if (setrlimit(RLIMIT_NOFILE, &lim))
+        return -errno;
+    if (!raised)
+        saved = orig;
+    raised = true;
+    return 0;
+}
+int bleed_hw_child_restore_nofile(void) {
+    if (!raised)
+        return 0;
+    struct rlimit lim;
+    if (getrlimit(RLIMIT_NOFILE, &lim))
+        return -errno;
+    lim.rlim_cur = saved;
+    if (setrlimit(RLIMIT_NOFILE, &lim))
+        return -errno;
+    raised = false;
+    return 0;
+}
+int bleed_hw_nofile(uint64_t *soft, uint64_t *hard) {
+    struct rlimit lim;
+    if (getrlimit(RLIMIT_NOFILE, &lim))
+        return -errno;
+    *soft = lim.rlim_cur;
+    *hard = lim.rlim_max;
+    return 0;
+}
+static char *text(const uint8_t *s, size_t len) {
+    if (!len || memchr(s, 0, len)) {
+        errno = EINVAL;
+        return NULL;
+    }
+    return strndup((const char *)s, len);
+}
+
+// Session and libinput share this table. libseat_close_device releases
+// the server's device ID, not our descriptor. Keep both until release.
+struct device {
+    int id, fd;
+    struct device *next;
+};
+struct seat {
+    struct libseat *handle;
+    struct device *devices;
+    int events[32];
+    unsigned first, count, refs;
+    bool ack, overflow;
+};
+static void enqueue(struct seat *s, int kind) {
+    if (s->count == 32)
+        s->overflow = true;
+    else
+        s->events[(s->first + s->count++) % 32] = kind;
+}
+static void enable(struct libseat *seat, void *data) {
+    (void)seat;
+    enqueue(data, 1);
+}
+static void disable(struct libseat *seat, void *data) {
+    (void)seat;
+    enqueue(data, 2);
+}
+static const struct libseat_seat_listener listener = {enable, disable};
+struct seat *bleed_hw_seat_open(int *status) {
+    struct seat *s = calloc(1, sizeof *s);
+    if (!s) {
+        *status = -ENOMEM;
+        return NULL;
+    }
+    s->refs = 1;
+    s->handle = libseat_open_seat(&listener, s);
+    if (!s->handle) {
+        *status = -errno;
+        free(s);
+        return NULL;
+    }
+    *status = 0;
+    return s;
+}
+static int acquire(struct seat *s, const char *path, int *id, int *fd) {
+    struct device *d = calloc(1, sizeof *d);
+    if (!d)
+        return -ENOMEM;
+    d->id = libseat_open_device(s->handle, path, &d->fd);
+    if (d->id < 0) {
+        int err = errno;
+        free(d);
+        return -err;
+    }
+    d->next = s->devices;
+    s->devices = d;
+    *id = d->id;
+    *fd = d->fd;
+    return 0;
+}
+int bleed_hw_seat_open_device(struct seat *s, const uint8_t *path, size_t len, int *id, int *fd) {
+    char *p = text(path, len);
+    if (!p)
+        return -errno;
+    int rc = acquire(s, p, id, fd);
+    free(p);
+    return rc;
+}
+static void forget_card(int fd);
+int bleed_hw_seat_close_device(struct seat *s, int id) {
+    struct device **p = &s->devices;
+    while (*p && (*p)->id != id)
+        p = &(*p)->next;
+    if (!*p)
+        return -ENOENT;
+    struct device *d = *p;
+    *p = d->next;
+    int rc = libseat_close_device(s->handle, id) < 0 ? -errno : 0;
+    forget_card(d->fd);
+    close(d->fd);
+    free(d);
+    return rc;
+}
+void bleed_hw_seat_close(struct seat *s) {
+    if (--s->refs)
+        return;
+    while (s->devices)
+        bleed_hw_seat_close_device(s, s->devices->id);
+    libseat_close_seat(s->handle);
+    free(s);
+}
+int bleed_hw_seat_fd(struct seat *s) { return libseat_get_fd(s->handle); }
+int bleed_hw_seat_switch_vt(struct seat *s, uint32_t vt) {
+    if (!vt || vt > INT_MAX)
+        return -EINVAL;
+    return libseat_switch_session(s->handle, vt) < 0 ? -errno : 0;
+}
+int bleed_hw_seat_dispatch(struct seat *s, int *event) {
+    // Give the caller one iteration to suspend input and release devices.
+    if (s->ack && libseat_disable_seat(s->handle) < 0)
+        return -errno;
+    s->ack = false;
+    if (!s->count && libseat_dispatch(s->handle, 0) < 0)
+        return -errno;
+    if (s->overflow)
+        return -EOVERFLOW;
+    if (!s->count)
+        return 0;
+    *event = s->events[s->first];
+    s->first = (s->first + 1) % 32;
+    s->count--;
+    s->ack = *event == 2;
+    return 1;
+}
+
+// DisplayError codes. libdrm mixes -errno with -1/errno.
+enum { DENIED = 1, BUSY, MODESET, ASYNC_UNSUPPORTED, LOST, INVALID };
+static int display_error(int rc, bool async) {
+    if (rc >= 0)
+        return 0;
+    int e = rc == -1 ? errno : -rc;
+    switch (e) {
+    case EPERM:
+    case EACCES:
+        return DENIED;
+    case EAGAIN:
+    case EBUSY:
+        return BUSY;
+    case ENODEV:
+    case ENXIO:
+    case EIO:
+    case EBADF:
+        return LOST;
+    case EINVAL:
+    case EOPNOTSUPP:
+        return async ? ASYNC_UNSUPPORTED : INVALID;
+    default:
+        return MODESET;
+    }
+}
+int bleed_hw_find_drm_device_by_pci(uint32_t domain, uint32_t bus, uint32_t dev, uint32_t func, uint8_t *path,
+                                    size_t cap, HwGpuC *gpu) {
+    drmDevicePtr list[64];
+    int n = drmGetDevices2(0, list, 64);
+    if (n < 0)
+        return display_error(n, false);
+    int status = LOST;
+    for (int i = 0; i < n; i++) {
+        drmDevicePtr d = list[i];
+        if (d->bustype != DRM_BUS_PCI || !(d->available_nodes & (1 << DRM_NODE_PRIMARY)) ||
+            !(d->available_nodes & (1 << DRM_NODE_RENDER)))
+            continue;
+        drmPciBusInfoPtr p = d->businfo.pci;
+        if (p->domain != domain || p->bus != bus || p->dev != dev || p->func != func)
+            continue;
+        const char *card = d->nodes[DRM_NODE_PRIMARY];
+        struct stat a, b;
+        if (stat(card, &a) || stat(d->nodes[DRM_NODE_RENDER], &b)) {
+            status = display_error(-1, false);
+            break;
+        }
+        if (strlen(card) > cap) {
+            status = INVALID;
+            break;
+        }
+        memcpy(path, card, strlen(card));
+        *gpu = (HwGpuC){
+            domain,           bus,         dev, func, major(a.st_rdev), minor(a.st_rdev), major(b.st_rdev),
+            minor(b.st_rdev), strlen(card)};
+        status = 0;
+        break;
+    }
+    drmFreeDevices(list, n);
+    return status;
+}
+int bleed_hw_open_drm_readonly(const uint8_t *path, size_t len) {
+    char *p = text(path, len);
+    if (!p)
+        return -EINVAL;
+    int fd = open(p, O_RDONLY | O_CLOEXEC);
+    int rc = fd < 0 ? -errno : fd;
+    free(p);
+    return rc;
+}
+int bleed_hw_drm_cursor_caps(int fd, uint32_t *width, uint32_t *height) {
+    uint64_t w, h;
+    int rc = drmGetCap(fd, DRM_CAP_CURSOR_WIDTH, &w);
+    if (!rc)
+        rc = drmGetCap(fd, DRM_CAP_CURSOR_HEIGHT, &h);
+    if (rc)
+        return display_error(rc, false);
+    *width = w;
+    *height = h;
+    return 0;
+}
+int bleed_hw_drm_has_cap(int fd, uint64_t cap) {
+    uint64_t v = 0;
+    int rc = drmGetCap(fd, cap, &v);
+    return rc < 0 ? -display_error(rc, false) : v != 0;
+}
+
+// Cache property IDs at enumeration, not in the pageflip hot path. One
+// snapshot per open file; replaced after hotplug, freed before fd reuse.
+struct plane {
+    uint32_t id, fb, crtc, in_fence, x, y, w, h, sx, sy, sw, sh, formats;
+};
+struct route {
+    uint32_t connector, link, crtc, mode, active, out_fence;
+    struct plane primary, cursor;
+    uint64_t seq;
+};
+struct card {
+    int fd;
+    unsigned n;
+    struct card *next;
+    struct route routes[32];
+};
+static struct card *cards;
+static struct route *lookup(int fd, uint32_t crtc) {
+    for (struct card *c = cards; c; c = c->next)
+        if (c->fd == fd)
+            for (unsigned i = 0; i < c->n; i++)
+                if (c->routes[i].crtc == crtc)
+                    return &c->routes[i];
+    return NULL;
+}
+static void forget_card(int fd) {
+    struct card **p = &cards;
+    while (*p && (*p)->fd != fd)
+        p = &(*p)->next;
+    if (*p) {
+        struct card *c = *p;
+        *p = c->next;
+        free(c);
+    }
+}
+void bleed_hw_drm_close(int fd) {
+    forget_card(fd);
+    close(fd);
+}
+static uint32_t prop(int fd, uint32_t obj, uint32_t type, const char *name, uint64_t *value) {
+    drmModeObjectPropertiesPtr ps = drmModeObjectGetProperties(fd, obj, type);
+    if (!ps)
+        return 0;
+    uint32_t id = 0;
+    for (unsigned i = 0; i < ps->count_props; i++) {
+        drmModePropertyPtr p = drmModeGetProperty(fd, ps->props[i]);
+        if (!p)
+            continue;
+        if (!strcmp(p->name, name)) {
+            id = p->prop_id;
+            if (value)
+                *value = ps->prop_values[i];
+        }
+        drmModeFreeProperty(p);
+        if (id)
+            break;
+    }
+    drmModeFreeObjectProperties(ps);
+    return id;
+}
+static struct plane read_plane(int fd, uint32_t id) {
+    uint64_t formats = 0;
+    prop(fd, id, DRM_MODE_OBJECT_PLANE, "IN_FORMATS", &formats);
+#define PL(name) prop(fd, id, DRM_MODE_OBJECT_PLANE, name, NULL)
+    return (struct plane){id,           PL("FB_ID"),  PL("CRTC_ID"), PL("IN_FENCE_FD"), PL("CRTC_X"),
+                          PL("CRTC_Y"), PL("CRTC_W"), PL("CRTC_H"),  PL("SRC_X"),       PL("SRC_Y"),
+                          PL("SRC_W"),  PL("SRC_H"),  formats};
+#undef PL
+}
+static HwModeC mode_info(const drmModeModeInfo *m) {
+    uint64_t num = (uint64_t)m->clock * 1000000, den = (uint64_t)m->htotal * m->vtotal;
+    if (m->flags & DRM_MODE_FLAG_INTERLACE)
+        num *= 2;
+    if (m->flags & DRM_MODE_FLAG_DBLSCAN)
+        den *= 2;
+    if (m->vscan > 1)
+        den *= m->vscan;
+    return (HwModeC){m->hdisplay, m->vdisplay, den ? (num + den / 2) / den : 0,
+                     !!(m->type & DRM_MODE_TYPE_PREFERRED)};
+}
+static uint32_t edid_key(int fd, uint32_t id, char *out) {
+    uint64_t blob = 0;
+    prop(fd, id, DRM_MODE_OBJECT_CONNECTOR, "EDID", &blob);
+    if (!blob)
+        return 0;
+    drmModePropertyBlobPtr b = drmModeGetPropertyBlob(fd, blob);
+    if (!b)
+        return 0;
+    // EDID bytes 8..15: manufacturer, product code and serial, in wire order.
+    if (b->length >= 16)
+        for (int j = 0; j < 8; j++)
+            sprintf(out + 2 * j, "%02x", ((uint8_t *)b->data)[8 + j]);
+    uint32_t n = b->length >= 16 ? 16 : 0;
+    drmModeFreePropertyBlob(b);
+    return n;
+}
+static int scanout_formats(int fd, uint32_t blob, uint64_t *mods, size_t cap, uint32_t *count) {
+    if (!blob)
+        return 0;
+    drmModePropertyBlobPtr b = drmModeGetPropertyBlob(fd, blob);
+    if (!b)
+        return MODESET;
+    drmModeFormatModifierIterator it = {0};
+    int rc = 0;
+    while (drmModeFormatModifierBlobIterNext(b, &it)) {
+        if (it.fmt != DRM_FORMAT_XRGB8888 || it.mod == DRM_FORMAT_MOD_INVALID)
+            continue;
+        if (*count >= cap) {
+            rc = INVALID;
+            break;
+        }
+        mods[(*count)++] = it.mod;
+    }
+    drmModeFreePropertyBlob(b);
+    return rc;
+}
+static bool plane_used(struct card *c, uint32_t id) {
+    for (unsigned i = 0; i < c->n; i++)
+        if (c->routes[i].primary.id == id || c->routes[i].cursor.id == id)
+            return true;
+    return false;
+}
+static void planes_for(struct card *c, struct route *r, drmModePlaneResPtr planes, unsigned index) {
+    for (unsigned j = 0; j < planes->count_planes; j++) {
+        uint32_t id = planes->planes[j];
+        if (plane_used(c, id))
+            continue;
+        drmModePlanePtr pl = drmModeGetPlane(c->fd, id);
+        if (!pl)
+            continue;
+        bool possible = (pl->possible_crtcs & (1u << index)) && (!pl->crtc_id || pl->crtc_id == r->crtc);
+        bool bound = pl->crtc_id == r->crtc;
+        drmModeFreePlane(pl);
+        uint64_t type;
+        if (!possible || !prop(c->fd, id, DRM_MODE_OBJECT_PLANE, "type", &type))
+            continue;
+        if (type == DRM_PLANE_TYPE_PRIMARY && (bound || !r->primary.id))
+            r->primary = read_plane(c->fd, id);
+        if (type == DRM_PLANE_TYPE_CURSOR && (bound || !r->cursor.id))
+            r->cursor = read_plane(c->fd, id);
+    }
+}
+int bleed_hw_drm_enumerate(int fd, uint32_t maj, uint32_t min, HwConnectorC *rows, size_t rowcap,
+                           HwModeC *modes, size_t modecap, uint64_t *mods, size_t modcap, uint8_t *names,
+                           size_t namecap, uint32_t *n) {
+    struct stat st;
+    if (fstat(fd, &st))
+        return LOST;
+    if (major(st.st_rdev) != maj || minor(st.st_rdev) != min)
+        return INVALID;
+    int rc = 0;
+    for (int i = 0; i < 2; i++) {
+        int ret = drmSetClientCap(fd, i ? DRM_CLIENT_CAP_ATOMIC : DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1);
+        if (ret < 0 && (rc = display_error(ret, false)) != DENIED)
+            return rc;
+    }
+    drmModeResPtr res = drmModeGetResources(fd);
+    if (!res)
+        return display_error(-1, false);
+    drmModePlaneResPtr planes = drmModeGetPlaneResources(fd);
+    struct card *card = calloc(1, sizeof *card);
+    drmModeConnectorPtr *conn = calloc(res->count_connectors, sizeof *conn);
+    uint32_t possible[32] = {0}, taken = 0, mode_at = 0, mod_at = 0, name_at = 0;
+    rc = MODESET;
+    if (!planes || !card || !conn || res->count_crtcs > 32 || (size_t)res->count_connectors > rowcap ||
+        res->count_connectors > 32)
+        goto done;
+    card->fd = fd;
+    // Reserve all active encoder bindings before assigning inactive connectors.
+    for (int i = 0; i < res->count_connectors; i++) {
+        drmModeConnectorPtr p = conn[i] = drmModeGetConnector(fd, res->connectors[i]);
+        if (!p || namecap - name_at < 64 || (size_t)p->count_modes > modecap - mode_at)
+            goto done;
+        HwConnectorC *a = &rows[i];
+        *a = (HwConnectorC){.connector_id = p->connector_id,
+                            .connected = p->connection == DRM_MODE_CONNECTED,
+                            .mode_at = mode_at,
+                            .mode_count = p->count_modes,
+                            .name_at = name_at};
+        const char *type = drmModeGetConnectorTypeName(p->connector_type);
+        a->name_len =
+            snprintf((char *)names + name_at, 46, "%s-%u", type ? type : "Unknown", p->connector_type_id);
+        if (a->name_len >= 46)
+            goto done;
+        name_at += a->name_len;
+        a->edid_len = edid_key(fd, p->connector_id, (char *)names + name_at);
+        name_at += a->edid_len;
+        for (int j = 0; j < p->count_modes; j++)
+            modes[mode_at++] = mode_info(&p->modes[j]);
+        if (!a->connected)
+            continue;
+        for (int j = 0; j < p->count_encoders; j++) {
+            drmModeEncoderPtr e = drmModeGetEncoder(fd, p->encoders[j]);
+            if (!e)
+                continue;
+            possible[i] |= e->possible_crtcs;
+            if (e->encoder_id == p->encoder_id)
+                for (int k = 0; k < res->count_crtcs; k++) {
+                    if (e->crtc_id == res->crtcs[k] && !(taken & (1u << k))) {
+                        taken |= 1u << k;
+                        a->crtc_id = e->crtc_id;
+                        break;
+                    }
+                }
+            drmModeFreeEncoder(e);
+        }
+    }
+    for (int i = 0; i < res->count_connectors; i++) {
+        HwConnectorC *a = &rows[i];
+        if (!a->connected)
+            continue;
+        for (int k = 0; k < res->count_crtcs; k++) {
+            if (a->crtc_id ? a->crtc_id != res->crtcs[k] : !(possible[i] & ~taken & (1u << k)))
+                continue;
+            struct route *r = &card->routes[card->n++];
+            r->crtc = a->crtc_id = res->crtcs[k];
+            taken |= 1u << k;
+            r->connector = a->connector_id;
+            r->link = prop(fd, r->connector, DRM_MODE_OBJECT_CONNECTOR, "CRTC_ID", NULL);
+            r->active = prop(fd, r->crtc, DRM_MODE_OBJECT_CRTC, "ACTIVE", NULL);
+            r->mode = prop(fd, r->crtc, DRM_MODE_OBJECT_CRTC, "MODE_ID", NULL);
+            r->out_fence = prop(fd, r->crtc, DRM_MODE_OBJECT_CRTC, "OUT_FENCE_PTR", NULL);
+            struct route *old = lookup(fd, r->crtc);
+            if (old)
+                r->seq = old->seq;
+            planes_for(card, r, planes, k);
+            a->primary_plane_id = r->primary.id;
+            a->cursor_plane_id = r->cursor.id;
+            a->mod_at = mod_at;
+            if (scanout_formats(fd, r->primary.formats, mods, modcap, &mod_at))
+                goto done;
+            a->mod_count = mod_at - a->mod_at;
+            break;
+        }
+    }
+    *n = res->count_connectors;
+    forget_card(fd);
+    card->next = cards;
+    cards = card;
+    card = NULL;
+    rc = 0;
+done:
+    if (conn)
+        for (int i = 0; i < res->count_connectors; i++)
+            if (conn[i])
+                drmModeFreeConnector(conn[i]);
+    free(conn);
+    free(card);
+    if (planes)
+        drmModeFreePlaneResources(planes);
+    drmModeFreeResources(res);
+    return rc;
+}
+int bleed_hw_drm_add_fb2(int fd, uint32_t w, uint32_t h, uint32_t format, uint64_t modifier, int dma,
+                         uint32_t stride, uint32_t offset, uint32_t *fb) {
+    if (modifier == DRM_FORMAT_MOD_INVALID || !stride || !w || !h)
+        return INVALID;
+    uint32_t handles[4] = {0}, strides[4] = {stride}, offsets[4] = {offset};
+    uint64_t mods[4] = {modifier};
+    int rc = drmPrimeFDToHandle(fd, dma, handles);
+    if (rc)
+        return display_error(rc, false);
+    rc = display_error(drmModeAddFB2WithModifiers(fd, w, h, format, handles, strides, offsets, mods, fb,
+                                                  DRM_MODE_FB_MODIFIERS),
+                       false);
+    drmCloseBufferHandle(fd, handles[0]);
+    return rc;
+}
+int bleed_hw_drm_rm_fb(int fd, uint32_t fb) { return display_error(drmModeRmFB(fd, fb), false); }
+int bleed_hw_drm_drop_master(int fd) { return display_error(drmDropMaster(fd), false); }
+static bool add(drmModeAtomicReqPtr q, uint32_t obj, uint32_t id, uint64_t value) {
+    return id && drmModeAtomicAddProperty(q, obj, id, value) >= 0;
+}
+static bool place(drmModeAtomicReqPtr q, const struct plane *p, uint32_t crtc, int x, int y, uint32_t w,
+                  uint32_t h) {
+    return w && h && add(q, p->id, p->crtc, crtc) && add(q, p->id, p->x, (int64_t)x) &&
+           add(q, p->id, p->y, (int64_t)y) && add(q, p->id, p->w, w) && add(q, p->id, p->h, h) &&
+           add(q, p->id, p->sx, 0) && add(q, p->id, p->sy, 0) && add(q, p->id, p->sw, (uint64_t)w << 16) &&
+           add(q, p->id, p->sh, (uint64_t)h << 16);
+}
+static int create_mode(int fd, uint32_t connector, const HwModeC *want, uint32_t *blob) {
+    drmModeConnectorPtr c = drmModeGetConnectorCurrent(fd, connector);
+    if (!c)
+        return display_error(-1, false);
+    int rc = INVALID;
+    for (int i = 0; i < c->count_modes; i++) {
+        HwModeC m = mode_info(&c->modes[i]);
+        if (want->width == m.width && want->height == m.height && want->refresh_mhz == m.refresh_mhz &&
+            (!want->preferred || m.preferred)) {
+            rc = display_error(drmModeCreatePropertyBlob(fd, &c->modes[i], sizeof c->modes[i], blob), false);
+            break;
+        }
+    }
+    drmModeFreeConnector(c);
+    return rc;
+}
+int bleed_hw_drm_set_dpms(int fd, uint32_t crtc, bool on) {
+    struct route *r = lookup(fd, crtc);
+    if (!r)
+        return INVALID;
+    drmModeAtomicReqPtr q = drmModeAtomicAlloc();
+    if (!q)
+        return MODESET;
+    int rc = MODESET;
+    if (add(q, crtc, r->active, on))
+        rc = display_error(drmModeAtomicCommit(fd, q, DRM_MODE_ATOMIC_ALLOW_MODESET, NULL), false);
+    drmModeAtomicFree(q);
+    return rc;
+}
+void bleed_hw_drm_plane_ids(int fd, uint32_t crtc, uint32_t *primary, uint32_t *cursor) {
+    struct route *r = lookup(fd, crtc);
+    *primary = r ? r->primary.id : 0;
+    *cursor = r ? r->cursor.id : 0;
+}
+int bleed_hw_drm_commit_crtc(int fd, uint32_t crtc, uint32_t primary, uint32_t cursor, uint32_t fb, int fence,
+                             const HwModeC *mode, uint32_t cursor_fb, int x, int y, uint32_t w, uint32_t h,
+                             bool async, bool on, int *out, uint64_t *seq) {
+    *out = -1;
+    struct route *r = lookup(fd, crtc);
+    if (!r || !primary || primary != r->primary.id || cursor != r->cursor.id || (on && !fb) ||
+        (!async && cursor_fb && !cursor))
+        return INVALID;
+    if (async && (mode || !on))
+        return ASYNC_UNSUPPORTED;
+    drmModeAtomicReqPtr q = drmModeAtomicAlloc();
+    if (!q)
+        return MODESET;
+    uint32_t blob = 0, flags = DRM_MODE_ATOMIC_NONBLOCK;
+    int rc = MODESET;
+    if (!add(q, crtc, r->out_fence, (uintptr_t)out))
+        goto done;
+    if (mode || !on) {
+        flags |= DRM_MODE_ATOMIC_ALLOW_MODESET;
+        if (!add(q, crtc, r->active, on))
+            goto done;
+    }
+    if (mode) {
+        rc = create_mode(fd, r->connector, mode, &blob);
+        if (rc)
+            goto done;
+        rc = MODESET;
+        if (!add(q, crtc, r->mode, blob) || !add(q, r->connector, r->link, crtc) ||
+            !place(q, &r->primary, crtc, 0, 0, mode->width, mode->height))
+            goto done;
+    }
+    if (on &&
+        (!add(q, primary, r->primary.fb, fb) || (fence >= 0 && !add(q, primary, r->primary.in_fence, fence))))
+        goto done;
+    // The caller clears the hardware cursor on the last synchronous flip.
+    if (async)
+        flags |= DRM_MODE_PAGE_FLIP_ASYNC;
+    else if (cursor && on) {
+        if (!add(q, cursor, r->cursor.fb, cursor_fb))
+            goto done;
+        if (cursor_fb ? !place(q, &r->cursor, crtc, x, y, w, h) : !add(q, cursor, r->cursor.crtc, 0))
+            goto done;
+    }
+    rc = display_error(drmModeAtomicCommit(fd, q, flags, NULL), async);
+    if (!rc)
+        *seq = ++r->seq; // submission cookie, not a vblank timestamp
+    else if (*out >= 0) {
+        close(*out);
+        *out = -1;
+    }
+done:
+    if (blob)
+        drmModeDestroyPropertyBlob(fd, blob);
+    drmModeAtomicFree(q);
+    return rc;
+}
+
+// Device IDs never reuse a removed libinput pointer. Device refs are held
+// until DEVICE_REMOVED, even while the application drains queued events.
+struct source {
+    struct libinput_device *dev;
+    uint64_t id;
+    struct source *next;
+};
+struct input {
+    struct libinput *li;
+    struct seat *seat;
+    struct source *sources;
+    uint64_t next;
+};
+static int restricted(const char *path, int flags, void *data) {
+    struct input *ctx = data;
+    int fd, id;
+    if (!ctx->seat) {
+        fd = open(path, flags | O_CLOEXEC);
+        return fd < 0 ? -errno : fd;
+    }
+    int rc = acquire(ctx->seat, path, &id, &fd);
+    if (rc)
+        return rc;
+    int old = fcntl(fd, F_GETFL);
+    if (old < 0 || fcntl(fd, F_SETFL, (old & ~O_NONBLOCK) | (flags & O_NONBLOCK)) < 0 ||
+        fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) {
+        rc = -errno;
+        bleed_hw_seat_close_device(ctx->seat, id);
+        return rc;
+    }
+    return fd;
+}
+static void release(int fd, void *data) {
+    struct input *ctx = data;
+    if (!ctx->seat) {
+        close(fd);
+        return;
+    }
+    for (struct device *d = ctx->seat->devices; d; d = d->next)
+        if (d->fd == fd) {
+            bleed_hw_seat_close_device(ctx->seat, d->id);
+            return;
+        }
+}
+static const struct libinput_interface iface = {restricted, release};
+static void remove_source(struct source **p) {
+    struct source *s = *p;
+    *p = s->next;
+    libinput_device_unref(s->dev);
+    free(s);
+}
+void bleed_hw_input_close(struct input *ctx) {
+    while (ctx->sources)
+        remove_source(&ctx->sources);
+    if (ctx->li)
+        libinput_unref(ctx->li);
+    if (ctx->seat)
+        bleed_hw_seat_close(ctx->seat);
+    free(ctx);
+}
+struct input *bleed_hw_input_open_udev(struct seat *s, const uint8_t *name, size_t len) {
+    struct input *ctx = calloc(1, sizeof *ctx);
+    if (!ctx)
+        return NULL;
+    ctx->seat = s;
+    if (s)
+        s->refs++;
+    struct udev *u = udev_new();
+    if (u) {
+        ctx->li = libinput_udev_create_context(&iface, ctx, u);
+        udev_unref(u);
+    }
+    char *seat_name = text(name, len);
+    bool ok = ctx->li && seat_name && !libinput_udev_assign_seat(ctx->li, seat_name);
+    free(seat_name);
+    if (!ok) {
+        bleed_hw_input_close(ctx);
+        return NULL;
+    }
+    return ctx;
+}
+struct input *bleed_hw_input_open_path(void) {
+    struct input *ctx = calloc(1, sizeof *ctx);
+    if (!ctx)
+        return NULL;
+    ctx->li = libinput_path_create_context(&iface, ctx);
+    if (!ctx->li) {
+        free(ctx);
+        return NULL;
+    }
+    return ctx;
+}
+int bleed_hw_input_fd(struct input *ctx) { return libinput_get_fd(ctx->li); }
+void bleed_hw_input_suspend(struct input *ctx) { libinput_suspend(ctx->li); }
+int bleed_hw_input_resume(struct input *ctx) { return libinput_resume(ctx->li); }
+static int translate(struct input *ctx, struct libinput_event *e, HwInputEventC *out) {
+    enum libinput_event_type type = libinput_event_get_type(e);
+    struct libinput_device *dev = libinput_event_get_device(e);
+    struct source **p = &ctx->sources;
+    while (*p && (*p)->dev != dev)
+        p = &(*p)->next;
+    if (type == LIBINPUT_EVENT_DEVICE_ADDED && !*p) {
+        *p = calloc(1, sizeof **p);
+        if (!*p)
+            return -ENOMEM;
+        (*p)->dev = libinput_device_ref(dev);
+        (*p)->id = ++ctx->next;
+    }
+    if (!*p)
+        return 0;
+    *out = (HwInputEventC){.device = (*p)->id};
+    switch (type) {
+    case LIBINPUT_EVENT_DEVICE_ADDED:
+        out->kind = 1;
+        if (libinput_device_config_tap_get_finger_count(dev) > 0)
+            out->detail = 2;
+        else if (libinput_device_has_capability(dev, LIBINPUT_DEVICE_CAP_POINTER))
+            out->detail = 1;
+        else if (libinput_device_has_capability(dev, LIBINPUT_DEVICE_CAP_TOUCH))
+            out->detail = 3;
+        break;
+    case LIBINPUT_EVENT_DEVICE_REMOVED:
+        out->kind = 2;
+        remove_source(p);
+        break;
+    case LIBINPUT_EVENT_KEYBOARD_KEY: {
+        struct libinput_event_keyboard *k = libinput_event_get_keyboard_event(e);
+        out->kind = 3;
+        out->time_us = libinput_event_keyboard_get_time_usec(k);
+        out->detail = libinput_event_keyboard_get_key(k);
+        out->pressed = libinput_event_keyboard_get_key_state(k) == LIBINPUT_KEY_STATE_PRESSED;
+        break;
+    }
+    case LIBINPUT_EVENT_POINTER_MOTION:
+    case LIBINPUT_EVENT_POINTER_MOTION_ABSOLUTE:
+    case LIBINPUT_EVENT_POINTER_BUTTON:
+    case LIBINPUT_EVENT_POINTER_AXIS: {
+        struct libinput_event_pointer *m = libinput_event_get_pointer_event(e);
+        out->time_us = libinput_event_pointer_get_time_usec(m);
+        if (type == LIBINPUT_EVENT_POINTER_MOTION) {
+            out->kind = 4;
+            out->x = libinput_event_pointer_get_dx(m);
+            out->y = libinput_event_pointer_get_dy(m);
+        } else if (type == LIBINPUT_EVENT_POINTER_MOTION_ABSOLUTE) {
+            out->kind = 5;
+            out->x = libinput_event_pointer_get_absolute_x_transformed(m, 1);
+            out->y = libinput_event_pointer_get_absolute_y_transformed(m, 1);
+        } else if (type == LIBINPUT_EVENT_POINTER_BUTTON) {
+            out->kind = 6;
+            out->detail = libinput_event_pointer_get_button(m);
+            out->pressed = libinput_event_pointer_get_button_state(m) == LIBINPUT_BUTTON_STATE_PRESSED;
+        } else {
+            // AXIS is also emitted for modern SCROLL_* events. Decode once.
+            out->kind = 7;
+            if (libinput_event_pointer_has_axis(m, LIBINPUT_POINTER_AXIS_SCROLL_HORIZONTAL))
+                out->x = libinput_event_pointer_get_axis_value(m, LIBINPUT_POINTER_AXIS_SCROLL_HORIZONTAL);
+            if (libinput_event_pointer_has_axis(m, LIBINPUT_POINTER_AXIS_SCROLL_VERTICAL))
+                out->y = libinput_event_pointer_get_axis_value(m, LIBINPUT_POINTER_AXIS_SCROLL_VERTICAL);
+        }
+        break;
+    }
+    case LIBINPUT_EVENT_GESTURE_SWIPE_BEGIN:
+    case LIBINPUT_EVENT_GESTURE_SWIPE_UPDATE:
+    case LIBINPUT_EVENT_GESTURE_SWIPE_END:
+    case LIBINPUT_EVENT_GESTURE_PINCH_BEGIN:
+    case LIBINPUT_EVENT_GESTURE_PINCH_UPDATE:
+    case LIBINPUT_EVENT_GESTURE_PINCH_END: {
+        struct libinput_event_gesture *g = libinput_event_get_gesture_event(e);
+        int fingers = libinput_event_gesture_get_finger_count(g);
+        if (fingers != 3 && fingers != 4)
+            return 0;
+        out->time_us = libinput_event_gesture_get_time_usec(g);
+        if (type == LIBINPUT_EVENT_GESTURE_SWIPE_BEGIN || type == LIBINPUT_EVENT_GESTURE_PINCH_BEGIN) {
+            out->kind = 8;
+            out->detail = fingers - 3 + (type == LIBINPUT_EVENT_GESTURE_PINCH_BEGIN ? 2 : 0);
+        } else if (type == LIBINPUT_EVENT_GESTURE_SWIPE_UPDATE ||
+                   type == LIBINPUT_EVENT_GESTURE_PINCH_UPDATE) {
+            out->kind = 9;
+            out->x = libinput_event_gesture_get_dx(g);
+            out->y = libinput_event_gesture_get_dy(g);
+            out->scale = 1;
+            if (type == LIBINPUT_EVENT_GESTURE_PINCH_UPDATE) {
+                out->scale = libinput_event_gesture_get_scale(g);
+                out->rotation = libinput_event_gesture_get_angle_delta(g);
+            }
+        } else {
+            out->kind = 10;
+            out->pressed = libinput_event_gesture_get_cancelled(g);
+        }
+        break;
+    }
+    default:
+        return 0;
+    }
+    return 1;
+}
+int bleed_hw_input_next_event(struct input *ctx, HwInputEventC *out) {
+    if (libinput_next_event_type(ctx->li) == LIBINPUT_EVENT_NONE) {
+        int rc = libinput_dispatch(ctx->li);
+        if (rc < 0)
+            return rc;
+    }
+    struct libinput_event *e;
+    while ((e = libinput_get_event(ctx->li))) {
+        int rc = translate(ctx, e, out);
+        libinput_event_destroy(e);
+        if (rc)
+            return rc;
+    }
+    return 0;
+}
+int bleed_hw_input_apply_device_config(struct input *ctx, uint64_t id, double accel, int natural, int tap) {
+    struct source *s = ctx->sources;
+    while (s && s->id != id)
+        s = s->next;
+    if (!s)
+        return 1;
+    struct libinput_device *d = s->dev;
+    if (accel != 2 && !(accel >= -1 && accel <= 1))
+        return 2;
+    if ((accel != 2 && !libinput_device_config_accel_is_available(d)) ||
+        (natural >= 0 && !libinput_device_config_scroll_has_natural_scroll(d)) ||
+        (tap >= 0 && !libinput_device_config_tap_get_finger_count(d)))
+        return 3;
+    if (accel != 2 && libinput_device_config_accel_set_speed(d, accel))
+        return 2;
+    if (natural >= 0 && libinput_device_config_scroll_set_natural_scroll_enabled(d, natural))
+        return 2;
+    if (tap >= 0 && libinput_device_config_tap_set_enabled(d, tap ? LIBINPUT_CONFIG_TAP_ENABLED
+                                                                  : LIBINPUT_CONFIG_TAP_DISABLED))
+        return 2;
+    return 0;
+}
+int64_t bleed_hw_xkb_keymap(const uint8_t *layout, size_t n, const uint8_t *variant, size_t m, uint8_t *out,
+                            size_t cap) {
+    char *l = text(layout, n), *v = m ? text(variant, m) : NULL;
+    if (!l || (m && !v)) {
+        free(l);
+        free(v);
+        return -EINVAL;
+    }
+    struct xkb_rule_names names = {.layout = l, .variant = v ? v : ""};
+    struct xkb_context *ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+    struct xkb_keymap *map = ctx ? xkb_keymap_new_from_names(ctx, &names, XKB_KEYMAP_COMPILE_NO_FLAGS) : NULL;
+    free(l);
+    free(v);
+    char *keymap = map ? xkb_keymap_get_as_string(map, XKB_KEYMAP_FORMAT_TEXT_V1) : NULL;
+    if (map)
+        xkb_keymap_unref(map);
+    if (ctx)
+        xkb_context_unref(ctx);
+    if (!keymap)
+        return -EINVAL;
+    size_t len = strlen(keymap);
+    if (len <= cap)
+        memcpy(out, keymap, len);
+    free(keymap);
+    return (int64_t)len;
+}

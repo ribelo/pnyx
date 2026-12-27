@@ -1,0 +1,291 @@
+namespace bleed
+
+priv fn kms_test_node() -> DrmNode {
+    DrmNode { path: "test-card", identity: GpuIdentity { pci_domain: 0, pci_bus: 1, pci_device: 0, pci_function: 0,
+        primary_major: 226, primary_minor: 2, render_major: 226, render_minor: 129 } }
+}
+
+priv fn kms_test_monitor(dp: bool) -> ConnectorState {
+    let mode = if dp { DisplayMode { width: 3840, height: 2160, refresh_mhz: 60000, preferred: true } }
+        else { DisplayMode { width: 1920, height: 1080, refresh_mhz: 120000, preferred: true } }
+    let crtc: u32 = if dp { 83 } else { 64 }
+    ConnectorState { name: if dp { "DP-4" } else { "HDMI-A-2" }, edid_key: if dp { "BenQ" } else { "TV" },
+        connector_id: crtc + 2, crtc_id: crtc, primary_plane_id: crtc - 2, cursor_plane_id: crtc - 1,
+        connected: true, modes: [mode], fourcc: bwl.DRM_FORMAT_XRGB8888, scanout_modifiers: [0x0300000000606014] }
+}
+
+priv layer Display.KmsTest(dual: bool): Display {
+    fn enumerate_connectors(device: DrmDevice, gpu_id: GpuIdentity) -> Vec<ConnectorState> {
+        let rows: Vec<ConnectorState> = [kms_test_monitor(true)]
+        if dual { rows.push(kms_test_monitor(false)) }
+        move rows
+    }
+    fn commit_crtc(device: DrmDevice, commit: ScanoutCommit) -> CommitOutcome fails { DisplayError } {
+        if device.raw() < 101 || commit.fb_id == 0 || (commit.crtc_id != 83 && commit.crtc_id != 64) { fail .InvalidArgument }
+        if commit.async_flip && (commit.mode.is_some() || commit.cursor.is_some()) { fail .AsyncFlipUnsupported }
+        CommitOutcome { out_fence_fd: -1, pageflip_seq: commit.crtc_id.to_u64() }
+    }
+    fn set_dpms(device: DrmDevice, crtc_id: u32, power: DisplayPower) {}
+    fn negotiate_modifiers(plane: Vec<u64>, color_attachments: Vec<u64>) -> Vec<u64> { negotiate_modifiers(plane, color_attachments) }
+}
+
+priv layer KmsIo.Scripted: KmsIo {
+    fn arm(fd: i32, restarting: bool) fails { SessionError } {
+        if fd < 101 || restarting != (fd > 101) { fail .DeviceOpenDenied }
+    }
+    fn pause(fd: i32) {}
+    fn async_capable(fd: i32) -> bool { true }
+    fn target(fd: i32, id: u64, mode: DisplayMode, connector: ConnectorState) -> u32 { id.to_u32() }
+    fn client(fd: i32, buffer: u64, candidate: ScanoutCandidate) -> u32 { buffer.to_u32() }
+    fn ready(fd: i32) -> bool { fd != 99 }
+    fn close(fd: i32) {}
+    fn retire(fd: i32, fb: u32) {}
+}
+
+priv fn kms_test_scene(mode: DisplayMode) -> KmsScene {
+    KmsScene { draws: OutputDrawList { header: OutputDrawHeader { output_id: 1, width: mode.width, height: mode.height,
+        quad_count: 0, rect_count: 0, glyph_count: 0 } } }
+}
+
+priv fn kms_test_input(code: u32, pressed: bool) -> InputEvent {
+    .Key { device: InputDeviceId { raw: 1 }, time_us: 0, keycode: code, pressed }
+}
+
+test "KMS CLI selects PCI and refuses host socket aliases before startup" {
+    let .Some(defaults) = kms_args(["--kms"]) else { assert false; return }
+    assert defaults.desktop.human_socket == "bleed-0" && defaults.watchdog_ms > 0
+    for flag in ["--socket", "--agent-socket", "--control-socket"] {
+        assert kms_args(["--kms", flag.clone(), "wayland-1"]).is_none()
+        assert kms_args(["--kms", flag.clone(), "/run/user/1000/wayland-1"]).is_none()
+    }
+    assert kms_args(["--kms", "--pci", "card2"]).is_none()
+    assert kms_args(["--kms", "--watchdog-ms", "0"]).is_none()
+    let .Some(cfg) = kms_args(["--kms", "--pci", "0000:0A:1f.7", "--watchdog-ms", "8000", "--socket", "human",
+        "--agent-socket", "robot", "--control-socket", "ctl", "--config", "config.toml"]) else { assert false; return }
+    assert kms_pci(cfg.pci) == .Some((0, 10, 31, 7)) && cfg.watchdog_ms == 8000
+    assert cfg.desktop.human_socket == "human" && cfg.desktop.agent_socket == .Some("robot")
+    assert cfg.desktop.config_path == .Some("config.toml") && cfg.desktop.control_socket == "ctl"
+}
+
+test "KMS 60 and 120 Hz clocks remain independent even with an outstanding slow fence" {
+    provide { Session.Mock, Input.Scripted, Display.KmsTest(true), Renderer.Sim, KmsIo.Scripted } {
+        let k = KmsRuntime { seat: SessionState { poll_descriptor: 4, events: [.Enable] } }
+        let r = RendererState.new([])?
+        let l = LayoutState.new()
+        let f = FloatingLayerState.new()
+        assert kms_dispatch(mut k, kms_test_node(), mut l, mut f, [], mut r, 0)?
+        let .Some(card) = k.card else { assert false; return }
+        assert k.heads.len() == 2 && l.outputs[0].name == "DP-4" && l.outputs[1].name == "HDMI-A-2"
+        for h in mut k.heads {
+            let scene = kms_test_scene(h.mode)
+            let .Some(commit) = kms_frame(mut h, card, mut r, move scene, 0)? else { assert false; return }
+            assert commit.mode == .Some(h.mode)
+            h.dirty = true
+        }
+        for h in mut k.heads {
+            let scene = kms_test_scene(h.mode)
+            let got = kms_frame(mut h, card, mut r, move scene, 8_333_333)?
+            assert got.is_some() == (h.clock.crtc_id == 64)
+            h.dirty = true
+        }
+        assert r.sim.submitted.len() == 3 && r.sim.submitted[2].header.width == 1920
+        k.heads[0].clock.submitted()
+        k.heads[0].fence = 99
+        assert !kms_complete(mut k.heads[0], card.fd, 50_000_000)
+        for h in mut k.heads {
+            let scene = kms_test_scene(h.mode)
+            let got = kms_frame(mut h, card, mut r, move scene, 50_000_000)?
+            assert got.is_some() == (h.clock.crtc_id == 64)
+        }
+        k.heads[0].fence = 98
+        assert kms_complete(mut k.heads[0], card.fd, 50_000_000)
+        assert !k.heads[0].clock.due(66_666_666) && k.heads[0].clock.due(66_666_667)
+        kms_pause(mut k)?
+    }
+}
+
+test "KMS Ctrl Alt F1 disables before next dispatch and restores both outputs without repeat" {
+    provide { Session.Mock, Input.Scripted, Display.KmsTest(true), Renderer.Sim, KmsIo.Scripted } {
+        let k = KmsRuntime { seat: SessionState { poll_descriptor: 4, events: [.Enable] } }
+        let r = RendererState.new([])?
+        let l = LayoutState.new()
+        let f = FloatingLayerState.new()
+        let node = kms_test_node()
+        assert kms_dispatch(mut k, node, mut l, mut f, [], mut r, 0)?
+        let w = WinId { raw: 4 }
+        let id = l.outputs[1].id
+        l.map_window(id, w, .FixedPx { px: 512 })?
+        let ws = l.outputs[1].workspaces[0].id
+        let cfg = DeviceInputConfig { repeat_delay_ms: .Some(200), repeat_rate_hz: .Some(20) }
+        k.input.events = [kms_test_input(30, true), kms_test_input(29, true), kms_test_input(56, true), kms_test_input(59, true)]
+        for _ in 0..3 { assert kms_next_input(mut k, cfg, .Some(w), 0)?.is_some() }
+        assert kms_repeat(mut k, .Some(w), 200) == .Some(30)
+        assert kms_next_input(mut k, cfg, .Some(w), 200)?.is_none()
+        assert k.seat.events == [.Disable, .Enable]
+        assert kms_dispatch(mut k, node, mut l, mut f, [], mut r, 200)?
+        assert k.paused && k.suspended && k.heads.is_empty() && k.card.is_none() && k.seat.devices.is_empty()
+        assert k.seat.events == [.Enable] && kms_repeat(mut k, .Some(w), 250).is_none()
+        k.lost = true
+        r.sim.device_lost = true
+        assert kms_dispatch(mut k, node, mut l, mut f, [], mut r, 300)?
+        assert !k.paused && !k.suspended && k.card is .Some(card) && card.fd == 102
+        assert k.heads.len() == 2 && l.outputs[1].id == id && l.outputs[1].workspaces[0].id == ws
+        assert Renderer.counters(r).device_gen == 2
+        for h in k.heads { assert h.dirty && h.modeset && h.clock.due(0) }
+        assert kms_repeat(mut k, .Some(w), 1200).is_none()
+        kms_pause(mut k)?
+    }
+}
+
+test "KMS refuses direct scanout for capture, HUD, redaction and cursor-clear transition" {
+    provide { Session.Mock, Input.Scripted, Display.KmsTest(true), Renderer.Sim, KmsIo.Scripted } {
+        let k = KmsRuntime { seat: SessionState { poll_descriptor: 4, events: [.Enable] } }
+        let r = RendererState.new([])?
+        let l = LayoutState.new()
+        let f = FloatingLayerState.new()
+        assert kms_dispatch(mut k, kms_test_node(), mut l, mut f, [], mut r, 0)?
+        let .Some(card) = k.card else { assert false; return }
+        let h = k.heads[0].clone()
+        let scene = kms_test_scene(h.mode)
+        scene.window = .Some(WinId { raw: 8 })
+        scene.buffer = 400
+        scene.cursor = .Some(CursorCommit { fb_id: 8, x: 5, y: 6, width: 256, height: 256 })
+        scene.candidate = ScanoutCandidate { surfaces: 1, opaque: true, fullscreen: true, width: 3840, height: 2160,
+            fourcc: bwl.DRM_FORMAT_XRGB8888, modifier: 0x0300000000606014 }
+        for i in 0..8u64 {
+            h.dirty = true
+            scene.candidate.capture = i == 1
+            scene.candidate.hud = i == 2
+            scene.candidate.redaction = i == 3
+            scene.candidate.ghost_cursor = i == 4
+            scene.tearing = i >= 6
+            let .Some(commit) = kms_frame(mut h, card, mut r, scene.clone(), i * 20_000_000)? else { assert false; return }
+            assert (commit.fb_id == 400) == (i == 0 || i == 5)
+            assert commit.cursor.is_some() == (i < 6)
+            assert commit.async_flip == (i == 7)
+        }
+        assert r.sim.submitted.len() == 6
+        assert r.sim.submitted[4].rects.len() == 2 && r.sim.submitted[5].rects.len() == 2
+        kms_pause(mut k)?
+    }
+}
+
+test "KMS disconnect does not extend grace on reprobe and lends then reclaims workspaces" {
+    provide { Session.Mock, Input.Scripted, Renderer.Sim, KmsIo.Scripted } {
+        let k = KmsRuntime { seat: SessionState { poll_descriptor: 4, events: [.Enable] } }
+        let r = RendererState.new([])?
+        let l = LayoutState.new()
+        let f = FloatingLayerState.new()
+        let node = kms_test_node()
+        provide { Display.KmsTest(true) } { assert kms_dispatch(mut k, node, mut l, mut f, [], mut r, 0)? }
+        let id = l.outputs[1].id
+        let w = WinId { raw: 4 }
+        l.map_window(id, w, .FixedPx { px: 1200 })?
+        l.map_window(id, WinId { raw: 5 }, .FixedPx { px: 1200 })?
+        l.settle_camera(id, 12)?
+        let camera = l.outputs[1].workspaces[0].camera_main_px
+        let ws = l.outputs[1].workspaces[0].id
+        f.add_floating(l, FloatingWindow { win_id: WinId { raw: 6 }, output_id: id, workspace_id: .Some(ws),
+            rect: PixelRect { x: 1, y: 2, w: 100, h: 200 } })?
+        provide { Display.KmsTest(false) } { assert kms_probe(mut k, mut l, mut f, [], node.identity, 1000)? }
+        assert !kms_hotplug(mut l, mut f, 2499)
+        provide { Display.KmsTest(true) } { assert kms_probe(mut k, mut l, mut f, [], node.identity, 2499)? }
+        assert !kms_hotplug(mut l, mut f, 2500)
+        assert l.outputs[1].workspaces[0].id == ws && l.outputs[1].workspaces[0].camera_main_px == camera && camera != 0
+        provide { Display.KmsTest(false) } {
+            assert kms_probe(mut k, mut l, mut f, [], node.identity, 3000)?
+            assert !kms_probe(mut k, mut l, mut f, [], node.identity, 4000)?
+        }
+        assert !kms_hotplug(mut l, mut f, 4499) && kms_hotplug(mut l, mut f, 4500)
+        assert !l.outputs[1].connected && window_path(l, w)?.output == 0 && f.windows[0].output_id == l.outputs[0].id
+        provide { Display.KmsTest(true) } { assert kms_probe(mut k, mut l, mut f, [], node.identity, 5000)? }
+        assert l.outputs[1].connected && l.outputs[1].workspaces[0].id == ws && window_path(l, w)?.output == 1
+        assert f.windows[0].output_id == id && f.windows[0].workspace_id == .Some(ws)
+        kms_pause(mut k)?
+    }
+}
+
+test "KMS repeat dispatch stops on release, unmap or focus transfer" {
+    provide { Session.Mock, Input.Scripted } {
+        let k = KmsRuntime { paused: false }
+        let a = WinId { raw: 1 }
+        let cfg = DeviceInputConfig { repeat_delay_ms: .Some(200), repeat_rate_hz: .Some(20) }
+        for reason in 0..3 {
+            k.input.events = [kms_test_input(30, true)]
+            assert kms_next_input(mut k, cfg, .Some(a), 0)?.is_some()
+            assert kms_repeat(mut k, .Some(a), 199).is_none() && kms_repeat(mut k, .Some(a), 200) == .Some(30)
+            if reason == 0 {
+                k.input.events.push(kms_test_input(30, false))
+                assert kms_next_input(mut k, cfg, .Some(a), 201)?.is_some()
+            } else if reason == 1 { k.repeat.unmapped(a) }
+            else { assert kms_repeat(mut k, .Some(WinId { raw: 2 }), 201).is_none() }
+            assert kms_repeat(mut k, .Some(a), 250).is_none()
+        }
+    }
+}
+
+test "RTX Vulkan exports two reusable scanout slots on the PCI-selected GPU without DRM master" {
+    provide { BleedVk, BleedHw, Display.Drm } {
+        let node = kms_node("0000:01:00.0")?
+        let device = DrmDevice.open_readonly(node)?
+        defer DrmDevice.close_readonly(move device)
+        let handle = open_render_node(false, node.identity.render_major, node.identity.render_minor)?
+        defer RendererHandle.close_vulkan(move handle)
+        let state = RendererState.new([])?
+        let raw = handle.raw()
+        let rdev = BleedVk.render_node_rdev(raw)
+        assert rdev != 0
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle) } {
+            let mods: Vec<u64> = []
+            for f in bwl.DmabufBackend.supported_formats() { if f.format == bwl.DRM_FORMAT_XRGB8888 { mods.push(f.modifier) } }
+            let tested = false
+            for c in Display.enumerate_connectors(device, node.identity)? {
+                if !c.connected { continue }
+                let shared = Display.negotiate_modifiers(c.scanout_modifiers, mods)
+                assert !shared.is_empty()
+                for i in 0..4u64 {
+                    let id = 16 + (i % 2)
+                    let stride: u32 = 0
+                    let offset: u32 = 0
+                    let dma: i32 = -1
+                    vk_status(BleedVk.scanout_fd(raw, id, 256, 256, shared[0], mut stride, mut offset, mut dma))?
+                    defer BleedVk.close_fd(dma)
+                    assert dma >= 0 && stride >= 1024
+                    let draws = OutputDrawList { header: OutputDrawHeader { output_id: id, width: 256, height: 256,
+                        rect_count: 0, quad_count: 0, glyph_count: 0 } }
+                    kms_cursor_draw(mut draws, 0, 0)
+                    let result = Renderer.submit_output(mut state, draws)?
+                    defer BleedVk.close_fd(result.sync_fd)
+                    assert result.sync_fd < 0 || BleedVk.poll(result.sync_fd, 1000)
+                }
+                tested = true
+                break
+            }
+            assert tested
+            Renderer.reset_device(mut state)?
+            assert BleedVk.render_node_rdev(raw) == rdev
+        }
+    }
+}
+
+test "KMS DPMS sleep suppresses commits and survives topology probes through the grace deadline" {
+    provide { Session.Mock, Display.KmsTest(true), Renderer.Sim, KmsIo.Scripted } {
+        let k = KmsRuntime { seat: SessionState { poll_descriptor: 4, events: [.Enable] } }
+        let r = RendererState.new([])?
+        let l = LayoutState.new()
+        let f = FloatingLayerState.new()
+        let node = kms_test_node()
+        assert kms_dispatch(mut k, node, mut l, mut f, [], mut r, 0)?
+        let .Some(card) = k.card else { assert false; return }
+        let output_id = k.heads[1].id.raw
+        kms_power(mut k, mut l, KmsPowerParams { output_id, on: false }, 0)?
+        let scene = kms_test_scene(k.heads[1].mode)
+        assert kms_frame(mut k.heads[1], card, mut r, move scene, 0)?.is_none()
+        let _ = kms_probe(mut k, mut l, mut f, [], node.identity, 500)?
+        assert k.heads[1].sleeping && kms_hotplug(mut l, mut f, 1500) && !l.outputs[1].connected
+        kms_power(mut k, mut l, KmsPowerParams { output_id, on: true }, 2000)?
+        assert kms_probe(mut k, mut l, mut f, [], node.identity, 2000)?
+        assert l.outputs[1].connected && !k.heads[1].sleeping && k.heads[1].dirty
+        kms_pause(mut k)?
+    }
+}

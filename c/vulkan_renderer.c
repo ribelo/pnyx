@@ -160,7 +160,8 @@ typedef struct Output {
     uint64_t id;
     uint32_t width, height;
     Image gpu;
-    bool ready;
+    bool ready, scanout;
+    uint64_t modifier;
 } Output;
 
 typedef struct {
@@ -196,7 +197,7 @@ typedef struct {
     VkDescriptorPool descriptors;
     VkDescriptorSetLayout sets;
     VkPipelineLayout layout;
-    VkPipeline pipeline;
+    VkPipeline pipeline, bgra;
     VkShaderModule vs, fs;
     VkSampler nearest, linear;
     Image atlas;
@@ -217,7 +218,7 @@ static int status(Renderer *r, VkResult result) {
     return SUBMIT;
 }
 
-static int select_gpu(Renderer *r, bool software) {
+static int select_gpu(Renderer *r, bool software, uint32_t maj, uint32_t min) {
     VkApplicationInfo app = {ST(APPLICATION_INFO), .pApplicationName="bleed", .apiVersion=VK_API_VERSION_1_3};
     VkInstanceCreateInfo ci = {ST(INSTANCE_CREATE_INFO), .pApplicationInfo=&app};
     VK(vkCreateInstance(&ci,NULL,&r->instance));
@@ -232,6 +233,7 @@ static int select_gpu(Renderer *r, bool software) {
         vkGetPhysicalDeviceProperties2(list[i],&p);
         bool cpu=p.properties.deviceType==VK_PHYSICAL_DEVICE_TYPE_CPU;
         if (p.properties.apiVersion<VK_API_VERSION_1_3 || (software && !cpu)) continue;
+        if (maj && (!drm.hasRender || drm.renderMajor!=maj || drm.renderMinor!=min)) continue;
         int score=1;
         char path[128];
         if (!cpu) {
@@ -608,6 +610,10 @@ static int create_pipeline(Renderer *r) {
         .pVertexInputState=&vi,.pInputAssemblyState=&ia,.pViewportState=&vp,.pRasterizationState=&rs,.pMultisampleState=&ms,
         .pColorBlendState=&bs,.pDynamicState=&dyn,.layout=r->layout};
     VK(vkCreateGraphicsPipelines(r->dev,VK_NULL_HANDLE,1,&ci,NULL,&r->pipeline));
+    if (r->dma) {
+        format=VK_FORMAT_B8G8R8A8_UNORM;
+        VK(vkCreateGraphicsPipelines(r->dev,VK_NULL_HANDLE,1,&ci,NULL,&r->bgra));
+    }
     return create_atlas(r);
 }
 
@@ -625,6 +631,7 @@ static void shutdown_device(Renderer *r) {
     for (Buffer *b=r->buffers;b;b=b->next) drop_image(r,&b->gpu);
     drop_image(r,&r->atlas);
     vkDestroyPipeline(r->dev,r->pipeline,NULL);
+    vkDestroyPipeline(r->dev,r->bgra,NULL);
     vkDestroyShaderModule(r->dev,r->vs,NULL);
     vkDestroyShaderModule(r->dev,r->fs,NULL);
     vkDestroySampler(r->dev,r->nearest,NULL);
@@ -634,7 +641,7 @@ static void shutdown_device(Renderer *r) {
     vkDestroyDescriptorSetLayout(r->dev,r->sets,NULL);
     vkDestroyDevice(r->dev,NULL);
     *r=(Renderer){.instance=r->instance,.gpu=r->gpu,.props=r->props,.family=r->family,.cpu=r->cpu,
-                  .generation=r->generation,.buffers=r->buffers,.lost=true};
+                  .render_fd=r->render_fd,.generation=r->generation,.buffers=r->buffers,.lost=true};
 }
 
 int bleed_vk_reset_device(Renderer *r) {
@@ -670,11 +677,11 @@ void bleed_vk_close(Renderer *r) {
     free(r);
 }
 
-Renderer *bleed_vk_open(bool software, int *rc) {
+Renderer *bleed_vk_open(bool software, uint32_t maj, uint32_t min, int *rc) {
     Renderer *r=calloc(1,sizeof(*r));
     if (!r) { *rc=OOM; return NULL; }
     r->render_fd=-1;
-    *rc=select_gpu(r,software);
+    *rc=select_gpu(r,software,maj,min);
     if (!*rc) *rc=bleed_vk_reset_device(r);
     if (*rc) { bleed_vk_close(r); return NULL; }
     return r;
@@ -764,6 +771,67 @@ static Output *find_output(Renderer *r, uint64_t id) {
     return NULL;
 }
 
+// Only KMS targets are exported. Each front/back slot has a distinct output ID;
+// Blood does not reuse it until the replacement atomic out-fence signals.
+static int scanout_image(Renderer *r, Image *im, uint32_t w, uint32_t h, uint64_t mod) {
+    VkImageDrmFormatModifierListCreateInfoEXT mods={ST(IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT),
+        .drmFormatModifierCount=1,.pDrmFormatModifiers=&mod};
+    VkExternalMemoryImageCreateInfo ext={ST(EXTERNAL_MEMORY_IMAGE_CREATE_INFO),.pNext=&mods,.handleTypes=DMA};
+    VkImageCreateInfo ci={ST(IMAGE_CREATE_INFO),.pNext=&ext,.imageType=VK_IMAGE_TYPE_2D,
+        .format=VK_FORMAT_B8G8R8A8_UNORM,.extent={w,h,1},.mipLevels=1,.arrayLayers=1,.samples=1,
+        .tiling=TILING,.usage=VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT};
+    VK(vkCreateImage(r->dev,&ci,NULL,&im->image));
+    VkMemoryRequirements req;
+    vkGetImageMemoryRequirements(r->dev,im->image,&req);
+    VkMemoryDedicatedAllocateInfo dedicated={ST(MEMORY_DEDICATED_ALLOCATE_INFO),.image=im->image};
+    VkExportMemoryAllocateInfo exp={ST(EXPORT_MEMORY_ALLOCATE_INFO),.pNext=&dedicated,.handleTypes=DMA};
+    VkMemoryAllocateInfo ai={ST(MEMORY_ALLOCATE_INFO),.pNext=&exp,.allocationSize=req.size};
+    TRY(memory_type(r,req.memoryTypeBits,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,&ai.memoryTypeIndex));
+    VK(vkAllocateMemory(r->dev,&ai,NULL,&im->memory));
+    VK(vkBindImageMemory(r->dev,im->image,im->memory,0));
+    VkImageViewCreateInfo vi={ST(IMAGE_VIEW_CREATE_INFO),.image=im->image,.viewType=VK_IMAGE_VIEW_TYPE_2D,
+        .format=ci.format,.subresourceRange=range};
+    VK(vkCreateImageView(r->dev,&vi,NULL,&im->view));
+    return OK;
+}
+
+int bleed_vk_scanout_fd(Renderer *r, uint64_t id, uint32_t w, uint32_t h, uint64_t mod,
+                        uint32_t *stride, uint32_t *offset, int *fd) {
+    if (r->lost) return LOST;
+    if (!r->dma || mod==DRM_FORMAT_MOD_INVALID || !extent(r,w,h)) return MODIFIER;
+    Output *out=find_output(r,id);
+    if (!out) {
+        out=calloc(1,sizeof(*out));
+        if (!out) return OOM;
+        out->id=id; out->next=r->outputs; r->outputs=out;
+    }
+    if (!out->scanout || out->width!=w || out->height!=h || out->modifier!=mod) {
+        if (out->gpu.image) VK(vkQueueWaitIdle(r->queue));
+        Image im={0};
+        int rc=scanout_image(r,&im,w,h,mod);
+        if (rc) { drop_image(r,&im); return rc; }
+        drop_image(r,&out->gpu);
+        out->gpu=im; out->width=w; out->height=h; out->modifier=mod;
+        out->scanout=true; out->ready=false;
+    }
+    VkImageSubresource plane={.aspectMask=VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT};
+    VkSubresourceLayout layout;
+    vkGetImageSubresourceLayout(r->dev,out->gpu.image,&plane,&layout);
+    if (layout.rowPitch>UINT32_MAX || layout.offset>UINT32_MAX) return INVALID;
+    *stride=layout.rowPitch; *offset=layout.offset;
+    VkMemoryGetFdInfoKHR get={ST(MEMORY_GET_FD_INFO_KHR),.memory=out->gpu.memory,.handleType=DMA};
+    VK(FN(vkGetMemoryFdKHR)(r->dev,&get,fd));
+    return OK;
+}
+
+// Duplicate the retained client dma-buf; no Vulkan queue operation or readback.
+int bleed_vk_client_fd(Renderer *r, uint64_t id, uint32_t *stride, uint32_t *offset) {
+    Buffer *b=*lookup(r,id);
+    if (!b || b->fd<0) return -1;
+    *stride=b->stride; *offset=b->offset;
+    return fcntl(b->fd,F_DUPFD_CLOEXEC,0);
+}
+
 static int target(Renderer *r, const OutputDrawHeader *h, Output **result) {
     Output *out=find_output(r,h->output_id);
     if (!out) {
@@ -817,7 +885,10 @@ static int draw(Renderer *r, Output *out, Draw *items, size_t n, int *fd) {
         transition(cmd,p->gpu.image,VK_IMAGE_LAYOUT_GENERAL,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                    VK_QUEUE_FAMILY_FOREIGN_EXT,r->family);
     }
-    transition(cmd,out->gpu.image,VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,IGNORED,IGNORED);
+    if (out->scanout && out->ready)
+        transition(cmd,out->gpu.image,VK_IMAGE_LAYOUT_GENERAL,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                   VK_QUEUE_FAMILY_FOREIGN_EXT,r->family);
+    else transition(cmd,out->gpu.image,VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,IGNORED,IGNORED);
     VkRenderingAttachmentInfo color={ST(RENDERING_ATTACHMENT_INFO),.imageView=out->gpu.view,
         .imageLayout=VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,.loadOp=VK_ATTACHMENT_LOAD_OP_CLEAR,.storeOp=VK_ATTACHMENT_STORE_OP_STORE};
     VkRect2D area={.extent={out->width,out->height}};
@@ -826,7 +897,7 @@ static int draw(Renderer *r, Output *out, Draw *items, size_t n, int *fd) {
     VkViewport vp={0,0,out->width,out->height,0,1};
     vkCmdSetViewport(cmd,0,1,&vp);
     vkCmdSetScissor(cmd,0,1,&area);
-    vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,r->pipeline);
+    vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,out->scanout ? r->bgra : r->pipeline);
     VkDescriptorSet prev=VK_NULL_HANDLE;
     for (size_t i=0;i<n;i++) {
         Draw *d=&items[i];
@@ -837,7 +908,10 @@ static int draw(Renderer *r, Output *out, Draw *items, size_t n, int *fd) {
         vkCmdDraw(cmd,4,1,0,0);
     }
     vkCmdEndRendering(cmd);
-    transition(cmd,out->gpu.image,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,IGNORED,IGNORED);
+    if (out->scanout)
+        transition(cmd,out->gpu.image,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,VK_IMAGE_LAYOUT_GENERAL,
+                   r->family,VK_QUEUE_FAMILY_FOREIGN_EXT);
+    else transition(cmd,out->gpu.image,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,IGNORED,IGNORED);
     for (Buffer *p=r->buffers;p;p=p->next) if (p->fd>=0 && p->used) {
         transition(cmd,p->gpu.image,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,VK_IMAGE_LAYOUT_GENERAL,
                    r->family,VK_QUEUE_FAMILY_FOREIGN_EXT);

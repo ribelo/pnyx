@@ -1,0 +1,249 @@
+namespace bleed
+
+test "checked-in hardware ABI header matches the derived header" {
+    provide { std.sys.SystemFs } {
+        assert std.sys.Fs.read_text("c/bleed_hw_abi.h")? == hw_abi_header()
+    }
+}
+
+test "watchdog survives kicks then kills the hung child with status 124" {
+    provide { BleedHw } {
+        assert BleedHw.watchdog_start(0, -1) != 0
+        assert BleedHw.watchdog_start(300, -1) == 0
+        assert BleedHw.watchdog_start(300, -1) != 0
+        BleedHw.watchdog_set_drm_fd(-1)
+        BleedHw.watchdog_kick()
+        BleedHw.watchdog_stop()
+        assert BleedHw.watchdog_child(true) == 0
+        assert BleedHw.watchdog_child(false) == 124
+    }
+}
+
+test "raising nofile twice preserves the original application limit" {
+    provide { BleedHw } {
+        let before: u64 = 0
+        let soft: u64 = 0
+        let hard: u64 = 0
+        assert BleedHw.nofile(mut before, mut hard) == 0
+        assert BleedHw.raise_nofile() == 0
+        assert BleedHw.raise_nofile() == 0
+        assert BleedHw.nofile(mut soft, mut hard) == 0
+        assert soft >= before && (soft == hard || hard == std.u64.MAX)
+        assert BleedHw.child_restore_nofile() == 0
+        assert BleedHw.nofile(mut soft, mut hard) == 0
+        assert soft == before
+    }
+}
+
+test "heisenbug RTX 5070 Ti read-only KMS enumeration matches M0.5" {
+    provide { BleedHw, Display.Drm } {
+        let node = DrmNode.by_pci(0, 1, 0, 0)?
+        assert node.path.starts_with("/dev/dri/card") && node.path != "/dev/dri/card0"
+        assert node.identity.render_major == 226 && node.identity.render_minor == 129
+        let device = DrmDevice.open_readonly(node)?
+        defer DrmDevice.close_readonly(move device)
+        let w: u32 = 0
+        let h: u32 = 0
+        assert BleedHw.drm_cursor_caps(device.raw().to_i32(), mut w, mut h) == 0
+        assert w == 256 && h == 256
+        assert BleedHw.drm_has_cap(device.raw().to_i32(), 0x15) == 1
+        let connectors = Display.enumerate_connectors(device, node.identity)?
+        let crtcs: Vec<u32> = []
+        let expected: Vec<u64> = [0x0300000000606010, 0x0300000000606011, 0x0300000000606012,
+            0x0300000000606013, 0x0300000000606014, 0x0300000000606015]
+        for c in connectors {
+            if !c.connected || (c.name != "DP-4" && c.name != "HDMI-A-2") { continue }
+            assert c.edid_key.len() == 16 && c.crtc_id != 0 && c.primary_plane_id != 0 && c.cursor_plane_id != 0
+            assert !crtcs.contains(c.crtc_id)
+            crtcs.push(c.crtc_id)
+            let width: u32 = if c.name == "DP-4" { 3840 } else { 1920 }
+            let height: u32 = if c.name == "DP-4" { 2160 } else { 1080 }
+            assert c.modes.any { m => m.preferred && m.width == width && m.height == height && m.refresh_mhz > 0 }
+            assert c.fourcc == 0x34325258 && !c.scanout_modifiers.contains(DRM_FORMAT_MOD_INVALID)
+            let tiled = c.scanout_modifiers.filter { m => m != DRM_FORMAT_MOD_LINEAR }
+            tiled.sort()
+            assert tiled == expected
+            assert Display.negotiate_modifiers(expected, c.scanout_modifiers) == expected
+        }
+        assert crtcs.len() == 2
+        let wrong = node.identity
+        wrong.primary_minor = 9999
+        assert (try Display.enumerate_connectors(device, wrong)) is .Err(.InvalidArgument)
+        let commit = ScanoutCommit { crtc_id: 0, fb_id: 0, in_fence_fd: -1 }
+        assert (try Display.commit_crtc(device, commit)) is .Err(.InvalidArgument)
+        commit.mode = .Some(DisplayMode { width: 1, height: 1, refresh_mhz: 1, preferred: false })
+        assert (try Display.commit_crtc(device, commit)) is .Err(.InvalidArgument)
+        assert (try Display.set_dpms(device, 0, .Off)) is .Err(.InvalidArgument)
+    }
+}
+
+test "Polish XKB keymap contains Polish symbols" {
+    provide { BleedHw } {
+        let map = xkb_keymap("pl", "")?
+        assert map.starts_with("xkb_keymap") && map.contains("Polish")
+        // libxkbcommon 1.13 serializes keysyms numerically.
+        assert map.contains("aogonek") || map.contains("0x1b1")
+        assert map.contains("lstroke") || map.contains("0x1b3")
+        assert (try xkb_keymap("", "")) is .Err(.InvalidConfig)
+    }
+}
+
+test "path libinput poll suspend resume drain and close" {
+    provide { BleedHw } {
+        let handle = InputHandle.open_path()?
+        defer InputHandle.close_live(move handle)
+        provide { Input.Libinput(handle) } {
+            let state = InputState { poll_descriptor: -1 }
+            let fd = Input.poll_fd(state)
+            assert fd >= 0
+            state.poll_descriptor = fd
+            handle.suspend()
+            handle.resume()?
+            assert Input.next_event(mut state).is_none() && state.poll_descriptor == fd
+            let missing = InputDeviceId { raw: 1 }
+            assert (try Input.apply_device_config(mut state, missing, DeviceInputConfig {})) is .Err(.DeviceRemoved)
+            assert (try Input.apply_device_config(mut state, missing, DeviceInputConfig { accel: .Some(1.1) })) is .Err(.InvalidConfig)
+            assert state.configs.is_empty()
+        }
+    }
+}
+
+test "60, 120 and 144 Hz CRTCs do not gate each other" {
+    let slow = CrtcFrameClock { crtc_id: 1, refresh_mhz: 60000 }
+    let fast = CrtcFrameClock { crtc_id: 2, refresh_mhz: 144000 }
+    let medium = CrtcFrameClock { crtc_id: 3, refresh_mhz: 120000 }
+    assert slow.due(0) && fast.due(0) && medium.due(0)
+    slow.submitted()
+    fast.submitted()
+    medium.submitted()
+    slow.presented(2, 0)
+    fast.presented(2, 0)
+    medium.presented(3, 0)
+    assert !fast.due(6944443) && fast.due(6944444)
+    assert !medium.due(8333332) && medium.due(8333333)
+    assert !slow.due(50000000)
+    slow.presented(1, 50000000)
+    assert !slow.due(66666666) && slow.due(66666667)
+}
+
+test "direct scanout requires an exact single visible opaque output" {
+    let mode = DisplayMode { width: 3840, height: 2160, refresh_mhz: 60000, preferred: true }
+    let output = ConnectorState { connector_id: 1, crtc_id: 2, primary_plane_id: 3, cursor_plane_id: 4,
+        name: "DP-4", edid_key: "monitor", connected: true, modes: [mode], fourcc: 0x34325258,
+        scanout_modifiers: [0x0300000000606014, DRM_FORMAT_MOD_INVALID] }
+    let eligible = ScanoutCandidate { surfaces: 1, opaque: true, fullscreen: true, width: 3840, height: 2160,
+        fourcc: output.fourcc, modifier: 0x0300000000606014 }
+    assert can_direct_scanout(eligible, output, mode)
+    let s = eligible
+    s.surfaces = 2
+    assert !can_direct_scanout(s, output, mode)
+    s.surfaces = eligible.surfaces
+    s.opaque = false
+    assert !can_direct_scanout(s, output, mode)
+    s.opaque = eligible.opaque
+    s.fullscreen = false
+    assert !can_direct_scanout(s, output, mode)
+    s.fullscreen = eligible.fullscreen
+    s.popups = true
+    assert !can_direct_scanout(s, output, mode)
+    s.popups = eligible.popups
+    s.overlays = true
+    assert !can_direct_scanout(s, output, mode)
+    s.overlays = eligible.overlays
+    s.capture = true
+    assert !can_direct_scanout(s, output, mode)
+    s.capture = eligible.capture
+    s.screencast = true
+    assert !can_direct_scanout(s, output, mode)
+    s.screencast = eligible.screencast
+    s.redaction = true
+    assert !can_direct_scanout(s, output, mode)
+    s.redaction = eligible.redaction
+    s.hud = true
+    assert !can_direct_scanout(s, output, mode)
+    s.hud = eligible.hud
+    s.ghost_cursor = true
+    assert !can_direct_scanout(s, output, mode)
+    s.ghost_cursor = eligible.ghost_cursor
+    s.width = 1920
+    assert !can_direct_scanout(s, output, mode)
+    s.width = eligible.width
+    s.height = 1080
+    assert !can_direct_scanout(s, output, mode)
+    s.height = eligible.height
+    s.fourcc = 0
+    assert !can_direct_scanout(s, output, mode)
+    s.fourcc = eligible.fourcc
+    s.modifier = DRM_FORMAT_MOD_INVALID
+    assert !can_direct_scanout(s, output, mode)
+    s.modifier = eligible.modifier
+    s.modifier = DRM_FORMAT_MOD_LINEAR
+    assert !can_direct_scanout(s, output, mode)
+}
+
+test "async scanout never asks for a cursor plane" {
+    let cursor = CursorCommit { fb_id: 7, x: -1, y: 1, width: 256, height: 256 }
+    let normal = resolve_flip_plan(FlipRequest { tearing: false, async_capable: true }, .Some(cursor))
+    assert normal.hardware_cursor == .Some(cursor) && !normal.software_cursor && !normal.async_flip
+    assert resolve_flip_plan(FlipRequest { tearing: true, async_capable: false }, .Some(cursor)) == normal
+    let switch = FlipRequest { tearing: true, async_capable: true, hardware_cursor_active: true }
+    let transition = resolve_flip_plan(switch, .Some(cursor))
+    assert !transition.async_flip && transition.hardware_cursor.is_none() && transition.software_cursor
+    let async_plan = resolve_flip_plan(FlipRequest { tearing: true, async_capable: true }, .Some(cursor))
+    assert async_plan.hardware_cursor.is_none() && async_plan.software_cursor && async_plan.async_flip
+    assert !resolve_flip_plan(FlipRequest { tearing: true, async_capable: true }, .None).software_cursor
+}
+
+test "unmap focus VT pause and release cancel repeat without stale timer delivery" {
+    let a = WinId { raw: 1 }
+    let b = WinId { raw: 2 }
+    let r = KeyRepeatState {}
+    r.press(a, 30, 0, 200, 20)
+    r.unmapped(b)
+    r.focus_changed(.Some(a))
+    assert r.tick(199).is_none() && r.tick(200) == .Some(30)
+    assert r.tick(249).is_none() && r.tick(250) == .Some(30)
+    r.unmapped(a)
+    assert r.tick(300).is_none()
+    r.press(a, 30, 300, 0, 20)
+    r.focus_changed(.Some(b))
+    assert r.tick(300).is_none()
+    r.press(a, 30, 300, 0, 20)
+    r.focus_changed(.None)
+    assert r.tick(300).is_none()
+    r.press(a, 30, 300, 0, 20)
+    r.session_event(.Disable)
+    r.session_event(.Enable)
+    assert r.tick(300).is_none()
+    r.press(b, 31, 300, 0, 20)
+    r.release(30)
+    assert r.tick(300) == .Some(31)
+    r.release(31)
+    assert r.tick(350).is_none()
+}
+
+test "input ABI preserves gesture kinds, subpixel pinch and cancellation" {
+    let ev = HwInputEventC { device: 42, time_us: 123, kind: 8 }
+    let kinds: Vec<GestureKind> = [.Swipe3, .Swipe4, .Pinch3, .Pinch4]
+    for i in 0..kinds.len() {
+        ev.detail = i.to_u32()
+        let .Some(.GestureBegin { device, time_us, kind }) = decode_input(ev) else {
+            assert false
+            return
+        }
+        assert device.raw == 42 && time_us == 123 && kind == kinds[i]
+    }
+    ev.kind = 9
+    ev.x = -1.25
+    ev.y = 2.5
+    ev.scale = 1.5
+    ev.rotation = 0.125
+    let .Some(.GestureUpdate { dx, dy, scale, rotation, .. }) = decode_input(ev) else {
+        assert false
+        return
+    }
+    assert dx == ev.x && dy == ev.y && scale == ev.scale && rotation == ev.rotation
+    ev.kind = 10
+    ev.pressed = 1
+    assert decode_input(ev) is .Some(.GestureEnd { cancelled: true, .. })
+}
