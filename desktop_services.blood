@@ -101,15 +101,15 @@ priv fn crop_rgba(move pixels: Vec<u8>, width: u32, height: u32, area: bwl.Rect)
 /// Client pixels always come from a second scene without protected windows. A
 /// World sees only its own outputs. A window hidden from agents stays hidden
 /// when a client inside an Agent World captures that World.
-priv fn cast_draws(r: BleedRuntime, q: bwl.ScreencopyRequest, kms: bool) -> OutputDrawList fails { ControlError } {
+priv fn cast_draws(r: BleedRuntime, q: bwl.ScreencopyRequest) -> OutputDrawList fails { ControlError } {
     let id = q.output.to_u64()
     let world = q.world.raw
     let human = q.world == HUMAN
     let known = if human { r.layout.outputs.any { o => o.connected && o.id.raw == id } } else { id == world }
     if !known { fail .UnknownOutput { output_id: id } }
-    let output_id = if kms && !human { GPU_BASE + (world - 2) } else { id }
+    let output_id = if human { id } else { desktop_agent_output(r, world) }
     let target: ControlShotTarget = .Output { output_id, redaction: .Some(.Screencast) }
-    let draws = if kms { kms_capture_draws(r, target)? } else { capture_draws(r, target)? }
+    let draws = capture_draws(r, target)?
     if !human {
         let quads = std.mem.take(mut draws.quads)
         for quad in quads {
@@ -123,16 +123,16 @@ priv fn cast_draws(r: BleedRuntime, q: bwl.ScreencopyRequest, kms: bool) -> Outp
     // A lock screen shows no human pointer, so a capture must not reveal it.
     if !q.overlay_cursor || (human && r.keys.locked) { return draws }
     let pos: Option<PointerPos> = .None
-    if human { pos = .Some(PointerPos { x: r.pointer.x - kms_origin(r.layout, OutputId { raw: id }).to_f64(), y: r.pointer.y }) }
+    if human { pos = .Some(PointerPos { x: r.pointer.x - output_origin(r.layout, OutputId { raw: id }).to_f64(), y: r.pointer.y }) }
     else { for v in r.agents.visuals { if v.world == world && v.visible { pos = .Some(v.pos) } } }
     let screen = PixelRect { x: 0, y: 0, w: draws.header.width, h: draws.header.height }
-    if pos is .Some(p) && contains_point(screen, p) { kms_cursor_draw(mut draws, p.x.to_i32(), p.y.to_i32()) }
+    if pos is .Some(p) && contains_point(screen, p) { draw_cursor(mut draws, p.x.to_i32(), p.y.to_i32()) }
     draws
 }
 
-priv fn cast_pixels(mut r: BleedRuntime, q: bwl.ScreencopyRequest, kms: bool) -> Vec<u8>
+priv fn cast_pixels(mut r: BleedRuntime, q: bwl.ScreencopyRequest) -> Vec<u8>
     needs { Renderer, BleedVk } fails { ControlError, RendererError } {
-    let draws = cast_draws(r, q, kms)?
+    let draws = cast_draws(r, q)?
     let sub = submit_frame(mut r.renderer, draws)?
     BleedVk.close_fd(sub.sync_fd)
     let pixels = read_frame(mut r.renderer, draws)?
@@ -144,7 +144,7 @@ priv fn cast_pixels(mut r: BleedRuntime, q: bwl.ScreencopyRequest, kms: bool) ->
 
 /// Answer every due capture after the tick's redraw. A failed one costs its
 /// client that frame, never the session.
-priv fn flush_screencopy(mut r: BleedRuntime, kms: bool) needs { Renderer, BleedVk, bwl.SocketIo, bwl.ScmSys } {
+priv fn flush_screencopy(mut r: BleedRuntime) needs { Renderer, BleedVk, bwl.SocketIo, bwl.ScmSys } {
     let waiting = std.mem.take(mut r.casts.pending)
     for p in waiting {
         let q = p.request
@@ -152,7 +152,7 @@ priv fn flush_screencopy(mut r: BleedRuntime, kms: bool) needs { Renderer, Bleed
         if !r.c.has_screencopy(q.frame) { continue }
         if r.c.client_world(q.client) != .Some(q.world) { r.c.fail_screencopy(q.frame); continue }
         if !cast_due(r.casts, p, r.now) { r.casts.pending.push(p); continue }
-        let drawn: Option<Vec<u8>> = try cast_pixels(mut r, q, kms)
+        let drawn: Option<Vec<u8>> = try cast_pixels(mut r, q)
         let .Some(pixels) = drawn else { r.c.fail_screencopy(q.frame); continue }
         let sent: Option<()> = try r.c.complete_screencopy_rgba(q.frame, pixels, r.now / 1_000_000_000, (r.now % 1_000_000_000).to_u32(), [])
         if sent.is_none() { r.c.fail_screencopy(q.frame); continue }

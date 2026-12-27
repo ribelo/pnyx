@@ -400,7 +400,7 @@ priv fn agent_window_closed(mut r: BleedRuntime, client: ClientId, id: WinId) {
 priv fn agent_slots(r: BleedRuntime, o: OutputState) -> Vec<(u64, PixelRect)> {
     let slots: Vec<(u64, PixelRect)> = []
     if !r.config.agents.enabled || r.keys.locked || o.width == 0 || o.height == 0 { return slots }
-    if (r.agents.output ?? kms_home(r.layout)) != o.id { return slots }
+    if (r.agents.output ?? home_output(r.layout)) != o.id { return slots }
     if r.overview {
         let n = r.agents.visuals.len()
         for i in 0..n {
@@ -500,7 +500,7 @@ priv fn agent_keyboard(r: BleedRuntime) -> Option<WinId> {
     desktop_keyboard(r)
 }
 
-priv fn agent_pointer(mut r: BleedRuntime, event: bwl.ClientEvent, kms: bool) -> bool needs { bwl.SocketIo } fails { bwl.CompositorError } {
+priv fn agent_pointer(mut r: BleedRuntime, event: bwl.ClientEvent) -> bool needs { bwl.SocketIo } fails { bwl.CompositorError } {
     if r.keys.locked { return false }
     let pos = r.pointer
     if event is .PointerButton { button, pressed: false, .. } && r.agents.eaten.contains(button) {
@@ -523,7 +523,7 @@ priv fn agent_pointer(mut r: BleedRuntime, event: bwl.ClientEvent, kms: bool) ->
     for hit in r.hud { if contains_point(hit.rect, pos) { return false } }
     for o in r.layout.outputs {
         if !o.connected { continue }
-        let offset = if kms { kms_origin(r.layout, o.id) } else { 0i32 }
+        let offset = output_origin(r.layout, o.id)
         for (world, rect) in agent_slots(r, o) {
             let slot = PixelRect { x: rect.x.saturating_add(offset), ..rect }
             if !contains_point(slot, pos) { continue }
@@ -635,9 +635,9 @@ priv fn enter_human(mut layout: LayoutState, mut floats: FloatingLayerState, rul
 
 /// Whether the Human sees this window on the workspace that has the focus.
 priv fn shown_to_human(r: BleedRuntime, id: WinId) -> bool {
-    let ws = kms_ws(r.layout)
+    let ws = active_ws(r.layout)
     if find_window(r.layout, id) is .Some(p) { return r.layout.outputs[p.output].workspaces[p.workspace].id == ws }
-    r.floats.windows.any { f => f.win_id == id && shows_on(f, kms_home(r.layout), ws) }
+    r.floats.windows.any { f => f.win_id == id && shows_on(f, home_output(r.layout), ws) }
 }
 
 /// Shared seat transition. bwl moves the whole connection and announces the
@@ -716,7 +716,7 @@ priv fn rehome_transition(mut r: BleedRuntime, id: WinId, to: Option<u64>, human
         if next_focus is .Some(old) && !shown_to_human(r, old) { next_focus = .None }
         let target: Option<WinId> = if dest == 1 { .Some(id) } else { next_focus }
         try {
-            if r.kms_mode { rehome_kms(mut r, target)? } else { rehome_desktop(mut r, target)? }
+            rehome_desktop(mut r, target)?
         } catch { e => fail .BackendFailed { detail: "rehome reflow: $e" } }
     }
     r.agents.controller = move controller
@@ -725,7 +725,7 @@ priv fn rehome_transition(mut r: BleedRuntime, id: WinId, to: Option<u64>, human
     r.dirty = true
     if !moved && human {
         r.agents.peek = if dest == 1 { .None } else { .Some(dest) }
-        r.agents.output = .Some(kms_home(r.layout))
+        r.agents.output = .Some(home_output(r.layout))
         r.overview = false
         audit_agent(mut r.agents.queue, .TakeoverStarted { client_id: client.raw, applied: reset.applied })
     } else { audit_agent(mut r.agents.queue, .TakeoverEnded { client_id: client.raw }) }
@@ -815,7 +815,7 @@ priv fn gate_action(mut r: BleedRuntime, action: AgentActionKind, id: Option<Win
     finish_gate(mut r.agents.queue, ctx, operation, error)?
 }
 
-priv fn agent_capture(mut r: BleedRuntime, target: ControlShotTarget, kms: bool) -> ControlShotTarget fails { ControlError } {
+priv fn agent_capture(mut r: BleedRuntime, target: ControlShotTarget) -> ControlShotTarget fails { ControlError } {
     let caller = r.agents.caller
     if caller == 1 { return target }
     if target is .Window { win_id, .. } {
@@ -823,9 +823,9 @@ priv fn agent_capture(mut r: BleedRuntime, target: ControlShotTarget, kms: bool)
         return .Window { win_id, redaction: .Some(.Agent) }
     }
     let .Output { output_id, .. } = target else { fail .InvalidParams { detail: "missing output" } }
-    let own = if kms { GPU_BASE + (caller - 2) } else { desktop_agent_output(r, caller) }
+    let own = desktop_agent_output(r, caller)
     if output_id != own {
-        if !(r.layout.outputs.any { o => o.id.raw == output_id }) { fail .UnknownOutput { output_id } }
+        if !(r.layout.outputs.any { o => o.connected && o.id.raw == output_id }) { fail .UnknownOutput { output_id } }
         gate_action(mut r, .CaptureWindow, .None, "output:$output_id")?
     }
     .Output { output_id, redaction: .Some(.Agent) }
@@ -909,7 +909,7 @@ priv fn agent_call(mut r: BleedRuntime, req: jsonrpc.Request, mut out: std.bytes
         "peek" => {
             let p: AgentPeekParams = control_params(req)?
             if !(r.worlds.any { w => w.world_id == p.world_id }) { fail .UnknownWorld { world_id: p.world_id } }
-            let output = OutputId { raw: p.output_id ?? kms_home(r.layout).raw }
+            let output = OutputId { raw: p.output_id ?? home_output(r.layout).raw }
             if !(r.layout.outputs.any { o => o.connected && o.id == output }) { fail .UnknownOutput { output_id: output.raw } }
             r.agents.peek = if p.world_id == 1 { .None } else { .Some(p.world_id) }
             r.agents.output = .Some(output)
@@ -1056,7 +1056,7 @@ priv fn sync_agent_worlds(mut r: BleedRuntime, cfg: RuntimeConfig, dir: str, mut
 priv fn agent_workspace(mut r: BleedRuntime, action: ControlAction) -> bool {
     if !r.config.agents.enabled || r.keys.locked || r.agents.visuals.is_empty() { return false }
     if !(action is .WorkspacePrev || action is .WorkspaceNext) { return false }
-    let output = kms_home(r.layout)
+    let output = home_output(r.layout)
     let .Some(o) = r.layout.outputs.find({ item => item.id == output }) else { return false }
     // World IDs can have gaps after a reload, so step through the open ones.
     let ids = [v.world for v in r.agents.visuals]

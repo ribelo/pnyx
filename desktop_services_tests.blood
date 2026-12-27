@@ -118,10 +118,10 @@ priv layer DesktopServices.Embedded: DesktopServices {
 }
 
 priv fn drive_runtime(cfg: RuntimeConfig, handle: RendererHandle, signals: std.sys.SignalWatcher, stop: std.sync.Atomic<bool>)
-    needs { std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Signals, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process,
+    needs { BleedHw, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Signals, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process,
         bwl.ScmSys, bwl.SocketIo, bwl.DmabufBackend, Renderer, BleedVk }
-    fails { ConfigError, RendererError, std.sys.IoError, std.Malformed, bwl.CompositorError, bwl.ClientError, LayoutError } {
-    provide { DesktopServices.Embedded } { drive_desktop(cfg, handle, signals, stop)? }
+    fails { ConfigError, RendererError, std.sys.IoError, std.Malformed, bwl.CompositorError, bwl.ClientError, LayoutError, InputError, SessionError, DisplayError } {
+    provide { Display.Headless, VirtualDriver, DesktopServices.Embedded } { drive_desktop(cfg, handle, signals, stop)? }
 }
 
 test "Layer reservation and z ordering surround tiles and floating windows" {
@@ -306,42 +306,42 @@ priv fn check_live_cast(mut r: BleedRuntime, mut poller: std.sys.Poller, handle:
         if snap.app_id == "robot" { robot = snap.client_id.raw }
     }
     // Settle the camera so both renders see the same scene.
-    r.camera = SpringTrack.at_rest(motion.Spring { duration: 0.26, bounce: 0.0 }, 0.0)
+    r.cameras.clear()
 
     let screen = capture_draws(r, .Output { output_id: 1 })?
     let sub = submit_frame(mut r.renderer, screen)?
     BleedVk.close_fd(sub.sync_fd)
     let physical_px = read_frame(mut r.renderer, screen)?
     let request = cast_request(owner, 1, 1, false)
-    let cast = cast_pixels(mut r, request, false)?
+    let cast = cast_pixels(mut r, request)?
     let secret = count_rgb(physical_px, 211, 37, 53)
     let shown = count_rgb(physical_px, 28, 198, 40)
     assert secret > 10_000 && shown > 10_000 && count_rgb(physical_px, 36, 41, 49) == 0
     assert count_rgb(cast, 211, 37, 53) == 0 && count_rgb(cast, 28, 198, 40) == shown && count_rgb(cast, 36, 41, 49) == secret
     assert count_rgb(cast, 19, 38, 207) == 0
     handle.inject_device_lost()
-    assert cast_pixels(mut r, request, false)? == cast
+    assert cast_pixels(mut r, request)? == cast
 
     let area = bwl.Rect { x: 150, y: 90, width: 120, height: 80 }
-    let cropped = cast_pixels(mut r, bwl.ScreencopyRequest { r#region: area, ..request }, false)?
+    let cropped = cast_pixels(mut r, bwl.ScreencopyRequest { r#region: area, ..request })?
     assert crop_rgba(cast.clone(), 400, 300, area) == .Some(move cropped)
-    assert (try cast_draws(r, bwl.ScreencopyRequest { output: 2, ..request }, false)).is_err()
+    assert (try cast_draws(r, bwl.ScreencopyRequest { output: 2, ..request })).is_err()
     r.pointer = PointerPos { x: 200.0, y: 299.0 }
-    let base = cast_draws(r, request, false)?.header.rect_count
-    assert cast_draws(r, bwl.ScreencopyRequest { overlay_cursor: true, ..request }, false)?.header.rect_count == base + 2
+    let base = cast_draws(r, request)?.header.rect_count
+    assert cast_draws(r, bwl.ScreencopyRequest { overlay_cursor: true, ..request })?.header.rect_count == base + 2
     r.pointer.y = 300.0
-    assert cast_draws(r, bwl.ScreencopyRequest { overlay_cursor: true, ..request }, false)?.header.rect_count == base
+    assert cast_draws(r, bwl.ScreencopyRequest { overlay_cursor: true, ..request })?.header.rect_count == base
 
     let whole = bwl.Rect { x: 0, y: 0, width: 1280, height: 800 }
     let own = bwl.ScreencopyRequest { r#region: whole, ..cast_request(robot, 2, 2, false) }
-    assert count_rgb(cast_pixels(mut r, own, false)?, 19, 38, 207) == 1280 * 800
-    assert (try cast_draws(r, cast_request(robot, 2, 1, false), false)).is_err()
+    assert count_rgb(cast_pixels(mut r, own)?, 19, 38, 207) == 1280 * 800
+    assert (try cast_draws(r, cast_request(robot, 2, 1, false))).is_err()
     for w in mut r.windows { if w.world == 2 { w.blocked = [.Agent] } }
-    assert count_rgb(cast_pixels(mut r, own, false)?, 36, 41, 49) == 1280 * 800
+    assert count_rgb(cast_pixels(mut r, own)?, 36, 41, 49) == 1280 * 800
 
     r.pointer.y = 200.0
     r.keys.set_locked(true)
-    assert cast_draws(r, bwl.ScreencopyRequest { overlay_cursor: true, ..request }, false)?.rects == cast_draws(r, request, false)?.rects
+    assert cast_draws(r, bwl.ScreencopyRequest { overlay_cursor: true, ..request })?.rects == cast_draws(r, request)?.rects
     r.keys.set_locked(false)
 }
 
@@ -467,10 +467,10 @@ test "Live SHM layer and session lock composite actual pixels, retire and redact
     } }
 }
 
-priv fn click_at(mut r: BleedRuntime, x: i32, y: i32) needs { bwl.SocketIo, std.sys.Env, std.sys.Process } {
+priv fn click_at(mut r: BleedRuntime, x: i32, y: i32) needs { BleedHw, bwl.SocketIo, std.sys.Env, std.sys.Process } {
     let (sx, sy) = (bwl.Fixed.from_int(x), bwl.Fixed.from_int(y))
-    desktop_host_event(mut r, .PointerMotion { time_ms: 0, sx, sy })
-    for pressed in [true, false] { desktop_host_event(mut r, .PointerButton { time_ms: 0, button: 272, pressed }) }
+    desktop_host_event(mut r, DESKTOP, .PointerMotion { time_ms: 0, sx, sy })
+    for pressed in [true, false] { desktop_host_event(mut r, DESKTOP, .PointerButton { time_ms: 0, button: 272, pressed }) }
 }
 
 test "Live single-pixel lock and layer draw beside a SHM layer, and the lock hears the keyboard" {
@@ -522,7 +522,7 @@ test "Live single-pixel lock and layer draw beside a SHM layer, and the lock hea
             let lock = desktop_scene(r, SceneBuildInput { output_id: DESKTOP })?
             assert rendered(mut r, lock.draws)? == bwl.PixelCanvas.new_solid(128, 96, 19, 38, 207, 255).rgba
             assert desktop_keyboard(r) == .Some(WinId { raw: surface.raw })
-            desktop_host_event(mut r, .Key { time_ms: 0, key: 30, pressed: true })
+            desktop_host_event(mut r, DESKTOP, .Key { time_ms: 0, key: 30, pressed: true })
             std.sys.write_text("$dir/lock.ok", "")?
             wire_stage(mut r, mut poller, handle.raw(), "$dir/heard")?
         }
@@ -633,7 +633,7 @@ test "Live layer shell: on-demand focus, click-through input regions and a popup
 
             click_at(mut r, 5, 5)
             assert desktop_keyboard(r) == .Some(WinId { raw: bar.raw }) && r.focus == .Some(window)
-            desktop_host_event(mut r, .Key { time_ms: 0, key: 30, pressed: true })
+            desktop_host_event(mut r, DESKTOP, .Key { time_ms: 0, key: 30, pressed: true })
             std.sys.write_text("$dir/through.ok", "")?
             wire_stage(mut r, mut poller, raw, "$dir/demand")?
             click_at(mut r, 100, 100)
@@ -684,7 +684,7 @@ priv fn cast_stage(mut r: BleedRuntime, mut poller: std.sys.Poller, raw: u64, pa
         assert std.sys.Clock.now() < until
         let _ = desktop_pump(mut r, mut poller, raw)?
         let _ = desktop_render(mut r, mut poller, raw, false)?
-        flush_screencopy(mut r, false)
+        flush_screencopy(mut r)
     }
 }
 
@@ -745,9 +745,9 @@ test "Live wlr-screencopy clients get redacted pixels, wait for damage each and 
             std.sys.write_text("$dir/queued.ok", "")?
             wire_stage(mut r, mut poller, raw, "$dir/cancelled")?
             assert r.casts.pending.len() == 1 && !r.c.has_screencopy(r.casts.pending[0].request.frame)
-            flush_screencopy(mut r, false)
+            flush_screencopy(mut r)
             assert r.casts.pending.is_empty() && r.casts.sent.is_empty() && !cast_active(r.casts, 1, r.now)
-            r.camera = SpringTrack.at_rest(motion.Spring { duration: 0.26, bounce: 0.0 }, 0.0)
+            r.cameras.clear()
             std.sys.write_text("$dir/cancelled.ok", "")?
             cast_stage(mut r, mut poller, raw, "$dir/waiting")?
             assert r.casts.pending.len() == 1 && r.casts.sent.len() == 1
@@ -776,7 +776,7 @@ test "Live wlr-screencopy clients get redacted pixels, wait for damage each and 
             while r.casts.sent.len() != 1 {
                 assert std.sys.Clock.now() < until
                 let _ = desktop_pump(mut r, mut poller, raw)?
-                flush_screencopy(mut r, false)
+                flush_screencopy(mut r)
             }
             assert r.casts.sent[0].client == first
         }

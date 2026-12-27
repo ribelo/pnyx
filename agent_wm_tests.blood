@@ -269,7 +269,7 @@ test "live BleedRuntime: two synthetic seats do not interrupt Polish typing, pee
 }
 
 priv fn collision_server(mut r: BleedRuntime, mut poller: std.sys.Poller, handle: RendererHandle)
-    needs { std.sys.Net, DesktopServices, std.sys.Process, std.sys.Poll, std.sys.Clock, std.sys.Fs, bwl.ScmSys, bwl.SocketIo, bwl.DmabufBackend, Renderer, BleedVk, std.sys.Env }
+    needs { BleedHw, std.sys.Net, DesktopServices, std.sys.Process, std.sys.Poll, std.sys.Clock, std.sys.Fs, bwl.ScmSys, bwl.SocketIo, bwl.DmabufBackend, Renderer, BleedVk, std.sys.Env }
     fails { std.os.Errno, std.sys.IoError, RendererError, LayoutError, bwl.CompositorError, ControlError } {
     let until = std.sys.Clock.now() + 5_000_000_000
     while r.windows.len() < 3 && std.sys.Clock.now() < until { let _ = desktop_pump(mut r, mut poller, handle.raw())? }
@@ -285,7 +285,7 @@ priv fn collision_server(mut r: BleedRuntime, mut poller: std.sys.Poller, handle
     }
     filter_agent_windows(mut r, mut list)?
     assert list.len() == 1 && list[0].world_id == 2
-    let target = agent_capture(mut r, .Output { output_id: 1 }, false)?
+    let target = agent_capture(mut r, .Output { output_id: 1 })?
     let .Some(meta) = r.windows.find({ w => w.id == human }) else { assert false; return }
     let windows: Vec<WindowRenderMeta> = [WindowRenderMeta { win_id: human, world_id: WorldId { raw: 1 }, buffer_id: meta.buffer, block_out: meta.blocked.clone() }]
     let scene = desktop_scene(r, SceneBuildInput { output_id: DESKTOP, windows })?
@@ -311,21 +311,21 @@ priv fn collision_server(mut r: BleedRuntime, mut poller: std.sys.Poller, handle
     }
     r.c.set_unicode_keymap(surface_of(human), symbols)?
     for key in keys {
-        if key == 44 { desktop_host_event(mut r, .Modifiers { depressed: 1, latched: 0, locked: 0, group: 0 }) }
-        desktop_host_event(mut r, .Key { time_ms: 0, key, pressed: true })
+        if key == 44 { desktop_host_event(mut r, DESKTOP, .Modifiers { depressed: 1, latched: 0, locked: 0, group: 0 }) }
+        desktop_host_event(mut r, DESKTOP, .Key { time_ms: 0, key, pressed: true })
         for world in [2u64, 3u64] {
             for pressed in [true, false] {
                 agent_input(mut r, world, .None, .Key { world_id: world, keycode: 28 + world.to_u32(), pressed })?
             }
         }
-        desktop_host_event(mut r, .Key { time_ms: 0, key, pressed: false })
-        if key == 44 { desktop_host_event(mut r, .Modifiers { depressed: 0, latched: 0, locked: 0, group: 0 }) }
+        desktop_host_event(mut r, DESKTOP, .Key { time_ms: 0, key, pressed: false })
+        if key == 44 { desktop_host_event(mut r, DESKTOP, .Modifiers { depressed: 0, latched: 0, locked: 0, group: 0 }) }
         assert r.focus == .Some(human)
     }
     r.agents.peek = .Some(2)
     agent_input(mut r, 2, .None, .PointerMotion { world_id: 2, x: 25.0, y: 30.0 })?
-    desktop_host_event(mut r, .PointerMotion { time_ms: 1, sx: bwl.Fixed.from_f64(512.0), sy: bwl.Fixed.from_f64(230.0) })
-    for pressed in [true, false] { desktop_host_event(mut r, .PointerButton { time_ms: 1, button: 272, pressed }) }
+    desktop_host_event(mut r, DESKTOP, .PointerMotion { time_ms: 1, sx: bwl.Fixed.from_f64(512.0), sy: bwl.Fixed.from_f64(230.0) })
+    for pressed in [true, false] { desktop_host_event(mut r, DESKTOP, .PointerButton { time_ms: 1, button: 272, pressed }) }
     for world in [2u64, 3u64] {
         let pending = try world_clipboard(mut r, world, true, .None)
         assert pending is .Err(.PendingPermission { req_id }) && req_id == world - 1
@@ -335,10 +335,10 @@ priv fn collision_server(mut r: BleedRuntime, mut poller: std.sys.Poller, handle
     assert r.hud.len() == 4
     let hit = r.hud[0].rect
     r.pointer = PointerPos { x: hit.x.to_f64() + 1.0, y: hit.y.to_f64() + 1.0 }
-    for pressed in [true, false] { desktop_host_event(mut r, .PointerButton { time_ms: 1, button: 272, pressed }) }
+    for pressed in [true, false] { desktop_host_event(mut r, DESKTOP, .PointerButton { time_ms: 1, button: 272, pressed }) }
     assert front_ask(r.agents.queue) == .Some(2) && world_clipboard(mut r, 2, true, .None)? == polish
     r.mods = ModMask { bits: MOD_SUPER | MOD_ALT }
-    for pressed in [true, false] { desktop_host_event(mut r, .Key { time_ms: 1, key: 3, pressed }) }
+    for pressed in [true, false] { desktop_host_event(mut r, DESKTOP, .Key { time_ms: 1, key: 3, pressed }) }
     assert r.agents.queue.pending.is_empty() && world_clipboard(mut r, 3, true, .None)? == polish
     assert world_clipboard(mut r, 3, true, .None)? == polish
     agent_input(mut r, 2, .None, .PointerButton { world_id: 2, button: 272, pressed: true })?
@@ -350,13 +350,13 @@ priv fn collision_server(mut r: BleedRuntime, mut poller: std.sys.Poller, handle
     defer close_peer(move peer, mut r)
     let params = std.json.encode(HandoffRequest { win_id: a.raw })
     r.agents.caller = 2
-    peer.pending = start_job(mut r, jsonrpc.Request { method: "wait_handoff", id: .Null, params: .Some(params) }, false)?
+    peer.pending = start_job(mut r, jsonrpc.Request { method: "wait_handoff", id: .Null, params: .Some(params) })?
     r.agents.caller = 1
-    assert advance_job(mut peer, mut r, false) && peer.pending.is_some() && peer.tx.is_empty()
+    assert advance_job(mut peer, mut r) && peer.pending.is_some() && peer.tx.is_empty()
     let reply = std.bytes.Bytes.new()
     let release = jsonrpc.Request { method: "release", id: .Null, params: .Some(std.json.encode(RpcTakeover { client_id: client.raw })) }
     assert live_control(mut r, release, mut reply)?
-    assert advance_job(mut peer, mut r, false) && peer.pending.is_none() && (peer.tx.to_str() ?? "").contains("true")
+    assert advance_job(mut peer, mut r) && peer.pending.is_none() && (peer.tx.to_str() ?? "").contains("true")
     assert r.agents.queue.journal.len() > 2
     assert !peek_pointer_allowed(r.agents.controller, client) && r.focus == .Some(human)
     let _ = desktop_pump(mut r, mut poller, handle.raw())?
@@ -461,6 +461,7 @@ priv fn open_rig(handle: RendererHandle, dir: str, toml: str, kms: bool) -> Loop
     let k = KmsRuntime { seat: SessionState { poll_descriptor: 4, events: [.Enable] } }
     if kms {
         r.kms_mode = true
+        r.agent_base = GPU_BASE
         r.layout = LayoutState.new()
         assert kms_dispatch(mut k, kms_test_node(), mut r.layout, mut r.floats, r.config.outputs, mut r.renderer, 0)?
         kms_adopt(mut r, k.heads)?
@@ -489,20 +490,10 @@ priv fn LoopRig.turn(mut rig: LoopRig)
     needs { DesktopServices, Display, Renderer, BleedVk, BleedHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend,
         std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process }
     fails { std.sys.IoError, RendererError, LayoutError } {
-    if rig.r.kms_mode {
-        let events: Vec<bwl.CompositorEvent> = []
-        rig.r.c.step(mut rig.poller, .Some(1_000_000), (std.sys.Clock.now() / 1_000_000 & 0xffff_ffff).to_u32(), mut events)?
-        rig.r.now = std.sys.Clock.now()
-        let damaged: Map<bwl.SurfaceId, Vec<PixelRect>> = Map.new()
-        kms_client_events(mut rig.r, mut rig.k, events, mut damaged)?
-        let _ = DesktopServices.tick(mut rig.r, events, mut rig.poller)
-    } else {
-        rig.r.can_present = false
-        let _ = desktop_pump(mut rig.r, mut rig.poller, rig.raw)?
-    }
+    let _ = pump_events(mut rig.r, mut rig.k, mut rig.poller, rig.raw, 1_000_000)?
     sync_agent_worlds(mut rig.r, rig.cfg, rig.dir, mut rig.poller, mut rig.sockets, mut rig.peers)
     if rig.r.config.agents.enabled { accept_agents(rig.sockets, mut rig.peers) }
-    if rig.r.kms_mode { kms_controls(mut rig.r, mut rig.k, rig.listener, mut rig.peers) } else { desktop_controls(mut rig.r, rig.listener, mut rig.peers) }
+    desktop_controls(mut rig.r, mut rig.k, rig.listener, mut rig.peers)
 }
 
 priv fn LoopRig.until_file(mut rig: LoopRig, path: str)
@@ -698,7 +689,7 @@ priv fn app_window(r: BleedRuntime, app: str) -> LiveWindow {
 priv fn floats_now(r: BleedRuntime, id: WinId) -> bool { r.floats.windows.any { f => f.win_id == id } }
 
 priv fn select_human(mut r: BleedRuntime, id: WinId) needs { bwl.SocketIo } fails { LayoutError } {
-    if r.kms_mode { rehome_kms(mut r, .Some(id))? } else { rehome_desktop(mut r, .Some(id))? }
+    rehome_desktop(mut r, .Some(id))?
 }
 
 /// "secret" is pinned by a rule, "shown" is tiled, and "robot" comes from the Agent World.
@@ -749,7 +740,7 @@ priv fn check_float_rehome(handle: RendererHandle, kms: bool, robot_floats: bool
             let _ = rehome_transition(mut rig.r, id, .Some(1), false)?
             assert rig.r.focus == .Some(id) && floats_now(rig.r, id) == (id == shown)
         }
-        assert rig.r.floats.windows.len() == 1 && !rig.r.floats.windows[0].pinned && rig.r.floats.windows[0].workspace_id == .Some(kms_ws(rig.r.layout))
+        assert rig.r.floats.windows.len() == 1 && !rig.r.floats.windows[0].pinned && rig.r.floats.windows[0].workspace_id == .Some(active_ws(rig.r.layout))
 
         // A tile that no longer matches a redaction rule is no longer redacted.
         refresh_rules(mut rig.r, surface_of(secret), .Some("hush"), .None)

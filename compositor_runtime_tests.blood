@@ -357,7 +357,7 @@ priv fn await_unmapped() needs { std.sys.Clock, ControlBackend } fails { Control
 }
 
 priv fn lost_device_session(software: bool)
-    needs { BleedVk, ControlFd, bwl.ScmSys, std.tasks.Tasks, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Signals, std.sys.Poll, std.sys.Unix, std.sys.Net,
+    needs { BleedHw, BleedVk, ControlFd, bwl.ScmSys, std.tasks.Tasks, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Signals, std.sys.Poll, std.sys.Unix, std.sys.Net,
         std.sys.Env, std.sys.Process, std.sys.Stdio }
     fails { std.sys.IoError, RendererError, std.Malformed } {
     let token = std.sys.Clock.now()
@@ -385,7 +385,7 @@ priv fn lost_device_session(software: bool)
 }
 
 priv fn drive_lost_device(cfg: RuntimeConfig, human: str, agent: str, control: str, handle: RendererHandle, signals: std.sys.SignalWatcher, fault: std.sync.Atomic<u64>) -> RendererCounters
-    needs { BleedVk, ControlFd, bwl.ScmSys, std.tasks.Tasks, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Signals, std.sys.Poll, std.sys.Unix, std.sys.Net,
+    needs { BleedHw, BleedVk, ControlFd, bwl.ScmSys, std.tasks.Tasks, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Signals, std.sys.Poll, std.sys.Unix, std.sys.Net,
         std.sys.Env, std.sys.Process }
     fails { RendererError } {
     provide { Renderer.Vulkan(handle), Renderer.LoseAt(handle, fault), DmabufBackend.Vulkan(handle), bwl.SocketIo.Live } {
@@ -662,39 +662,46 @@ priv fn await_endpoint(path: str, until: u64) needs { std.sys.Fs, std.sys.Clock 
 }
 
 test "Live nested Wayland presents to a private parent, forwards keys and advertises two Human outputs" {
-    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, ControlFd, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
-        let dir = service_dir()?
-        defer { std.sys.Fs.remove_tree(dir) ?? () }
-        let path = "$dir/config"
-        std.sys.write_text(path, "")?
-        let handle = RendererHandle.open_vulkan(false)?
-        defer RendererHandle.close_vulkan(move handle)
-        let cfg = RuntimeConfig { nested: true, outputs: 2, socket_dir: dir.clone(), human_socket: "human", parent_socket: .Some("$dir/parent"),
-            width: 256, height: 192, config_path: .Some(path.clone()), control_socket: "ctl" }
-        let stop = std.sync.Atomic.new(false)
-        let signals = std.sys.Signals.open([.Int, .Term])?
-        defer { std.sys.Signals.close(move signals) ?? () }
-        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle) } {
-            scope {
-                let parent = fork { let ok: Option<()> = try nested_parent(dir, stop); ok.is_some() }
-                defer { stop.store(true, std.sync.Ordering.Release); assert parent.join_ok() }
-                let until = std.sys.Clock.now() + 10_000_000_000
-                await_endpoint("$dir/parent", until)?
-                let client = fork {
-                    defer stop.store(true, std.sync.Ordering.Release)
-                    provide { ControlBackend.Socket("$dir/ctl") } {
-                        let ok: Option<()> = try nested_client(dir, until)
-                        ok.is_some()
-                    }
-                }
-                defer { assert client.join_ok() }
-                drive_runtime(cfg, handle, signals, stop)?
-            }
-        }
-    } }
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, ControlFd, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } { exercise_nested(1)? } }
 }
 
-priv fn nested_parent(dir: str, stop: std.sync.Atomic<bool>)
+test "Live nested output two renders its own pixels and receives pointer and keyboard focus" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, ControlFd, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } { exercise_nested(2)? } }
+}
+
+priv fn exercise_nested(output: u64) needs { std.tasks.Tasks, ControlFd, bwl.ScmSys, bwl.SocketIo, BleedHw, BleedVk, std.sys.Random, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Signals, std.sys.Process }
+    fails { ConfigError, RendererError, std.sys.IoError, std.Malformed, bwl.CompositorError, bwl.ClientError, LayoutError, InputError, SessionError, DisplayError } {
+    let dir = service_dir()?
+    defer { std.sys.Fs.remove_tree(dir) ?? () }
+    let path = "$dir/config"
+    std.sys.write_text(path, "")?
+    let handle = RendererHandle.open_vulkan(false)?
+    defer RendererHandle.close_vulkan(move handle)
+    let cfg = RuntimeConfig { nested: true, outputs: 2, socket_dir: dir.clone(), human_socket: "human", parent_socket: .Some("$dir/parent"),
+        width: 256, height: 192, config_path: .Some(path.clone()), control_socket: "ctl" }
+    let stop = std.sync.Atomic.new(false)
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer { std.sys.Signals.close(move signals) ?? () }
+    provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle) } {
+        scope {
+            let parent = fork { let ok: Option<()> = try nested_parent(dir, stop, output); ok.is_some() }
+            defer { stop.store(true, std.sync.Ordering.Release); assert parent.join_ok() }
+            let until = std.sys.Clock.now() + 10_000_000_000
+            await_endpoint("$dir/parent", until)?
+            let client = fork {
+                defer stop.store(true, std.sync.Ordering.Release)
+                provide { ControlBackend.Socket("$dir/ctl") } {
+                    let ok: Option<()> = try nested_client(dir, until, output)
+                    ok.is_some()
+                }
+            }
+            defer { assert client.join_ok() }
+            drive_runtime(cfg, handle, signals, stop)?
+        }
+    }
+}
+
+priv fn nested_parent(dir: str, stop: std.sync.Atomic<bool>, output: u64)
     needs { std.sys.Fs, std.sys.Poll, std.sys.Net, std.sys.Random, std.sys.Clock, bwl.SocketIo, bwl.ScmSys }
     fails { std.sys.IoError, bwl.CompositorError } {
     provide { bwl.DmabufBackend.Linear(.None) } {
@@ -715,7 +722,13 @@ priv fn nested_parent(dir: str, stop: std.sync.Atomic<bool>)
                 if event is .WindowDamaged { surface, .. } && !sent {
                     let frame = c.capture_window(surface, true)?
                     if count_rgb(frame.canvas.rgba, 211, 37, 53) > 100 {
+                        let .Some(snap) = c.window_snapshot(surface) else { assert false; return }
+                        assert snap.title == "BLEED-$output"
                         c.focus_surface(surface)?
+                        let x = bwl.Fixed.from_int(48)
+                        let y = bwl.Fixed.from_int(64)
+                        c.inject_pointer_move(surface, 1, x, y)?
+                        for pressed in [true, false] { c.inject_pointer_button(surface, 1, 272, pressed, x, y)? }
                         c.inject_key(surface, 2, 30, true)?
                         sent = true
                     }
@@ -726,21 +739,37 @@ priv fn nested_parent(dir: str, stop: std.sync.Atomic<bool>)
     }
 }
 
-priv fn nested_client(dir: str, until: u64)
+priv fn nested_client(dir: str, until: u64, output: u64)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, bwl.ScmSys, ControlBackend }
     fails { std.sys.IoError, bwl.ClientError, ControlError } {
     await_endpoint("$dir/ctl", until)?
     let poller = std.sys.Poll.open()?
     defer { std.sys.Poll.close(mut poller) ?? () }
+    let local = ControlSimState { status: unreachable_control_status("remote") }
+    let status = ControlBackend.status(local)?
+    assert status.outputs.len() == 2 && status.outputs[0].name == "BLEED-1" && status.outputs[1].name == "BLEED-2"
+    if output == 2 {
+        // Choose the empty second desktop before mapping. The parent then uses
+        // host-local coordinates, not this global control-socket coordinate.
+        let x = status.outputs[0].width.to_f64() + 48.0
+        ControlBackend.send_input(mut local, .PointerMotion { world_id: 1, x, y: 64.0 })?
+        for pressed in [true, false] { ControlBackend.send_input(mut local, .PointerButton { world_id: 1, button: 272, pressed })? }
+    }
     let win = test_window("$dir/human", "nested-app", bwl.PixelCanvas.new_solid(64, 32, 211, 37, 53, 255), mut poller, 22)?
     defer bwl.WaylandWindow.close(move win, mut poller)
-    let status = ControlBackend.status(ControlSimState { status: unreachable_control_status("remote") })?
-    assert status.outputs.len() == 2 && status.outputs[0].name == "BLEED-1" && status.outputs[1].name == "BLEED-2"
     let events: Vec<bwl.ClientEvent> = []
-    while !events.any({ e => e is .Key { key: 30, pressed: true, .. } }) {
+    let clicked = false
+    let typed = false
+    while !clicked || !typed {
         assert std.sys.Clock.now() < until
         win.step(mut poller, .Some(5_000_000), mut events)?
+        for event in events {
+            if event is .PointerButton { button: 272, pressed: true, .. } { clicked = true }
+            if event is .Key { key: 30, pressed: true, .. } { typed = true }
+        }
     }
+    let .Some(info) = window_named(local, "nested-app")? else { assert false; return }
+    assert info.output_id == output && info.focused && !info.occluded
 }
 
 test "Live DRM SyncAcquireWanted gates a DMA-BUF commit and SyncReleaseDue signals after submission" {
@@ -886,22 +915,22 @@ test "Live runtime applies startup output settings, repeats held keys and tracks
 
             let q = bwl.ClientEvent.Key { time_ms: 0, key: 16, pressed: true }
             // An even count, so that a second toggle would show.
-            for _ in 0..2 { desktop_host_event(mut r, q) }
+            for _ in 0..2 { desktop_host_event(mut r, DESKTOP, q) }
             assert r.overview
-            desktop_host_event(mut r, .Key { time_ms: 0, key: 16, pressed: false })
-            desktop_host_event(mut r, q)
+            desktop_host_event(mut r, DESKTOP, .Key { time_ms: 0, key: 16, pressed: false })
+            desktop_host_event(mut r, DESKTOP, q)
             assert !r.overview
             // A host that takes the keyboard away reports no release.
-            desktop_host_event(mut r, .KeyboardLeave)
+            desktop_host_event(mut r, DESKTOP, .KeyboardLeave)
             assert r.keys.swallowed_keys.is_empty() && r.keys.repeating.is_none()
-            desktop_host_event(mut r, q)
+            desktop_host_event(mut r, DESKTOP, q)
             assert r.overview
-            for _ in 0..3 { desktop_host_event(mut r, .Key { time_ms: 0, key: 17, pressed: true }) }
+            for _ in 0..3 { desktop_host_event(mut r, DESKTOP, .Key { time_ms: 0, key: 17, pressed: true }) }
             assert r.factor == 1.25f32 * 1.25f32 * 1.25f32
             r.control_path = "$dir/ctl"
             std.sys.write_text("$dir/test.ps", "return 1;")?
             assert r.children.is_empty()
-            desktop_host_event(mut r, .Key { time_ms: 18, key: 18, pressed: true })
+            desktop_host_event(mut r, DESKTOP, .Key { time_ms: 18, key: 18, pressed: true })
             assert r.children.len() == 1
         }
     } }
@@ -991,4 +1020,11 @@ test "Synthetic modifier cleanup follows a lost batch surface, client death and 
             assert rig.r.synth_mods.len() == 1 && rig.r.synth_mods[0].client == other
         }
     } }
+}
+
+priv fn desktop_pump(mut r: BleedRuntime, mut poller: std.sys.Poller, raw: u64) -> bool
+    needs { DesktopServices, std.sys.Process, std.sys.Poll, std.sys.Clock, std.sys.Fs, bwl.ScmSys, bwl.SocketIo, bwl.DmabufBackend, Renderer, BleedVk }
+    fails { std.sys.IoError, RendererError, LayoutError } {
+    let k = KmsRuntime {}
+    pump_events(mut r, mut k, mut poller, raw, 1_000_000)?
 }
