@@ -13,6 +13,10 @@
       url = "github:ribelo/bwl";
       flake = false;
     };
+    bgpu-src = {
+      url = "github:Joseluk/bgpu/v0.1.3";
+      flake = false;
+    };
   };
 
   nixConfig = {
@@ -29,6 +33,7 @@
       blood-nix,
       blood-src,
       bwl-src,
+      bgpu-src,
       ...
     }:
     let
@@ -80,6 +85,8 @@
           cp -r . "$TMPDIR/ws/bleed"
           cp -r "${bwl-src}" "$TMPDIR/ws/bwl"
           chmod -R u+w "$TMPDIR/ws/bwl"
+          cp -r "${bgpu-src}/pkg/bnaga" "$TMPDIR/ws/bnaga"
+          chmod -R u+w "$TMPDIR/ws/bnaga"
           cp -r "${blood-src}/pkg" "$TMPDIR/ws/pkg"
           chmod -R u+w "$TMPDIR/ws/pkg"
 
@@ -87,7 +94,9 @@
 Workspace {
     members: [
         "bleed"
+        "bleed/vendor/bgpu-vk"
         "bleed/vendor/psychoscript"
+        "bnaga"
         "bwl"
         "pkg/abi"
         "pkg/color"
@@ -124,6 +133,7 @@ WS
               -e 's|Dep { name: "verify", source: \.Blood|Dep { name: "verify", source: .Path { path: "'"$prefix"'pkg/verify" }|g' \
               -e 's|Dep { name: "xml", source: \.Blood|Dep { name: "xml", source: .Path { path: "'"$prefix"'pkg/xml" }|g' \
               -e 's|source: \.Git { url: "https://github.com/ribelo/bwl", branch: "main" }|source: .Path { path: "'"$prefix"'bwl" }|g' \
+              -e 's|source: \.Git { url: "https://github.com/Joseluk/bgpu", tag: "v0.1.3", path: "pkg/bnaga" }|source: .Path { path: "'"$prefix"'bnaga" }|g' \
               "$file"
           }
 
