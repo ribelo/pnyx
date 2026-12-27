@@ -479,7 +479,7 @@ priv fn BleedRuntime.kms_map_surface(mut r: BleedRuntime, surface: bwl.SurfaceId
     } else {
         rect = PixelRect { x: 0, y: 0, w: 1280, h: 800 }
         r.c.resize_window(surface, 1280, 800) ?? ()
-        r.agent_focus = .Some(id)
+        set_agent_focus(mut r, home.raw, .Some(id))
         r.c.focus_surface(surface) ?? ()
     }
     r.windows.push(LiveWindow { id, world: home.raw, rect, blocked })
@@ -499,16 +499,13 @@ priv fn BleedRuntime.kms_unmap_surface(mut r: BleedRuntime, surface: bwl.Surface
         if r.kms_is_float(id) { r.floats.remove_floating(r.layout, id) ?? () } else { r.layout.unmap_window(id) ?? () }
         r.floats.on_parent_closed(r.layout, id)
         r.kms_reflow() ?? ()
-    } else if r.agent_focus == .Some(id) {
-        r.agent_focus = .None
-        for w in r.windows { if w.world == 2 { r.agent_focus = .Some(w.id) } }
-    }
+    } else { drop_agent_focus(mut r, world, id) }
 }
 
 priv fn BleedRuntime.kms_damage(mut r: BleedRuntime, surface: bwl.SurfaceId)
     needs { Renderer, bwl.ScmSys, bwl.DmabufBackend } fails { RendererError } {
     let .Some(i) = r.windows.find_index({ w => w.id.raw == surface.raw }) else { return }
-    if r.windows[i].world == 1 { r.dirty = true }
+    if r.windows[i].world == 1 || r.agents.peek == .Some(r.windows[i].world) || r.overview { r.dirty = true }
     let old = r.windows[i].buffer
     let snapshot = r.c.window_snapshot(surface)
     let tree = snapshot is .Some(s) && (s.popup_count != 0 || s.subsurface_count != 0)
@@ -544,8 +541,8 @@ priv fn BleedRuntime.kms_spawn(mut r: BleedRuntime, world: u64, argv: Vec<str>)
     let path = r.worlds[index].socket_path
     let display = ""
     for x in r.satellites { if x.world == world { display = x.display.clone() } }
-    let env = desktop_env(path, display)
-    let cmd = std.sys.argv_command(argv)
+    let (args, env) = spawn_args(world, argv, path, display)
+    let cmd = std.sys.argv_command(args)
     cmd.env = .Some(move env)
     if BleedHw.child_restore_nofile() != 0 { fail .BackendFailed { detail: "restore child NOFILE" } }
     defer { if BleedHw.raise_nofile() != 0 { r.done = true } }
@@ -571,6 +568,7 @@ priv fn BleedRuntime.kms_toggle_float(mut r: BleedRuntime, id: WinId) needs { bw
 }
 
 priv fn BleedRuntime.kms_manage(mut r: BleedRuntime, action: ControlAction) needs { bwl.SocketIo } fails { LayoutError } {
+    if agent_workspace(mut r, action) { return }
     match action {
         .FocusNext | .FocusPrev => {
             r.layout.focus_column_delta(if action is .FocusNext { 1 } else { -1 })?
@@ -658,6 +656,7 @@ priv fn BleedRuntime.kms_pointer_event(mut r: BleedRuntime, event: bwl.ClientEve
         if event is .PointerButton { pressed: false, .. } { r.drag = .None }
         else { r.kms_drag_to(drag); return }
     }
+    if r.config.agents.enabled && agent_pointer(mut r, event, true)? { return }
     for hit in r.hud {
         if !contains_point(hit.rect, pos) { continue }
         if event is .PointerButton { pressed: true, .. } {
@@ -671,6 +670,7 @@ priv fn BleedRuntime.kms_pointer_event(mut r: BleedRuntime, event: bwl.ClientEve
     for (id, rect) in r.hits { if contains_point(rect, pos) { which = .Some((id, rect)) } }
     if shell_pointer(mut r, event, which.is_some(), time)? { return }
     let .Some((id, rect)) = which else { return r.c.leave_pointer(HUMAN)? }
+    if r.config.agents.enabled && r.windows.any({ w => w.id == id && w.world != 1 }) { return }
     let surface = surface_of(id)
     let .Some(win) = r.c.window_snapshot(surface) else { return }
     let x = bwl.Fixed.from_f64((pos.x - rect.x.to_f64()) * win.width.to_f64() / rect.w.to_f64())
@@ -694,13 +694,14 @@ priv fn BleedRuntime.kms_input(mut r: BleedRuntime, req: ControlInputRequest) ne
     }
     if !(r.worlds.any { w => w.world_id == world }) { fail .UnknownWorld { world_id: world } }
     let time = r.kms_ms()
-    let focus = if world == 1 { r.focus } else { r.agent_focus }
+    if world != 1 { return agent_input(mut r, world, .None, req)? }
+    let focus = agent_keyboard(r)
     if req is .PointerMotion { x, y, .. } {
         if !(x.abs() <= 8_000_000.0 && y.abs() <= 8_000_000.0) { fail .InvalidParams { detail: "invalid coordinates" } }
-        if world == 1 { r.pointer = PointerPos { x, y } } else { r.agent_pointer = PointerPos { x, y } }
+        r.pointer = PointerPos { x, y }
     }
-    let sx = bwl.Fixed.from_f64(r.agent_pointer.x)
-    let sy = bwl.Fixed.from_f64(r.agent_pointer.y)
+    let sx = bwl.Fixed.from_f64(r.pointer.x)
+    let sy = bwl.Fixed.from_f64(r.pointer.y)
     try {
         if world == 1 {
             if req is .PointerMotion { .. } { return r.kms_pointer_event(.PointerMotion { time_ms: time, sx, sy })? }
@@ -772,7 +773,7 @@ priv fn BleedRuntime.kms_scene(r: BleedRuntime, output: OutputId, redaction: Opt
     }
     let oi = holding_output(r.layout, output)?
     let o: view OutputState = r.layout.outputs[oi]
-    desktop_scene(r, SceneBuildInput {
+    agent_scene(r, SceneBuildInput {
         output_id: output, windows, hud_banners, camera_main_px: o.workspaces[o.active_workspace].camera_main_px,
         zoom_factor: r.zoom.sample(r.now), overview_active: r.overview, fullscreen_policy: r.config.fullscreen_float_policy, redaction,
     })?
@@ -788,7 +789,7 @@ priv fn BleedRuntime.kms_status(r: BleedRuntime) -> ControlStatus needs { Render
         if o.connected { outputs.push(ControlOutputInfo { output_id: o.id.raw, name: o.name.clone(), width: o.width, height: o.height,
             scale_x120: o.scale_x120, active_workspace: o.workspaces[o.active_workspace].id.raw }) }
     }
-    if worlds.len() > 1 { outputs.push(ControlOutputInfo { output_id: GPU_BASE, name: "AGENT-1", width: 1280, height: 800, scale_x120: 120, active_workspace: 0 }) }
+    for v in r.agents.visuals { outputs.push(ControlOutputInfo { output_id: GPU_BASE + (v.world - 2), name: "AGENT-${v.world - 1}", width: 1280, height: 800, scale_x120: 120, active_workspace: 0 }) }
     ControlStatus { worlds, outputs, overview_active: r.overview, zoom_factor: r.factor, device_name: r.device_name.clone(),
         device_gen: Renderer.counters(r.renderer).device_gen }
 }
@@ -797,7 +798,7 @@ priv fn BleedRuntime.kms_list(r: BleedRuntime) -> Vec<ControlWindowInfo> {
     let windows: Vec<ControlWindowInfo> = []
     for w in r.windows {
         let .Some(snap) = r.c.window_snapshot(surface_of(w.id)) else { continue }
-        let output_id = if w.world == 1 { 1u64 } else { GPU_BASE }
+        let output_id = if w.world == 1 { 1u64 } else { GPU_BASE + (w.world - 2) }
         let pinned = false
         let fullscreen = false
         let workspace_id: Option<u64> = .None
@@ -814,7 +815,7 @@ priv fn BleedRuntime.kms_list(r: BleedRuntime) -> Vec<ControlWindowInfo> {
                 if f.workspace_id is .Some(ws) { workspace_id = .Some(ws.raw) }
             }
         }
-        let focus = if w.world == 1 { r.focus } else { r.agent_focus }
+        let focus = agent_focus(r, w.world)
         let occluded = !(r.hits.any { h => h.0 == w.id })
         windows.push(ControlWindowInfo { win_id: w.id.raw, world_id: w.world, output_id, workspace_id,
             app_id: snap.app_id, title: snap.title, rect: w.rect, focused: focus == .Some(w.id), floating: r.kms_is_float(w.id), pinned, fullscreen, occluded })
@@ -840,11 +841,12 @@ priv fn BleedRuntime.kms_shot_draws(r: BleedRuntime, target: ControlShotTarget) 
                 scene.draws.header.output_id = 4
                 return scene.draws
             }
-            if output_id != GPU_BASE || r.worlds.len() < 2 { fail .UnknownOutput { output_id } }
+            let world = output_id.saturating_sub(GPU_BASE).saturating_add(2)
+            if output_id < GPU_BASE || !(r.agents.visuals.any { v => v.world == world }) { fail .UnknownOutput { output_id } }
             let d = OutputDrawList { header: OutputDrawHeader { output_id, width: 1280, height: 800, rect_count: 1, quad_count: 0, glyph_count: 0 },
                 rects: [DrawRect { x: 0, y: 0, width: 1280, height: 800, rgba8: 0x11151cff, z: 0 }] }
             for w in r.windows {
-                if w.world != 2 || w.buffer == 0 { continue }
+                if w.world != world || w.buffer == 0 { continue }
                 if redaction is .Some(kind) && w.blocked.contains(kind) {
                     d.rects.push(DrawRect { x: 0, y: 0, width: 1280, height: 800, rgba8: BLOCKED_RGBA, z: d.header.rect_count + d.header.quad_count })
                     d.header.rect_count += 1
@@ -903,10 +905,15 @@ priv fn kms_power(mut k: KmsRuntime, mut layout: LayoutState, params: KmsPowerPa
 // The simulation backend has no access to the poller or live linear handles.
 // Share its wire schema and errors; execute batches in order on the owner thread.
 priv fn BleedRuntime.kms_call(mut r: BleedRuntime, mut k: KmsRuntime, req: jsonrpc.Request, mut out: std.bytes.Bytes)
-    needs { Display, Renderer, BleedVk, bwl.SocketIo, std.sys.Env, std.sys.Process, BleedHw } fails { ControlError } {
+    needs { Display, Renderer, BleedVk, bwl.SocketIo, bwl.ScmSys, std.sys.Env, std.sys.Process, BleedHw } fails { ControlError } {
+    if agent_call(mut r, req, mut out)? { return }
     match req.method {
         "status" => jsonrpc.encode_result_into(req.id, r.kms_status(), mut out),
-        "windows" => jsonrpc.encode_result_into(req.id, r.kms_list(), mut out),
+        "windows" => {
+            let windows = r.kms_list()
+            filter_agent_windows(mut r, mut windows)?
+            jsonrpc.encode_result_into(req.id, windows, mut out)
+        }
         "input" => {
             r.kms_input(control_params(req)?)?
             jsonrpc.encode_result_null_into(req.id, mut out)
@@ -922,6 +929,7 @@ priv fn BleedRuntime.kms_call(mut r: BleedRuntime, mut k: KmsRuntime, req: jsonr
         }
         "shot" => {
             let p: ControlShotParams = control_params(req)?
+            p.target = agent_capture(mut r, p.target, true)?
             // This readback is offscreen. Also force the next actual commit
             // on each head through composition, even if it is not due yet.
             for h in mut k.heads {
@@ -937,7 +945,7 @@ priv fn BleedRuntime.kms_call(mut r: BleedRuntime, mut k: KmsRuntime, req: jsonr
 }
 
 priv fn BleedRuntime.kms_reply(mut r: BleedRuntime, mut k: KmsRuntime, line: str, mut out: std.bytes.Bytes)
-    needs { Display, Renderer, BleedVk, bwl.SocketIo, std.sys.Env, std.sys.Process, BleedHw } {
+    needs { Display, Renderer, BleedVk, bwl.SocketIo, bwl.ScmSys, std.sys.Env, std.sys.Process, BleedHw } {
     let incoming = jsonrpc.parse_incoming(line) catch {
         jsonrpc.Error { code, message, .. } => return jsonrpc.encode_error_into(.Null, jsonrpc.RpcError.new(code, message), mut out)
     }
@@ -955,7 +963,7 @@ priv fn BleedRuntime.kms_reply(mut r: BleedRuntime, mut k: KmsRuntime, line: str
         match move item {
             .Invalid { id, error } => jsonrpc.encode_error_into(id, error, mut out),
             .Request { request } => r.kms_call(mut k, request, mut out) catch {
-                e => jsonrpc.encode_error_into(request.id, control_error_to_rpc(e), mut out)
+                e => agent_rpc_error(r, request, e, mut out)
             }
             .Notification { .. } => (),
         }
@@ -964,14 +972,16 @@ priv fn BleedRuntime.kms_reply(mut r: BleedRuntime, mut k: KmsRuntime, line: str
 }
 
 priv fn kms_advance(mut peer: ControlPeer, mut r: BleedRuntime, mut k: KmsRuntime) -> bool
-    needs { Display, std.sys.Net, Renderer, BleedVk, bwl.SocketIo, std.sys.Env, std.sys.Process, BleedHw } {
+    needs { Display, std.sys.Net, Renderer, BleedVk, bwl.SocketIo, bwl.ScmSys, std.sys.Env, std.sys.Process, BleedHw } {
     if peer.tx.len() == 0 {
         let n = std.sys.Net.recv_upto(peer.fd, mut peer.rx, CONTROL_READ_CHUNK) catch { e => return e.kind is .WouldBlock }
         if n == 0 || peer.rx.len() > 1_048_576 { return false }
         let end = std.bytes.find_byte(peer.rx, 0, peer.rx.len(), '\n')
         if end == peer.rx.len() { return true }
         let line = std.text.from_utf8_slice(peer.rx.view_of()[0..end]) catch { std.Malformed { .. } => return false }
+        r.agents.caller = peer.world
         r.kms_reply(mut k, line, mut peer.tx)
+        r.agents.caller = 1
         if peer.tx.len() == 0 { return false }
         peer.tx.push_byte('\n')
     }
@@ -981,7 +991,7 @@ priv fn kms_advance(mut peer: ControlPeer, mut r: BleedRuntime, mut k: KmsRuntim
 }
 
 priv fn BleedRuntime.kms_controls(mut r: BleedRuntime, mut k: KmsRuntime, listener: std.os.Fd, mut peers: Vec<ControlPeer>)
-    needs { Display, std.sys.Net, Renderer, BleedVk, bwl.SocketIo, std.sys.Env, std.sys.Process, BleedHw } {
+    needs { Display, std.sys.Net, Renderer, BleedVk, bwl.SocketIo, bwl.ScmSys, std.sys.Env, std.sys.Process, BleedHw } {
     for _ in 0..32 {
         let fd = std.sys.Net.accept_nonblocking(listener) catch { std.sys.IoError { .. } => break }
         peers.push_linear(ControlPeer { fd })
@@ -995,14 +1005,15 @@ priv fn BleedRuntime.kms_controls(mut r: BleedRuntime, mut k: KmsRuntime, listen
 
 priv fn kms_key(mut r: BleedRuntime, key: u32, phase: KeyPhase)
     needs { BleedHw, bwl.SocketIo, std.sys.Env, std.sys.Process } {
-    match r.keys.on_key(r.config, r.mods, evdev_name(key), phase) {
+    match runtime_key(mut r, key, phase) {
         .Consumed { actions, .. } => { r.dirty = true; for action in actions { r.kms_bound(action) } }
         .PassToClient => {
             // wl_keyboard clients repeat locally. Only compositor-owned chords
             // receive synthetic repeats, never duplicate physical down events.
-            if phase != .Repeat && desktop_keyboard(r) is .Some(id) {
+            if phase != .Repeat && agent_keyboard(r) is .Some(id) {
                 let time = r.kms_ms()
                 r.c.inject_key(surface_of(id), time, key, phase == .Press) ?? ()
+                track_keyboard(mut r, id, key, phase == .Press)
             }
         }
         .SwallowedRelease => (),
@@ -1018,7 +1029,7 @@ priv fn kms_input_batch(mut k: KmsRuntime, mut r: BleedRuntime)
             .Key { keycode, pressed, .. } => {
                 r.mods = k.mods
                 kms_key(mut r, keycode, if pressed { .Press } else { .Release })
-                if desktop_keyboard(r) is .Some(id) {
+                if agent_keyboard(r) is .Some(id) {
                     let bits = k.mods.bits.to_u32()
                     let depressed = (bits & 1) | ((bits & 6) << 1) | ((bits & 8) << 3)
                     r.c.inject_modifiers(surface_of(id), bwl.ModifierState { depressed, latched: 0, locked: 0, group: 0 }) ?? ()
@@ -1116,12 +1127,13 @@ priv fn kms_build(mut r: BleedRuntime, h: KmsHead) -> KmsScene fails { LayoutErr
         cursor.y = std.num.clamp(r.pointer.y, 0.0, h.mode.height.to_f64() - 1.0).to_i32()
         frame.cursor = .Some(cursor)
         r.hud = built.hud_hits
+        r.agents.shown_ask = front_ask(r.agents.queue)
         for hit in mut r.hud { hit.rect.x = hit.rect.x.saturating_add(origin) }
     }
     r.hits.retain { hit => hit.1.x < origin || hit.1.x >= edge }
     for q in frame.draws.quads {
         for w in r.windows {
-            if w.world != 1 || w.buffer != q.buffer_id { continue }
+            if w.buffer != q.buffer_id { continue }
             r.hits.push((w.id, PixelRect { x: q.x.saturating_add(origin), y: q.y, w: q.width, h: q.height }))
             if frame.draws.quads.len() != 1 || q.opacity != 255 || q.x != 0 || q.y != 0 || q.width != h.mode.width || q.height != h.mode.height { continue }
             let surface = surface_of(w.id)
@@ -1186,12 +1198,22 @@ priv fn kms_present(mut h: KmsHead, mut r: BleedRuntime) needs { bwl.SocketIo } 
     h.presentations.clear()
     let time = r.kms_ms()
     r.c.notify_vblank(HUMAN, time)
+    for v in r.agents.visuals { r.c.notify_vblank(bwl.WorldId { raw: v.world }, time) }
     r.kms_record(.FrameRendered { output_id: h.id.raw, seq: h.seq })
 }
 
 priv fn kms_redraw(mut k: KmsRuntime, mut r: BleedRuntime, raw: u64)
     needs { Renderer, Display, KmsIo, BleedVk, BleedHw, bwl.SocketIo } fails { RendererError, DisplayError, LayoutError } {
     let .Some(card) = k.card else { return }
+    if r.config.agents.enabled {
+        let display = r.agents.output ?? kms_home(r.layout)
+        let awake = !k.paused && !r.keys.locked && (k.heads.any { h => h.id == display && !h.sleeping })
+        for w in r.windows {
+            if w.world == 1 { continue }
+            let visible = awake && (r.overview || r.agents.peek == .Some(w.world)) && agent_focus(r, w.world) == .Some(w.id)
+            r.c.set_window_visible(surface_of(w.id), visible) ?? ()
+        }
+    }
     if k.paused { return }
     for h in mut k.heads {
         if kms_complete(mut h, card.fd, r.now) { kms_present(mut h, mut r) }
@@ -1206,7 +1228,7 @@ priv fn kms_redraw(mut k: KmsRuntime, mut r: BleedRuntime, raw: u64)
         let scene = kms_build(mut r, h)?
         let shown: Vec<(bwl.SurfaceId, u64)> = []
         for w in r.windows {
-            if w.world != 1 || !(scene.draws.quads.any { q => q.buffer_id == w.buffer }) { continue }
+            if !(scene.draws.quads.any { q => q.buffer_id == w.buffer }) { continue }
             let surface = surface_of(w.id)
             if r.c.surface_commit(surface) is .Some(commit) { shown.push((surface, commit)) }
         }
@@ -1216,7 +1238,7 @@ priv fn kms_redraw(mut k: KmsRuntime, mut r: BleedRuntime, raw: u64)
         }
     }
     if !(k.heads.any { h => !h.sleeping && (h.dirty || h.clock.pending) }) { confirm_blank(mut r) }
-    r.dirty = r.zoom.is_active(r.now)
+    r.dirty = r.zoom.is_active(r.now) || animate_agents(r)
 }
 
 priv fn kms_loop(cfg: KmsConfig, node: DrmNode, handle: RendererHandle, signals: std.sys.SignalWatcher)
@@ -1234,6 +1256,9 @@ priv fn kms_loop(cfg: KmsConfig, node: DrmNode, handle: RendererHandle, signals:
     let listener = control_listener(path)?
     defer { std.sys.Net.close_quiet(move listener); std.sys.Fs.remove(path) ?? () }
     std.sys.Net.set_nonblocking(listener, true)?
+    let agent_sockets = Vec.new_linear<AgentListener>()
+    defer Vec.drain_with(move agent_sockets) { move socket => close_agent_listener(move socket) }
+    if r.config.agents.enabled { agent_listeners(r, mut agent_sockets)? }
     let peers = Vec.new_linear<ControlPeer>()
     defer Vec.drain_with(move peers) { move peer => close_peer(move peer) }
     let releases = Vec.new_linear<KmsRelease>()
@@ -1304,6 +1329,11 @@ priv fn kms_loop(cfg: KmsConfig, node: DrmNode, handle: RendererHandle, signals:
         for child in move tracked {
             if (child.try_wait() ?? .None).is_some() { std.sys.IoChild.abort(move child) }
             else { r.children.push_linear(move child) }
+        }
+        sync_agent_worlds(mut r, cfg.desktop, dir, mut poller, mut agent_sockets, mut peers)?
+        if r.config.agents.enabled {
+            accept_agents(agent_sockets, mut peers)
+            agent_batches(mut r)
         }
         r.kms_controls(mut k, listener, mut peers)
         k.repeat.focus_changed(r.focus)

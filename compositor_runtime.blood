@@ -1,5 +1,5 @@
 /// One Wayland server and one poller. Only World 1 participates in the desktop
-/// layout. Agent surfaces never enter the human focus chain or output draws.
+/// layout. Agent projections never enter the human focus chain.
 namespace bleed
 
 pub struct RuntimeConfig {
@@ -7,6 +7,7 @@ pub struct RuntimeConfig {
     pub socket_dir: str = ""
     pub human_socket: str = "bleed-0"
     pub agent_socket: Option<str> = .None
+    pub more_agent_sockets: Vec<str> = []
     pub control_socket: str = ""
     pub width: u32 = 1280
     pub height: u32 = 800
@@ -19,7 +20,6 @@ pub struct RuntimeConfig {
 priv const DESKTOP: OutputId = OutputId { raw: 1 }
 priv const HOST_TOKEN: std.sys.Token = std.sys.Token { raw: 0x7400_0000_0000_0000 }
 priv const HUMAN: bwl.WorldId = bwl.WorldId { raw: 1 }
-priv const AGENT: bwl.WorldId = bwl.WorldId { raw: 2 }
 
 priv struct LiveWindow {
     priv id: WinId
@@ -62,9 +62,8 @@ pub linear struct BleedRuntime {
     priv overview: bool = false
     priv windows: Vec<LiveWindow> = []
     priv focus: Option<WinId> = .None
-    priv agent_focus: Option<WinId> = .None
+    priv agents: AgentWmState = AgentWmState {}
     priv pointer: PointerPos = PointerPos {}
-    priv agent_pointer: PointerPos = PointerPos {}
     priv drag: Option<Drag> = .None
     priv mods: ModMask = ModMask {}
     priv events: Vec<ControlEvent> = []
@@ -181,7 +180,7 @@ priv fn BleedRuntime.map_surface(mut r: BleedRuntime, surface: bwl.SurfaceId, cl
     } else {
         rect = PixelRect { x: 0, y: 0, w: 1280, h: 800 }
         r.c.resize_window(surface, 1280, 800) ?? ()
-        r.agent_focus = .Some(id)
+        set_agent_focus(mut r, home.raw, .Some(id))
         r.c.focus_surface(surface) ?? ()
     }
     r.windows.push(LiveWindow { id, world: home.raw, rect, blocked })
@@ -201,16 +200,13 @@ priv fn BleedRuntime.unmap_surface(mut r: BleedRuntime, surface: bwl.SurfaceId) 
         if r.is_float(id) { r.floats.remove_floating(r.layout, id) ?? () } else { r.layout.unmap_window(id) ?? () }
         r.floats.on_parent_closed(r.layout, id)
         r.reflow() ?? ()
-    } else if r.agent_focus == .Some(id) {
-        r.agent_focus = .None
-        for w in r.windows { if w.world == 2 { r.agent_focus = .Some(w.id) } }
-    }
+    } else { drop_agent_focus(mut r, world, id) }
 }
 
 priv fn BleedRuntime.damage(mut r: BleedRuntime, surface: bwl.SurfaceId)
     needs { Renderer, bwl.ScmSys, bwl.DmabufBackend } fails { RendererError } {
     let .Some(i) = r.windows.find_index({ w => w.id.raw == surface.raw }) else { return }
-    if r.windows[i].world == 1 { r.dirty = true }
+    if r.windows[i].world == 1 || r.agents.peek == .Some(r.windows[i].world) || r.overview { r.dirty = true }
     let old = r.windows[i].buffer
     let snapshot = r.c.window_snapshot(surface)
     let tree = snapshot is .Some(s) && (s.popup_count != 0 || s.subsurface_count != 0)
@@ -246,8 +242,8 @@ priv fn BleedRuntime.spawn(mut r: BleedRuntime, world: u64, argv: Vec<str>)
     let path = r.worlds[index].socket_path
     let display = ""
     for x in r.satellites { if x.world == world { display = x.display.clone() } }
-    let env = desktop_env(path, display)
-    let cmd = std.sys.argv_command(argv)
+    let (args, env) = spawn_args(world, argv, path, display)
+    let cmd = std.sys.argv_command(args)
     cmd.env = .Some(move env)
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true }) catch {
         e => fail .BackendFailed { detail: "spawn: $e" }
@@ -271,6 +267,7 @@ priv fn BleedRuntime.toggle_float(mut r: BleedRuntime, id: WinId) needs { bwl.So
 }
 
 priv fn BleedRuntime.manage(mut r: BleedRuntime, action: ControlAction) needs { bwl.SocketIo } fails { LayoutError } {
+    if agent_workspace(mut r, action) { return }
     match action {
         .FocusNext | .FocusPrev => {
             r.layout.focus_column_delta(if action is .FocusNext { 1 } else { -1 })?
@@ -378,6 +375,7 @@ priv fn BleedRuntime.pointer_event(mut r: BleedRuntime, event: bwl.ClientEvent) 
         if event is .PointerButton { pressed: false, .. } { r.drag = .None }
         else { r.drag_to(drag); return }
     }
+    if r.config.agents.enabled && agent_pointer(mut r, event, false)? { return }
     for hit in r.hud {
         if !contains_point(hit.rect, pos) { continue }
         if event is .PointerButton { pressed: true, .. } {
@@ -391,6 +389,7 @@ priv fn BleedRuntime.pointer_event(mut r: BleedRuntime, event: bwl.ClientEvent) 
     for (id, rect) in r.hits { if contains_point(rect, pos) { which = .Some((id, rect)) } }
     if shell_pointer(mut r, event, which.is_some(), time)? { return }
     let .Some((id, rect)) = which else { return r.c.leave_pointer(HUMAN)? }
+    if r.config.agents.enabled && r.windows.any({ w => w.id == id && w.world != 1 }) { return }
     let surface = surface_of(id)
     let .Some(win) = r.c.window_snapshot(surface) else { return }
     let x = bwl.Fixed.from_f64((pos.x - rect.x.to_f64()) * win.width.to_f64() / rect.w.to_f64())
@@ -414,13 +413,14 @@ priv fn BleedRuntime.input(mut r: BleedRuntime, req: ControlInputRequest) needs 
     }
     if !(r.worlds.any { w => w.world_id == world }) { fail .UnknownWorld { world_id: world } }
     let time = r.ms()
-    let focus = if world == 1 { r.focus } else { r.agent_focus }
+    if world != 1 { return agent_input(mut r, world, .None, req)? }
+    let focus = agent_keyboard(r)
     if req is .PointerMotion { x, y, .. } {
         if !(x.abs() <= 8_000_000.0 && y.abs() <= 8_000_000.0) { fail .InvalidParams { detail: "invalid coordinates" } }
-        if world == 1 { r.pointer = PointerPos { x, y } } else { r.agent_pointer = PointerPos { x, y } }
+        r.pointer = PointerPos { x, y }
     }
-    let sx = bwl.Fixed.from_f64(r.agent_pointer.x)
-    let sy = bwl.Fixed.from_f64(r.agent_pointer.y)
+    let sx = bwl.Fixed.from_f64(r.pointer.x)
+    let sy = bwl.Fixed.from_f64(r.pointer.y)
     try {
         if world == 1 {
             if req is .PointerMotion { .. } { return r.pointer_event(.PointerMotion { time_ms: time, sx, sy })? }
@@ -445,7 +445,7 @@ priv fn desktop_output(width: u32, height: u32, scale_x120: u32) -> bwl.OutputDe
     bwl.OutputDescriptor { id: 1, name: "BLEED-1", width, height, scale_x120 }
 }
 
-priv fn BleedRuntime.host_event(mut r: BleedRuntime, event: bwl.ClientEvent)
+priv fn desktop_host_event(mut r: BleedRuntime, event: bwl.ClientEvent)
     needs { bwl.SocketIo, std.sys.Env, std.sys.Process } {
     let time = r.ms()
     match event {
@@ -462,13 +462,13 @@ priv fn BleedRuntime.host_event(mut r: BleedRuntime, event: bwl.ClientEvent)
         }
         .Key { key, pressed, .. } => {
             let phase: KeyPhase = if pressed { .Press } else { .Release }
-            match r.keys.on_key(r.config, r.mods, evdev_name(key), phase) {
+            match runtime_key(mut r, key, phase) {
                 .Consumed { actions, .. } => {
                     r.dirty = true
                     for action in actions { r.bound(action) }
                 }
                 .PassToClient => {
-                    if desktop_keyboard(r) is .Some(id) { r.c.inject_key(surface_of(id), time, key, pressed) ?? () }
+                    if agent_keyboard(r) is .Some(id) { r.c.inject_key(surface_of(id), time, key, pressed) ?? (); track_keyboard(mut r, id, key, pressed) }
                 }
                 .SwallowedRelease => (),
             }
@@ -476,11 +476,11 @@ priv fn BleedRuntime.host_event(mut r: BleedRuntime, event: bwl.ClientEvent)
         .Modifiers { depressed, latched, locked, group } => {
             let mask = depressed | latched
             r.mods.bits = ((mask & 1) | ((mask & 12) >> 1) | ((mask & 64) >> 3)).to_u8()
-            if desktop_keyboard(r) is .Some(id) { r.c.inject_modifiers(surface_of(id), bwl.ModifierState { depressed, latched, locked, group }) ?? () }
+            if agent_keyboard(r) is .Some(id) { r.c.inject_modifiers(surface_of(id), bwl.ModifierState { depressed, latched, locked, group }) ?? () }
         }
         .KeyboardLeave => {
             r.mods.bits = 0
-            if desktop_keyboard(r) is .Some(id) { r.c.inject_modifiers(surface_of(id), bwl.ModifierState { depressed: 0, latched: 0, locked: 0, group: 0 }) ?? () }
+            if agent_keyboard(r) is .Some(id) { r.c.inject_modifiers(surface_of(id), bwl.ModifierState { depressed: 0, latched: 0, locked: 0, group: 0 }) ?? () }
         }
         .PointerEnter { sx, sy } | .PointerMotion { sx, sy, .. } => {
             r.pointer = PointerPos { x: sx.to_f64(), y: sy.to_f64() }
@@ -529,7 +529,7 @@ priv fn BleedRuntime.desktop_event(mut r: BleedRuntime, event: bwl.DesktopEvent,
     }
 }
 
-priv fn BleedRuntime.pump(mut r: BleedRuntime, mut poller: std.sys.Poller, raw: u64) -> bwl.ClientPollReady
+priv fn desktop_pump(mut r: BleedRuntime, mut poller: std.sys.Poller, raw: u64) -> bwl.ClientPollReady
     needs { DesktopServices, std.sys.Process, std.sys.Poll, std.sys.Clock, std.sys.Fs, bwl.ScmSys, bwl.SocketIo, bwl.DmabufBackend, Renderer, BleedVk }
     fails { std.sys.IoError, RendererError, LayoutError } {
     let events: Vec<bwl.CompositorEvent> = []
@@ -564,7 +564,7 @@ priv fn BleedRuntime.pump(mut r: BleedRuntime, mut poller: std.sys.Poller, raw: 
     ready
 }
 
-priv fn BleedRuntime.scene(r: BleedRuntime, redaction: Option<BlockOut>) -> BuiltScene fails { LayoutError } {
+priv fn desktop_scene_for_runtime(r: BleedRuntime, redaction: Option<BlockOut>) -> BuiltScene fails { LayoutError } {
     let windows: Vec<WindowRenderMeta> = []
     for w in r.windows {
         if w.world != 1 || w.buffer == 0 { continue }
@@ -576,19 +576,19 @@ priv fn BleedRuntime.scene(r: BleedRuntime, redaction: Option<BlockOut>) -> Buil
         hud_banners.push(HudBannerSpec { text: name.clone(), bg_rgba8: 0x232934ff, fg_rgba8: 0xffffffff,
             buttons: [HudButtonSpec { label: "Exit", bg_rgba8: 0x485362ff, fg_rgba8: 0xffffffff }] })
     }
-    desktop_scene(r, SceneBuildInput {
+    agent_scene(r, SceneBuildInput {
         output_id: DESKTOP, windows, hud_banners, camera_main_px: r.camera.sample_px(r.now),
         zoom_factor: r.zoom.sample(r.now), overview_active: r.overview, fullscreen_policy: r.config.fullscreen_float_policy, redaction,
     })?
 }
 
-priv fn BleedRuntime.render(mut r: BleedRuntime, mut poller: std.sys.Poller, raw: u64, nested: bool) -> Option<bwl.PixelCanvas>
+priv fn desktop_render(mut r: BleedRuntime, mut poller: std.sys.Poller, raw: u64, nested: bool) -> Option<bwl.PixelCanvas>
     needs { Renderer, BleedVk, bwl.SocketIo, std.sys.Poll } fails { LayoutError, RendererError } {
     // Timeline fds belong to bwl until the next step. Submit a queue barrier
     // even while the host is withholding frame callbacks, never a stale present.
     let present = r.dirty && r.can_present
     if !present && r.releases.is_empty() { return .None }
-    let scene = r.scene(.None)?
+    let scene = desktop_scene_for_runtime(r, .None)?
     let sub = submit_frame(mut r.renderer, scene.draws)?
     defer BleedVk.close_fd(sub.sync_fd)
     for (timeline, fd, point) in r.releases {
@@ -598,14 +598,14 @@ priv fn BleedRuntime.render(mut r: BleedRuntime, mut poller: std.sys.Poller, raw
     if !present { return .None }
     r.seq += 1
     r.hud = scene.hud_hits
+    r.agents.shown_ask = front_ask(r.agents.queue)
     r.hits.clear()
     for q in scene.draws.quads {
         for w in r.windows {
-            if w.world == 1 && w.buffer == q.buffer_id { r.hits.push((w.id, PixelRect { x: q.x, y: q.y, w: q.width, h: q.height })) }
+            if w.buffer == q.buffer_id { r.hits.push((w.id, PixelRect { x: q.x, y: q.y, w: q.width, h: q.height })) }
         }
     }
     for w in r.windows {
-        if w.world != 1 { continue }
         let surface = surface_of(w.id)
         let visible = r.hits.any { h => h.0 == w.id }
         r.c.set_window_visible(surface, visible) ?? ()
@@ -617,7 +617,8 @@ priv fn BleedRuntime.render(mut r: BleedRuntime, mut poller: std.sys.Poller, raw
     }
     let time = r.ms()
     r.c.notify_vblank(HUMAN, time)
-    r.dirty = r.camera.is_active(r.now) || r.zoom.is_active(r.now)
+    for v in r.agents.visuals { r.c.notify_vblank(bwl.WorldId { raw: v.world }, time) }
+    r.dirty = r.camera.is_active(r.now) || r.zoom.is_active(r.now) || animate_agents(r)
     r.record(.FrameRendered { output_id: 1, seq: r.seq })
     if !nested { return .None }
     r.can_present = false
@@ -633,7 +634,7 @@ priv fn BleedRuntime.status(r: BleedRuntime) -> ControlStatus needs { Renderer }
     let o: view OutputState = r.layout.outputs[0]
     let outputs: Vec<ControlOutputInfo> = [ControlOutputInfo { output_id: 1, name: o.name.clone(), width: o.width, height: o.height,
         scale_x120: o.scale_x120, active_workspace: active_ws(r.layout).raw }]
-    if worlds.len() > 1 { outputs.push(ControlOutputInfo { output_id: 2, name: "AGENT-1", width: 1280, height: 800, scale_x120: 120, active_workspace: 0 }) }
+    for v in r.agents.visuals { outputs.push(ControlOutputInfo { output_id: v.world, name: "AGENT-${v.world - 1}", width: 1280, height: 800, scale_x120: 120, active_workspace: 0 }) }
     ControlStatus { worlds, outputs, overview_active: r.overview, zoom_factor: r.factor, device_name: r.device_name.clone(),
         device_gen: Renderer.counters(r.renderer).device_gen }
 }
@@ -656,7 +657,7 @@ priv fn BleedRuntime.list(r: BleedRuntime) -> Vec<ControlWindowInfo> {
                 if f.workspace_id is .Some(ws) { workspace_id = .Some(ws.raw) }
             }
         }
-        let focus = if w.world == 1 { r.focus } else { r.agent_focus }
+        let focus = agent_focus(r, w.world)
         let occluded = !(r.hits.any { h => h.0 == w.id })
         windows.push(ControlWindowInfo { win_id: w.id.raw, world_id: w.world, output_id: w.world, workspace_id,
             app_id: snap.app_id, title: snap.title, rect: w.rect, focused: focus == .Some(w.id), floating: r.is_float(w.id), pinned, fullscreen, occluded })
@@ -678,15 +679,16 @@ priv fn BleedRuntime.shot_draws(r: BleedRuntime, target: ControlShotTarget) -> O
         }
         .Output { output_id, .. } => {
             if output_id == 1 {
-                let scene = r.scene(redaction) catch { _ => fail .CaptureFailed { detail: "invalid output scene" } }
+                let scene = desktop_scene_for_runtime(r, redaction) catch { _ => fail .CaptureFailed { detail: "invalid output scene" } }
                 scene.draws.header.output_id = 4
                 return scene.draws
             }
-            if output_id != 2 || r.worlds.len() < 2 { fail .UnknownOutput { output_id } }
+            let world = output_id
+            if !(r.agents.visuals.any { v => v.world == world }) { fail .UnknownOutput { output_id } }
             let d = OutputDrawList { header: OutputDrawHeader { output_id, width: 1280, height: 800, rect_count: 1, quad_count: 0, glyph_count: 0 },
                 rects: [DrawRect { x: 0, y: 0, width: 1280, height: 800, rgba8: 0x11151cff, z: 0 }] }
             for w in r.windows {
-                if w.world != 2 || w.buffer == 0 { continue }
+                if w.world != world || w.buffer == 0 { continue }
                 if redaction is .Some(kind) && w.blocked.contains(kind) {
                     d.rects.push(DrawRect { x: 0, y: 0, width: 1280, height: 800, rgba8: BLOCKED_RGBA, z: d.header.rect_count + d.header.quad_count })
                     d.header.rect_count += 1
@@ -720,10 +722,15 @@ priv fn BleedRuntime.shot(mut r: BleedRuntime, target: ControlShotTarget, format
 // The simulation backend has no access to the poller or live linear handles.
 // Share its wire schema and errors; execute batches in order on the owner thread.
 priv fn BleedRuntime.call(mut r: BleedRuntime, req: jsonrpc.Request, mut out: std.bytes.Bytes)
-    needs { Renderer, BleedVk, bwl.SocketIo, std.sys.Env, std.sys.Process } fails { ControlError } {
+    needs { Renderer, BleedVk, bwl.SocketIo, bwl.ScmSys, std.sys.Env, std.sys.Process } fails { ControlError } {
+    if agent_call(mut r, req, mut out)? { return }
     match req.method {
         "status" => jsonrpc.encode_result_into(req.id, r.status(), mut out),
-        "windows" => jsonrpc.encode_result_into(req.id, r.list(), mut out),
+        "windows" => {
+            let windows = r.list()
+            filter_agent_windows(mut r, mut windows)?
+            jsonrpc.encode_result_into(req.id, windows, mut out)
+        }
         "input" => {
             r.input(control_params(req)?)?
             jsonrpc.encode_result_null_into(req.id, mut out)
@@ -735,6 +742,7 @@ priv fn BleedRuntime.call(mut r: BleedRuntime, req: jsonrpc.Request, mut out: st
         }
         "shot" => {
             let p: ControlShotParams = control_params(req)?
+            p.target = agent_capture(mut r, p.target, false)?
             jsonrpc.encode_result_into(req.id, r.shot(p.target, p.format)?, mut out)
         }
         "subscribe" | "events" => jsonrpc.encode_result_into(req.id, ControlEventsResult { events: std.mem.take(mut r.events) }, mut out),
@@ -743,7 +751,7 @@ priv fn BleedRuntime.call(mut r: BleedRuntime, req: jsonrpc.Request, mut out: st
 }
 
 priv fn BleedRuntime.reply(mut r: BleedRuntime, line: str, mut out: std.bytes.Bytes)
-    needs { Renderer, BleedVk, bwl.SocketIo, std.sys.Env, std.sys.Process } {
+    needs { Renderer, BleedVk, bwl.SocketIo, bwl.ScmSys, std.sys.Env, std.sys.Process } {
     let incoming = jsonrpc.parse_incoming(line) catch {
         jsonrpc.Error { code, message, .. } => return jsonrpc.encode_error_into(.Null, jsonrpc.RpcError.new(code, message), mut out)
     }
@@ -761,7 +769,7 @@ priv fn BleedRuntime.reply(mut r: BleedRuntime, line: str, mut out: std.bytes.By
         match move item {
             .Invalid { id, error } => jsonrpc.encode_error_into(id, error, mut out),
             .Request { request } => r.call(request, mut out) catch {
-                e => jsonrpc.encode_error_into(request.id, control_error_to_rpc(e), mut out)
+                e => agent_rpc_error(r, request, e, mut out)
             }
             .Notification { .. } => (),
         }
@@ -770,6 +778,7 @@ priv fn BleedRuntime.reply(mut r: BleedRuntime, line: str, mut out: std.bytes.By
 }
 
 priv linear struct ControlPeer {
+    priv world: u64 = 1
     priv fd: std.os.Fd
     priv rx: std.bytes.Bytes = std.bytes.Bytes.new()
     priv tx: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -777,14 +786,16 @@ priv linear struct ControlPeer {
 }
 
 priv fn ControlPeer.advance(mut peer: ControlPeer, mut r: BleedRuntime) -> bool
-    needs { std.sys.Net, Renderer, BleedVk, bwl.SocketIo, std.sys.Env, std.sys.Process } {
+    needs { std.sys.Net, Renderer, BleedVk, bwl.SocketIo, bwl.ScmSys, std.sys.Env, std.sys.Process } {
     if peer.tx.len() == 0 {
         let n = std.sys.Net.recv_upto(peer.fd, mut peer.rx, CONTROL_READ_CHUNK) catch { e => return e.kind is .WouldBlock }
         if n == 0 || peer.rx.len() > 1_048_576 { return false }
         let end = std.bytes.find_byte(peer.rx, 0, peer.rx.len(), '\n')
         if end == peer.rx.len() { return true }
         let line = std.text.from_utf8_slice(peer.rx.view_of()[0..end]) catch { std.Malformed { .. } => return false }
+        r.agents.caller = peer.world
         r.reply(line, mut peer.tx)
+        r.agents.caller = 1
         if peer.tx.len() == 0 { return false }
         peer.tx.push_byte('\n')
     }
@@ -799,7 +810,7 @@ priv fn close_peer(move peer: ControlPeer) needs { std.sys.Net } {
 }
 
 priv fn BleedRuntime.controls(mut r: BleedRuntime, listener: std.os.Fd, mut peers: Vec<ControlPeer>)
-    needs { std.sys.Net, Renderer, BleedVk, bwl.SocketIo, std.sys.Env, std.sys.Process } {
+    needs { std.sys.Net, Renderer, BleedVk, bwl.SocketIo, bwl.ScmSys, std.sys.Env, std.sys.Process } {
     for _ in 0..32 {
         let fd = std.sys.Net.accept_nonblocking(listener) catch { std.sys.IoError { .. } => break }
         peers.push_linear(ControlPeer { fd })
@@ -858,18 +869,16 @@ priv fn start_runtime(cfg: RuntimeConfig, handle: RendererHandle, mut poller: st
         focus_policy: .SingleActive, hidden_pacing: .HiddenHuman {}, globals: bwl.GlobalScopePolicy.human(),
         initial_outputs: [desktop_output(cfg.width, cfg.height, cfg.scale_x120)] })?
     let worlds: Vec<ControlWorldInfo> = [ControlWorldInfo { world_id: 1, kind: "Human", socket_path: human, window_count: 0 }]
-    if cfg.agent_socket is .Some(name) {
-        let agent = socket_path(dir, name)
-        c.add_world(mut poller, bwl.WorldConfig { id: AGENT, kind: .Agent, socket_name: agent.clone(), seat_name: "agent0",
-            focus_policy: .PerClientSpoofed, visible_pacing: .TimerPaced {}, hidden_pacing: .TimerPaced {}, globals: bwl.GlobalScopePolicy.agent(),
-            initial_outputs: [bwl.OutputDescriptor { id: 2, name: "AGENT-1", width: 1280, height: 800, synthetic: true }] })?
-        worlds.push(ControlWorldInfo { world_id: 2, kind: "Agent", socket_path: agent, window_count: 0 })
+    let agents = AgentWmState {}
+    if config.agents.enabled {
+        open_agent_worlds(cfg, dir, mut c, mut poller, mut worlds, mut agents)?
+        if config_file(cfg) is .Some(path) { load_agent_grants(mut agents, worlds, path) }
     }
     let spring = motion.Spring { duration: 0.26, bounce: 0.0 }
     let satellites = Vec.new_linear<XwaylandSupervisor>()
     errdefer Vec.drain_with(move satellites) { move x => close_x11(move x, mut poller) }
     DesktopServices.listen(worlds, mut satellites, mut poller)?
-    BleedRuntime { c, watchers, satellites, children: Vec.new_linear<std.sys.IoChild>(), worlds, config, renderer, layout, device_name,
+    BleedRuntime { c, watchers, agents, satellites, children: Vec.new_linear<std.sys.IoChild>(), worlds, config, renderer, layout, device_name,
         camera: SpringTrack.at_rest(spring, 0.0), zoom: CameraZoomTrack.at_rest(spring, 1.0) }
 }
 
@@ -886,6 +895,9 @@ priv fn drive_desktop(cfg: RuntimeConfig, handle: RendererHandle, signals: std.s
     let listener = control_listener(path)?
     defer { std.sys.Net.close_quiet(move listener); std.sys.Fs.remove(path) ?? () }
     std.sys.Net.set_nonblocking(listener, true)?
+    let agent_sockets = Vec.new_linear<AgentListener>()
+    defer Vec.drain_with(move agent_sockets) { move socket => close_agent_listener(move socket) }
+    if r.config.agents.enabled { agent_listeners(r, mut agent_sockets)? }
     let peers = Vec.new_linear<ControlPeer>()
     defer Vec.drain_with(move peers) { move peer => close_peer(move peer) }
     let hosts = Vec.new_linear<bwl.WaylandWindow>()
@@ -896,20 +908,25 @@ priv fn drive_desktop(cfg: RuntimeConfig, handle: RendererHandle, signals: std.s
     while !r.done && !stop.load(std.sync.Ordering.Acquire) {
         if cfg.max_frames is .Some(n) && r.seq >= n { break }
         if std.sys.Signals.try_recv(signals)?.is_some() { break }
-        let ready = r.pump(mut poller, handle.raw())?
+        let ready = desktop_pump(mut r, mut poller, handle.raw())?
         let host_events: Vec<bwl.ClientEvent> = []
         if cfg.nested {
             let host = hosts.pop_linear() catch { std.NotFound { .. } => break }
             errdefer bwl.WaylandWindow.close(move host, mut poller)
             host.step_ready(mut poller, ready, mut host_events)?
             hosts.push_linear(move host)
-            for event in host_events { r.host_event(event) }
+            for event in host_events { desktop_host_event(mut r, event) }
         }
         if r.done { break }
+        sync_agent_worlds(mut r, cfg, dir, mut poller, mut agent_sockets, mut peers)?
+        if r.config.agents.enabled {
+            accept_agents(agent_sockets, mut peers)
+            agent_batches(mut r)
+        }
         r.controls(listener, mut peers)
         if cfg.max_frames.is_some() { r.dirty = true }
         let before = r.seq
-        if r.render(mut poller, handle.raw(), cfg.nested)? is .Some(canvas) {
+        if desktop_render(mut r, mut poller, handle.raw(), cfg.nested)? is .Some(canvas) {
             let host = hosts.pop_linear() catch { std.NotFound { .. } => break }
             errdefer bwl.WaylandWindow.close(move host, mut poller)
             host.present_rgba(canvas)?

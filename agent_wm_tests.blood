@@ -1,0 +1,382 @@
+namespace bleed
+
+test "agent profiles preserve argv, display selection and explicit overrides" {
+    provide { std.sys.Host } {
+        let (chrome, env) = prepare_agent_spawn_argv(["/bin/google-chrome-stable", "--", "some url"], "/a", ":42", "/profile")
+        assert chrome == ["dbus-run-session", "--", "/bin/google-chrome-stable", "--user-data-dir=/profile", "--", "some url"]
+        assert env.contains("WAYLAND_DISPLAY=/a") && env.contains("DISPLAY=:42")
+        let (firefox, _) = prepare_agent_spawn_argv(["firefox"], "b", ":43", "/b")
+        assert firefox == ["dbus-run-session", "--", "firefox", "--no-remote", "--profile", "/b"]
+        let variants: Vec<Vec<str>> = [["firefox", "--no-remote", "--profile", "mine"], ["chromium", "--user-data-dir=mine"], ["custom", "-c", "a b", "--anything"]]
+        for argv in variants {
+            let (args, _) = prepare_agent_spawn_argv(argv, "c", "", "other")
+            assert args.slice(2, args.len()) == argv && !args.contains("bwrap")
+        }
+    }
+}
+
+test "agent motion projects invertibly and ripples fade at their original coordinates" {
+    let v = AgentVisualState { world: 2 }
+    let slot = PixelRect { x: -850, y: 120, w: 714, h: 483 }
+    for (width, height) in [(1280u32, 800u32), (1920u32, 1080u32)] {
+        let p = AgentProjection { slot, width, height }
+        for x in [0.0f64, 32.125, 1279.5] {
+            let pos = PointerPos { x, y: 698.475 }
+            let roundtrip = unproject_human_point(p, project_agent_point(p, pos))
+            assert (roundtrip.x - x).abs() < 0.000001 && (roundtrip.y - pos.y).abs() < 0.000001
+        }
+    }
+    let p = AgentProjection { slot }
+    assert agent_ghosts(v, p, 0).is_empty()
+    track_visual(mut v, .PointerMotion { world_id: 2, x: 640.0, y: 400.0 }, 1)
+    track_visual(mut v, .PointerButton { world_id: 2, button: 272, pressed: true }, 2)
+    track_visual(mut v, .PointerMotion { world_id: 2, x: 0.0, y: 0.0 }, 3)
+    let early = agent_ghosts(v, p, 3)
+    let late = agent_ghosts(v, p, 351)
+    assert early.len() == 2 && early[0].x == -493 && early[1].x == -850
+    assert early[0].ripple_radius_px < late[0].ripple_radius_px && early[0].rgba8 > late[0].rgba8
+    assert agent_ghosts(v, p, 352).len() == 1
+}
+
+test "client lock resets a drag, preserves siblings and reports the applied prefix" {
+    let t = AgentTakeoverController {}
+    let client = ClientId { raw: 3 }
+    let other = ClientId { raw: 4 }
+    let win = WinId { raw: 5 }
+    t.batches.push(AgentBatch { client, world: 2, target: win, ops: [], applied: 7 })
+    let start = begin_takeover(mut t, client, [29, 42], [272, 273])
+    assert t.batches.is_empty() && start.applied == 7 && start.keymap == .HumanPolish
+    assert start.enter_keys.is_empty() && start.released_keys == [29, 42] && start.released_buttons == [272, 273]
+    assert peek_pointer_allowed(t, client) && !peek_pointer_allowed(t, other)
+    assert same_client_conflict_warning(.Some(client), client) && !same_client_conflict_warning(.Some(other), client)
+    record_held(mut t, client, win, .Key { world_id: 2, keycode: 16, pressed: true })
+    let end = end_takeover(mut t, client)
+    assert end.keymap == .Minimal && end.released_keys == [16] && end.enter_keys.is_empty()
+    assert !peek_pointer_allowed(t, client) && t.handoff_released.contains(client)
+}
+
+@derive(Copy, std.Hash, std.Eq, std.Show)
+priv enum ArbPolicy { Allow, Ask, Deny }
+
+/// Canonicalise monotonically increasing IDs to queue rank. Two distinct
+/// Worlds and up to three in-flight requests include both ABA and AAB orders.
+@derive(std.Hash, std.Eq, std.Show)
+priv struct ArbState {
+    priv peek: bool = false
+    priv taken: bool = false
+    priv locked: bool = false
+    priv submap: bool = false
+    priv policy: ArbPolicy = .Ask
+    priv fifo: Vec<u64> = []
+    priv fault: str = ""
+}
+
+@derive(Copy, std.Show)
+priv enum ArbOp { Peek, Take, Lock, Mode, Policy, InputA, InputB, Motion, Click, Chord, Bind, Client }
+@derive(Copy)
+priv struct Arbitration {}
+
+priv fn arb_window() -> AgentWindowMeta {
+    AgentWindowMeta { win_id: WinId { raw: 10 }, client_id: ClientId { raw: 7 }, world_id: WorldId { raw: 1 }, app_id: "target", title: "test" }
+}
+
+priv fn arb_step(s: ArbState, op: ArbOp) -> ArbState {
+    let next = s.clone()
+    let wm = AgentWmState {}
+    let window = arb_window()
+    if s.taken { let _ = begin_takeover(mut wm.controller, window.client_id, [], []) }
+    for world in s.fifo {
+        let request = PermissionRequest { req_id: wm.queue.next, world_id: WorldId { raw: world }, action: .InputWindow, app_id: "target", win_id: .Some(window.win_id) }
+        wm.queue.pending.push(PendingRequest { request, operation: "queued" })
+        wm.queue.next += 1
+    }
+    let config = BleedConfig { agents: AgentsConfig { enabled: true }, binds: [super_bind("A", .ResolvePermission { decision: .AllowOnce }, false),
+        super_bind("B", .FocusNext, false)], submaps: [SubmapConfig { name: "mode", binds: [super_bind("A", .FocusPrev, false), super_bind("B", .FocusPrev, false)] }] }
+    config.agents.policy_table.human_mutation = match s.policy { .Allow => .Allow, .Ask => .Ask, .Deny => .Deny }
+    let resolve = false
+    match op {
+        .Peek => next.peek = !s.peek,
+        .Take => {
+            if s.taken { let _ = end_takeover(mut wm.controller, window.client_id) }
+            else { let _ = begin_takeover(mut wm.controller, window.client_id, [], []) }
+            next.taken = wm.controller.state.is_client_locked(window.client_id)
+            if next.taken == s.taken { next.fault = "ownership" }
+        }
+        .Lock => { next.locked = !s.locked; next.submap = false }
+        .Mode => if !s.locked { next.submap = !s.submap },
+        .Policy => next.policy = match s.policy { .Allow => .Deny, .Deny => .Ask, .Ask => .Allow },
+        .Motion => {
+            let delivered = s.peek && !s.locked && peek_pointer_allowed(wm.controller, window.client_id)
+            if delivered != (s.peek && !s.locked && s.taken) { next.fault = "peek" }
+        }
+        .InputA | .InputB => {
+            let world = if op is .InputA { 2u64 } else { 3u64 }
+            let ctx = agent_context(wm, config.agents, world, "new")
+            ctx.windows.push(window.clone())
+            let err = guarded_input(mut ctx, window.win_id, "key")
+            let result = try finish_gate(mut wm.queue, ctx, "new", err)
+            if s.taken {
+                if !(result is .Err(.BlockedByTakeover { .. })) || !ctx.pending.is_empty() { next.fault = "guard after policy" }
+            } else if s.policy == .Ask { next.fifo.push(world) }
+            else if result.is_ok() != (s.policy == .Allow) { next.fault = "policy" }
+        }
+        .Click => {
+            if !s.locked {
+                let hits: Vec<HudHitRect> = [HudHitRect { banner_index: 0, button_index: 3, rect: PixelRect { x: 0, y: 0, w: 8, h: 8 } }]
+                let id = on_hud_click(mut wm.queue, hits, 2.0, 3.0)
+                resolve = !s.fifo.is_empty()
+                if id.is_some() != resolve { next.fault = "click" }
+            }
+        }
+        .Chord | .Bind | .Client => {
+            let engine = KeybindEngine.new()
+            if s.submap { engine.active_submap = .Some("mode") }
+            let key = match op { .Chord => "A", .Bind => "B", _ => "Z" }
+            let outcome = resolve_input_precedence(s.locked, !s.fifo.is_empty(), mut engine, config, ModMask { bits: MOD_SUPER }, key, .Press)
+            let expected = if s.locked || op is .Client { "client" }
+                else if op is .Chord && !s.fifo.is_empty() { "ask" }
+                else if s.submap { "submap" } else { "bind" }
+            let actual = "client"
+            if outcome is .Consumed { actions, .. } {
+                for a in actions {
+                    actual = match a {
+                        .ResolvePermission { decision } => {
+                            if s.fifo.is_empty() { "bind" } else { resolve = resolve_front(mut wm.queue, decision).is_some(); "ask" }
+                        }
+                        .FocusPrev => "submap", _ => "bind",
+                    }
+                }
+            }
+            if expected != actual { next.fault = "precedence" }
+            let released = resolve_input_precedence(s.locked, !wm.queue.pending.is_empty(), mut engine, config, ModMask {}, key, .Release)
+            if (released is .PassToClient) != (expected == "client") { next.fault = "release" }
+        }
+    }
+    if resolve { next.fifo = next.fifo.slice(1, next.fifo.len()) }
+    if wm.queue.pending.len() != next.fifo.len() { next.fault = "orphan" }
+    else {
+        for i in 0..next.fifo.len() {
+            let req = wm.queue.pending[i].request
+            if req.world_id.raw != next.fifo[i] || req.req_id != i + (if resolve { 2 } else { 1 }) { next.fault = "FIFO" }
+        }
+    }
+    next
+}
+
+impl verify.Model<ArbState, ArbOp> for Arbitration {
+    fn init(_m: Self, mut out: Vec<ArbState>) { out.push(ArbState {}) }
+    fn actions(_m: Self, s: ArbState, mut out: Vec<ArbOp>) {
+        out = [.Peek, .Take, .Lock, .Mode, .Policy, .Motion, .Click, .Chord, .Bind, .Client]
+        if s.fifo.len() < 3 || s.taken || s.policy != .Ask { out.push(.InputA); out.push(.InputB) }
+    }
+    fn step(_m: Self, s: ArbState, a: ArbOp) -> Option<ArbState> { .Some(arb_step(s, a)) }
+    fn check(_m: Self, s: ArbState, mut broken: Vec<verify.FailureId>) {
+        if !s.fault.is_empty() { broken.push(verify.FailureId.invariant(s.fault, .Custom("arbitration"))) }
+    }
+}
+
+impl verify.Named<ArbOp> for Arbitration {
+    fn action_name(_m: Self, op: ArbOp) -> str { "$op" }
+}
+
+@timeout(secs: 180)
+test "exhaustive agent arbitration preserves precedence, client locks and FIFO ownership" {
+    let space = verify.spec<Arbitration, ArbState, ArbOp>(Arbitration {}).explore(.{ name: "agent_arbitration" })
+    assert space.is_exhausted()
+    assert space.states_len() == 540 && space.generated_edges() == 6384
+}
+
+priv fn collision_clients(dir: str, finished: std.sync.Atomic<bool>)
+    needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Poll, bwl.ScmSys }
+    fails { bwl.ClientError, std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    let canvas = bwl.PixelCanvas.new_solid(64, 32, 32, 117, 140, 255)
+    let human = test_window("$dir/h", "private", canvas, mut poller, 11)?
+    defer bwl.WaylandWindow.close(move human, mut poller)
+    let a = test_window("$dir/a", "a", canvas, mut poller, 12)?
+    defer bwl.WaylandWindow.close(move a, mut poller)
+    let b = test_window("$dir/b", "b", canvas, mut poller, 13)?
+    defer bwl.WaylandWindow.close(move b, mut poller)
+    let until = std.sys.Clock.now() + 8_000_000_000
+    while !finished.load(std.sync.Ordering.Acquire) && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(1)) }
+    let events: Vec<bwl.ClientEvent> = []
+    human.step_ready(mut poller, bwl.ClientPollReady { readable: true }, mut events)?
+    let typed: Vec<u32> = []
+    for e in events {
+        assert !(e is .KeyboardLeave)
+        if e is .Key { key, pressed: true, .. } { typed.push(key) }
+    }
+    let expected: Vec<u32> = [44, 30, 183, 184, 185, 186, 57, 34, 187, 188, 38, 189, 57, 36, 30, 190, 191]
+    assert typed == expected
+    events.clear()
+    a.step_ready(mut poller, bwl.ClientPollReady { readable: true }, mut events)?
+    let downs: u64 = 0
+    let clicks: u64 = 0
+    for e in events {
+        if e is .Key { key, pressed: true, .. } { assert key == 30; downs += 1 }
+        if e is .PointerButton { pressed: true, .. } { clicks += 1 }
+    }
+    assert downs == typed.len() && clicks == 1
+    assert events.any { e => e is .PointerButton { pressed: false, .. } }
+    events.clear()
+    b.step_ready(mut poller, bwl.ClientPollReady { readable: true }, mut events)?
+    downs = 0
+    for e in events {
+        if e is .Key { key, pressed: true, .. } { assert key == 31; downs += 1 }
+        assert !(e is .PointerButton { .. })
+    }
+    assert downs == typed.len()
+}
+
+@timeout(secs: 60)
+test "live BleedRuntime: two synthetic seats do not interrupt Polish typing, peek or clipboard ownership" {
+    provide { std.sys.Host, std.tasks.PoolTasks, BleedVk, BleedHw, bwl.ScmSys, bwl.SocketIo.Live } {
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let path = "$dir/agents.toml"
+        let cfg = RuntimeConfig { nested: false, width: 1280, height: 800, config_path: .Some(path.clone()), human_socket: "h",
+            agent_socket: .Some("a"), more_agent_sockets: ["b"] }
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop } {
+            std.sys.write_text(path, "[agents]\nenabled = false\n")?
+            let off = start_runtime(cfg, handle, mut poller, dir)?
+            assert off.worlds.len() == 1 && off.agents.visuals.is_empty() && off.satellites.len() == 1
+            assert !(std.sys.Fs.exists("$dir/a") ?? true) && !(std.sys.Fs.exists("$dir/b") ?? true)
+            close_runtime(move off, mut poller)
+            std.sys.write_text(path, "[agents]\nenabled = true\n[[window-rule]]\napp_id = 'private'\nblock_out = ['agent']\n")?
+            let r = start_runtime(cfg, handle, mut poller, dir)?
+            defer close_runtime(move r, mut poller)
+            assert r.worlds.len() == 3 && r.satellites.len() == 3
+            assert r.satellites[1].display != r.satellites[2].display && r.satellites[1].display != r.satellites[0].display
+            let sockets = Vec.new_linear<AgentListener>()
+            defer Vec.drain_with(move sockets) { move socket => close_agent_listener(move socket) }
+            agent_listeners(r, mut sockets)?
+            assert sockets.len() == 2 && std.sys.Fs.exists("$dir/a.ctl")? && std.sys.Fs.exists("$dir/b.ctl")?
+            let finished = std.sync.Atomic.new(false)
+            scope {
+                let clients = fork {
+                    let result: Option<()> = try collision_clients(dir, finished)
+                    result.is_some()
+                }
+                let result: Option<()> = try collision_server(mut r, mut poller, handle)
+                finished.store(true, std.sync.Ordering.Release)
+                assert clients.join_ok() && result.is_some()
+            }
+        }
+    }
+}
+
+priv fn collision_server(mut r: BleedRuntime, mut poller: std.sys.Poller, handle: RendererHandle)
+    needs { DesktopServices, std.sys.Process, std.sys.Poll, std.sys.Clock, std.sys.Fs, bwl.ScmSys, bwl.SocketIo, bwl.DmabufBackend, Renderer, BleedVk, std.sys.Env }
+    fails { std.sys.IoError, RendererError, LayoutError, bwl.CompositorError, ControlError } {
+    let until = std.sys.Clock.now() + 5_000_000_000
+    while r.windows.len() < 3 && std.sys.Clock.now() < until { let _ = desktop_pump(mut r, mut poller, handle.raw())? }
+    assert r.windows.len() == 3
+    let .Some(human) = r.focus else { assert false; return }
+    let .Some(a) = agent_focus(r, 2) else { assert false; return }
+    let .Some(client) = agent_client(r, a) else { assert false; return }
+    r.agents.caller = 2
+    let list: Vec<ControlWindowInfo> = []
+    for w in r.windows {
+        list.push(ControlWindowInfo { win_id: w.id.raw, world_id: w.world, output_id: w.world, workspace_id: .None, app_id: "", title: "",
+            rect: w.rect, focused: false, floating: false, pinned: false, fullscreen: false, occluded: false })
+    }
+    filter_agent_windows(mut r, mut list)?
+    assert list.len() == 1 && list[0].world_id == 2
+    let target = agent_capture(mut r, .Output { output_id: 1 }, false)?
+    let scene = desktop_scene(r, SceneBuildInput { output_id: DESKTOP })?
+    let redacted = desktop_scene_for_runtime(r, capture_filter(target))?
+    assert scene.draws.quads.is_empty() && redacted.draws.quads.is_empty() && redacted.draws.rects.any({ rect => rect.rgba8 == BLOCKED_RGBA })
+    r.agents.caller = 1
+    let polish = "Zażółć gęślą jaźń"
+    r.c.set_world_clipboard(HUMAN, CLIP_TEXT, std.bytes.of_str(polish))
+    let _ = world_clipboard(mut r, 2, false, .Some("first"))?
+    let _ = world_clipboard(mut r, 3, false, .Some("second"))?
+    assert world_text(r.c, 1) == polish && world_text(r.c, 2) == "first" && world_text(r.c, 3) == "second"
+    let symbols: Vec<u32> = []
+    let keys: Vec<u32> = []
+    for cp in polish.chars() {
+        let scalar: u32 = cp
+        let code: u32 = match scalar {
+            'Z' => 44, 'a' => 30, ' ' => 57, 'g' => 34, 'l' => 38, 'j' => 36,
+            _ => { symbols.push(scalar); bwl.UNICODE_KEYCODE_FIRST + symbols.len().to_u32() - 1 },
+        }
+        keys.push(code)
+    }
+    r.c.set_unicode_keymap(surface_of(human), symbols)?
+    for key in keys {
+        if key == 44 { desktop_host_event(mut r, .Modifiers { depressed: 1, latched: 0, locked: 0, group: 0 }) }
+        desktop_host_event(mut r, .Key { time_ms: 0, key, pressed: true })
+        for world in [2u64, 3u64] {
+            for pressed in [true, false] {
+                agent_input(mut r, world, .None, .Key { world_id: world, keycode: 28 + world.to_u32(), pressed })?
+            }
+        }
+        desktop_host_event(mut r, .Key { time_ms: 0, key, pressed: false })
+        if key == 44 { desktop_host_event(mut r, .Modifiers { depressed: 0, latched: 0, locked: 0, group: 0 }) }
+        assert r.focus == .Some(human)
+    }
+    r.agents.peek = .Some(2)
+    agent_input(mut r, 2, .None, .PointerMotion { world_id: 2, x: 25.0, y: 30.0 })?
+    desktop_host_event(mut r, .PointerMotion { time_ms: 1, sx: bwl.Fixed.from_f64(512.0), sy: bwl.Fixed.from_f64(230.0) })
+    for pressed in [true, false] { desktop_host_event(mut r, .PointerButton { time_ms: 1, button: 272, pressed }) }
+    for world in [2u64, 3u64] {
+        let pending = try world_clipboard(mut r, world, true, .None)
+        assert pending is .Err(.BackendFailed { detail }) && detail.starts_with("Pending(")
+    }
+    assert front_ask(r.agents.queue) == .Some(1) && r.agents.queue.pending.len() == 2
+    let _ = desktop_render(mut r, mut poller, handle.raw(), false)?
+    assert r.hud.len() == 4
+    let hit = r.hud[0].rect
+    r.pointer = PointerPos { x: hit.x.to_f64() + 1.0, y: hit.y.to_f64() + 1.0 }
+    for pressed in [true, false] { desktop_host_event(mut r, .PointerButton { time_ms: 1, button: 272, pressed }) }
+    assert front_ask(r.agents.queue) == .Some(2) && world_clipboard(mut r, 2, true, .None)? == polish
+    r.mods = ModMask { bits: MOD_SUPER | MOD_ALT }
+    for pressed in [true, false] { desktop_host_event(mut r, .Key { time_ms: 1, key: 3, pressed }) }
+    assert r.agents.queue.pending.is_empty() && world_clipboard(mut r, 3, true, .None)? == polish
+    assert world_clipboard(mut r, 3, true, .None)? == polish
+    agent_input(mut r, 2, .None, .PointerButton { world_id: 2, button: 272, pressed: true })?
+    let _ = rehome_transition(mut r, a, .None, true)?
+    assert peek_pointer_allowed(r.agents.controller, client)
+    let blocked = try agent_input(mut r, 2, .None, .Key { world_id: 2, keycode: 32, pressed: true })
+    assert blocked is .Err(.BlockedByTakeover { .. })
+    let _ = rehome_transition(mut r, a, .None, false)?
+    assert !peek_pointer_allowed(r.agents.controller, client) && r.focus == .Some(human)
+    let _ = desktop_pump(mut r, mut poller, handle.raw())?
+}
+
+test "permission buttons map exactly and only Always survives a compositor restart" {
+    provide { std.sys.Host } {
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let wm = AgentWmState {}
+        let worlds: Vec<ControlWorldInfo> = [ControlWorldInfo { world_id: 2, kind: "Agent", socket_path: "$dir/agent", window_count: 0 }]
+        load_agent_grants(mut wm, worlds, "$dir/config")
+        let buttons: Vec<PermissionReply> = [.AllowOnce, .AllowSession, .AllowAlways, .Deny]
+        for i in 0..buttons.len() {
+            let request = PermissionRequest { req_id: i + 1, world_id: WorldId { raw: 2 }, app_id: "target$i", action: .InputWindow, win_id: .None }
+            wm.queue.pending.push(PendingRequest { request, operation: "op$i" })
+        }
+        for i in 0..buttons.len() {
+            let rect = PixelRect { x: 1, y: 1, w: 12, h: 12 }
+            assert on_hud_click(mut wm.queue, [HudHitRect { banner_index: 0, button_index: i, rect }], 5.0, 5.0) == .Some(i + 1)
+            assert wm.queue.audit[i] is .PermissionResolved { decision, .. } && decision == "${buttons[i]}"
+        }
+        assert wm.queue.pending.is_empty() && wm.queue.once.len() == 1 && wm.queue.grants.len() == 1 && wm.queue.always.len() == 1
+        save_agent_grants(mut wm.queue, worlds)?
+        let restored = AgentWmState {}
+        load_agent_grants(mut restored, worlds, "$dir/config")
+        assert restored.queue.always.len() == 1 && restored.queue.grants.is_empty() && restored.queue.once.is_empty()
+        let cfg = AgentsConfig { enabled: true }
+        let ctx = agent_context(restored, cfg, 2, "op2")
+        let target = PolicyTarget { app_id: "target2" }
+        assert ctx.policy.evaluate(target, .InputWindow) == .Allow
+        assert agent_context(restored, cfg, 3, "op2").policy.evaluate(target, .InputWindow) == .Ask
+        ctx.policy.rules.push(PermissionRule { level: .Deny })
+        assert ctx.policy.evaluate(target, .InputWindow) == .Deny
+    }
+}
