@@ -5,6 +5,14 @@
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     blood-nix.url = "github:sakompella/blood.nix";
     blood-nix.inputs.blood-nightly.url = "github:anomalyco/blood/v0.0.23";
+    blood-src = {
+      url = "github:anomalyco/blood/v0.0.23";
+      flake = false;
+    };
+    bwl-src = {
+      url = "github:ribelo/bwl";
+      flake = false;
+    };
   };
 
   nixConfig = {
@@ -19,6 +27,8 @@
       self,
       nixpkgs,
       blood-nix,
+      blood-src,
+      bwl-src,
       ...
     }:
     let
@@ -36,8 +46,137 @@
         pkgs.libxkbcommon
         pkgs.wayland
       ];
+      bleedPkg = pkgs.clangStdenv.mkDerivation {
+        pname = "bleed";
+        version = "0.0.1-dev";
+        src = pkgs.lib.cleanSourceWith {
+          src = self;
+          filter = path: type:
+            let base = baseNameOf path; in
+            base != ".reference" && base != ".blood" && base != "result" && !(pkgs.lib.hasSuffix ".log" base);
+        };
+
+        hardeningDisable = [ "fortify" ];
+
+        nativeBuildInputs = [
+          blood
+          pkgs.pkg-config
+          pkgs.patchelf
+        ];
+
+        buildInputs = nativeDeps;
+
+        BLOOD_CC = "${pkgs.clangStdenv.cc}/bin/clang";
+        NIX_CFLAGS_COMPILE = "-isystem ${pkgs.libdrm.dev}/include/libdrm";
+
+        buildPhase = ''
+          runHook preBuild
+          export HOME="$TMPDIR/home"
+          export XDG_CACHE_HOME="$TMPDIR/cache"
+          mkdir -p "$HOME" "$XDG_CACHE_HOME" "$TMPDIR/ws"
+
+          # Stage bleed, bwl, and blood's first-party pkg/* under $TMPDIR/ws (outside $XDG_CACHE_HOME)
+          # so nix build runs 100% offline inside the pure Nix sandbox.
+          cp -r . "$TMPDIR/ws/bleed"
+          cp -r "${bwl-src}" "$TMPDIR/ws/bwl"
+          chmod -R u+w "$TMPDIR/ws/bwl"
+          cp -r "${blood-src}/pkg" "$TMPDIR/ws/pkg"
+          chmod -R u+w "$TMPDIR/ws/pkg"
+
+          cat > "$TMPDIR/ws/workspace.blood" <<'WS'
+Workspace {
+    members: [
+        "bleed"
+        "bwl"
+        "pkg/abi"
+        "pkg/color"
+        "pkg/gpu"
+        "pkg/image"
+        "pkg/jsonrpc"
+        "pkg/math"
+        "pkg/mcp"
+        "pkg/mcp/stdio"
+        "pkg/motion"
+        "pkg/toml"
+        "pkg/verify"
+        "pkg/xml"
+    ]
+}
+WS
+
+          rewrite_pkg() {
+            local file="$1"
+            local prefix="$2"
+            sed -i \
+              -e 's|Dep { name: "abi", source: \.Blood|Dep { name: "abi", source: .Path { path: "'"$prefix"'pkg/abi" }|g' \
+              -e 's|Dep { name: "color", source: \.Blood|Dep { name: "color", source: .Path { path: "'"$prefix"'pkg/color" }|g' \
+              -e 's|Dep { name: "gpu", source: \.Blood|Dep { name: "gpu", source: .Path { path: "'"$prefix"'pkg/gpu" }|g' \
+              -e 's|Dep { name: "image", source: \.Blood|Dep { name: "image", source: .Path { path: "'"$prefix"'pkg/image" }|g' \
+              -e 's|Dep { name: "jsonrpc", source: \.Blood|Dep { name: "jsonrpc", source: .Path { path: "'"$prefix"'pkg/jsonrpc" }|g' \
+              -e 's|Dep { name: "math", source: \.Blood|Dep { name: "math", source: .Path { path: "'"$prefix"'pkg/math" }|g' \
+              -e 's|Dep { name: "mcp", source: \.Blood|Dep { name: "mcp", source: .Path { path: "'"$prefix"'pkg/mcp" }|g' \
+              -e 's|Dep { name: "mcp\.stdio", source: \.Blood|Dep { name: "mcp.stdio", source: .Path { path: "'"$prefix"'pkg/mcp/stdio" }|g' \
+              -e 's|Dep { name: "motion", source: \.Blood|Dep { name: "motion", source: .Path { path: "'"$prefix"'pkg/motion" }|g' \
+              -e 's|Dep { name: "toml", source: \.Blood|Dep { name: "toml", source: .Path { path: "'"$prefix"'pkg/toml" }|g' \
+              -e 's|Dep { name: "verify", source: \.Blood|Dep { name: "verify", source: .Path { path: "'"$prefix"'pkg/verify" }|g' \
+              -e 's|Dep { name: "xml", source: \.Blood|Dep { name: "xml", source: .Path { path: "'"$prefix"'pkg/xml" }|g' \
+              -e 's|source: \.Git { url: "https://github.com/ribelo/bwl", branch: "main" }|source: .Path { path: "'"$prefix"'bwl" }|g' \
+              "$file"
+          }
+
+          rewrite_pkg "$TMPDIR/ws/bleed/package.blood" "../"
+          rewrite_pkg "$TMPDIR/ws/bwl/package.blood" "../"
+          rewrite_pkg "$TMPDIR/ws/pkg/mcp/package.blood" "../../"
+          rewrite_pkg "$TMPDIR/ws/pkg/mcp/stdio/package.blood" "../../../"
+          rm -f "$TMPDIR/ws/bleed/package.lock" "$TMPDIR/ws/bwl/package.lock"
+
+          (cd "$TMPDIR/ws/bleed" && blood build --opt 3 -o "$TMPDIR/ws/bleed/bleed")
+          cp "$TMPDIR/ws/bleed/bleed" ./bleed
+          runHook postBuild
+        '';
+
+        installPhase = ''
+          runHook preInstall
+          mkdir -p "$out/bin" "$out/share/wayland-sessions"
+          cp bleed "$out/bin/bleed"
+          chmod +x "$out/bin/bleed"
+
+          # Ensure all runtime libraries resolve via RUNPATH without LD_LIBRARY_PATH (for greetd/systemd).
+          old_rpath="$(patchelf --print-rpath "$out/bin/bleed" || true)"
+          extra_rpath="${pkgs.lib.makeLibraryPath nativeDeps}"
+          if [ -n "$old_rpath" ]; then
+            patchelf --set-rpath "$old_rpath:$extra_rpath" "$out/bin/bleed"
+          else
+            patchelf --set-rpath "$extra_rpath" "$out/bin/bleed"
+          fi
+
+          cat > "$out/share/wayland-sessions/bleed.desktop" <<'DESKTOP'
+[Desktop Entry]
+Name=Bleed
+Comment=Scrollable-tiling Wayland compositor
+Exec=bleed --kms
+Type=Application
+DesktopNames=bleed
+DESKTOP
+          runHook postInstall
+        '';
+
+        passthru.providedSessions = [ "bleed" ];
+
+        meta = {
+          description = "Pure-Blood scrollable tiling Wayland compositor with opt-in Agent Worlds";
+          license = pkgs.lib.licenses.mit;
+          platforms = [ "x86_64-linux" ];
+          mainProgram = "bleed";
+        };
+      };
     in
     {
+      packages.${system} = {
+        bleed = bleedPkg;
+        default = bleedPkg;
+      };
+
       devShells.${system}.default = (pkgs.mkShell.override { stdenv = pkgs.clangStdenv; }) {
         hardeningDisable = [ "fortify" ];
 
