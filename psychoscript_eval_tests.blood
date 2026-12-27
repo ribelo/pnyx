@@ -33,3 +33,45 @@ test "PsychoScript has no ambient OS, module or network access" {
         }
     }
 }
+
+test "PsychoScript hooks carry typed events and replay deterministic reflex journals" {
+    provide { std.sys.Host, ControlBackend.Sim } {
+        let client = control_fixture()
+        let hook = BleedScriptHook.OnWindowMap { world_id: 8, win_id: 17, app_id: "foot" }
+        let source = r#"
+            const w = event.OnWindowMap;
+            const shot = bleed.shot({Window:{win_id:w.win_id}}, 'rgba8');
+            if (shot.width === 2) bleed.input({PointerScroll:{world_id:w.world_id,dx_x10:0,dy_x10:15}});
+            return w.app_id;
+        "#
+        let journal: Vec<EvalCall> = []
+        for _ in 0..2 {
+            client.replies.push((.Window { win_id: 17 }, ControlShotOutput { width: 2, height: 1, stride: 8, format: "rgba8", blake3_hex: "test" }))
+            let run = eval_hook(mut client, hook, source, 100_000, std.sync.Atomic.new(false))
+            assert run.error.is_none() && run.value_json == r#""foot""#
+            if !journal.is_empty() { assert journal == run.journal }
+            journal = run.journal
+        }
+        assert journal.len() == 2 && client.inputs.len() == 2
+        assert journal[0] == EvalCall { ordinal: 1, method: "shot", ok: true, args_hash: std.enc.hex_str(std.hash.blake3(r#"{"target":{"Window":{"win_id":17}},"format":"rgba8"}"#)) }
+        assert journal[1] == EvalCall { ordinal: 2, method: "input", ok: true, args_hash: std.enc.hex_str(std.hash.blake3(r#"{"PointerScroll":{"world_id":8,"dx_x10":0,"dy_x10":15}}"#)) }
+        let focus = BleedScriptHook.OnFocusChange { world_id: 8, win_id: .Some(17) }
+        assert eval_hook(mut client, focus, "return event.OnFocusChange.win_id;", 10_000, std.sync.Atomic.new(false)).value_json == "17"
+        assert eval_hook(mut client, hook, source, 1, std.sync.Atomic.new(false)).error.is_some()
+        assert eval_hook(mut client, hook, source, 100_000, std.sync.Atomic.new(true)).error == .Some("Cancelled")
+    }
+}
+
+test "PsychoScript never journals pending operations as success" {
+    provide { std.sys.Host, ControlBackend.Sim } {
+        let client = control_fixture()
+        client.failure = .Some(.PendingPermission { req_id: 52 })
+        for (verb, raw) in gated_examples() {
+            let args = raw.replace(r#""world_id":8,"#, "")
+            let payload = if verb.starts_with("clipboard") { args } else { raw.clone() }
+            let result = eval_script(mut client, "return invoke('$verb', $payload);", 100_000, std.sync.Atomic.new(false))
+            assert result.pending_req_id == .Some(52) && result.error.is_some()
+            assert result.journal.len() == 1 && !result.journal[0].ok && result.journal[0].method == verb
+        }
+    }
+}

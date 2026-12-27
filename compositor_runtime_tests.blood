@@ -87,10 +87,9 @@ priv fn runtime_clients(human: str, agent: str, control: str)
         assert ControlBackend.input_batch(mut local, batch)?.applied == 1
         let _ = ControlBackend.clipboard_set(mut local, 2, false, "text/plain", "private")?
         assert ControlBackend.clipboard_get(mut local, 2, false, "text/plain")?.text == .Some("private")
-        let ask = ControlBackend.clipboard_set(mut local, 2, true, "text/plain", "approved")?
-        assert ask.pending_req_id.is_some()
-        assert (try ControlBackend.resolve_permission(mut local, ask.pending_req_id ?? 0, "once")).is_err()
-        ask.pending_req_id ?? 0
+        let .Err(.PendingPermission { req_id }) = try ControlBackend.clipboard_set(mut local, 2, true, "text/plain", "approved") else { fail std.sys.io(.Invalid, "expected clipboard Ask") }
+        assert (try ControlBackend.resolve_permission(mut local, req_id, "once")).is_err()
+        req_id
     }
     assert ControlBackend.pending_permissions(mut local)?.len() == 1
     ControlBackend.resolve_permission(mut local, pending, "once")?
@@ -98,13 +97,59 @@ priv fn runtime_clients(human: str, agent: str, control: str)
         assert ControlBackend.clipboard_set(mut local, 2, true, "text/plain", "approved")?.pending_req_id.is_none()
     }
     assert ControlBackend.clipboard_get(mut local, 1, false, "text/plain")?.text == .Some("approved")
-    ControlBackend.takeover(mut local, client)?
+    let principal = provide { ControlBackend.Socket("$agent.ctl") } { ControlBackend.status(local)? }
+    assert principal.worlds.len() == 1 && principal.worlds[0].world_id == 2 && principal.outputs.len() == 1
+    let motion = ControlBatchRequest { world_id: 1, guard_win_id: .Some(windows[0].win_id), target_win_id: .Some(windows[0].win_id), steps: [
+        .PointerMotion { world_id: 1, x: 8.0, y: 9.0 }, .Pause { world_id: 1, ns: 45_000_000 }, .PointerScroll { world_id: 1, dx_x10: -15, dy_x10: 30 }
+    ] }
+    let started = std.sys.Clock.now()
+    assert ControlBackend.input_batch(mut local, motion)?.applied == 3
+    assert std.sys.Clock.now() - started >= 45_000_000
+    assert ControlBackend.list_windows(local)?.any { w => w.win_id == windows[0].win_id && w.focused }
+    events.clear()
+    while !(events.any { e => e is .PointerScroll { .. } }) && std.sys.Clock.now() < until { left.step(mut poller, .Some(10_000_000), mut events)? }
+    assert events.any { e => e is .PointerScroll { dx, dy, .. } && dx.raw == -384 && dy.raw == 768 }
+    for disconnect in [true, false] {
+        let drag = ControlBatchRequest { world_id: 2, guard_win_id: .Some(target), steps: [
+            .Key { world_id: 2, keycode: 32, pressed: true }, .PointerButton { world_id: 2, button: 272, pressed: true },
+            .Pause { world_id: 2, ns: if disconnect { 60_000_000_000 } else { 1 } }, .PointerMotion { world_id: 2, x: 9_000_000.0, y: 0.0 }
+        ] }
+        events.clear()
+        if disconnect {
+            let fd = std.sys.Unix.connect("$agent.ctl")?
+            defer std.sys.Net.close_quiet(move fd)
+            let line = rpc_line("input_batch", std.json.encode(drag))
+            std.sys.Net.send(fd, "$line\n")?
+            while !(events.any { e => e is .PointerButton { button: 272, pressed: true, .. } }) && std.sys.Clock.now() < until {
+                let chunk: Vec<bwl.ClientEvent> = []
+                hidden.step(mut poller, .Some(10_000_000), mut chunk)?
+                for event in move chunk { events.push(move event) }
+            }
+            assert ControlBackend.status(local)?.worlds.len() == 2
+        } else {
+            let aborted = ControlBackend.input_batch(mut local, drag)?
+            assert aborted.aborted && aborted.applied == 3
+        }
+        while !(events.any { e => e is .PointerButton { button: 272, pressed: false, .. } }) && std.sys.Clock.now() < until {
+                let chunk: Vec<bwl.ClientEvent> = []
+                hidden.step(mut poller, .Some(10_000_000), mut chunk)?
+                for event in move chunk { events.push(move event) }
+            }
+        for down in [true, false] {
+            assert events.any { e => e is .Key { key: 32, pressed, .. } && pressed == down }
+            assert events.any { e => e is .PointerButton { button: 272, pressed, .. } && pressed == down }
+        }
+    }
+    let queued: HandoffQueued = ask_control_socket("$agent.ctl", "handoff", .Some(r#"{"reason":"need a person"}"#))?
+    let alias: HandoffQueued = ask_control_socket("$agent.ctl", "takeover", .Some(std.json.encode(RpcTakeover { client_id: client })))?
+    assert alias.pending_req_id == queued.pending_req_id
+    ControlBackend.resolve_permission(mut local, queued.pending_req_id, "once")?
     let stopped = ControlBackend.input_batch(mut local, batch)?
     assert stopped.aborted && stopped.applied == 0 && stopped.reason == .Some("takeover")
     ControlBackend.release(mut local, client)?
 }
 
-test "Live Vulkan desktop and hidden Agent World: off-strip captures, redaction and seat isolation" {
+test "Live Vulkan desktop: local targeting, paced scroll, abort and disconnect releases, handoff and seat isolation" {
     provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, ControlFd, bwl.ScmSys, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
         let token = std.sys.Clock.now()
         let dir = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "b$token")
@@ -789,7 +834,7 @@ test "Live DRM SyncAcquireWanted gates a DMA-BUF commit and SyncReleaseDue signa
     } }
 }
 
-test "Live runtime applies startup output settings and treats a held host key as a repeat" {
+test "Live runtime applies startup output settings, repeats held keys and tracks RunScript" {
     provide { std.Unsafe } { provide { std.sys.Host, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
         let dir = service_dir()?
         defer { std.sys.Fs.remove_tree(dir) ?? () }
@@ -810,6 +855,7 @@ test "Live runtime applies startup output settings and treats a held host key as
                 [binds]
                 Q = { action = 'toggle-overview', repeat = false }
                 W = 'zoom-in'
+                E = { run_script = "$dir/test.ps" }
                 """)?
             let r = start_runtime(cfg, handle, mut poller, dir)?
             defer close_runtime(move r, mut poller)
@@ -832,6 +878,11 @@ test "Live runtime applies startup output settings and treats a held host key as
             assert r.overview
             for _ in 0..3 { desktop_host_event(mut r, .Key { time_ms: 0, key: 17, pressed: true }) }
             assert r.factor == 1.25f32 * 1.25f32 * 1.25f32
+            r.control_path = "$dir/ctl"
+            std.sys.write_text("$dir/test.ps", "return 1;")?
+            assert r.children.is_empty()
+            desktop_host_event(mut r, .Key { time_ms: 0, key: 18, pressed: true })
+            assert r.children.len() == 1
         }
     } }
 }

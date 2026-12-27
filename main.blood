@@ -462,7 +462,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Uni
         return 0
     }
     if args.len() > 0 && args[0] == "eval" {
-        return provide { bwl.ScmSys, ControlFd } { eval_cli(args)? }
+        return provide { bwl.ScmSys, ControlFd, std.tasks.PoolTasks } { eval_cli(args)? }
     }
     if args.len() > 0 && args[0] == "mcp" {
         provide { bwl.ScmSys, ControlFd } { run_bleed_mcp_stdio(resolve_mcp_socket(args))? }
@@ -517,7 +517,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Uni
 }
 
 priv fn eval_cli(args: Vec<str>) -> u8
-    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, bwl.ScmSys, ControlFd }
+    needs { std.tasks.Tasks, std.sys.Signals, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, bwl.ScmSys, ControlFd }
     fails { std.sys.IoError } {
     let path = resolve_mcp_socket([])
     let fuel: u64 = 1_000_000
@@ -534,9 +534,25 @@ priv fn eval_cli(args: Vec<str>) -> u8
     let source = if args[i].starts_with("@") {
         std.sys.Fs.read_text(args[i][1..].clone()) catch { _ => { std.sys.Stdio.eprintln("cannot read script"); return 2 } }
     } else { args[i].clone() }
-    let client = ControlSimState { status: unreachable_control_status("remote") }
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer { std.sys.Signals.close(move signals) ?? () }
+    let done = std.sync.Atomic.new(false)
+    let script_path = if args[i].starts_with("@") { args[i][1..].clone() } else { "" }
     let cancelled = std.sync.Atomic.new(false)
-    let result = provide { ControlBackend.Socket(path) } { eval_script(mut client, source, fuel, cancelled) }
+    let result = scope {
+        let worker = fork {
+            defer done.store(true, std.sync.Ordering.Release)
+            let client = ControlSimState { status: unreachable_control_status("remote") }
+            provide { ControlBackend.Socket(path) } {
+                eval_hook(mut client, .RunScript { path: script_path.clone() }, source, fuel, cancelled)
+            }
+        }
+        while !done.load(std.sync.Ordering.Acquire) {
+            if !((try std.sys.Signals.try_recv(signals)) is .Ok(.None)) { cancelled.store(true, std.sync.Ordering.Release); break }
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+        worker.join_ok()
+    }
     std.sys.Stdio.write_out("${std.json.encode(result)}\n")?
     if result.error.is_some() { 1 } else { 0 }
 }

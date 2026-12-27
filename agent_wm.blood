@@ -173,17 +173,21 @@ priv fn record_held(mut t: AgentTakeoverController, client: ClientId, surface: W
     for held in mut t.held {
         if held.client != client { continue }
         held.surface = surface
-        match req {
-            .Key { keycode, pressed, .. } => {
-                held.keys.retain { k => k != keycode }
-                if pressed { held.keys.push(keycode) }
-            }
-            .PointerButton { button, pressed, .. } => {
-                held.buttons.retain { b => b != button }
-                if pressed { held.buttons.push(button) }
-            }
-            _ => (),
+        update_held(mut held, req)
+    }
+}
+
+priv fn update_held(mut held: HeldInput, req: ControlInputRequest) {
+    match req {
+        .Key { keycode, pressed, .. } => {
+            held.keys.retain { k => k != keycode }
+            if pressed { held.keys.push(keycode) }
         }
+        .PointerButton { button, pressed, .. } => {
+            held.buttons.retain { b => b != button }
+            if pressed { held.buttons.push(button) }
+        }
+        _ => (),
     }
 }
 
@@ -195,6 +199,7 @@ priv struct PendingRequest {
 priv struct PermissionHudQueue {
     priv store: str = ""
     priv changed: bool = false
+    priv handoffs: Vec<PermissionRequest> = []
     priv next: u64 = 1
     priv pending: Vec<PendingRequest> = []
     priv once: Vec<PendingRequest> = []
@@ -231,6 +236,10 @@ priv fn resolve_front(mut q: PermissionHudQueue, decision: PermissionReply) -> O
     let req_id = front.request.req_id
     let world_id = front.request.world_id.raw
     audit_agent(mut q, .PermissionResolved { req_id, world_id, decision: "$decision" })
+    if front.operation.starts_with("handoff:") {
+        if !(decision is .Deny) { q.handoffs.push(front.request.clone()) }
+        return .Some(req_id)
+    }
     match decision {
         .AllowOnce => q.once.push(front.clone()),
         .AllowSession => q.grants.push(front.request.clone()),
@@ -326,13 +335,13 @@ priv fn finish_gate(mut q: PermissionHudQueue, ctx: AgentWorldCtx, operation: st
         if err is .PendingPermission { req_id } && ctx.pending.get_view(0) is .Some(req) {
             for previous in q.pending {
                 if previous.request.world_id == ctx.caller_world && previous.operation == operation {
-                    fail .BackendFailed { detail: "Pending(${previous.request.req_id})" }
+                    fail .PendingPermission { req_id: previous.request.req_id }
                 }
             }
             q.next = ctx.next_req_id
             q.pending.push(PendingRequest { request: req.to_owned(), operation: operation.clone() })
             audit_agent(mut q, .PermissionRequested { req_id, world_id: ctx.caller_world.raw, action: "${req.action}", app_id: req.app_id.clone() })
-            fail .BackendFailed { detail: "Pending($req_id)" }
+            fail .PendingPermission { req_id }
         }
         fail .BackendFailed { detail: "$err" }
     }
@@ -521,7 +530,13 @@ priv fn agent_input(mut r: BleedRuntime, world: u64, target: Option<WinId>, req:
     needs { bwl.SocketIo } fails { ControlError } {
     if !r.config.agents.enabled || world == 1 { fail .UnknownWorld { world_id: world } }
     let .Some(i) = r.agents.visuals.find_index({ v => v.world == world }) else { fail .UnknownWorld { world_id: world } }
-    let focus = if target.is_some() { target } else { r.agents.visuals[i].focus }
+    if req is .Pause { .. } { fail .InvalidParams { detail: "pause requires input_batch" } }
+    let selected = target
+    if req is .PointerMotion { target_win_id: .Some(raw), .. } {
+        if !(r.windows.any { w => w.world == world && w.id.raw == raw }) { fail .UnknownWindow { win_id: raw } }
+        selected = .Some(WinId { raw })
+    }
+    let focus = if selected.is_some() { selected } else { r.agents.visuals[i].focus }
     let .Some(id) = focus else { fail .InvalidParams { detail: "no focused window" } }
     let .Some(window) = r.windows.find({ w => w.id == id && (w.world == world || w.world == 1) }) else { fail .UnknownWindow { win_id: id.raw } }
     let .Some(meta) = agent_meta(r, window) else { fail .UnknownWindow { win_id: id.raw } }
@@ -551,6 +566,8 @@ priv fn agent_input(mut r: BleedRuntime, world: u64, target: Option<WinId>, req:
             .Text { text, .. } => {
                 if !r.c.inject_text(surface, text)? { fail ControlError.InvalidParams { detail: "text input not active" } }
             }
+            .Pause { .. } => (),
+            .PointerScroll { dx_x10, dy_x10, .. } => r.c.inject_pointer_scroll(surface, time, scroll_fixed(dx_x10), scroll_fixed(dy_x10), bwl.Fixed.from_f64(pos.x), bwl.Fixed.from_f64(pos.y))?,
             .PointerMotion { x, y, .. } => r.c.inject_pointer_move(surface, time, bwl.Fixed.from_f64(x), bwl.Fixed.from_f64(y))?,
             .PointerButton { button, pressed, .. } => r.c.inject_pointer_button(surface, time, button, pressed, bwl.Fixed.from_f64(pos.x), bwl.Fixed.from_f64(pos.y))?,
         }
@@ -905,7 +922,7 @@ priv fn sync_agent_worlds(mut r: BleedRuntime, cfg: RuntimeConfig, dir: str, mut
     Vec.drain_with(move sockets) { move socket => close_agent_listener(move socket) }
     let accepted = std.mem.replace(mut peers, Vec.new_linear<ControlPeer>())
     for peer in move accepted {
-        if peer.world == 1 { peers.push_linear(move peer) } else { close_peer(move peer) }
+        if peer.world == 1 { peers.push_linear(move peer) } else { close_peer(move peer, mut r) }
     }
     let satellites = std.mem.replace(mut r.satellites, Vec.new_linear<XwaylandSupervisor>())
     for x in move satellites {
@@ -973,17 +990,6 @@ priv fn save_agent_grants(mut q: PermissionHudQueue, worlds: Vec<ControlWorldInf
     q.changed = false
 }
 
-@derive(Copy, std.Json)
-priv enum AgentPending { Pending { req_id: u64 } }
-
-priv fn agent_rpc_error(r: BleedRuntime, req: jsonrpc.Request, err: ControlError, mut out: std.bytes.Bytes) {
-    if r.agents.caller != 1 && err is .BackendFailed { detail } {
-        for p in r.agents.queue.pending {
-            if p.request.world_id.raw == r.agents.caller && detail == "Pending(${p.request.req_id})" {
-                jsonrpc.encode_result_into(req.id, AgentPending.Pending { req_id: p.request.req_id }, mut out)
-                return
-            }
-        }
-    }
+priv fn agent_rpc_error(req: jsonrpc.Request, err: ControlError, mut out: std.bytes.Bytes) {
     jsonrpc.encode_error_into(req.id, control_error_to_rpc(err), mut out)
 }

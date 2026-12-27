@@ -50,6 +50,7 @@ priv struct Drag {
 
 pub linear struct BleedRuntime {
     priv c: bwl.Compositor
+    priv control_path: str = ""
     priv children: Vec<std.sys.IoChild>
     priv watchers: Vec<ConfigReloader>
     priv satellites: Vec<XwaylandSupervisor>
@@ -392,6 +393,7 @@ priv fn BleedRuntime.bound(mut r: BleedRuntime, action: BindAction) needs { bwl.
         .ZoomIn => .ZoomSet { factor: std.num.min(r.factor * 1.25f32, 8.0f32) },
         .ZoomOut => .ZoomSet { factor: std.num.max(r.factor / 1.25f32, 0.5f32) },
         .ZoomReset => .ZoomSet { factor: 1.0f32 },
+        .RunScript { source } => return run_bound_script(mut r, source),
         .Spawn { argv } => .Spawn { world_id: 1, argv: argv.clone() },
         .ToggleScratch { name } => {
             let _ = r.floats.toggle_scratchpad(r.layout, name, DESKTOP, active_ws(r.layout)) ?? false
@@ -479,38 +481,93 @@ priv fn BleedRuntime.pointer_event(mut r: BleedRuntime, event: bwl.ClientEvent) 
     }
 }
 
-priv fn control_input(mut r: BleedRuntime, req: ControlInputRequest) needs { bwl.SocketIo } fails { ControlError } {
-    let world = match req {
-        .PointerMotion { world_id, .. } | .PointerButton { world_id, .. } | .Text { world_id, .. } | .Key { world_id, .. } => world_id
+priv fn run_bound_script(mut r: BleedRuntime, path: str) needs { std.sys.Process } {
+    let cmd = std.sys.argv_command(["/proc/self/exe", "eval", "--socket", r.control_path.clone(), "@$path"])
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true }) catch {
+        e => { r.config_error = .Some(config_banner("Cannot run script: $e")); r.dirty = true; return }
     }
-    if !(r.worlds.any { w => w.world_id == world }) { fail .UnknownWorld { world_id: world } }
-    let time = r.ms()
-    if world != 1 { return agent_input(mut r, world, .None, req)? }
-    let focus = agent_keyboard(r)
-    if req is .PointerMotion { x, y, .. } {
-        if !(x.abs() <= 8_000_000.0 && y.abs() <= 8_000_000.0) { fail .InvalidParams { detail: "invalid coordinates" } }
-        r.pointer = PointerPos { x, y }
-    }
-    let sx = bwl.Fixed.from_f64(r.pointer.x)
-    let sy = bwl.Fixed.from_f64(r.pointer.y)
-    try {
-        if world == 1 {
-            if req is .PointerMotion { .. } { return r.pointer_event(.PointerMotion { time_ms: time, sx, sy })? }
-            if req is .PointerButton { button, pressed, .. } { return r.pointer_event(.PointerButton { time_ms: time, button, pressed })? }
+    r.children.push_linear(move child)
+}
+
+priv fn status_worlds(r: BleedRuntime, caller: u64) -> Vec<ControlWorldInfo> {
+    let worlds = r.worlds.clone()
+    if caller != 1 { worlds.retain { w => w.world_id == caller } }
+    for world in mut worlds {
+        world.window_count = 0
+        for w in r.windows {
+            if w.world == world.world_id && (caller == 1 || !w.blocked.contains(.Agent)) { world.window_count += 1 }
         }
-        let .Some(id) = focus else { fail ControlError.InvalidParams { detail: "no focused window" } }
-        let surface = surface_of(id)
+    }
+    worlds
+}
+
+priv fn scroll_fixed(tenths: i32) -> bwl.Fixed {
+    bwl.Fixed.from_f64(std.num.clamp(tenths.to_f64() / 10.0, -8_000_000.0, 8_000_000.0))
+}
+
+priv fn select_target(mut r: BleedRuntime, id: WinId, kms: bool) needs { bwl.SocketIo } fails { ControlError } {
+    if r.keys.locked { fail .InvalidParams { detail: "session locked" } }
+    if r.focus != .Some(id) {
+        try { if kms { kms_select_window(mut r, id)? } else { r.select_window(id)? } }
+        catch { _ => fail .UnknownWindow { win_id: id.raw } }
+    }
+}
+
+/// Pin a guarded human batch to its surface. Global hit testing would otherwise
+/// redirect a button to the overview, a HUD button or an overlapping client.
+priv fn human_target_input(mut r: BleedRuntime, id: WinId, rect: PixelRect, req: ControlInputRequest, local: bool, kms: bool)
+    needs { bwl.SocketIo } fails { ControlError } {
+    select_target(mut r, id, kms)?
+    let time = r.ms()
+    let surface = surface_of(id)
+    if req is .PointerMotion { x, y, .. } {
+        let pos = if local { PointerPos { x: x + rect.x.to_f64(), y: y + rect.y.to_f64() } } else { PointerPos { x, y } }
+        if !(pos.x.abs() <= 8_000_000.0 && pos.y.abs() <= 8_000_000.0) { fail .InvalidParams { detail: "invalid coordinates" } }
+        r.pointer = pos
+    }
+    let sx = bwl.Fixed.from_f64(std.num.clamp(r.pointer.x - rect.x.to_f64(), -8_000_000.0, 8_000_000.0))
+    let sy = bwl.Fixed.from_f64(std.num.clamp(r.pointer.y - rect.y.to_f64(), -8_000_000.0, 8_000_000.0))
+    try {
         match req {
+            .Pause { .. } => (),
             .Key { keycode, pressed, .. } => r.c.inject_key(surface, time, keycode, pressed)?,
-            .Text { text, .. } => {
-                if !r.c.inject_text(surface, text)? { fail ControlError.InvalidParams { detail: "text input not active" } }
-            }
+            .Text { text, .. } => { if !r.c.inject_text(surface, text)? { fail ControlError.InvalidParams { detail: "text input not active" } } }
             .PointerMotion { .. } => r.c.inject_pointer_move(surface, time, sx, sy)?,
             .PointerButton { button, pressed, .. } => r.c.inject_pointer_button(surface, time, button, pressed, sx, sy)?,
+            .PointerScroll { dx_x10, dy_x10, .. } => r.c.inject_pointer_scroll(surface, time, scroll_fixed(dx_x10), scroll_fixed(dy_x10), sx, sy)?,
         }
-    } catch {
-        _ => fail .BackendFailed { detail: "input delivery failed" }
+    } catch { _ => fail .BackendFailed { detail: "input delivery failed" } }
+}
+
+priv fn dispatch_input(mut r: BleedRuntime, req: ControlInputRequest, kms: bool) needs { bwl.SocketIo } fails { ControlError } {
+    let world = input_world(req)
+    if !(r.worlds.any { w => w.world_id == world }) { fail .UnknownWorld { world_id: world } }
+    if world != 1 { return agent_input(mut r, world, .None, req)? }
+    let time_ms = r.ms()
+    let event: bwl.ClientEvent = match req {
+        .Pause { .. } => fail .InvalidParams { detail: "pause requires input_batch" },
+        .PointerMotion { x, y, target_win_id, .. } => {
+            if target_win_id is .Some(raw) {
+                let .Some(w) = r.windows.find({ w => w.world == 1 && w.id.raw == raw }) else { fail .UnknownWindow { win_id: raw } }
+                return human_target_input(mut r, w.id, w.rect, req, true, kms)?
+            }
+            if !(x.abs() <= 8_000_000.0 && y.abs() <= 8_000_000.0) { fail .InvalidParams { detail: "invalid coordinates" } }
+            r.pointer = PointerPos { x, y }
+            .PointerMotion { time_ms, sx: bwl.Fixed.from_f64(x), sy: bwl.Fixed.from_f64(y) }
+        }
+        .PointerScroll { dx_x10, dy_x10, .. } => .PointerScroll { time_ms, dx: scroll_fixed(dx_x10), dy: scroll_fixed(dy_x10) },
+        .PointerButton { button, pressed, .. } => .PointerButton { time_ms, button, pressed },
+        _ => {
+            let .Some(id) = agent_keyboard(r) else { fail .InvalidParams { detail: "no focused window" } }
+            return human_target_input(mut r, id, PixelRect { x: 0, y: 0, w: 0, h: 0 }, req, false, kms)?
+        }
     }
+    try { if kms { kms_pointer_event(mut r, event)? } else { r.pointer_event(event)? } }
+    catch { _ => fail .BackendFailed { detail: "input delivery failed" } }
+}
+
+priv fn control_input(mut r: BleedRuntime, req: ControlInputRequest) needs { bwl.SocketIo } fails { ControlError } {
+    dispatch_input(mut r, req, false)?
 }
 
 priv fn desktop_output(width: u32, height: u32, scale_x120: u32) -> bwl.OutputDescriptor {
@@ -738,16 +795,15 @@ priv fn desktop_render(mut r: BleedRuntime, mut poller: std.sys.Poller, raw: u64
 }
 
 priv fn BleedRuntime.status(r: BleedRuntime) -> ControlStatus needs { Renderer } {
-    let worlds = r.worlds.clone()
-    for world in mut worlds {
-        for w in r.windows { if w.world == world.world_id { world.window_count += 1 } }
-    }
+    let caller = r.agents.caller
+    let worlds = status_worlds(r, caller)
     let outputs: Vec<ControlOutputInfo> = []
     for o in r.layout.outputs {
+        if caller != 1 { continue }
         outputs.push(ControlOutputInfo { output_id: o.id.raw, name: o.name.clone(), width: o.width, height: o.height,
             scale_x120: o.scale_x120, active_workspace: o.workspaces[o.active_workspace].id.raw })
     }
-    for v in r.agents.visuals { outputs.push(ControlOutputInfo { output_id: desktop_agent_output(r, v.world), name: "AGENT-${v.world - 1}", width: 1280, height: 800, scale_x120: 120, active_workspace: 0 }) }
+    for v in r.agents.visuals { if caller != 1 && v.world != caller { continue }; outputs.push(ControlOutputInfo { output_id: desktop_agent_output(r, v.world), name: "AGENT-${v.world - 1}", width: 1280, height: 800, scale_x120: 120, active_workspace: 0 }) }
     ControlStatus { principal_world_id: r.agents.caller, worlds, outputs, overview_active: r.overview, zoom_factor: r.factor, device_name: r.device_name.clone(),
         device_gen: Renderer.counters(r.renderer).device_gen }
 }
@@ -882,7 +938,7 @@ priv fn BleedRuntime.reply(mut r: BleedRuntime, line: str, mut out: std.bytes.By
         match move item {
             .Invalid { id, error } => jsonrpc.encode_error_into(id, error, mut out),
             .Request { request } => r.call(request, mut out) catch {
-                e => agent_rpc_error(r, request, e, mut out)
+                e => agent_rpc_error(request, e, mut out)
             }
             .Notification { .. } => (),
         }
@@ -896,12 +952,15 @@ priv linear struct ControlPeer {
     priv rx: std.bytes.Bytes = std.bytes.Bytes.new()
     priv tx: std.bytes.Bytes = std.bytes.Bytes.new()
     priv sent: u64 = 0
+    priv held: Option<HeldInput> = .None
+    priv deadline: Option<u64> = .None
     priv pending: Option<PeerJob> = .None
     priv attachment: i32 = -1
 }
 
 priv fn ControlPeer.advance(mut peer: ControlPeer, mut r: BleedRuntime) -> bool
     needs { std.sys.Net, Renderer, BleedVk, bwl.SocketIo, bwl.ScmSys, std.sys.Env, std.sys.Process } {
+    if peer.pending.is_some() && !peer_connected(mut peer) { return false }
     if peer.pending.is_some() { return advance_job(mut peer, mut r, false) }
     if peer.tx.len() == 0 {
         let n = std.sys.Net.recv_upto(peer.fd, mut peer.rx, CONTROL_READ_CHUNK) catch { e => return e.kind is .WouldBlock }
@@ -922,7 +981,14 @@ priv fn ControlPeer.advance(mut peer: ControlPeer, mut r: BleedRuntime) -> bool
     send_control_reply(mut peer)
 }
 
-priv fn close_peer(move peer: ControlPeer) needs { std.sys.Net, BleedVk } {
+priv fn peer_connected(mut peer: ControlPeer) -> bool needs { std.sys.Net } {
+    // One request per connection. EOF must cancel even a very long pause.
+    let n = std.sys.Net.recv_upto(peer.fd, mut peer.rx, 1) catch { e => return e.kind is .WouldBlock }
+    n != 0 && peer.rx.len() <= 1_048_576
+}
+
+priv fn close_peer(move peer: ControlPeer, mut r: BleedRuntime) needs { std.sys.Net, BleedVk, bwl.SocketIo } {
+    release_batch(mut r, mut peer.held)
     let ControlPeer { fd, attachment, pending, .. } = move peer
     if attachment >= 0 { std.sys.Net.close_quiet(std.os.from_raw(attachment)) }
     if pending is .Some(.Capture { cap, .. }) {
@@ -939,7 +1005,7 @@ priv fn BleedRuntime.controls(mut r: BleedRuntime, listener: std.os.Fd, mut peer
     }
     let current = std.mem.replace(mut peers, Vec.new_linear<ControlPeer>())
     for peer in move current {
-        if peer.advance(mut r) { peers.push_linear(move peer) } else { close_peer(move peer) }
+        if peer.advance(mut r) { peers.push_linear(move peer) } else { close_peer(move peer, mut r) }
     }
 }
 
@@ -1021,6 +1087,7 @@ priv fn drive_desktop(cfg: RuntimeConfig, handle: RendererHandle, signals: std.s
     defer { std.sys.Poll.close(mut poller) ?? () }
     let r = start_runtime(cfg, handle, mut poller, dir)?
     defer close_runtime(move r, mut poller)
+    r.control_path = path.clone()
     let listener = control_listener(path)?
     defer { std.sys.Net.close_quiet(move listener); std.sys.Fs.remove(path) ?? () }
     std.sys.Net.set_nonblocking(listener, true)?
@@ -1028,7 +1095,7 @@ priv fn drive_desktop(cfg: RuntimeConfig, handle: RendererHandle, signals: std.s
     defer Vec.drain_with(move agent_sockets) { move socket => close_agent_listener(move socket) }
     if r.config.agents.enabled { agent_listeners(r, mut agent_sockets)? }
     let peers = Vec.new_linear<ControlPeer>()
-    defer Vec.drain_with(move peers) { move peer => close_peer(move peer) }
+    defer Vec.drain_with(move peers) { move peer => close_peer(move peer, mut r) }
     let hosts = Vec.new_linear<bwl.WaylandWindow>()
     defer Vec.drain_with(move hosts) { move w => bwl.WaylandWindow.close(move w, mut poller) }
     if cfg.nested {
@@ -1054,6 +1121,7 @@ priv fn drive_desktop(cfg: RuntimeConfig, handle: RendererHandle, signals: std.s
             accept_agents(agent_sockets, mut peers)
             agent_batches(mut r)
         }
+        deliver_handoffs(mut r)
         r.controls(listener, mut peers)
         if cfg.max_frames.is_some() { r.dirty = true }
         let before = r.seq
@@ -1124,6 +1192,48 @@ priv fn shot_damage(r: BleedRuntime, target: ControlShotTarget) -> (u64, Vec<Pix
     (0, [])
 }
 
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct HandoffParams {
+    priv win_id: Option<u64> = .None
+    priv client_id: Option<u64> = .None
+    priv reason: str = ""
+}
+
+@derive(Copy, std.Json)
+priv struct HandoffQueued { priv pending_req_id: u64 }
+
+priv fn queue_handoff(mut r: BleedRuntime, caller: u64, p: HandoffParams) -> u64 fails { ControlError } {
+    if r.keys.locked { fail .InvalidParams { detail: "session locked" } }
+    let focus = agent_focus(r, caller)
+    for w in r.windows {
+        if w.world != caller || w.blocked.contains(.Agent) { continue }
+        if p.win_id is .Some(id) && w.id.raw != id { continue }
+        if p.client_id is .Some(id) && agent_client(r, w.id) != .Some(ClientId { raw: id }) { continue }
+        if p.win_id.is_none() && p.client_id.is_none() && focus != .Some(w.id) { continue }
+        let operation = "handoff:${w.id.raw}"
+        for item in r.agents.queue.pending {
+            if item.request.world_id.raw == caller && item.operation == operation { return item.request.req_id }
+        }
+        let req_id = r.agents.queue.next
+        r.agents.queue.next = req_id.checked_add(1) catch { _ => fail .BackendFailed { detail: "request IDs exhausted" } }
+        let request = PermissionRequest { req_id, world_id: WorldId { raw: caller }, win_id: .Some(w.id), action: .RehomeClient,
+            app_id: "Handoff ${w.id.raw}: ${p.reason}" }
+        r.agents.queue.pending.push(PendingRequest { request, operation })
+        r.dirty = true
+        return req_id
+    }
+    fail .InvalidParams { detail: "target_lost" }
+}
+
+priv fn deliver_handoffs(mut r: BleedRuntime) needs { bwl.SocketIo, bwl.ScmSys } {
+    for request in std.mem.take(mut r.agents.queue.handoffs) {
+        let .Some(id) = request.win_id else { continue }
+        if r.keys.locked || !(r.windows.any { w => w.id == id && w.world == request.world_id.raw && !w.blocked.contains(.Agent) }) { continue }
+        let _ = rehome_transition(mut r, id, .None, true) ?? 0
+    }
+}
+
 priv fn live_control(mut r: BleedRuntime, req: jsonrpc.Request, mut out: std.bytes.Bytes) -> bool
     needs { bwl.SocketIo, bwl.ScmSys } fails { ControlError } {
     let caller = r.agents.caller
@@ -1160,13 +1270,19 @@ priv fn live_control(mut r: BleedRuntime, req: jsonrpc.Request, mut out: std.byt
             }
             check_principal(caller, world)?
             if !(r.worlds.any { w => w.world_id == world }) { fail .UnknownWorld { world_id: world } }
-            let pending_req_id = clipboard_gate(mut r.agents, r.config.agents, r.keys.locked, caller, human, mime, text)?
-            let result = ControlClipboardResult { pending_req_id }
+            clipboard_gate(mut r.agents, r.config.agents, r.keys.locked, caller, human, mime, text) catch {
+                e => { if e is .PendingPermission { .. } { r.dirty = true }; fail e }
+            }
+            let result = ControlClipboardResult {}
             let id = bwl.WorldId { raw: if human { 1 } else { world } }
-            if pending_req_id.is_some() { r.dirty = true }
-            else if text is .Some(value) { r.c.set_world_clipboard(id, mime, std.bytes.of_str(value)) }
+            if text is .Some(value) { r.c.set_world_clipboard(id, mime, std.bytes.of_str(value)) }
             else if r.c.get_world_clipboard(id, mime) is .Some(bytes) { result.text = .Some(std.text.from_utf8_slice(bytes.view_of()) ?? "") }
             jsonrpc.encode_result_into(req.id, result, mut out)
+        }
+        "handoff" | "takeover" if caller != 1 => {
+            let p: HandoffParams = decode_control_json(req.params ?? "{}")?
+            let pending_req_id = queue_handoff(mut r, caller, p)?
+            jsonrpc.encode_result_into(req.id, HandoffQueued { pending_req_id }, mut out)
         }
         "takeover" | "release" | "rehome" => {
             if !r.config.agents.enabled { fail .InvalidParams { detail: "agents disabled" } }
@@ -1221,9 +1337,9 @@ priv fn start_job(mut r: BleedRuntime, req: jsonrpc.Request, kms: bool) -> Optio
         "input_batch" => {
             let batch: ControlBatchRequest = control_params(req)?
             check_batch(batch, r.agents.caller)?
-            let .Some(target) = agent_focus(r, batch.world_id) else { fail .InvalidParams { detail: "no batch target" } }
-            if batch.guard_win_id is .Some(id) && target.raw != id { fail .InvalidParams { detail: "guard does not match focus" } }
-            let .Some(client) = agent_client(r, target) else { fail .UnknownWindow { win_id: target.raw } }
+            let selected = batch_target(batch)?
+            let target = if selected is .Some(raw) { WinId { raw } } else { agent_focus(r, batch.world_id) ?? WinId { raw: 0 } }
+            let client = agent_client(r, target) ?? ClientId { raw: 0 }
             .Some(.Batch { req: req.clone(), batch, target, client, result: ControlBatchResult {} })
         }
         "shot" => {
@@ -1248,7 +1364,7 @@ priv fn begin_job(mut peer: ControlPeer, mut r: BleedRuntime, line: str, kms: bo
     let .Ok(.Single { item: .Request { request } }) = try jsonrpc.parse_incoming(line) else { return false }
     peer.pending = start_job(mut r, request, kms) catch {
         e => {
-            agent_rpc_error(r, request, e, mut peer.tx)
+            agent_rpc_error(request, e, mut peer.tx)
             peer.tx.push_byte('\n')
             return true
         }
@@ -1256,19 +1372,44 @@ priv fn begin_job(mut peer: ControlPeer, mut r: BleedRuntime, line: str, kms: bo
     peer.pending.is_some()
 }
 
-priv fn step_batch(mut r: BleedRuntime, batch: ControlBatchRequest, target: WinId, client: ClientId, mut result: ControlBatchResult, kms: bool)
-    needs { bwl.SocketIo } fails { ControlError } {
-    let .Some(w) = r.windows.find({ win => win.id == target }) else { fail .UnknownWindow { win_id: target.raw } }
-    result.damage_seq = w.damage_seq
-    if r.agents.controller.state.is_client_locked(client) { result.reason = .Some("takeover"); return }
-    if agent_focus(r, batch.world_id) != .Some(target) || agent_client(r, target) != .Some(client) || w.world != batch.world_id {
-        result.reason = .Some("target changed")
-        return
+priv fn release_batch(mut r: BleedRuntime, mut slot: Option<HeldInput>) needs { bwl.SocketIo } {
+    let .Some(h) = std.mem.replace(mut slot, .None) else { return }
+    let time = r.ms()
+    let surface = surface_of(h.surface)
+    if agent_client(r, h.surface) != .Some(h.client) { return }
+    if r.agents.controller.state.is_client_locked(h.client) { return } // takeover already released the seat
+    for key in h.keys { r.c.inject_key(surface, time, key, false) ?? () }
+    if !h.buttons.is_empty() && r.c.client_world(bwl.ClientId { raw: h.client.raw }) is .Some(world) { r.c.cancel_drag(world) }
+    for button in h.buttons { r.c.inject_pointer_button(surface, time, button, false, bwl.Fixed { raw: 0 }, bwl.Fixed { raw: 0 }) ?? () }
+    for item in mut r.agents.controller.held {
+        if item.client != h.client { continue }
+        item.keys.retain { key => !h.keys.contains(key) }
+        item.buttons.retain { button => !h.buttons.contains(button) }
     }
-    result.reason = check_fresh(batch, w.damage_seq, w.history)
+}
+
+priv fn step_batch(mut r: BleedRuntime, mut peer: ControlPeer, batch: ControlBatchRequest, target: WinId, client: ClientId, mut result: ControlBatchResult, kms: bool)
+    needs { bwl.SocketIo } fails { ControlError } {
+    let .Some(w) = r.windows.find({ win => win.id == target && win.world == batch.world_id }) else { result.reason = .Some("target_lost"); return }
+    result.damage_seq = w.damage_seq
+    if agent_client(r, target) != .Some(client) || (peer.world != 1 && w.blocked.contains(.Agent)) { result.reason = .Some("target_lost"); return }
+    if r.agents.controller.state.is_client_locked(client) { result.reason = .Some("takeover"); return }
+    check_fresh(batch, w.damage_seq, w.history, w.rect, mut result)
     if result.reason.is_some() { return }
     let .Some(step) = batch.steps.get_view(result.applied.to_u64()) else { return }
-    if kms { kms_control_input(mut r, step)? } else { control_input(mut r, step)? }
+    if step is .Pause { ns, .. } {
+        let until = peer.deadline ?? r.now.saturating_add(ns)
+        if r.now < until { peer.deadline = .Some(until); return }
+        peer.deadline = .None
+    } else {
+        if batch.world_id == 1 {
+            let local = batch.target_win_id.is_some() || step is .PointerMotion { target_win_id: .Some(_), .. }
+            human_target_input(mut r, target, w.rect, step, local, kms)?
+        } else { agent_input(mut r, batch.world_id, .Some(target), step)? }
+        let held = std.mem.replace(mut peer.held, .None) ?? HeldInput { client, surface: target }
+        update_held(mut held, step)
+        peer.held = .Some(move held)
+    }
     result.applied += 1
 }
 
@@ -1276,8 +1417,19 @@ priv fn advance_job(mut peer: ControlPeer, mut r: BleedRuntime, kms: bool) -> bo
     let .Some(job) = std.mem.replace(mut peer.pending, .None) else { return false }
     match move job {
         .Batch { req, batch, target, client, result } => {
-            step_batch(mut r, batch, target, client, mut result, kms) catch { e => result.reason = .Some(control_error_message(e)) }
+            step_batch(mut r, mut peer, batch, target, client, mut result, kms) catch {
+                e => {
+                    if e is .PendingPermission { .. } {
+                        release_batch(mut r, mut peer.held)
+                        agent_rpc_error(req, e, mut peer.tx)
+                        peer.tx.push_byte('\n')
+                        return true
+                    }
+                    result.reason = .Some(control_error_message(e))
+                }
+            }
             result.aborted = result.reason.is_some()
+            if result.aborted { release_batch(mut r, mut peer.held) }
             if !result.aborted && result.applied.to_u64() < batch.steps.len() {
                 peer.pending = .Some(.Batch { req, batch, target, client, result })
                 return true

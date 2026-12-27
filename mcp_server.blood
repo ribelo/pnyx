@@ -33,7 +33,8 @@ priv fn shot_schema() -> str {
 // Properties instead of a top-level oneOf, which several MCP clients refuse.
 priv const INPUT_SCHEMA: str = r#"{"type":"object","minProperties":1,"maxProperties":1,"properties":{
 "Key":{"type":"object","description":"Press or release a key.","properties":{"world_id":{"type":"integer","minimum":0},"keycode":{"type":"integer","minimum":0,"description":"Linux evdev code."},"pressed":{"type":"boolean"}},"required":["world_id","keycode","pressed"],"additionalProperties":false},
-"PointerMotion":{"type":"object","description":"Move the pointer to a point.","properties":{"world_id":{"type":"integer","minimum":0},"x":{"type":"number"},"y":{"type":"number"}},"required":["world_id","x","y"],"additionalProperties":false},
+"PointerMotion":{"type":"object","description":"Move the pointer to a point.","properties":{"world_id":{"type":"integer","minimum":0},"x":{"type":"number"},"y":{"type":"number"},"target_win_id":{"type":"integer","minimum":0}},"required":["world_id","x","y"],"additionalProperties":false},
+"PointerScroll":{"type":"object","properties":{"world_id":{"type":"integer","minimum":0},"dx_x10":{"type":"integer"},"dy_x10":{"type":"integer"}},"required":["world_id","dx_x10","dy_x10"],"additionalProperties":false},
 "PointerButton":{"type":"object","description":"Press or release a pointer button.","properties":{"world_id":{"type":"integer","minimum":0},"button":{"type":"integer","minimum":0,"description":"Linux evdev code; 272 is the left button."},"pressed":{"type":"boolean"}},"required":["world_id","button","pressed"],"additionalProperties":false},
 "Text":{"type":"object","description":"Type text.","properties":{"world_id":{"type":"integer","minimum":0},"text":{"type":"string"}},"required":["world_id","text"],"additionalProperties":false}},
 "additionalProperties":false}"#
@@ -44,7 +45,8 @@ priv const ACTION_SCHEMA: str = r#"{"type":"object","properties":{"action":{"one
 {"type":"object","properties":{"Spawn":{"type":"object","properties":{"world_id":{"type":"integer","minimum":0},"argv":{"type":"array","items":{"type":"string"},"minItems":1}},"required":["world_id","argv"],"additionalProperties":false}},"required":["Spawn"],"additionalProperties":false}]}},
 "required":["action"],"additionalProperties":false}"#
 
-priv const INPUT_BATCH_SCHEMA: str = r#"{"type":"object","properties":{"world_id":{"type":"integer","minimum":0},"steps":{"type":"array","minItems":1,"items":"INPUT"},"expect_seq":{"type":"integer","minimum":0},"guard_win_id":{"type":"integer","minimum":0},"guard_rect":{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"},"w":{"type":"integer","minimum":0},"h":{"type":"integer","minimum":0}},"required":["x","y","w","h"],"additionalProperties":false}},"required":["world_id","steps"],"additionalProperties":false}"#
+priv const PAUSE_SCHEMA: str = r#""Pause":{"type":"object","properties":{"world_id":{"type":"integer","minimum":0},"ns":{"type":"integer","minimum":0}},"required":["world_id","ns"],"additionalProperties":false},"#
+priv const INPUT_BATCH_SCHEMA: str = r#"{"type":"object","properties":{"world_id":{"type":"integer","minimum":0},"steps":{"type":"array","minItems":1,"items":"INPUT"},"expect_seq":{"type":"integer","minimum":0},"guard_win_id":{"type":"integer","minimum":0},"target_win_id":{"type":"integer","minimum":0},"guard_margin":{"type":"integer","minimum":0},"guard_ignore_rects":{"type":"array","items":{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"},"w":{"type":"integer","minimum":0},"h":{"type":"integer","minimum":0}},"required":["x","y","w","h"],"additionalProperties":false}},"guard_rect":{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"},"w":{"type":"integer","minimum":0},"h":{"type":"integer","minimum":0}},"required":["x","y","w","h"],"additionalProperties":false}},"required":["world_id","steps"],"additionalProperties":false}"#
 
 priv const WAIT_SCHEMA: str = r#"{"type":"object","properties":{"WaitDamage":{"type":"object","properties":{"win_id":{"type":"integer","minimum":0},"since_seq":{"type":"integer","minimum":0},"timeout_ms":{"type":"integer","minimum":0}},"required":["win_id","since_seq","timeout_ms"],"additionalProperties":false},"WaitIdle":{"type":"object","properties":{"win_id":{"type":"integer","minimum":0},"quiet_ms":{"type":"integer","minimum":0},"timeout_ms":{"type":"integer","minimum":0}},"required":["win_id","quiet_ms","timeout_ms"],"additionalProperties":false},"WaitWindow":{"type":"object","properties":{"world_id":{"type":"integer","minimum":0},"app_id_contains":{"type":"string"},"timeout_ms":{"type":"integer","minimum":0}},"required":["world_id","app_id_contains","timeout_ms"],"additionalProperties":false}},"minProperties":1,"maxProperties":1,"additionalProperties":false}"#
 
@@ -76,7 +78,7 @@ pub fn bleed_mcp_tools() -> Vec<mcp.Tool> fails { mcp.Error } {
         bleed_tool("bleed_shot", "Capture an output or a window.", shot_schema(), true)?
         bleed_tool("bleed_input", "Send one key, pointer or text input to a world.", INPUT_SCHEMA, false)?
         bleed_tool("bleed_action", "Run a window manager action, or spawn a program in a world.", ACTION_SCHEMA, false)?
-        bleed_tool("bleed_input_batch", "Send steps to a World, optionally guarded by damage in a window-local rectangle.", INPUT_BATCH_SCHEMA.replace(r#""INPUT""#, INPUT_SCHEMA), false)?
+        bleed_tool("bleed_input_batch", "Send steps to a World, optionally guarded by damage in a window-local rectangle.", INPUT_BATCH_SCHEMA.replace(r#""INPUT""#, INPUT_SCHEMA.replace(r#""Key":"#, "$PAUSE_SCHEMA\"Key\":")), false)?
         bleed_tool("bleed_wait", "Wait for window damage, a quiet interval, or a matching app.", WAIT_SCHEMA, true)?
         bleed_tool("bleed_clipboard_get", "Read this World clipboard, or request human clipboard access.", CLIPBOARD_GET_SCHEMA, false)?
         bleed_tool("bleed_clipboard_set", "Write this World clipboard, or request human clipboard access.", CLIPBOARD_SET_SCHEMA, false)?
@@ -98,6 +100,8 @@ priv struct McpTakeover { priv operation: str, priv client_id: u64, priv target_
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
 priv struct McpPermissions { priv req_id: Option<u64>, priv decision: Option<str> }
+@derive(Copy, std.Json)
+priv struct McpPendingError { priv pending_req_id: u64, priv code: i32 }
 @derive(std.Json)
 priv struct McpPending { priv pending: Vec<ControlPermission> }
 
@@ -105,7 +109,13 @@ priv struct McpPending { priv pending: Vec<ControlPermission> }
 pub fn handle_bleed_mcp_call(name: str, args_json: str, mut state: ControlSimState) -> mcp.Tool.Result
     needs { ControlBackend }
 {
-    try { call_bleed_tool(name, args_json, mut state)? } catch { e => mcp.Tool.Result.error(control_error_message(e)) }
+    try { call_bleed_tool(name, args_json, mut state)? } catch { e => {
+        let result = mcp.Tool.Result.error(control_error_message(e))
+        if e is .PendingPermission { req_id } {
+            if (try mcp.Tool.Result.structured(McpPendingError { pending_req_id: req_id, code: ERR_PENDING_PERMISSION })) is .Ok(payload) { result.structured = payload.structured }
+        }
+        result
+    } }
 }
 
 priv fn call_bleed_tool(name: str, args_json: str, mut state: ControlSimState) -> mcp.Tool.Result

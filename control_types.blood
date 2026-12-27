@@ -95,7 +95,9 @@ pub struct ControlStatus {
 @std.Json(deny_unknown_fields)
 pub enum ControlInputRequest {
     Key { world_id: u64, keycode: u32, pressed: bool }
-    PointerMotion { world_id: u64, x: f64, y: f64 }
+    PointerMotion { world_id: u64, x: f64, y: f64, target_win_id: Option<u64> = .None }
+    PointerScroll { world_id: u64, dx_x10: i32, dy_x10: i32 }
+    Pause { world_id: u64, ns: u64 }
     PointerButton { world_id: u64, button: u32, pressed: bool }
     Text { world_id: u64, text: str }
 }
@@ -148,6 +150,7 @@ pub enum ControlEvent {
 
 @derive(std.Json, std.Eq, std.Show)
 pub enum ControlError {
+    PendingPermission { req_id: u64 }
     UnknownWorld { world_id: u64 }
     UnknownOutput { output_id: u64 }
     UnknownWindow { win_id: u64 }
@@ -278,10 +281,8 @@ pub layer ControlBackend.Sim: ControlBackend {
 
     fn send_input(mut state: ControlSimState, req: ControlInputRequest) fails { ControlError } {
         if state.failure is .Some(err) { fail err.clone() }
-        let id = match req {
-            .Key { world_id, .. } | .PointerMotion { world_id, .. } |
-            .PointerButton { world_id, .. } | .Text { world_id, .. } => world_id,
-        }
+        let id = input_world(req)
+        if req is .Pause { .. } { fail .InvalidParams { detail: "pause requires input_batch" } }
         require_control_world(state, id)?
         state.inputs.push(req.clone())
     }
@@ -321,10 +322,15 @@ pub struct ControlBatchRequest {
     pub expect_seq: Option<u64> = .None
     pub guard_win_id: Option<u64> = .None
     pub guard_rect: Option<PixelRect> = .None
+    pub guard_margin: u32 = 0
+    pub guard_ignore_rects: Vec<PixelRect> = []
+    /// A target also makes pointer motion relative to this window.
+    pub target_win_id: Option<u64> = .None
 }
 
 @derive(std.Json, std.Show, std.Eq)
 pub struct ControlBatchResult {
+    pub stale_rects: Vec<PixelRect> = []
     pub applied: u32 = 0
     pub aborted: bool = false
     pub reason: Option<str> = .None
@@ -403,27 +409,57 @@ priv fn events_since(ring: ControlRing, since: u64, principal: u64) -> ControlEv
 
 priv struct DamageRecord { priv seq: u64, priv rects: Vec<PixelRect> }
 
-priv fn overlaps_guard(a: PixelRect, b: PixelRect) -> bool {
+priv fn overlaps_guard(a: PixelRect, b: PixelRect, margin: i64) -> bool {
     a.w != 0 && a.h != 0 && b.w != 0 && b.h != 0 &&
-        a.x.to_i64() < b.x.to_i64() + b.w.to_i64() && b.x.to_i64() < a.x.to_i64() + a.w.to_i64() &&
-        a.y.to_i64() < b.y.to_i64() + b.h.to_i64() && b.y.to_i64() < a.y.to_i64() + a.h.to_i64()
+        a.x.to_i64() < b.x.to_i64() + b.w.to_i64() + margin && b.x.to_i64() < a.x.to_i64() + a.w.to_i64() + margin &&
+        a.y.to_i64() < b.y.to_i64() + b.h.to_i64() + margin && b.y.to_i64() < a.y.to_i64() + a.h.to_i64() + margin
 }
 
-priv fn check_fresh(req: ControlBatchRequest, seq: u64, history: Vec<DamageRecord>) -> Option<str> {
-    let .Some(expected) = req.expect_seq else { return .None }
-    if expected == seq { return .None }
-    if expected > seq { return .Some("future sequence") }
-    let .Some(rect) = req.guard_rect else { return .Some("stale") }
-    if history.is_empty() || history[0].seq > expected + 1 { return .Some("damage history unavailable") }
-    for d in history {
-        if d.seq > expected && d.rects.any({ r => overlaps_guard(rect, r) }) { return .Some("stale") }
+priv fn covers_damage(mask: PixelRect, d: PixelRect) -> bool {
+    mask.x <= d.x && mask.y <= d.y && mask.x.to_i64() + mask.w.to_i64() >= d.x.to_i64() + d.w.to_i64() &&
+        mask.y.to_i64() + mask.h.to_i64() >= d.y.to_i64() + d.h.to_i64()
+}
+
+priv fn check_fresh(req: ControlBatchRequest, seq: u64, history: Vec<DamageRecord>, frame: PixelRect, mut result: ControlBatchResult) {
+    let .Some(expected) = req.expect_seq else { return }
+    if expected == seq { return }
+    if expected > seq { result.reason = .Some("future sequence"); return }
+    let full = PixelRect { x: 0, y: 0, w: frame.w, h: frame.h }
+    let rects: Vec<PixelRect> = []
+    if history.is_empty() || history[0].seq > expected + 1 || history[history.len() - 1].seq < seq { rects.push(full) }
+    else {
+        for d in history {
+            if d.seq <= expected { continue }
+            if d.rects.is_empty() { rects.push(full) }
+            for rect in d.rects { rects.push(rect) }
+        }
     }
-    .None
+    for rect in rects {
+        if req.guard_rect is .Some(guard) && !overlaps_guard(guard, rect, req.guard_margin.to_i64()) { continue }
+        if req.guard_ignore_rects.any({ mask => covers_damage(mask, rect) }) { continue }
+        result.stale_rects.push(rect)
+    }
+    if !result.stale_rects.is_empty() { result.reason = .Some("stale") }
+}
+
+priv fn batch_target(req: ControlBatchRequest) -> Option<u64> fails { ControlError } {
+    let target = req.guard_win_id
+    if req.target_win_id is .Some(id) {
+        if target.is_some() && target != .Some(id) { fail .InvalidParams { detail: "conflicting targets" } }
+        target = .Some(id)
+    }
+    for step in req.steps {
+        if step is .PointerMotion { target_win_id: .Some(id), .. } {
+            if target.is_some() && target != .Some(id) { fail .InvalidParams { detail: "conflicting targets" } }
+            target = .Some(id)
+        }
+    }
+    target
 }
 
 priv fn input_world(req: ControlInputRequest) -> u64 {
     match req {
-        .Key { world_id, .. } | .PointerMotion { world_id, .. } |
+        .Key { world_id, .. } | .PointerMotion { world_id, .. } | .PointerScroll { world_id, .. } | .Pause { world_id, .. } |
         .PointerButton { world_id, .. } | .Text { world_id, .. } => world_id,
     }
 }
@@ -482,9 +518,9 @@ priv fn resolve_control(mut q: PermissionHudQueue, caller: u64, locked: bool, re
 }
 
 /// Ask grants are scoped to this operation, including the MIME type and payload.
-priv fn clipboard_gate(mut wm: AgentWmState, cfg: AgentsConfig, locked: bool, caller: u64, human: bool, mime: str, text: Option<str>) -> Option<u64> fails { ControlError } {
+priv fn clipboard_gate(mut wm: AgentWmState, cfg: AgentsConfig, locked: bool, caller: u64, human: bool, mime: str, text: Option<str>) fails { ControlError } {
     if mime.is_empty() { fail .InvalidParams { detail: "empty MIME type" } }
-    if !human || caller == 1 { return .None }
+    if !human || caller == 1 { return }
     if locked { fail .BackendFailed { detail: "session locked" } }
     let operation = "clipboard:$mime:${std.json.encode(text)}"
     let ctx = agent_context(wm, cfg, caller, operation)
@@ -493,17 +529,7 @@ priv fn clipboard_gate(mut wm: AgentWmState, cfg: AgentsConfig, locked: bool, ca
         if text is .Some(value) { AgentControl.write_human_clipboard(mut ctx, value) catch { e => error = .Some(e) } }
         else { let _ = AgentControl.read_human_clipboard(mut ctx) catch { e => { error = .Some(e); "" } } }
     }
-    finish_gate(mut wm.queue, ctx, operation, error) catch {
-        e => {
-            if error is .Some(.PendingPermission { .. }) {
-                for p in wm.queue.pending {
-                    if p.request.world_id.raw == caller && p.operation == operation { return .Some(p.request.req_id) }
-                }
-            }
-            fail e
-        }
-    }
-    .None
+    finish_gate(mut wm.queue, ctx, operation, error)?
 }
 
 priv fn flush_events(mut state: ControlSimState) {
@@ -520,8 +546,7 @@ priv fn sim_events(mut state: ControlSimState, since: Option<u64>) -> ControlEve
 
 priv fn sim_clip(mut state: ControlSimState, world: u64, human: bool, mime: str, text: Option<str>) -> ControlClipboardResult fails { ControlError } {
     require_control_world(state, world)?
-    let pending_req_id = clipboard_gate(mut state.wm, state.policy, state.locked, state.status.principal_world_id, human, mime, text)?
-    if pending_req_id.is_some() { return ControlClipboardResult { pending_req_id } }
+    clipboard_gate(mut state.wm, state.policy, state.locked, state.status.principal_world_id, human, mime, text)?
     let dest = if human { 1u64 } else { world }
     let key = "$dest:$mime"
     if text is .Some(value) { state.clips.insert(key, value.clone()); return ControlClipboardResult {} }
@@ -531,16 +556,17 @@ priv fn sim_clip(mut state: ControlSimState, world: u64, human: bool, mime: str,
 priv fn sim_batch(mut state: ControlSimState, req: ControlBatchRequest) -> ControlBatchResult fails { ControlError } {
     check_batch(req, state.status.principal_world_id)?
     require_control_world(state, req.world_id)?
-    let .Some(win) = state.windows.find({ w => w.world_id == req.world_id && (if req.guard_win_id is .Some(id) { w.win_id == id } else { w.focused }) }) else {
-        fail .InvalidParams { detail: "no batch target" }
+    let target = batch_target(req)?
+    let .Some(win) = state.windows.find({ w => w.world_id == req.world_id && (if target is .Some(id) { w.win_id == id } else { w.focused }) }) else {
+        return ControlBatchResult { aborted: true, reason: .Some("target_lost") }
     }
     let result = ControlBatchResult { damage_seq: win.damage_seq }
+    if state.wm.controller.state.is_client_locked(ClientId { raw: win.client_id }) { result.reason = .Some("takeover") }
+    else { check_fresh(req, win.damage_seq, state.damage.lookup(win.win_id) ?? [], win.rect, mut result) }
+    if result.reason.is_some() { result.aborted = true; return result }
+    for w in mut state.windows { if w.world_id == req.world_id { w.focused = w.win_id == win.win_id } }
     for step in req.steps {
-        let history = state.damage.lookup(win.win_id) ?? []
-        let reason: Option<str> = if state.wm.controller.state.is_client_locked(ClientId { raw: win.client_id }) { .Some("takeover") }
-            else { check_fresh(req, win.damage_seq, history) }
-        if reason.is_some() { return ControlBatchResult { aborted: true, reason, ..result } }
-        state.inputs.push(step.clone())
+        if !(step is .Pause { .. }) { state.inputs.push(step.clone()) }
         result.applied += 1
     }
     result

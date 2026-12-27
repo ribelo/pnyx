@@ -26,7 +26,8 @@ priv fn rpc_code(method: str, params: str, mut state: ControlSimState) -> i32
 priv fn all_control_errors() -> Vec<(ControlError, i32)> {
     [
         (.InvalidParams { detail: "bad \"x\"" }, -32602)
-        (.UnknownWorld { world_id: 1 }, -32001)
+        (.PendingPermission { req_id: 17 }, -32001)
+        (.UnknownWorld { world_id: 1 }, -32007)
         (.UnknownOutput { output_id: 2 }, -32002)
         (.UnknownWindow { win_id: std.u64.MAX }, -32003)
         (.BlockedByTakeover { client_id: 4 }, -32004)
@@ -81,7 +82,7 @@ test "control RPC input and action reach the backend" {
         assert rpc_code("input", r#"{"Text":{"world_id":8,"text":"ż\n"}}"#, mut state)? == 0
         assert std.json.encode(state.inputs)
             == r#"[{"Key":{"world_id":8,"keycode":38,"pressed":true}},{"Text":{"world_id":8,"text":"ż\n"}}]"#
-        assert rpc_code("input", r#"{"Text":{"world_id":1,"text":"x"}}"#, mut state)? == -32001
+        assert rpc_code("input", r#"{"Text":{"world_id":1,"text":"x"}}"#, mut state)? == -32007
         assert state.inputs.len() == 2
 
         assert rpc_code("action", r#"{"action":"ToggleOverview"}"#, mut state)? == 0
@@ -231,7 +232,7 @@ test "ControlBackend.Socket drives a simulated backend over a live Unix socket" 
             client_ok?
             s
         }
-        assert std.json.encode(served.inputs) == r#"[{"PointerMotion":{"world_id":8,"x":-8.5,"y":0.25}}]"#
+        assert std.json.encode(served.inputs) == r#"[{"PointerMotion":{"world_id":8,"x":-8.5,"y":0.25,"target_win_id":null}}]"#
         assert std.json.encode(served.actions) == r#"["ToggleOverview"]"#
         assert served.shots == [(target, "rgba8")]
         assert local.inputs.is_empty()
@@ -348,15 +349,15 @@ test "clipboard policy uses the socket principal and resolves only on human auth
         let _ = ControlBackend.clipboard_set(mut state, 8, false, "text/plain", "mine")?
         assert ControlBackend.clipboard_get(mut state, 8, false, "text/plain")?.text == .Some("mine")
         assert (try ControlBackend.clipboard_get(mut state, 1, false, "text/plain")).is_err()
-        let pending: ControlClipboardResult = rpc_call("clipboard_set", r#"{"world_id":8,"target_human":true,"mime":"text/plain","text":"shared"}"#, mut state)?.decode_result()?
-        assert pending.pending_req_id == .Some(1) && pending.text.is_none()
+        let pending = rpc_call("clipboard_set", r#"{"world_id":8,"target_human":true,"mime":"text/plain","text":"shared"}"#, mut state)?.error()
+        assert pending is .Some(e) && e.code == ERR_PENDING_PERMISSION && control_error_from_rpc(e) == .PendingPermission { req_id: 1 }
         assert (try ControlBackend.resolve_permission(mut state, 1, "once")).is_err()
         state.status.principal_world_id = 1
         assert ControlBackend.pending_permissions(mut state)?.len() == 1
         ControlBackend.resolve_permission(mut state, 1, "once")?
         state.status.principal_world_id = 8
         assert ControlBackend.clipboard_set(mut state, 8, true, "text/plain", "shared")?.pending_req_id.is_none()
-        assert ControlBackend.clipboard_get(mut state, 8, true, "text/plain")?.pending_req_id == .Some(2)
+        assert (try ControlBackend.clipboard_get(mut state, 8, true, "text/plain")) is .Err(.PendingPermission { req_id: 2 })
         state.status.principal_world_id = 1
         ControlBackend.resolve_permission(mut state, 2, "session")?
         state.status.principal_world_id = 8
@@ -401,10 +402,55 @@ test "AF_UNIX memfd shot verifies the seal, exact size and digest before accepti
                 let state = control_fixture()
                 let result = provide { ControlBackend.Socket(path) } { try ControlBackend.shot(mut state, .Window { win_id: 17 }, "memfd_rgba8") }
                 worker.join()?
-                if mode == "sealed" || fallback {
+                if mode == "sealed" {
                     assert result is .Ok(shot) && shot.memfd_attached == !fallback && shot.bytes_base64 == .Some(std.enc.base64_str(pixels, .Standard))
                 } else { assert result.is_err() }
             }
         }
+    }
+}
+
+test "guard accumulates commits, expands margin, ignores covered damage and falls back to full frame" {
+    let state = control_fixture()
+    let a = PixelRect { x: 20, y: 7, w: 1, h: 2 }
+    let b = PixelRect { x: 8, y: 3, w: 5, h: 5 }
+    state.windows[0].damage_seq = 5
+    state.damage.insert(17, [DamageRecord { seq: 4, rects: [a] }, DamageRecord { seq: 5, rects: [b] }])
+    let batch = ControlBatchRequest { world_id: 8, guard_win_id: .Some(17), expect_seq: .Some(3), guard_rect: .Some(PixelRect { x: 0, y: 0, w: 20, h: 10 }),
+        steps: [.PointerScroll { world_id: 8, dx_x10: -15, dy_x10: 10 }] }
+    provide { ControlBackend.Sim } {
+        assert ControlBackend.input_batch(mut state, batch)?.stale_rects == [b]
+        batch.guard_margin = 1
+        assert ControlBackend.input_batch(mut state, batch)?.stale_rects == [a, b]
+        batch.guard_ignore_rects = [b]
+        assert ControlBackend.input_batch(mut state, batch)?.stale_rects == [a]
+        batch.guard_ignore_rects.push(a)
+        assert ControlBackend.input_batch(mut state, batch)?.applied == 1
+        batch.expect_seq = .Some(1)
+        assert ControlBackend.input_batch(mut state, batch)?.stale_rects == [PixelRect { x: 0, y: 0, w: 230, h: 110 }]
+    }
+}
+
+priv fn gated_examples() -> Vec<(str, str)> {
+    [
+        ("windows", "{}")
+        ("shot", r#"{"target":{"Window":{"win_id":17}},"format":"rgba8"}"#)
+        ("input", r#"{"Text":{"world_id":8,"text":"x"}}"#)
+        ("action", r#"{"action":"ToggleOverview"}"#)
+        ("input_batch", r#"{"world_id":8,"steps":[{"Pause":{"world_id":8,"ns":1}}]}"#)
+        ("clipboard_get", r#"{"world_id":8,"target_human":true,"mime":"text/plain"}"#)
+        ("clipboard_set", r#"{"world_id":8,"target_human":true,"mime":"text/plain","text":"x"}"#)
+    ]
+}
+
+test "all gated RPC verbs preserve PendingPermission as an error" {
+    let state = control_fixture()
+    state.failure = .Some(.PendingPermission { req_id: 52 })
+    provide { ControlBackend.Sim } {
+        for (verb, args) in gated_examples() {
+            let .Some(err) = rpc_call(verb, args, mut state)?.error() else { fail std.NotFound {} }
+            assert err.code == -32001 && control_error_from_rpc(err) == .PendingPermission { req_id: 52 }
+        }
+        assert state.inputs.is_empty() && state.actions.is_empty() && state.shots.is_empty()
     }
 }

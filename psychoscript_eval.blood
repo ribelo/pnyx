@@ -12,12 +12,14 @@ pub struct EvalCall {
 
 @derive(std.Json, std.Show)
 pub struct EvalResult {
+    pub pending_req_id: Option<u64> = .None
     pub value_json: str = "null"
     pub error: Option<str> = .None
     pub journal: Vec<EvalCall> = []
 }
 
 priv struct EvalState {
+    priv pending_req_id: Option<u64> = .None
     priv client: ControlSimState
     priv journal: Vec<EvalCall> = []
 }
@@ -106,6 +108,10 @@ priv layer EvalHost(held: std.sync.Shared<std.sync.Mutex<EvalState>>, cancelled:
             s.journal.push(EvalCall { ordinal, method: method.clone(), args_hash: std.enc.hex_str(std.hash.blake3(raw)), ok: result.is_ok() })
             match move result {
                 .Ok(value) => .Value { value: ps.str(value) },
+                .Err(.PendingPermission { req_id }) => {
+                    s.pending_req_id = .Some(req_id)
+                    .Fail { failure: ps.failure("PendingPermission", "pending_req_id=$req_id") }
+                }
                 .Err(e) => .Fail { failure: ps.failure("ControlError", control_error_message(e)) },
             }
         })
@@ -115,6 +121,21 @@ priv layer EvalHost(held: std.sync.Shared<std.sync.Mutex<EvalState>>, cancelled:
     fn resolve(_ns: str, _path: Vec<str>) -> ps.Resolved { .Missing { failure: ps.failure("NotFound", "no namespaces") } }
     fn module(_name: str) -> ps.ModuleSource { .Missing { failure: ps.failure("ModuleNotFound", "no modules") } }
     fn fetch(_req: ps.FetchRequest) -> ps.FetchResponse { .Unhandled }
+}
+
+/// The event is data, never a script fragment. Hooks execute in the caller's
+/// confined VM, with the same principal, fuel and cancellation as plain eval.
+@derive(std.Json)
+pub enum BleedScriptHook {
+    OnWindowMap { world_id: u64, win_id: u64, app_id: str }
+    OnFocusChange { world_id: u64, win_id: Option<u64> }
+    RunScript { path: str }
+}
+
+pub fn eval_hook(mut client: ControlSimState, hook: BleedScriptHook, source: str, fuel: u64, cancelled: std.sync.Atomic<bool>) -> EvalResult
+    needs { ControlBackend, std.sys.Clock } {
+    let event = std.json.encode(std.json.encode(hook))
+    eval_script(mut client, "const event = JSON.parse($event);\n$source", fuel, cancelled)
 }
 
 /// Cooperative cancellation between calls; max_steps bounds even scripts that never call out.
@@ -137,7 +158,7 @@ pub fn eval_script(mut client: ControlSimState, source: str, fuel: u64, cancelle
     })
     std.sync.Shared.release_mutex(move held)
     client = state.client
-    let result = EvalResult { journal: state.journal }
+    let result = EvalResult { journal: state.journal, pending_req_id: state.pending_req_id }
     match outcome.result {
         .Done { value } => result.value_json = value.text() ?? "null",
         .Failed { error } => result.error = .Some("${error.kind}: ${error.message}"),
