@@ -236,9 +236,9 @@ test "workspace algorithms stay behind the boundary" {
         let files = std.sys.Fs.list(".")?
         let checked: u64 = 0
         for f in files {
-            if !f.name.ends_with(".blood") || f.name == "workspace_layout.blood" || f.name == "layout_laws_tests.blood" { continue }
+            if !f.name.ends_with(".blood") || f.name == "workspace_layout.blood" || f.name.ends_with("_tests.blood") { continue }
             let code = std.sys.Fs.read_text(f.name)?.replace(" ", "").replace("\n", "").replace("\t", "")
-            for pattern in [".Scrolling(", ".Dwindle(", ".Master(", ".Monocle("] { assert !code.contains(pattern) }
+            for pattern in [".Scrolling(", ".Dwindle(", ".Master(", ".Monocle(", ".kind()==", ".kind()!=", ".kind(){"] { assert !code.contains(pattern) }
             checked += 1
         }
         assert checked > 0
@@ -558,11 +558,15 @@ test "scrolling keeps the selected tab, expels to the right and settles the came
         let _ = l.op(.Some(tid(1)), .ConsumeIntoColumn)
         let _ = l.op(.None, .ToggleColumnTabbed)
         assert l.arrange(r, 0).len() == 3
-        assert l.op(.None, .FocusDir(.Down)) == .Some(tid(2))
+        let across: Direction = if axis is .Horizontal { .Down } else { .Right }
+        let along: Direction = if axis is .Horizontal { .Right } else { .Down }
+        let back: Direction = if axis is .Horizontal { .Left } else { .Up }
+        assert l.navigate(tid(1), along) == .Tile(tid(3))
+        assert l.op(.None, .FocusDir(across)) == .Some(tid(2))
         assert l.arrange(r, 0)[0].win_id == wid(2)
-        assert l.move_tile(tid(2), .Down) == .Some(.Down)
+        assert l.move_tile(tid(2), across) == .Some(across)
         let _ = l.op(.None, .ExpelFromColumn)
-        assert l.arrange(r, 0).len() == 4 && l.navigate(tid(2), .Left) == .Tile(tid(1))
+        assert l.arrange(r, 0).len() == 4 && l.navigate(tid(2), back) == .Tile(tid(1))
         assert l.resize(tid(1), 0.25, 0.25)
         assert l.tiles()[0].width_spec == .Proportion { ratio: 0.75 }
     }
@@ -672,4 +676,39 @@ test "Desk ring spans switches and floating while rebase respects a later live s
     let rebased = stub_rebase(first, d)
     assert rebased.locate(tid(1)).is_none() && rebased.focus == tid(2)
     assert stub_rebase(rebased, floated).locate(tid(1)).is_some()
+}
+
+test "SwapMaster promotes secondary masters and slaves and demotes primary" {
+    let l = WorkspaceLayout.from_tiles(.Master, [one_tile(1), one_tile(2), one_tile(3), one_tile(4)], .None)
+    let _ = l.op(.None, .IncMasterCount(1))
+    let _ = l.op(.Some(tid(2)), .SwapMaster)
+    assert [t.id.raw for t in l.tiles()] == [2, 1, 3, 4]
+    let _ = l.op(.Some(tid(4)), .SwapMaster)
+    assert [t.id.raw for t in l.tiles()] == [4, 1, 3, 2]
+    let _ = l.op(.Some(tid(4)), .SwapMaster)
+    assert [t.id.raw for t in l.tiles()] == [3, 1, 4, 2]
+}
+
+test "scrolling refuses fullscreen consume on either side and isolates a fullscreen sibling" {
+    let full = one_tile(2)
+    full.fullscreen = true
+    let pairs: Vec<Vec<Tile>> = [[one_tile(1), full.clone()], [full.clone(), one_tile(1)]]
+    for pair in pairs {
+        let l = WorkspaceLayout.from_tiles(.Scrolling, pair, .Some(pair[0].id))
+        let _ = l.op(.None, .ConsumeIntoColumn)
+        assert l.navigate(pair[0].id, .Right) == .Tile(pair[1].id)
+    }
+    let l = WorkspaceLayout.from_tiles(.Scrolling, [one_tile(1), one_tile(2)], .Some(tid(1)))
+    let _ = l.op(.None, .ConsumeIntoColumn)
+    let .Scrolling(s) = l else { assert false; return }
+    s.columns[0].tiles[1] = move full
+    let l = WorkspaceLayout.Scrolling(move s)
+    let shown = l.arrange(law_view(), 12)
+    assert shown.len() == 1 && shown[0].tile_id == tid(2) && shown[0].rect == law_view()
+}
+
+test "empty stacks and huge outer gaps preserve valid insets" {
+    let r = PixelRect { x: 0, y: 0, w: 1, h: 2 }
+    assert outer_gap(r, std.u32.MAX, 0) == 0 && inset_slot(r, std.u32.MAX.to_i64()) == r
+    for kind in law_kinds() { assert WorkspaceLayout.new(kind).arrange(r, std.u32.MAX).is_empty() }
 }

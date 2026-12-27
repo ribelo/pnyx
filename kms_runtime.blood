@@ -580,6 +580,18 @@ priv fn kms_present(mut h: KmsHead, mut r: BleedRuntime) needs { bwl.SocketIo } 
     frame_rendered(mut r, h.id, h.seq)
 }
 
+/// Sample only the owning head, after its scene has refreshed the hit list.
+/// Hidden clients still need their pacing and presentation feedback resolved.
+priv fn kms_human_visibility(mut r: BleedRuntime, output: OutputId, awake: bool) needs { bwl.SocketIo } {
+    for w in r.windows {
+        if w.world != 1 || human_output(r, w.id) != .Some(output) { continue }
+        let surface = surface_of(w.id)
+        let visible = awake && !r.keys.locked && r.hits.any({ h => h.0 == w.id && h.2 == output })
+        r.c.set_window_visible(surface, visible) ?? ()
+        if !visible && r.c.surface_commit(surface) is .Some(commit) { r.c.present_commit(surface, commit, .Discarded) }
+    }
+}
+
 priv fn kms_redraw(mut k: KmsRuntime, mut r: BleedRuntime, raw: u64)
     needs { Renderer, Display, KmsIo, BleedVk, BleedHw, bwl.SocketIo } fails { RendererError, DisplayError, LayoutError } {
     let .Some(card) = k.card else { return }
@@ -591,6 +603,9 @@ priv fn kms_redraw(mut k: KmsRuntime, mut r: BleedRuntime, raw: u64)
             let visible = awake && ((r.overview || r.agents.peek == .Some(w.world)) && agent_focus(r, w.world) == .Some(w.id) || portal_visible(r,w))
             r.c.set_window_visible(surface_of(w.id), visible) ?? ()
         }
+    }
+    for h in k.heads {
+        if k.paused || h.sleeping || r.keys.locked { kms_human_visibility(mut r, h.id, false) }
     }
     if k.paused { return }
     let damage = r.dirty
@@ -607,6 +622,7 @@ priv fn kms_redraw(mut k: KmsRuntime, mut r: BleedRuntime, raw: u64)
             }
         }
         let scene = kms_build(mut r, h)?
+        kms_human_visibility(mut r, h.id, true)
         let shown: Vec<(bwl.SurfaceId, u64)> = []
         for w in r.windows {
             if !(scene.draws.quads.any { q => q.buffer_id == w.buffer }) { continue }

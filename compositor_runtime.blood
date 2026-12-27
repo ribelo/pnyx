@@ -105,7 +105,7 @@ pub linear struct BleedRuntime {
     priv executable: str = "/proc/self/exe"
     priv pending_vt: Option<u32> = .None
     priv keys: KeyMachine = KeyMachine.new()
-    priv tile_springs: Map<TileId, RectSpringTrack> = Map.new()
+    priv tile_springs: Map<TileId, (OutputId, RectSpringTrack)> = Map.new()
     priv cameras: Vec<(OutputId, SpringTrack)> = []
     priv zoom: CameraZoomTrack
     priv factor: f32 = 1.0
@@ -181,15 +181,26 @@ priv fn apply_layout_config(mut layout: LayoutState, config: LayoutConfig) fails
     layout.pseudo_width = config.default_pseudotile_width
     layout.pseudo_height = config.default_pseudotile_height
     for i in 0..layout.outputs.len() {
-        if layout.outputs[i].workspaces.is_empty() { continue }
         let output = layout.outputs[i].id
-        let change_default = layout.outputs[i].default_layout != config.default_layout
+        let previous = layout.outputs[i].default_layout
         layout.outputs[i].default_layout = config.default_layout
         layout.outputs[i].orientation = config.master_orientation
-        if config.workspace_policy == .Static { layout.ensure_static_workspaces(output, 1)? }
-        else { layout.set_workspace_policy(output, .Dynamic)? }
+        layout.outputs[i].workspace_policy = config.workspace_policy
+        if layout.outputs[i].workspaces.is_empty() { continue }
+        if config.workspace_policy == .Static {
+            let count = config.static_workspace_count.to_u64()
+            layout.ensure_static_workspaces(output, count)?
+            // Never drop occupied workspaces or a disconnected output's leases.
+            while layout.outputs[i].workspaces.len() > count {
+                let last = layout.outputs[i].workspaces.len() - 1
+                let ws: view WorkspaceState = layout.outputs[i].workspaces[last]
+                if !ws.columns.is_empty() || is_lent(layout, ws.id) || !ws.layout.uses(config.default_layout) && !ws.layout.uses(previous) { break }
+                let _ = layout.outputs[i].workspaces.try_pop()
+                layout.outputs[i].active_workspace = std.num.min(layout.outputs[i].active_workspace, last - 1)
+            }
+        } else { layout.set_workspace_policy(output, .Dynamic)? }
         for w in 0..layout.outputs[i].workspaces.len() {
-            if change_default { switch_layout(mut layout, i, w, config.default_layout) }
+            if layout.outputs[i].workspaces[w].layout.uses(previous) { switch_layout(mut layout, i, w, config.default_layout) }
             layout.outputs[i].workspaces[w].layout.set_master_orientation(config.master_orientation)
         }
         refresh_output(mut layout.outputs[i])
@@ -199,7 +210,7 @@ priv fn apply_layout_config(mut layout: LayoutState, config: LayoutConfig) fails
 /// Rectangles are output-local. The desktop shell translates by its usable
 /// area's origin after the scene has sampled the tracks.
 priv fn sync_tile_springs(mut r: BleedRuntime) {
-    let tracks: Map<TileId, RectSpringTrack> = Map.new()
+    let tracks: Map<TileId, (OutputId, RectSpringTrack)> = Map.new()
     let spring = motion.Spring { duration: 0.26, bounce: 0.0 }
     for o in r.layout.outputs {
         if !o.connected { continue }
@@ -209,10 +220,12 @@ priv fn sync_tile_springs(mut r: BleedRuntime) {
             // Layer-shell reservations can change between the initial configure
             // and first draw. Never animate from a provisional, unseen size.
             let shown = r.windows.any { w => w.id == p.win_id && w.presented }
-            let track = if shown { r.tile_springs.remove(p.tile_id) ?? RectSpringTrack.at_rest(spring, p.rect) }
-                else { RectSpringTrack.at_rest(spring, p.rect) }
+            let track = match r.tile_springs.remove(p.tile_id) {
+                .Some((output, prior)) if shown && output == o.id => move prior,
+                _ => RectSpringTrack.at_rest(spring, p.rect),
+            }
             track.retarget(r.now, p.rect)
-            tracks.insert(p.tile_id, move track)
+            tracks.insert(p.tile_id, (o.id, move track))
         }
     }
     r.tile_springs = move tracks
@@ -223,7 +236,7 @@ priv fn sample_tile_rects(r: BleedRuntime, output: OutputId) -> Map<WinId, Pixel
     let o: view OutputState = r.layout.outputs[holding_output(r.layout, output)?]
     for col in o.workspaces[o.active_workspace].columns {
         for w in col.windows {
-            if r.tile_springs.get_view(w.tile.id) is .Some(track) { rects.insert(w.win_id, track.sample(r.now)) }
+            if r.tile_springs.get_view(w.tile.id) is .Some(t) && t.0 == output { rects.insert(w.win_id, t.1.sample(r.now)) }
         }
     }
     rects
@@ -1122,7 +1135,7 @@ priv fn frame_rendered(mut r: BleedRuntime, output: OutputId, seq: u64) needs { 
 
 priv fn animating(r: BleedRuntime) -> bool {
     for id in r.tile_springs.keys_view() {
-        if r.tile_springs.get_view(id) is .Some(t) && t.is_active(r.now) { return true }
+        if r.tile_springs.get_view(id) is .Some(t) && t.1.is_active(r.now) { return true }
     }
     r.cameras.any({ t => t.1.is_active(r.now) }) || r.zoom.is_active(r.now) || animate_agents(r)
 }
@@ -1215,12 +1228,15 @@ priv fn control_windows(r: BleedRuntime) -> Vec<ControlWindowInfo> {
             }
         }
         let focus = agent_focus(r, w.world)
-        let hit = r.hits.find { h => h.0 == w.id && h.2.raw == output_id }
+        let hit = r.hits.find { h => h.0 == w.id && (w.world != 1 || h.2.raw == output_id) }
         let occluded = hit.is_none()
         let rect = w.rect
         if hit is .Some((_, shown, output)) {
             rect = shown
             rect.x = rect.x.saturating_sub(output_origin(r.layout, output))
+        } else if w.world != 1 && agent_projection(r, w) is .Some(slot) {
+            occluded = false
+            rect = slot
         }
         windows.push(ControlWindowInfo { win_id: w.id.raw, client_id: snap.client_id.raw, damage_seq: w.damage_seq, world_id: w.world, output_id, workspace_id,
             app_id: snap.app_id, title: snap.title, rect, focused: focus == .Some(w.id), floating: r.is_float(w.id), pinned, fullscreen, occluded })

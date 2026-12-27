@@ -439,13 +439,14 @@ pub fn rebase_desk(snapshot: DeskSnapshot, live: DeskSnapshot) -> DeskSnapshot {
     for i in 0..live.layout.outputs.len() {
         let o: view OutputState = live.layout.outputs[i]
         if o.workspaces.is_empty() { continue }
-        let .Some(home) = d.layout.outputs.find_index({ dst => dst.id == o.id }) else { continue }
+        let .Some(live_home) = d.layout.outputs.find_index({ dst => dst.id == o.id }) else { continue }
         for ws in o.workspaces {
             // Prune by member, not the visible head. A restored group can
             // already own just part of a live group, including hidden parents.
             let incoming = ws.clone()
             for id in kept.items_view() { let _ = incoming.layout.unmap_window(id) }
             if incoming.layout.tiles().is_empty() { continue }
+            let home = workspace_home(d.layout, ws.id) ?? live_home
             let dest = workspace_index(d.layout.outputs[home], ws.id)
             if dest.is_none() {
                 dest = .Some(d.layout.outputs[home].workspaces.len())
@@ -454,7 +455,7 @@ pub fn rebase_desk(snapshot: DeskSnapshot, live: DeskSnapshot) -> DeskSnapshot {
                 continue
             }
             let at = dest ?? 0
-            let saved = d.layout.outputs[home].workspaces[at].layout.focused_tile()
+            let preferred = d.layout.outputs[home].workspaces[at].layout.rebase_focus(ws.layout)
             if d.layout.outputs[home].workspaces[at].columns.is_empty() && topology {
                 d.layout.outputs[home].workspaces[at] = move incoming
                 sync_layout(mut d.layout, home, at)
@@ -477,14 +478,11 @@ pub fn rebase_desk(snapshot: DeskSnapshot, live: DeskSnapshot) -> DeskSnapshot {
                 let pos = std.num.min(index, d.layout.outputs[home].workspaces[at].columns.len())
                 layout_insert_at(mut d.layout.outputs[home].workspaces[at].columns, pos, move group)
             }
-            let preferred = if ws.layout.kind() == .Scrolling && d.layout.outputs[home].workspaces[at].layout.kind() == .Scrolling {
-                ws.layout.focused_tile()
-            } else { saved }
             sync_columns(mut d.layout.outputs[home], at)
             let _ = d.layout.outputs[home].workspaces[at].layout.focus(preferred)
             sync_layout(mut d.layout, home, at)
         }
-        compact_workspaces(mut d.layout, home)
+        compact_workspaces(mut d.layout, live_home)
     }
     for w in live.floats.windows { if !kept.contains(w.win_id) { d.floats.windows.push(w.clone()) } }
     for pad in live.floats.scratchpads { if !kept.contains(pad.win_id) { d.floats.scratchpads.push(pad.clone()) } }
@@ -529,7 +527,8 @@ priv fn reduce_desk(mut d: DeskSnapshot, mut ring: DeskUndoRing, a: BleedAction)
         .SetWorkspaceLayout { layout } => d.layout.set_workspace_layout(layout)?,
         .CycleWorkspaceLayout => d.layout.cycle_workspace_layout()?,
         .FocusDirection { dir } | .MoveDirection { dir } => {
-            if a is .FocusDirection { .. } { d.layout.focus_direction(dir)? } else { d.layout.move_direction(dir)? }
+            let changed = if a is .FocusDirection { .. } { d.layout.try_focus_direction(dir)? } else { d.layout.try_move_direction(dir)? }
+            if !changed { return }
             d.floats.set_focus_layer(d.layout, active_ws(d.layout), .Tiled)?
         }
         .ToggleSplit => d.layout.layout_op(.ToggleSplit)?,

@@ -166,11 +166,13 @@ priv fn axis_len(r: PixelRect, x_axis: bool) -> i64 {
 }
 
 priv fn outer_gap(r: PixelRect, gap: u32, count: u64) -> i64 {
+    if count == 0 { return 0 }
     let span = std.num.min(r.w, r.h).to_i64()
-    std.num.min(gap.to_i64(), std.num.max(0i64, span - count.to_i64()) / (std.num.max(count.to_i64(), 1i64) + 1))
+    std.num.min(gap.to_i64(), std.num.max(0i64, span - count.to_i64()) / (count.to_i64() + 1))
 }
 
-priv fn inset_slot(r: PixelRect, g: i64) -> PixelRect {
+priv fn inset_slot(r: PixelRect, gap: i64) -> PixelRect {
+    let g = std.num.clamp(gap, 0i64, std.num.max(0i64, std.num.min(r.w, r.h).to_i64() - 1) / 2)
     axis_slice(axis_slice(r, true, g, r.w.to_i64() - 2 * g), false, g, r.h.to_i64() - 2 * g)
 }
 
@@ -270,6 +272,7 @@ priv fn ScrollingLayout.column_op(mut s: ScrollingLayout, id: TileId, op: Layout
     match op {
         .ToggleColumnTabbed => { s.columns[i].tabbed = !s.columns[i].tabbed },
         .ConsumeIntoColumn if i + 1 < s.columns.len() => {
+            if s.fullscreen_neighbor(i).is_some() { return }
             if s.detach(i + 1, 0) is .Some(t) { s.columns[i].tiles.push(move t) }
         },
         .ExpelFromColumn if n > 1 => {
@@ -281,7 +284,8 @@ priv fn ScrollingLayout.column_op(mut s: ScrollingLayout, id: TileId, op: Layout
 
 priv fn ScrollingLayout.neighbor(s: ScrollingLayout, id: TileId, dir: Direction) -> NavResult {
     let .Some((i, j)) = s.locate(id) else { return .Edge(dir) }
-    if !lateral(dir) { return stack_nav(s.columns[i].tiles, j, dir) }
+    let along_strip = if s.axis is .Horizontal { lateral(dir) } else { !lateral(dir) }
+    if !along_strip { return stack_nav(s.columns[i].tiles, j, dir) }
     let k = i
     while true {
         if backwards(dir) {
@@ -314,10 +318,11 @@ priv fn ScrollingLayout.project(s: ScrollingLayout, r: PixelRect, gap: u32, mut 
             .FixedPx { px } => px.to_i64(),
             .Proportion { ratio } => ((view_px - g).to_f64() * std.num.clamp(ratio.to_f64(), 0.0, 1.0)).to_i64() - g,
         }
-        let size = if c.tiles[0].fullscreen { view_px } else { std.num.clamp(want, 1i64, view_px - 2 * g) }
+        let full = c.tiles.any { t => t.fullscreen && !t.minimized }
+        let size = if full { view_px } else { std.num.clamp(want, 1i64, view_px - 2 * g) }
         spans.push(MainSpan { start: at, size })
         if s.focused is .Some(id) && tile_index(c.tiles, id).is_some() {
-            let margin = if c.tiles[0].fullscreen { 0i64 } else { g }
+            let margin = if full { 0i64 } else { g }
             camera = std.num.clamp(camera, at + size + margin - view_px, at - margin)
         }
         at += size + g
@@ -328,13 +333,17 @@ priv fn ScrollingLayout.project(s: ScrollingLayout, r: PixelRect, gap: u32, mut 
         if span.size == 0 { continue }
         let col: view ScrollingColumn = s.columns[i]
         let strip = axis_slice(r, x, span.start - camera, span.size)
+        if col.tiles.find({ t => t.fullscreen && !t.minimized }) is .Some(full) {
+            place_tile(mut out, full, strip)
+            continue
+        }
         let count = if col.tabbed { 1i64 } else { visible_count(col.tiles).to_i64() }
         let index = 0i64
         for j in 0..col.tiles.len() {
             let t: view Tile = col.tiles[j]
             if t.minimized || (col.tabbed && visible_slot(col.tiles, col.focused_slot) != .Some(j)) { continue }
             let across = cross_span(axis_len(r, !x), g, count, index)
-            place_tile(mut out, t, if t.fullscreen { strip } else { axis_slice(strip, !x, across.start, across.size) })
+            place_tile(mut out, t, axis_slice(strip, !x, across.start, across.size))
             index += 1
         }
     }
@@ -371,9 +380,15 @@ priv fn MasterLayout.project(m: MasterLayout, r: PixelRect, gap: u32, mut out: V
 }
 
 priv fn MasterLayout.exchange(mut m: MasterLayout, id: TileId) {
-    if m.masters.is_empty() || m.slaves.is_empty() { return }
-    let i = tile_index(m.slaves, id) ?? 0
+    if m.masters.is_empty() { return }
     let old = m.masters[0].clone()
+    if tile_index(m.masters, id) is .Some(k) && k > 0 {
+        m.masters[0] = m.masters[k].clone()
+        m.masters[k] = move old
+        return
+    }
+    if m.slaves.is_empty() || (old.id != id && tile_index(m.slaves, id).is_none()) { return }
+    let i = tile_index(m.slaves, id) ?? 0
     m.masters[0] = m.slaves[i].clone()
     m.slaves[i] = move old
 }
@@ -913,7 +928,7 @@ priv fn import_columns(mut ws: WorkspaceState, axis: ScrollAxis) {
         }
     }
     let chosen = ws.layout.focus(preferred)
-    if chosen != preferred {
+    if chosen != preferred && chosen.is_some() {
         ws.focused_column = .None
         for i in 0..ws.columns.len() {
             if ws.columns[i].windows.find_index({ w => chosen == .Some(w.tile.id) }) is .Some(j) {
@@ -937,6 +952,8 @@ priv fn export_columns(mut ws: WorkspaceState, mut next: u64) {
     let old = std.mem.take(mut ws.columns)
     ws.focused_column = .None
     let focus = ws.layout.focused_tile()
+    // The compatibility cursor is structural, not a promise of visible focus.
+    if focus.is_none() && !ws.layout.tiles().is_empty() { ws.focused_column = .Some(0) }
     if ws.layout is .Scrolling(s) {
         ws.camera_main_px = s.camera_main_px
         for c in s.columns {
@@ -948,9 +965,32 @@ priv fn export_columns(mut ws: WorkspaceState, mut next: u64) {
         return
     }
     ws.camera_main_px = 0
-    for tile in ws.layout.tiles() {
+    let tiles = ws.layout.tiles()
+    // While fullscreen owns a saved slot, preserve the complete home stack
+    // in the compatibility index. Native geometry still acts on each tile.
+    let claimed: Vec<ColumnId> = []
+    for col in old {
+        for w in col.windows { if w.saved_placement is .Some(p) { claimed.push(p.column_id) } }
+    }
+    for tile in tiles {
         let id = ColumnId { raw: next }
-        if old.find({ col => col.windows[0].tile.id == tile.id }) is .Some(c) { id = c.id } else { next += 1 }
+        if old.find({ col => col.windows.any { w => w.tile.id == tile.id } }) is .Some(c) {
+            if claimed.contains(c.id) && c.windows.len() > 1 {
+                if ws.columns.any({ prior => prior.id == c.id }) { continue }
+                let stack = ColumnState { id: c.id, width_spec: c.width_spec, tabbed: c.tabbed, windows: [] }
+                for w in c.windows {
+                    let .Some(i) = tile_index(tiles, w.tile.id) else { continue }
+                    if focus == .Some(w.tile.id) {
+                        ws.focused_column = .Some(ws.columns.len())
+                        stack.focused_slot = stack.windows.len()
+                    }
+                    stack.windows.push(mirror_tile(tiles[i], old))
+                }
+                ws.columns.push(move stack)
+                continue
+            }
+            if c.windows[0].tile.id == tile.id { id = c.id } else { next += 1 }
+        } else { next += 1 }
         if focus == .Some(tile.id) { ws.focused_column = .Some(ws.columns.len()) }
         ws.columns.push(ColumnState { id, width_spec: tile.width_spec, windows: [mirror_tile(tile, old)] })
     }
@@ -961,18 +1001,96 @@ priv fn layout_camera(l: WorkspaceLayout) -> i32 {
     0
 }
 
-/// Allocate globally unique column ids on a return to the scrolling strip.
-priv fn number_columns(mut l: WorkspaceLayout, mut next: u64) {
-    let owned = std.mem.replace(mut l, WorkspaceLayout.new(.Monocle))
-    l = match move owned {
+/// Restore strip identities by tile, not traversal order. Fullscreen claims
+/// refer to these ids even while another algorithm owns the workspace.
+pub fn WorkspaceLayout.rebuild(l: WorkspaceLayout, kind: LayoutKind, axis: ScrollAxis, old: Vec<ColumnState>, mut next: u64) -> WorkspaceLayout {
+    let result = WorkspaceLayout.from_tiles(kind, l.tiles(), l.focused_tile(), axis)
+    match move result {
         .Scrolling(s) => {
-            for c in mut s.columns { c.id = ColumnId { raw: next }; next += 1 }
+            let flat = std.mem.take(mut s.columns)
+            for c in move flat {
+                let tile = c.tiles[0].id
+                if old.find({ col => col.windows.any { w => w.tile.id == tile } }) is .Some(prior) {
+                    if s.columns.any({ saved => saved.id == prior.id }) { continue }
+                    c.id = prior.id
+                    c.tabbed = prior.tabbed
+                    if prior.windows.len() > 1 {
+                        c.tiles = [w.tile.clone() for w in prior.windows]
+                        c.focused_slot = prior.focused_slot
+                    }
+                } else { c.id = ColumnId { raw: next }; next += 1 }
+                s.columns.push(move c)
+            }
             s.next_column = next
             .Scrolling(move s)
         },
         other => move other,
     }
 }
+
+pub fn WorkspaceLayout.uses(l: WorkspaceLayout, kind: LayoutKind) -> bool { l.kind() == kind }
+
+pub fn WorkspaceLayout.next_kind(l: WorkspaceLayout) -> LayoutKind {
+    match l.kind() {
+        .Scrolling => .Dwindle, .Dwindle => .Master, .Master => .Monocle, .Monocle => .Scrolling,
+    }
+}
+
+pub fn WorkspaceLayout.rebase_focus(l: WorkspaceLayout, live: WorkspaceLayout) -> Option<TileId> {
+    if l is .Scrolling(_) && live is .Scrolling(_) { return live.focused_tile() }
+    l.focused_tile()
+}
+
+pub fn WorkspaceLayout.camera_delta(l: WorkspaceLayout, rect: PixelRect, gap: u32, sample: i32) -> i64 {
+    if l is .Scrolling(s) {
+        let scratch: Vec<TilePlacement> = []
+        return s.project(rect, gap, mut scratch).to_i64() - sample.to_i64()
+    }
+    0
+}
+
+priv fn ScrollingLayout.fullscreen_neighbor(s: ScrollingLayout, i: u64) -> Option<WinId> {
+    if i + 1 >= s.columns.len() { return .None }
+    for k in i..i + 2 {
+        for t in s.columns[k].tiles { if t.fullscreen { return t.active_window() } }
+    }
+    .None
+}
+
+/// Keep the Desk error contract, and reserve ids before splitting a column.
+pub fn WorkspaceState.edit_column(mut ws: WorkspaceState, op: LayoutOp, next: u64) fails { LayoutError } {
+    let .Scrolling(s) = ws.layout else { return }
+    let .Some(id) = s.focused else { return }
+    let .Some((i, j)) = s.locate(id) else { return }
+    if op is .ConsumeIntoColumn && s.fullscreen_neighbor(i) is .Some(win_id) { fail .FullscreenColumn { win_id } }
+    let focus = id
+    let n = s.columns[i].tiles.len()
+    if op is .ConsumeIntoColumn && i + 1 < s.columns.len() {
+        let source = s.columns[i + 1].id
+        let slot = frame_slot(ws, source, 0)
+        close_frame_slot(mut ws, source, slot)
+    }
+    if op is .ExpelFromColumn && n > 1 {
+        if j + 1 == n { focus = s.columns[i].tiles[j - 1].id }
+        let source = s.columns[i].id
+        let slot = frame_slot(ws, source, n - 1)
+        close_frame_slot(mut ws, source, slot)
+        reserve_column_ids(mut ws.layout, next)
+    }
+    let _ = ws.layout.op(.Some(focus), op)
+}
+
+pub fn WorkspaceState.close_member(mut ws: WorkspaceState, column: u64, slot: u64, id: WinId, axis: ScrollAxis, mut next: u64) {
+    let t: view Tile = ws.columns[column].windows[slot].tile
+    if ws.layout is .Scrolling(_) && t.members.len() == 1 && t.swallowed.is_empty() {
+        let _ = take_window(mut ws, column, slot)
+        import_columns(mut ws, axis)
+    } else {
+        let _ = ws.layout.unmap_window(id)
+        export_columns(mut ws, mut next)
+    }
+}
+
 priv fn reserve_column_ids(mut l: WorkspaceLayout, next: u64) {
     let owned = std.mem.replace(mut l, WorkspaceLayout.new(.Monocle))
     l = match move owned {

@@ -1491,3 +1491,50 @@ test "minimize and pseudotile preserve membership on every algorithm" {
         assert l.compute_tile_geometry(oid(1), 0)? == [p]
     }
 }
+
+test "Dynamic compaction retains empty Static leases across two unplugged heads" {
+    let l = test_layout(3)?
+    l.ensure_static_workspaces(oid(2), 3)?
+    let ids = [w.id for w in l.outputs[1].workspaces]
+    l.disconnect_output(oid(2))?
+    l.map_window(oid(1), wid(1), HALF)?
+    l.unmap_window(wid(1))?
+    for id in ids { assert workspace_home(l, id) == .Some(0) }
+    l.disconnect_output(oid(1))?
+    for id in ids { assert workspace_home(l, id) == .Some(2) }
+    let _ = l.reconnect_output(test_monitor(2))?
+    assert [w.id for w in l.outputs[1].workspaces] == ids && focus_holds(l)
+}
+
+test "minimize exhausts visible tiles before restoring the newest on every layout" {
+    for kind in [LayoutKind.Scrolling, .Dwindle, .Master, .Monocle] {
+        let l = test_layout(1)?
+        l.set_workspace_layout(kind)?
+        for id in 1..=2 { l.map_window(oid(1), wid(id), HALF)? }
+        l.layout_op(.ToggleMinimize)?
+        assert l.focused_window() == .Some(wid(1)) && l.compute_geometry(oid(1), 0)?.len() == 1
+        l.layout_op(.ToggleMinimize)?
+        assert focus_holds(l) && l.focused_window().is_none() && l.compute_geometry(oid(1), std.u32.MAX)?.is_empty()
+        assert l.outputs[0].workspaces[0].layout.focused_tile().is_none()
+        l.layout_op(.ToggleMinimize)?
+        assert l.focused_window() == .Some(wid(1)) && l.compute_geometry(oid(1), 0)?.len() == 1
+        l.unmap_window(wid(1))?
+        l.layout_op(.ToggleMinimize)?
+        assert focus_holds(l) && l.focused_window() == .Some(wid(2))
+    }
+}
+
+test "fullscreen returns to the exact stacked column after visiting all layouts" {
+    let l = test_layout(1)?
+    for id in 1..=4 { l.map_window(oid(1), wid(id), HALF)? }
+    l.focus_column_delta(-2)?
+    l.consume_into_column()?
+    l.consume_into_column()?
+    let home = l.outputs[0].workspaces[0].columns[1].id
+    l.toggle_fullscreen(wid(4))?
+    for kind in [LayoutKind.Dwindle, .Master, .Monocle, .Scrolling] { l.set_workspace_layout(kind)? }
+    l.toggle_fullscreen(wid(4))?
+    let p = window_path(l, wid(4))?
+    assert p.slot == 2 && l.outputs[0].workspaces[0].columns[p.column].id == home
+    assert window_path(l, wid(2))?.column == p.column && saved_placements_hold(l)
+}

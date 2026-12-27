@@ -598,3 +598,42 @@ test "KMS hotplug preserves non scrolling geometry and grouped focus" {
         assert l.focused_window() == .Some(wid(2))
     }
 }
+
+@timeout(secs: 60)
+test "M14 KMS suspended and discarded feedback for a minimized Human client" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+            let dir = service_dir()?
+            defer { std.sys.Fs.remove_tree(dir) ?? () }
+            let rig = open_rig(handle, dir, "", true)?
+            defer close_rig(move rig)
+            let peer = wire_peer(dir, """
+                bind('xdg_wm_base',6,6)
+                bind('wp_presentation',7)
+                send(4,0,10)
+                send(6,2,11,10)
+                send(11,1,12)
+                send(10,6)
+                send(11,4,expect(11,0))
+                shm(20,21,0xffd32535)
+                send(7,1,10,22)
+                attach(10,21)
+                stage('mapped')
+                sync()
+                assert words(9) in last(12,0)[12:], log
+                assert any((w,e)==(22,2) for w,e,_ in log),log
+                stage('hidden')
+                """)?
+            defer std.sys.IoChild.abort(move peer)
+            kms_wire_stage(mut rig, "$dir/mapped")?
+            assert runtime_desk(mut rig.r, .ToggleMinimize, false).changed
+            let output = home_output(rig.r.layout)
+            let _ = frame_scene(mut rig.r, output)?
+            kms_human_visibility(mut rig.r, output, true)
+            std.sys.write_text("$dir/mapped.ok", "")?
+            kms_wire_stage(mut rig, "$dir/hidden")?
+        }
+    } }
+}

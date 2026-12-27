@@ -81,6 +81,7 @@ pub struct WorkspaceState {
 pub struct Eviction {
     /// Lent workspaces in their original order, also those that emptied and vanished since.
     pub workspaces: Vec<WorkspaceId>
+    pub fixed: bool = false
     /// The workspace that was visible; `.None` for the trailing empty one.
     pub active: Option<WorkspaceId>
     /// The host's visible workspace that a lent one replaced.
@@ -305,7 +306,8 @@ priv fn leave_fullscreen(mut ws: WorkspaceState, column: u64) {
         return
     }
     let had_focus = ws.focused_column is .Some(f) && f == column
-    let slot = saved.slot_index - saved_slots(ws, saved.column_id).count { s => s < saved.slot_index }
+    let requested = saved.slot_index - saved_slots(ws, saved.column_id).count { s => s < saved.slot_index }
+    let slot = std.num.min(requested, ws.columns[home].windows.len())
     let .Some(own) = take_column(mut ws, column) else { return }
     let .Some(win) = own.windows.try_pop() else { return }
     let at = if home > column { home - 1 } else { home }
@@ -561,18 +563,22 @@ priv fn compact_workspaces(mut l: LayoutState, output: u64) {
     }
     let i: u64 = 0
     while i + 1 < l.outputs[output].workspaces.len() {
-        if !l.outputs[output].workspaces[i].columns.is_empty() {
+        if !l.outputs[output].workspaces[i].columns.is_empty() || fixed_lease(l, l.outputs[output].workspaces[i].id) {
             i += 1
         } else {
             let _ = l.outputs[output].workspaces.try_remove(i)
             if l.outputs[output].active_workspace > i { l.outputs[output].active_workspace -= 1 }
         }
     }
-    if i == l.outputs[output].workspaces.len() || !l.outputs[output].workspaces[i].columns.is_empty() {
+    if i == l.outputs[output].workspaces.len() || !l.outputs[output].workspaces[i].columns.is_empty() || fixed_lease(l, l.outputs[output].workspaces[i].id) {
         append_workspace(mut l, output)
     }
     let last = l.outputs[output].workspaces.len() - 1
     if l.outputs[output].active_workspace > last { l.outputs[output].active_workspace = last }
+}
+
+priv fn fixed_lease(l: LayoutState, id: WorkspaceId) -> bool {
+    l.outputs.any { o => o.eviction is .Some(e) && e.fixed && e.workspaces.contains(id) }
 }
 
 priv fn is_lent(l: LayoutState, id: WorkspaceId) -> bool {
@@ -598,7 +604,7 @@ priv fn lend_workspaces(mut l: LayoutState, from: u64, host: u64) {
     let at = l.outputs[host].workspaces.len() - (if l.outputs[host].workspace_policy == .Dynamic { 1u64 } else { 0u64 })
     let next = at
     for ws in move moving {
-        if ws.columns.is_empty() && !fixed { continue }
+        if ws.columns.is_empty() && !fixed && !fixed_lease(l, ws.id) { continue }
         layout_insert_at(mut l.outputs[host].workspaces, next, move ws)
         sync_columns(mut l.outputs[host], next)
         refresh_view(mut l.outputs[host], next)
@@ -615,7 +621,7 @@ priv fn lend_workspaces(mut l: LayoutState, from: u64, host: u64) {
         }
     }
     l.outputs[from].active_workspace = 0
-    l.outputs[from].eviction = .Some(Eviction { workspaces: move own, active, covered })
+    l.outputs[from].eviction = .Some(Eviction { workspaces: move own, active, covered, fixed })
 }
 
 /// Takes one lent workspace back from whichever output shows it. Returns whether it had the focus.
@@ -667,6 +673,7 @@ pub fn LayoutState.focused_window(l: LayoutState) -> Option<WinId> {
     let .Some(f) = ws.focused_column else { return .None }
     let .Some(col) = ws.columns.get_view(f) else { return .None }
     let .Some(win) = col.windows.get_view(col.focused_slot) else { return .None }
+    if win.tile.minimized { return .None }
     .Some(win.win_id)
 }
 
@@ -773,7 +780,9 @@ pub fn LayoutState.reconnect_output(mut l: LayoutState, info: MonitorInfo) -> Ou
     l.outputs[home].pending_disconnect_deadline_ms = .None
     l.outputs[home].connected = true
 
-    let eviction = std.mem.replace(mut l.outputs[home].eviction, .None)
+    // Keep leases pinned through the last removal: reclaim compacts the host
+    // between slots, including when the next lent slot is empty.
+    let eviction = l.outputs[home].eviction.clone()
     if eviction is .Some(e) {
         let show = e.active
         for ws in e.workspaces {
@@ -782,6 +791,7 @@ pub fn LayoutState.reconnect_output(mut l: LayoutState, info: MonitorInfo) -> Ou
                 show = .Some(ws)
             }
         }
+        l.outputs[home].eviction = .None
         compact_workspaces(mut l, home)
         let trailing = l.outputs[home].workspaces.len() - 1
         let shown = l.outputs[home].workspaces.find_index { ws => show is .Some(s) && s == ws.id }
@@ -886,14 +896,8 @@ pub fn LayoutState.is_blocked_from(l: LayoutState, win_id: WinId, kind: BlockOut
 
 pub fn LayoutState.unmap_window(mut l: LayoutState, win_id: WinId) fails { LayoutError } {
     let p = window_path(l, win_id)?
-    let tile = l.outputs[p.output].workspaces[p.workspace].columns[p.column].windows[p.slot].tile.clone()
-    if tile.members.len() > 1 || !tile.swallowed.is_empty() || l.outputs[p.output].workspaces[p.workspace].layout.kind() != .Scrolling {
-        let _ = l.outputs[p.output].workspaces[p.workspace].layout.unmap_window(win_id)
-        sync_layout(mut l, p.output, p.workspace)
-    } else {
-        let _ = take_window(mut l.outputs[p.output].workspaces[p.workspace], p.column, p.slot)
-        sync_columns(mut l.outputs[p.output], p.workspace)
-    }
+    let axis = l.outputs[p.output].axis
+    l.outputs[p.output].workspaces[p.workspace].close_member(p.column, p.slot, win_id, axis, mut l.next_column)
     compact_workspaces(mut l, p.output)
 }
 
@@ -934,17 +938,8 @@ pub fn LayoutState.focus_workspace_delta(mut l: LayoutState, delta: i32) fails {
 pub fn LayoutState.consume_into_column(mut l: LayoutState) fails { LayoutError } {
     let output = focused_output_index(l)?
     let active = l.outputs[output].active_workspace
-    if l.outputs[output].workspaces[active].layout.kind() != .Scrolling { return }
-    let .Some(f) = l.outputs[output].workspaces[active].focused_column else { return }
-    if f + 1 >= l.outputs[output].workspaces[active].columns.len() { return }
-    for at in f..f + 2 {
-        for win in l.outputs[output].workspaces[active].columns[at].windows {
-            if win.fullscreen { fail .FullscreenColumn { win_id: win.win_id } }
-        }
-    }
-    let .Some(win) = take_window(mut l.outputs[output].workspaces[active], f + 1, 0) else { return }
-    l.outputs[output].workspaces[active].columns[f].windows.push(move win)
-    sync_columns(mut l.outputs[output], active)
+    l.outputs[output].workspaces[active].edit_column(.ConsumeIntoColumn, l.next_column)?
+    sync_layout(mut l, output, active)
 }
 
 /// Moves the focused column's last window to a column of its own after it. Focus stays on the
@@ -952,26 +947,16 @@ pub fn LayoutState.consume_into_column(mut l: LayoutState) fails { LayoutError }
 pub fn LayoutState.expel_from_column(mut l: LayoutState) fails { LayoutError } {
     let output = focused_output_index(l)?
     let active = l.outputs[output].active_workspace
-    if l.outputs[output].workspaces[active].layout.kind() != .Scrolling { return }
-    let .Some(f) = l.outputs[output].workspaces[active].focused_column else { return }
-    let len = l.outputs[output].workspaces[active].columns[f].windows.len()
-    if len < 2 { return }
-    let width_spec = l.outputs[output].workspaces[active].columns[f].width_spec
-    let .Some(win) = take_window(mut l.outputs[output].workspaces[active], f, len - 1) else { return }
-    let col = ColumnState { id: fresh_column(mut l), width_spec, windows: [move win] }
-    let _ = insert_after_focus(mut l.outputs[output].workspaces[active], move col)
-    sync_columns(mut l.outputs[output], active)
+    l.outputs[output].workspaces[active].edit_column(.ExpelFromColumn, l.next_column)?
+    sync_layout(mut l, output, active)
 }
 
 /// Switches the focused column between stacked and tabbed. A tabbed column shows its focused window.
 pub fn LayoutState.toggle_column_tabbed(mut l: LayoutState) fails { LayoutError } {
     let output = focused_output_index(l)?
     let active = l.outputs[output].active_workspace
-    if l.outputs[output].workspaces[active].layout.kind() != .Scrolling { return }
-    let .Some(f) = l.outputs[output].workspaces[active].focused_column else { return }
-    let tabbed = l.outputs[output].workspaces[active].columns[f].tabbed
-    l.outputs[output].workspaces[active].columns[f].tabbed = !tabbed
-    sync_columns(mut l.outputs[output], active)
+    l.outputs[output].workspaces[active].edit_column(.ToggleColumnTabbed, l.next_column)?
+    sync_layout(mut l, output, active)
 }
 
 /// Gives a window the whole output, or returns it to its exact workspace, column, slot and width.
@@ -1091,11 +1076,10 @@ pub fn LayoutState.ensure_static_workspaces(mut l: LayoutState, output_id: Outpu
 priv fn switch_layout(mut l: LayoutState, i: u64, w: u64, kind: LayoutKind) {
     let o: view OutputState = l.outputs[i]
     let ws: view WorkspaceState = o.workspaces[w]
-    if ws.layout.kind() == kind { return }
-    let next = WorkspaceLayout.from_tiles(kind, ws.layout.tiles(), ws.layout.focused_tile(), o.axis)
+    if ws.layout.uses(kind) { return }
+    let next = ws.layout.rebuild(kind, o.axis, ws.columns, mut l.next_column)
     next.set_master_orientation(o.orientation)
     next.set_viewport(viewport(o), o.gap)
-    number_columns(mut next, mut l.next_column)
     l.outputs[i].workspaces[w].layout = move next
     sync_layout(mut l, i, w)
 }
@@ -1108,9 +1092,7 @@ pub fn LayoutState.set_workspace_layout(mut l: LayoutState, kind: LayoutKind) fa
 
 pub fn LayoutState.cycle_workspace_layout(mut l: LayoutState) fails { LayoutError } {
     let o: view OutputState = l.outputs[focused_output_index(l)?]
-    let kind: LayoutKind = match o.workspaces[o.active_workspace].layout.kind() {
-        .Scrolling => .Dwindle, .Dwindle => .Master, .Master => .Monocle, .Monocle => .Scrolling,
-    }
+    let kind = o.workspaces[o.active_workspace].layout.next_kind()
     l.set_workspace_layout(kind)?
 }
 
@@ -1138,9 +1120,12 @@ priv fn neighbor_workspace(l: LayoutState, i: u64, w: u64, dir: Direction) -> Op
 }
 
 pub fn LayoutState.focus_direction(mut l: LayoutState, dir: Direction) fails { LayoutError } {
+    let _ = l.try_focus_direction(dir)?
+}
+
+pub fn LayoutState.try_focus_direction(mut l: LayoutState, dir: Direction) -> bool fails { LayoutError } {
     let i = focused_output_index(l)?
     let w = l.outputs[i].active_workspace
-    update_viewport(mut l.outputs[i], w)
     let layout: view WorkspaceLayout = l.outputs[i].workspaces[w].layout
     if layout.focused_tile() is .Some(id) && layout.navigate(id, dir) is .Tile(next) {
         let _ = l.outputs[i].workspaces[w].layout.focus(.Some(next))
@@ -1148,17 +1133,21 @@ pub fn LayoutState.focus_direction(mut l: LayoutState, dir: Direction) fails { L
     } else if neighbor_workspace(l, i, w, dir) is .Some((j, at)) {
         l.focused_output = .Some(l.outputs[j].id)
         l.outputs[j].active_workspace = at
-    }
+    } else { return false }
+    true
 }
 
 pub fn LayoutState.move_direction(mut l: LayoutState, dir: Direction) fails { LayoutError } {
+    let _ = l.try_move_direction(dir)?
+}
+
+pub fn LayoutState.try_move_direction(mut l: LayoutState, dir: Direction) -> bool fails { LayoutError } {
     let i = focused_output_index(l)?
     let w = l.outputs[i].active_workspace
-    update_viewport(mut l.outputs[i], w)
-    let .Some(id) = l.outputs[i].workspaces[w].layout.focused_tile() else { return }
+    let .Some(id) = l.outputs[i].workspaces[w].layout.focused_tile() else { return false }
     if l.outputs[i].workspaces[w].layout.move_tile(id, dir) is .Some(edge) {
-        let .Some((j, at)) = neighbor_workspace(l, i, w, edge) else { return }
-        let .Some(t) = l.outputs[i].workspaces[w].layout.remove(id) else { return }
+        let .Some((j, at)) = neighbor_workspace(l, i, w, edge) else { return false }
+        let .Some(t) = l.outputs[i].workspaces[w].layout.remove(id) else { return false }
         let after = l.outputs[j].workspaces[at].layout.focused_tile()
         reserve_column_ids(mut l.outputs[j].workspaces[at].layout, l.next_column)
         let _ = l.outputs[j].workspaces[at].layout.insert(t, after)
@@ -1169,6 +1158,7 @@ pub fn LayoutState.move_direction(mut l: LayoutState, dir: Direction) fails { La
         compact_workspaces(mut l, i)
         if i != j { compact_workspaces(mut l, j) }
     } else { sync_layout(mut l, i, w) }
+    true
 }
 
 pub fn LayoutState.resize_focused(mut l: LayoutState, dw: f32, dh: f32) fails { LayoutError } {
@@ -1217,15 +1207,16 @@ pub fn LayoutState.layout_op(mut l: LayoutState, op: LayoutOp) fails { LayoutErr
     let w = l.outputs[i].active_workspace
     let preferred = l.outputs[i].workspaces[w].layout.focused_tile()
     if op is .ToggleMinimize {
-        let restored = false
-        while l.outputs[i].workspaces[w].restore_minimized.try_pop() is .Some(id) {
-            if l.outputs[i].workspaces[w].layout.tiles().any({ t => t.id == id && t.minimized }) {
-                preferred = .Some(id)
-                restored = true
-                break
+        if preferred is .Some(id) {
+            l.outputs[i].workspaces[w].restore_minimized.push(id)
+        } else {
+            let tiles = l.outputs[i].workspaces[w].layout.tiles()
+            while l.outputs[i].workspaces[w].restore_minimized.try_pop() is .Some(id) {
+                if tiles.any({ t => t.id == id && t.minimized }) { preferred = .Some(id); break }
             }
+            // A minimized tile may have arrived via an overview transfer.
+            if preferred.is_none() && tiles.find({ t => t.minimized }) is .Some(t) { preferred = .Some(t.id) }
         }
-        if !restored && preferred is .Some(id) { l.outputs[i].workspaces[w].restore_minimized.push(id) }
     }
     let _ = l.outputs[i].workspaces[w].layout.op(preferred, op)
     sync_layout(mut l, i, w)

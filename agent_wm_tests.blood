@@ -900,6 +900,19 @@ test "live agent actions preflight human verbs before grants and never ask on pr
             defer close_rig(move rig)
             let forbidden: Vec<BleedAction> = [.RunScript { source: "unused" }, .ResolvePermission { decision: .AllowAlways },
                 .PinPortal { world_id: 2 }, .UnpinPortal { world_id: 2 }, .Takeover, .Release, .SwitchVt { vt: 2 }, .EnterSubmap { name: "resize" }, .ExitSubmap]
+            let verbs: Vec<BleedAction> = [
+                .SetWorkspaceLayout { layout: .Dwindle }, .CycleWorkspaceLayout, .FocusDirection { dir: .Left }, .MoveDirection { dir: .Right },
+                .ToggleSplit, .SwapMaster, .IncMasterCount { delta: 1 }, .SetMasterFactor { factor: 0.6 }, .ToggleMinimize,
+                .TogglePseudotile, .GroupCycle { delta: 1 }, .SwallowWindow { parent_win_id: 1, child_win_id: 2 },
+            ]
+            let schema = bleed_action_specs()
+            for verb in verbs {
+                let meta = action_spec(verb)
+                assert schema.any { item => item.name == meta.name && std.json.encode(item.args_schema) == std.json.encode(meta.args_schema) }
+                assert std.json.decode<BleedAction>(std.json.encode(verb))? == verb
+                check_action_principal(1, [verb.clone()])?
+                forbidden.push(verb.clone())
+            }
             for verb in forbidden {
                 for action in [verb.clone(), .Chain { actions: [.ToggleOverview, .Chain { actions: [verb.clone()] }] }] {
                     let fd = control_send("$dir/a.ctl", "action", std.json.encode(ControlActionParams { action: action.clone() }))?
@@ -943,6 +956,42 @@ test "live agent actions preflight human verbs before grants and never ask on pr
                 let committed = rig.ask("action", std.json.encode(ControlActionParams { action: step.clone() }))?
                 assert preview.replace(r#""dry_run":true"#, r#""dry_run":false"#) == committed
             }
+        }
+    } }
+}
+
+@timeout(secs: 60)
+test "M14 live Agent control reports peek and pinned portal slots" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+            let dir = service_dir()?
+            defer { std.sys.Fs.remove_tree(dir) ?? () }
+            let rig = open_rig(handle, dir, "[agents]\nenabled=true\nworlds=['a']", false)?
+            defer close_rig(move rig)
+            let peer = world_client(dir, "child", "a", """
+                window()
+                shm(20,21,0xffd32535)
+                attach(10,21)
+                stage('mapped')
+                """)?
+            defer std.sys.IoChild.abort(move peer)
+            rig.until_file("$dir/child/mapped")?
+            let output = home_output(rig.r.layout)
+            let id = rig.r.windows[0].id.raw
+            rig.r.agents.peek = .Some(2)
+            let _ = frame_scene(mut rig.r, output)?
+            let peek = control_windows(rig.r)[0]
+            assert !peek.occluded && peek.output_id != output.raw && peek.rect == viewport(rig.r.layout.outputs[0])
+            rig.r.agents.peek = .None
+            rig.r.agents.portals = [PinnedPortal { world_id: 2, win_id: .Some(id), max_fps: 30, cached_size: (0,0) }]
+            let _ = frame_scene(mut rig.r, output)?
+            let pin = control_windows(rig.r)[0]
+            assert !pin.occluded && pin.output_id == peek.output_id && pin.rect == portal_rect(rig.r.layout.outputs[0], 0, 1)
+            rig.r.agents.portals.clear()
+            let _ = frame_scene(mut rig.r, output)?
+            assert control_windows(rig.r)[0].occluded
         }
     } }
 }

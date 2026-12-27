@@ -1437,3 +1437,103 @@ test "M11 live desktop: client blur, shader reload, pinned seat, evidence and re
         }
     } }
 }
+
+@timeout(secs: 60)
+test "M14 live automatic swallow and minimize hide and restore Human surfaces" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+            let dir = service_dir()?
+            defer { std.sys.Fs.remove_tree(dir) ?? () }
+            let rig = open_rig(handle, dir, "[layout]\nwindow_swallow=true", false)?
+            defer close_rig(move rig)
+            let parent = wire_peer(dir, """
+                window()
+                shm(20,21,0xffd32535)
+                attach(10,21)
+                stage('parent')
+                """)?
+            defer std.sys.IoChild.abort(move parent)
+            wire_stage(mut rig.r, mut rig.poller, rig.raw, "$dir/parent")?
+            let id = rig.r.windows[0].id
+            let output = home_output(rig.r.layout)
+            let spawn = ControlActionParams { action: .Spawn { world_id: 1, argv: ["true"] } }
+            let _ = kms_wire_request(mut rig, "action", std.json.encode(spawn))?
+            assert rig.r.pending_tokens.len() == 1
+            let child = wire_peer(dir, """
+                window()
+                shm(20,21,0xff33d525)
+                attach(10,21)
+                stage('child')
+                send(10,1,0,0,0)
+                send(10,6)
+                stage('closed')
+                """)?
+            defer std.sys.IoChild.abort(move child)
+            wire_stage(mut rig.r, mut rig.poller, rig.raw, "$dir/child")?
+            let _ = frame_scene(mut rig.r, output)?
+            let windows = control_windows(rig.r)
+            assert windows.len() == 2 && windows[0].occluded && !windows[1].occluded
+            assert rig.r.layout.outputs[0].workspaces[0].layout.tiles()[0].swallowed.len() == 1
+            std.sys.write_text("$dir/child.ok", "")?
+            wire_stage(mut rig.r, mut rig.poller, rig.raw, "$dir/closed")?
+            let _ = frame_scene(mut rig.r, output)?
+            assert rig.r.focus == .Some(id) && !control_windows(rig.r)[0].occluded
+            for hidden in [true, false] {
+                assert runtime_desk(mut rig.r, .ToggleMinimize, false).changed
+                let _ = frame_scene(mut rig.r, output)?
+                assert control_windows(rig.r)[0].occluded == hidden && rig.r.focus.is_none() == hidden
+            }
+        }
+    } }
+}
+
+@timeout(secs: 60)
+test "M14 live layout TOML preserves overrides and resets springs on transfer" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+            let dir = service_dir()?
+            defer { std.sys.Fs.remove_tree(dir) ?? () }
+            let rig = open_rig(handle, dir, "[layout]\nworkspace_policy='static'\nstatic_workspace_count=2", false)?
+            defer close_rig(move rig)
+            assert rig.r.layout.outputs[0].workspaces.len() == 2
+            let output = home_output(rig.r.layout)
+            let peer = wire_peer(dir, """
+                window()
+                shm(20,21,0xffd32535)
+                attach(10,21)
+                stage('first')
+                """)?
+            defer std.sys.IoChild.abort(move peer)
+            wire_stage(mut rig.r, mut rig.poller, rig.raw, "$dir/first")?
+            let id = rig.r.windows[0].id
+            let _ = desktop_render(mut rig.r, mut rig.poller, rig.raw, false)?
+            let start = sample_tile_rects(rig.r, output)?.get(id)?
+            assert rig.r.windows[0].presented
+            assert runtime_desk(mut rig.r, .SetWorkspaceLayout { layout: .Monocle }, false).changed
+            let target = rig.r.windows[0].rect
+            rig.r.now += 60_000_000
+            let mid = sample_tile_rects(rig.r, output)?.get(id)?
+            assert start.w < mid.w && mid.w < target.w
+            rig.r.now += 2_000_000_000
+            assert sample_tile_rects(rig.r, output)?.get(id)? == target
+            std.sys.write_text("$dir/config", "[layout]\nworkspace_policy='static'\nstatic_workspace_count=4\ndefault_layout='master'\nmaster_orientation='bottom'")?
+            let until = std.sys.Clock.now() + 4_000_000_000
+            while rig.r.config.layout.static_workspace_count != 4 {
+                assert std.sys.Clock.now() < until
+                let _ = desktop_pump(mut rig.r, mut rig.poller, rig.raw)?
+            }
+            let o: view OutputState = rig.r.layout.outputs[0]
+            assert o.workspaces.len() == 4 && o.orientation == .Bottom && o.default_layout == .Master
+            assert o.workspaces[0].layout.kind() == .Monocle && o.workspaces[1].layout.kind() == .Master
+            rig.r.layout.add_output(oid(9), test_monitor(9), .Horizontal)?
+            rig.r.layout.move_column_to_output(id, oid(9))?
+            reflow(mut rig.r)?
+            let moved = sample_tile_rects(rig.r, oid(9))?.get(id)?
+            assert moved != target && moved == rig.r.windows[0].rect
+        }
+    } }
+}
