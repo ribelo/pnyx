@@ -182,6 +182,206 @@ test "Portal selection and screencast second render omit protected buffers" {
     assert scene.draws.quads.is_empty() && (scene.draws.rects.any { r => r.rgba8 == BLOCKED_RGBA })
 }
 
+priv fn cast_request(client: u64, world: u64, output: u32, with_damage: bool) -> bwl.ScreencopyRequest {
+    bwl.ScreencopyRequest { frame: bwl.ScreencopyFrameId { raw: 0xffff_0000 }, world: bwl.WorldId { raw: world }, client: bwl.ClientId { raw: client },
+        output, overlay_cursor: false, r#region: bwl.Rect { x: 0, y: 0, width: 400, height: 300 }, with_damage }
+}
+
+test "Screencopy crop keeps exact rows and refuses areas outside the output" {
+    let pixels: Vec<u8> = []
+    for y in 0..3u8 { for x in 0..4u8 { for v in [x, y, 7u8, 255u8] { pixels.push(v) } } }
+    assert crop_rgba(pixels.clone(), 4, 3, bwl.Rect { x: 0, y: 0, width: 4, height: 3 }) == .Some(pixels.clone())
+    assert crop_rgba(pixels.clone(), 4, 3, bwl.Rect { x: 2, y: 1, width: 2, height: 2 })
+        == .Some([2, 1, 7, 255, 3, 1, 7, 255, 2, 2, 7, 255, 3, 2, 7, 255])
+    for (x, y, width, height) in [(-1i32, 0i32, 2i32, 2i32), (0, -1, 2, 2), (3, 0, 2, 1), (0, 2, 1, 2), (0, 0, 0, 1), (0, 0, 1, -1), (std.i32.MAX, 0, std.i32.MAX, 1)] {
+        assert crop_rgba(pixels.clone(), 4, 3, bwl.Rect { x, y, width, height }).is_none()
+    }
+    assert crop_rgba(pixels, 4, 4, bwl.Rect { x: 0, y: 0, width: 1, height: 1 }).is_none()
+}
+
+test "Screencopy with damage waits per client and output, and never past the cap" {
+    let s = ScreencastState {}
+    let damaged = PendingCast { request: cast_request(5, 1, 1, true), since: 10 }
+    let plain = PendingCast { request: cast_request(5, 1, 1, false), since: 10 }
+    assert cast_due(s, damaged, 10)
+    cast_touch(mut s, 1)
+    cast_sent(mut s, damaged.request, 10)
+    assert !cast_due(s, damaged, 11) && cast_due(s, plain, 11)
+    assert cast_due(s, PendingCast { request: cast_request(6, 1, 1, true), since: 10 }, 11)
+    assert cast_due(s, PendingCast { request: cast_request(5, 1, 2, true), since: 10 }, 11)
+    // World 2 and Human output 2 share a number, not a stamp.
+    let agent = PendingCast { request: cast_request(5, 2, 2, true), since: 10 }
+    cast_sent(mut s, agent.request, 10)
+    cast_touch(mut s, 2)
+    assert !cast_due(s, agent, 11) && !cast_due(s, damaged, 11)
+    cast_touch(mut s, agent_cast_key(2))
+    assert cast_due(s, agent, 11) && !cast_due(s, damaged, 11)
+    assert !cast_due(s, damaged, 9 + CAST_WAIT_NS) && cast_due(s, damaged, 10 + CAST_WAIT_NS)
+    cast_touch(mut s, 1)
+    assert cast_due(s, damaged, 11)
+}
+
+priv layer CastDisplay: Display {
+    fn enumerate_connectors(device: DrmDevice, gpu_id: GpuIdentity) -> Vec<ConnectorState> { [kms_test_monitor(true)] }
+    fn commit_crtc(device: DrmDevice, commit: ScanoutCommit) -> CommitOutcome { CommitOutcome { out_fence_fd: -1, pageflip_seq: 1 } }
+    fn set_dpms(device: DrmDevice, crtc_id: u32, power: DisplayPower) {}
+    fn negotiate_modifiers(plane: Vec<u64>, color_attachments: Vec<u64>) -> Vec<u64> { negotiate_modifiers(plane, color_attachments) }
+}
+
+/// Client buffers keep their ID as framebuffer ID. Composed targets do not.
+priv layer CastKms: KmsIo {
+    fn arm(fd: i32, restarting: bool) {}
+    fn pause(fd: i32) {}
+    fn async_capable(fd: i32) -> bool { false }
+    fn target(fd: i32, id: u64, mode: DisplayMode, connector: ConnectorState) -> u32 { id.to_u32() }
+    fn client(fd: i32, buffer: u64, candidate: ScanoutCandidate) -> u32 { buffer.to_u32() }
+    fn ready(fd: i32) -> bool { true }
+    fn close(fd: i32) {}
+    fn retire(fd: i32, fb: u32) {}
+}
+
+test "KMS leaves direct scanout while a client captures the head and returns after the grace" {
+    provide { CastDisplay, Renderer.Sim, CastKms } {
+        let r = RendererState.new([])?
+        let monitor = kms_test_monitor(true)
+        let mode = monitor.modes[0]
+        let card = SeatDevice { id: 1, fd: 101 }
+        let h = KmsHead { id: DESKTOP, mode, clock: CrtcFrameClock { crtc_id: monitor.crtc_id, refresh_mhz: mode.refresh_mhz }, connector: monitor }
+        let scene = kms_test_scene(h.mode)
+        scene.window = .Some(WinId { raw: 8 })
+        scene.buffer = 400
+        scene.candidate = ScanoutCandidate { surfaces: 1, opaque: true, fullscreen: true, width: 3840, height: 2160,
+            fourcc: bwl.DRM_FORMAT_XRGB8888, modifier: 0x0300000000606014 }
+        let s = ScreencastState {}
+        let request = cast_request(5, 1, h.id.raw.to_u32(), true)
+        // Idle, waiting, just answered, past the grace. Every step but the
+        // unchanged one must commit without any other damage.
+        for (step, now) in [(0u64, 0u64), (1, 100_000_000), (2, 200_000_000), (3, 200_000_000 + CAST_GRACE_NS)] {
+            if step == 1 { cast_queue(mut s, request, now) }
+            if step == 2 { s.pending.clear(); cast_sent(mut s, request, now) }
+            assert !cast_active(s, 2, now)
+            kms_screencast(mut h, cast_active(s, h.id.raw, now))
+            assert h.screencast == (step == 1 || step == 2)
+            let got = kms_frame(mut h, card, mut r, scene.clone(), now)?
+            assert got.is_some() == (step != 2)
+            if got is .Some(commit) { assert (commit.fb_id == 400) == (step != 1) }
+        }
+    }
+}
+
+priv fn hold_cast_clients(human: str, agent: str, stop: std.sync.Atomic<bool>)
+    needs { std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Net, bwl.ScmSys } fails { std.sys.IoError, bwl.ClientError } {
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    let secret = test_window(human, "secret", bwl.PixelCanvas.new_solid(64, 32, 211, 37, 53, 255), mut poller, 1)?
+    defer bwl.WaylandWindow.close(move secret, mut poller)
+    let shown = test_window(human, "shown", bwl.PixelCanvas.new_solid(64, 32, 28, 198, 40, 255), mut poller, 2)?
+    defer bwl.WaylandWindow.close(move shown, mut poller)
+    let robot = test_window(agent, "robot", bwl.PixelCanvas.new_solid(64, 32, 19, 38, 207, 255), mut poller, 3)?
+    defer bwl.WaylandWindow.close(move robot, mut poller)
+    let until = std.sys.Clock.now() + 20_000_000_000
+    while !stop.load(std.sync.Ordering.Acquire) && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(2)) }
+}
+
+priv fn count_rgb(pixels: Vec<u8>, red: u8, green: u8, blue: u8) -> u64 {
+    let n: u64 = 0
+    for i in 0..pixels.len() / 4 { if pixels[i * 4] == red && pixels[i * 4 + 1] == green && pixels[i * 4 + 2] == blue { n += 1 } }
+    n
+}
+
+priv fn check_live_cast(mut r: BleedRuntime, mut poller: std.sys.Poller, handle: RendererHandle)
+    needs { DesktopServices, std.sys.Process, std.sys.Poll, std.sys.Clock, std.sys.Fs, bwl.ScmSys, bwl.SocketIo, bwl.DmabufBackend, Renderer, BleedVk }
+    fails { std.sys.IoError, RendererError, LayoutError, ControlError } {
+    let until = std.sys.Clock.now() + 10_000_000_000
+    while r.windows.len() != 3 || (r.windows.any { w => w.buffer == 0 }) {
+        assert std.sys.Clock.now() < until
+        let _ = desktop_pump(mut r, mut poller, handle.raw())?
+        let _ = desktop_render(mut r, mut poller, handle.raw(), false)?
+    }
+    let owner: u64 = 0
+    let robot: u64 = 0
+    for w in r.windows {
+        let .Some(snap) = r.c.window_snapshot(surface_of(w.id)) else { assert false; return }
+        if snap.app_id == "secret" { owner = snap.client_id.raw }
+        if snap.app_id == "robot" { robot = snap.client_id.raw }
+    }
+    // Settle the camera so both renders see the same scene.
+    r.camera = SpringTrack.at_rest(motion.Spring { duration: 0.26, bounce: 0.0 }, 0.0)
+
+    let screen = capture_draws(r, .Output { output_id: 1 })?
+    let sub = submit_frame(mut r.renderer, screen)?
+    BleedVk.close_fd(sub.sync_fd)
+    let physical_px = read_frame(mut r.renderer, screen)?
+    let request = cast_request(owner, 1, 1, false)
+    let cast = cast_pixels(mut r, request, false)?
+    let secret = count_rgb(physical_px, 211, 37, 53)
+    let shown = count_rgb(physical_px, 28, 198, 40)
+    assert secret > 10_000 && shown > 10_000 && count_rgb(physical_px, 36, 41, 49) == 0
+    assert count_rgb(cast, 211, 37, 53) == 0 && count_rgb(cast, 28, 198, 40) == shown && count_rgb(cast, 36, 41, 49) == secret
+    assert count_rgb(cast, 19, 38, 207) == 0
+    handle.inject_device_lost()
+    assert cast_pixels(mut r, request, false)? == cast
+
+    let area = bwl.Rect { x: 150, y: 90, width: 120, height: 80 }
+    let cropped = cast_pixels(mut r, bwl.ScreencopyRequest { r#region: area, ..request }, false)?
+    assert crop_rgba(cast.clone(), 400, 300, area) == .Some(move cropped)
+    assert (try cast_draws(r, bwl.ScreencopyRequest { output: 2, ..request }, false)).is_err()
+    r.pointer = PointerPos { x: 200.0, y: 299.0 }
+    let base = cast_draws(r, request, false)?.header.rect_count
+    assert cast_draws(r, bwl.ScreencopyRequest { overlay_cursor: true, ..request }, false)?.header.rect_count == base + 2
+    r.pointer.y = 300.0
+    assert cast_draws(r, bwl.ScreencopyRequest { overlay_cursor: true, ..request }, false)?.header.rect_count == base
+
+    let whole = bwl.Rect { x: 0, y: 0, width: 1280, height: 800 }
+    let own = bwl.ScreencopyRequest { r#region: whole, ..cast_request(robot, 2, 2, false) }
+    assert count_rgb(cast_pixels(mut r, own, false)?, 19, 38, 207) == 1280 * 800
+    assert (try cast_draws(r, cast_request(robot, 2, 1, false), false)).is_err()
+    for w in mut r.windows { if w.world == 2 { w.blocked = [.Agent] } }
+    assert count_rgb(cast_pixels(mut r, own, false)?, 36, 41, 49) == 1280 * 800
+
+    // bwl ignores this unknown frame ID, so only the pacing is under test.
+    let paced = cast_request(owner, 1, 1, true)
+    cast_queue(mut r.casts, paced, r.now)
+    flush_screencopy(mut r, false)
+    assert r.casts.pending.is_empty() && r.casts.sent.len() == 1
+    cast_queue(mut r.casts, paced, r.now)
+    flush_screencopy(mut r, false)
+    assert r.casts.pending.len() == 1
+    r.dirty = true
+    let _ = desktop_render(mut r, mut poller, handle.raw(), false)?
+    flush_screencopy(mut r, false)
+    assert r.casts.pending.is_empty()
+    cast_queue(mut r.casts, cast_request(owner + 1000, 1, 1, true), r.now)
+    flush_screencopy(mut r, false)
+    assert r.casts.pending.is_empty() && r.casts.sent.len() == 1
+}
+
+test "Live screencopy redacts a second render, keeps Worlds apart and flushes on the next frame" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let path = "$dir/config.toml"
+        std.sys.write_text(path, "[agents]\nenabled = true\n[[window-rule]]\napp_id = 'secret'\nblock_out = ['screencast']\n")?
+        let cfg = RuntimeConfig { nested: false, config_path: .Some(path), human_socket: "human", agent_socket: .Some("agent"), width: 400, height: 300 }
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), DesktopServices.Embedded } {
+            let r = start_runtime(cfg, handle, mut poller, dir)?
+            defer close_runtime(move r, mut poller)
+            let stop = std.sync.Atomic.new(false)
+            scope {
+                let clients = fork { let ok: Option<()> = try hold_cast_clients("$dir/human", "$dir/agent", stop); ok.is_some() }
+                let ran: Option<()> = try check_live_cast(mut r, mut poller, handle)
+                stop.store(true, std.sync.Ordering.Release)
+                assert clients.join_ok()
+                assert ran.is_some()
+            }
+        }
+    } }
+}
+
 test "Live desktop poller reloads TOML, owns two X11 endpoints and blanks on lock events" {
     provide { std.Unsafe } { provide { std.sys.Host, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
         let dir = service_dir()?

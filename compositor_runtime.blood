@@ -73,6 +73,7 @@ pub linear struct BleedRuntime {
     priv releases: Vec<(u32, i32, u64)> = []
     priv hud: Vec<HudHitRect> = []
     priv hits: Vec<(WinId, PixelRect)> = []
+    priv casts: ScreencastState = ScreencastState {}
     priv dirty: bool = true
     priv can_present: bool = true
     priv done: bool = false
@@ -202,13 +203,17 @@ priv fn BleedRuntime.unmap_surface(mut r: BleedRuntime, surface: bwl.SurfaceId) 
         if r.is_float(id) { r.floats.remove_floating(r.layout, id) ?? () } else { r.layout.unmap_window(id) ?? () }
         r.floats.on_parent_closed(r.layout, id)
         r.reflow() ?? ()
-    } else { drop_agent_focus(mut r, world, id) }
+    } else {
+        cast_touch(mut r.casts, agent_cast_key(world))
+        drop_agent_focus(mut r, world, id)
+    }
 }
 
 priv fn BleedRuntime.damage(mut r: BleedRuntime, surface: bwl.SurfaceId)
     needs { Renderer, bwl.ScmSys, bwl.DmabufBackend } fails { RendererError } {
     let .Some(i) = r.windows.find_index({ w => w.id.raw == surface.raw }) else { return }
     if r.windows[i].world == 1 || r.agents.peek == .Some(r.windows[i].world) || r.overview { r.dirty = true }
+    if r.windows[i].world != 1 { cast_touch(mut r.casts, agent_cast_key(r.windows[i].world)) }
     let old = r.windows[i].buffer
     let snapshot = r.c.window_snapshot(surface)
     let tree = snapshot is .Some(s) && (s.popup_count != 0 || s.subsurface_count != 0)
@@ -506,6 +511,7 @@ priv fn BleedRuntime.desktop_event(mut r: BleedRuntime, event: bwl.DesktopEvent,
                 r.c.reject_timeline(mut poller, timeline)
             }
         }
+        .ScreencopyCopyRequested { request } => cast_queue(mut r.casts, request, r.now),
         .SyncReleaseDue { timeline, fd, point, .. } => r.releases.push((timeline, fd, point)),
         .ActivationRequested { surface, .. } => r.select_window(WinId { raw: surface.raw }) ?? (),
         .FullscreenRequested { surface, enabled, .. } | .MaximizeRequested { surface, enabled } => {
@@ -602,6 +608,7 @@ priv fn desktop_render(mut r: BleedRuntime, mut poller: std.sys.Poller, raw: u64
     r.releases.clear()
     if !present { return .None }
     r.seq += 1
+    cast_touch(mut r.casts, DESKTOP.raw)
     r.hud = scene.hud_hits
     r.agents.shown_ask = front_ask(r.agents.queue)
     r.hits.clear()
@@ -948,6 +955,7 @@ priv fn drive_desktop(cfg: RuntimeConfig, handle: RendererHandle, signals: std.s
             hosts.push_linear(move host)
         }
         if before != r.seq { confirm_blank(mut r) }
+        flush_screencopy(mut r, false)
     }
 }
 

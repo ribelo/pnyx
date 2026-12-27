@@ -20,6 +20,146 @@ priv fn capture_filter(target: ControlShotTarget) -> Option<BlockOut> {
     }
 }
 
+/// How long a copy-with-damage frame waits on an unchanged output.
+priv const CAST_WAIT_NS: u64 = 1_000_000_000
+/// How long an output counts as captured after its last frame.
+priv const CAST_GRACE_NS: u64 = 500_000_000
+
+@derive(Copy)
+priv struct PendingCast { priv request: bwl.ScreencopyRequest, priv since: u64 }
+
+/// The last frame one client received of one output.
+@derive(Copy)
+priv struct SentCast {
+    priv client: bwl.ClientId
+    priv key: u64
+    priv stamp: u64
+    priv at: u64
+}
+
+/// Paces screencopy clients. A stamp counts the changes of one output: rendered
+/// frames of a Human output, window damage of an Agent World's synthetic one.
+priv struct ScreencastState {
+    priv pending: Vec<PendingCast> = []
+    priv sent: Vec<SentCast> = []
+    priv stamps: Map<u64, u64> = Map.new()
+}
+
+/// Human outputs are keyed by their own small ID, so the two ranges stay apart.
+priv fn agent_cast_key(world: u64) -> u64 { GPU_BASE + world }
+
+priv fn cast_key(q: bwl.ScreencopyRequest) -> u64 {
+    if q.world == HUMAN { q.output.to_u64() } else { agent_cast_key(q.world.raw) }
+}
+
+priv fn cast_stamp(s: ScreencastState, key: u64) -> u64 { s.stamps.lookup(key) ?? 0 }
+
+priv fn cast_touch(mut s: ScreencastState, key: u64) {
+    let next = cast_stamp(s, key) + 1
+    s.stamps.insert(key, next)
+}
+
+priv fn cast_queue(mut s: ScreencastState, request: bwl.ScreencopyRequest, now: u64) {
+    s.pending.push(PendingCast { request, since: now })
+}
+
+priv fn cast_due(s: ScreencastState, p: PendingCast, now: u64) -> bool {
+    if !p.request.with_damage || now.saturating_sub(p.since) >= CAST_WAIT_NS { return true }
+    let key = cast_key(p.request)
+    let stamp = cast_stamp(s, key)
+    !(s.sent.any { f => f.client == p.request.client && f.key == key && f.stamp == stamp })
+}
+
+priv fn cast_sent(mut s: ScreencastState, q: bwl.ScreencopyRequest, now: u64) {
+    let key = cast_key(q)
+    s.sent.retain { f => f.client != q.client || f.key != key }
+    s.sent.push(SentCast { client: q.client, key, stamp: cast_stamp(s, key), at: now })
+}
+
+/// Whether a client is waiting for this output or received a frame of it just now.
+priv fn cast_active(s: ScreencastState, key: u64, now: u64) -> bool {
+    s.pending.any { p => cast_key(p.request) == key } || s.sent.any { f => f.key == key && now.saturating_sub(f.at) < CAST_GRACE_NS }
+}
+
+/// Copy an output-local area out of a tight RGBA8 frame. None outside its bounds.
+priv fn crop_rgba(move pixels: Vec<u8>, width: u32, height: u32, area: bwl.Rect) -> Option<Vec<u8>> {
+    let (w, h) = (width.to_i64(), height.to_i64())
+    let (x, y) = (area.x.to_i64(), area.y.to_i64())
+    if x < 0 || y < 0 || area.width <= 0 || area.height <= 0 || x + area.width.to_i64() > w || y + area.height.to_i64() > h { return .None }
+    let stride = width.to_u64() * 4
+    if pixels.len() != stride * height.to_u64() { return .None }
+    if area.width.to_i64() == w && area.height.to_i64() == h { return .Some(move pixels) }
+    let row = area.width.to_u64() * 4
+    let out = std.bytes.Bytes.with_capacity(row * area.height.to_u64())
+    for line in 0..area.height.to_u64() {
+        let at = (y.to_u64() + line) * stride + x.to_u64() * 4
+        out.push_bytes(pixels[at..at + row])
+    }
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Client pixels always come from a second scene without protected windows. A
+/// World sees only its own outputs. A window hidden from agents stays hidden
+/// when a client inside an Agent World captures that World.
+priv fn cast_draws(r: BleedRuntime, q: bwl.ScreencopyRequest, kms: bool) -> OutputDrawList fails { ControlError } {
+    let id = q.output.to_u64()
+    let world = q.world.raw
+    let human = q.world == HUMAN
+    let known = if human { r.layout.outputs.any { o => o.connected && o.id.raw == id } } else { id == world }
+    if !known { fail .UnknownOutput { output_id: id } }
+    let output_id = if kms && !human { GPU_BASE + (world - 2) } else { id }
+    let target: ControlShotTarget = .Output { output_id, redaction: .Some(.Screencast) }
+    let draws = if kms { kms_capture_draws(r, target)? } else { capture_draws(r, target)? }
+    if !human {
+        let quads = std.mem.take(mut draws.quads)
+        for quad in quads {
+            if r.windows.any({ w => w.buffer == quad.buffer_id && w.blocked.contains(.Agent) }) {
+                draws.rects.push(DrawRect { x: quad.x, y: quad.y, width: quad.width, height: quad.height, rgba8: BLOCKED_RGBA, z: quad.z })
+            } else { draws.quads.push(quad) }
+        }
+        draws.header.rect_count = draws.rects.len().to_u32()
+        draws.header.quad_count = draws.quads.len().to_u32()
+    }
+    if !q.overlay_cursor { return draws }
+    let pos: Option<PointerPos> = .None
+    if human { pos = .Some(PointerPos { x: r.pointer.x - kms_origin(r.layout, OutputId { raw: id }).to_f64(), y: r.pointer.y }) }
+    else { for v in r.agents.visuals { if v.world == world && v.visible { pos = .Some(v.pos) } } }
+    let screen = PixelRect { x: 0, y: 0, w: draws.header.width, h: draws.header.height }
+    if pos is .Some(p) && contains_point(screen, p) { kms_cursor_draw(mut draws, p.x.to_i32(), p.y.to_i32()) }
+    draws
+}
+
+priv fn cast_pixels(mut r: BleedRuntime, q: bwl.ScreencopyRequest, kms: bool) -> Vec<u8>
+    needs { Renderer, BleedVk } fails { ControlError, RendererError } {
+    let draws = cast_draws(r, q, kms)?
+    let sub = submit_frame(mut r.renderer, draws)?
+    BleedVk.close_fd(sub.sync_fd)
+    let pixels = read_frame(mut r.renderer, draws)?
+    let .Some(cropped) = crop_rgba(move pixels, draws.header.width, draws.header.height, q.r#region) else {
+        fail .CaptureFailed { detail: "capture area outside the output" }
+    }
+    cropped
+}
+
+/// Answer every due capture after the tick's redraw. A failed one costs its
+/// client that frame, never the session.
+priv fn flush_screencopy(mut r: BleedRuntime, kms: bool) needs { Renderer, BleedVk, bwl.SocketIo, bwl.ScmSys } {
+    let waiting = std.mem.take(mut r.casts.pending)
+    for p in waiting {
+        let q = p.request
+        if r.c.client_world(q.client) != .Some(q.world) { r.c.fail_screencopy(q.frame); continue }
+        if !cast_due(r.casts, p, r.now) { r.casts.pending.push(p); continue }
+        let drawn: Option<Vec<u8>> = try cast_pixels(mut r, q, kms)
+        let .Some(pixels) = drawn else { r.c.fail_screencopy(q.frame); continue }
+        let sent: Option<()> = try r.c.complete_screencopy_rgba(q.frame, pixels, r.now / 1_000_000_000, (r.now % 1_000_000_000).to_u32(), [])
+        if sent.is_none() { r.c.fail_screencopy(q.frame); continue }
+        cast_sent(mut r.casts, q, r.now)
+    }
+    let gone: Vec<bwl.ClientId> = []
+    for f in r.casts.sent { if r.c.client_world(f.client).is_none() { gone.push(f.client) } }
+    if !gone.is_empty() { r.casts.sent.retain { f => !gone.contains(f.client) } }
+}
+
 priv const INOTIFY_TOKEN: std.sys.Token = std.sys.Token { raw: 0x7400_0000_0000_0003 }
 priv const X11_TOKEN: u64 = 0x7500_0000_0000_0000
 

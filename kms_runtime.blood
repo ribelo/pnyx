@@ -304,6 +304,14 @@ priv fn kms_cursor_draw(mut draws: OutputDrawList, x: i32, y: i32) {
     draws.header.rect_count += 2
 }
 
+/// Hold composition for as long as a client captures this head. Leaving direct
+/// scanout, and returning to it, each needs one new commit on an idle screen.
+priv fn kms_screencast(mut h: KmsHead, active: bool) {
+    if h.screencast == active { return }
+    h.screencast = active
+    h.dirty = true
+}
+
 /// The two scanout slots and the immutable cursor live in a separate target
 /// range from readbacks. Advance slots only on a successful atomic commit.
 priv fn kms_slot(h: KmsHead) -> u64 { 16 + h.id.raw * 3 }
@@ -355,7 +363,6 @@ h.retiring_direct = h.direct
     if !direct { h.slot = 1 - h.slot }
     h.dirty = scene.tearing && h.async_capable && !commit.async_flip
     h.capture = false
-    h.screencast = false
     h.modeset = false
     h.hardware_cursor = commit.cursor.is_some()
     if h.fence < 0 {
@@ -498,13 +505,17 @@ priv fn BleedRuntime.kms_unmap_surface(mut r: BleedRuntime, surface: bwl.Surface
         if r.kms_is_float(id) { r.floats.remove_floating(r.layout, id) ?? () } else { r.layout.unmap_window(id) ?? () }
         r.floats.on_parent_closed(r.layout, id)
         r.kms_reflow() ?? ()
-    } else { drop_agent_focus(mut r, world, id) }
+    } else {
+        cast_touch(mut r.casts, agent_cast_key(world))
+        drop_agent_focus(mut r, world, id)
+    }
 }
 
 priv fn BleedRuntime.kms_damage(mut r: BleedRuntime, surface: bwl.SurfaceId)
     needs { Renderer, bwl.ScmSys, bwl.DmabufBackend } fails { RendererError } {
     let .Some(i) = r.windows.find_index({ w => w.id.raw == surface.raw }) else { return }
     if r.windows[i].world == 1 || r.agents.peek == .Some(r.windows[i].world) || r.overview { r.dirty = true }
+    if r.windows[i].world != 1 { cast_touch(mut r.casts, agent_cast_key(r.windows[i].world)) }
     let old = r.windows[i].buffer
     let snapshot = r.c.window_snapshot(surface)
     let tree = snapshot is .Some(s) && (s.popup_count != 0 || s.subsurface_count != 0)
@@ -734,6 +745,7 @@ priv fn BleedRuntime.kms_desktop_event(mut r: BleedRuntime, event: bwl.DesktopEv
                 r.c.reject_timeline(mut poller, timeline)
             }
         }
+        .ScreencopyCopyRequested { request } => cast_queue(mut r.casts, request, r.now),
         .ActivationRequested { surface, .. } => r.kms_select_window(WinId { raw: surface.raw }) ?? (),
         .FullscreenRequested { surface, enabled, .. } | .MaximizeRequested { surface, enabled } => {
             let id = WinId { raw: surface.raw }
@@ -934,7 +946,6 @@ priv fn BleedRuntime.kms_call(mut r: BleedRuntime, mut k: KmsRuntime, req: jsonr
             // on each head through composition, even if it is not due yet.
             for h in mut k.heads {
                 h.capture = true
-                h.screencast = h.screencast || portal_capture(p.target)
                 h.dirty = true
             }
             jsonrpc.encode_result_into(req.id, r.kms_shot(p.target, p.format)?, mut out)
@@ -1219,6 +1230,7 @@ priv fn kms_redraw(mut k: KmsRuntime, mut r: BleedRuntime, raw: u64)
     if k.paused { return }
     for h in mut k.heads {
         if kms_complete(mut h, card.fd, r.now) { kms_present(mut h, mut r) }
+        kms_screencast(mut h, cast_active(r.casts, h.id.raw, r.now))
         h.dirty = h.dirty || r.dirty
         if h.sleeping || !h.dirty || !h.clock.due(r.now) { continue }
         if h.modeset {
@@ -1236,6 +1248,7 @@ priv fn kms_redraw(mut k: KmsRuntime, mut r: BleedRuntime, raw: u64)
         }
         if kms_frame(mut h, card, mut r.renderer, move scene, r.now)?.is_some() {
             h.presentations = move shown
+            cast_touch(mut r.casts, h.id.raw)
             if h.fence < 0 { kms_present(mut h, mut r) }
         }
     }
@@ -1352,6 +1365,7 @@ priv fn kms_loop(cfg: KmsConfig, node: DrmNode, handle: RendererHandle, signals:
             DisplayError.DeviceLost | DisplayError.ModesetFailed => k.next_probe_ms = 0,
             e => fail e,
         }
+        flush_screencopy(mut r, true)
         kms_releases(mut releases, k.heads, mut r, raw, mut poller)?
     }
 }
