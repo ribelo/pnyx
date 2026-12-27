@@ -2423,6 +2423,325 @@ test "M23 live Stage casts, switches, redacts and clears windows for capture cli
     } }
 }
 
+const STAGE_FULL: bwl.Rect = bwl.Rect { x: 0,y: 0,width: 640,height: 360 }
+
+/// Red, green and blue at a point of a 640x360 RGBA frame straight from the renderer.
+priv fn stage_px(frame: Vec<u8>, x: u64, y: u64) -> (u8,u8,u8) {
+    let at = (y*640+x)*4
+    (frame[at],frame[at+1],frame[at+2])
+}
+
+@timeout(secs: 90)
+test "M23 R1 live Stage blacks out an Agent World window that only block_out agent protects" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+            let settings = "[[window-rule]]\napp_id='private'\nblock_out=['agent']\n[stage]\nwidth=640\nheight=360\n[agents]\nenabled=true\nworlds=['robot']\n"
+            let rig = open_rig(handle,dir,settings,false)?
+            defer close_rig(move rig)
+            let robot = solid_client(dir,"private","0xff60a040",1280,800,"robot")?
+            defer std.sys.IoChild.abort(move robot)
+            rig.until_file("$dir/private")?
+            let secret = app_window(rig.r,"private")
+            assert secret.world == 2 && secret.blocked == [.Agent]
+            let by_id = std.json.encode(StageParams { mode: "windows",win_ids: [secret.id.raw] })
+            for target in [r#"{"mode":"world","world_id":2}"#,by_id] {
+                assert !rig.ask("stage_set",target)?.contains("error")
+                let frame = stage_pixels(mut rig.r,STAGE_FULL)?
+                assert count_rgb(frame,96,160,64) == 0 && stage_px(frame,320,180) == STAGE_BLACK
+            }
+            // The same rule on a Human window says nothing about viewers, and an open Agent window still shows.
+            for w in mut rig.r.windows { w.world = 1 }
+            assert stage_px(stage_pixels(mut rig.r,STAGE_FULL)?,320,180) == (96,160,64)
+            for w in mut rig.r.windows { w.world = 2; w.blocked = [] }
+            assert stage_px(stage_pixels(mut rig.r,STAGE_FULL)?,320,180) == (96,160,64)
+        }
+    } }
+}
+
+/// One client with two windows that show the very same wl_buffer.
+priv fn twin_client(dir: str, first: str, second: str, argb: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    wire_peer(dir,"""
+        window()
+        send(12,3,text('$first'))
+        send(4,0,50)
+        send(6,2,51,50)
+        send(51,1,52)
+        send(52,3,text('$second'))
+        send(50,6)
+        send(51,4,expect(51,0))
+        shm(20,21,$argb)
+        attach(10,21)
+        attach(50,21)
+        stage('$first',90)
+        """)?
+}
+
+@timeout(secs: 90)
+test "M23 R1 live Stage blacks out every window that shares a buffer with a protected one" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+            let rig = open_rig(handle,dir,"[[window-rule]]\napp_id='vault'\nblock_out=['screencast']\n[stage]\nwidth=640\nheight=360\n",false)?
+            defer close_rig(move rig)
+            let pair = twin_client(dir,"vault","alias","0xffe0d010")?
+            defer std.sys.IoChild.abort(move pair)
+            rig.until_file("$dir/vault")?
+            let twins = twin_client(dir,"child","twin","0xffb040c0")?
+            defer std.sys.IoChild.abort(move twins)
+            rig.until_file("$dir/child")?
+            let plain = solid_client(dir,"plain","0xffd32535",320,180)?
+            defer std.sys.IoChild.abort(move plain)
+            rig.until_file("$dir/plain")?
+            let (vault,alias) = (app_window(rig.r,"vault"),app_window(rig.r,"alias"))
+            let (child,twin,open) = (app_window(rig.r,"child"),app_window(rig.r,"twin"),app_window(rig.r,"plain"))
+            // Each surface has a texture of its own, so only the wl_buffer tells that the pixels are the same.
+            assert vault.buffer != 0 && alias.buffer != 0 && vault.buffer != alias.buffer && alias.blocked.is_empty()
+            assert !rig.ask("stage_set",std.json.encode(StageParams { mode: "windows",win_ids: [alias.id.raw,open.id.raw] }))?.contains("error")
+            let frame = stage_pixels(mut rig.r,STAGE_FULL)?
+            assert count_rgb(frame,224,208,16) == 0 && stage_px(frame,160,180) == STAGE_BLACK && stage_px(frame,480,180) == (211,37,53)
+
+            // "twin" is open until the window it shares a buffer with sits in the tile of a protected parent.
+            assert !rig.ask("stage_set",std.json.encode(StageParams { mode: "windows",win_ids: [twin.id.raw,open.id.raw] }))?.contains("error")
+            assert stage_px(stage_pixels(mut rig.r,STAGE_FULL)?,160,180) == (176,64,192)
+            let swallow = DeskBatch { ops: [BatchOp { action: .SwallowWindow { parent_win_id: vault.id.raw,child_win_id: child.id.raw } }] }
+            let _ = desk_batch(mut rig.r,swallow)?
+            let hidden = stage_pixels(mut rig.r,STAGE_FULL)?
+            assert count_rgb(hidden,176,64,192) == 0 && stage_px(hidden,160,180) == STAGE_BLACK && stage_px(hidden,480,180) == (211,37,53)
+
+            // A dma-buf keeps one texture for all its windows.
+            for w in mut rig.r.windows { if w.id == open.id { w.buffer = vault.buffer } }
+            assert stage_draws(rig.r)?.quads.is_empty()
+            for w in mut rig.r.windows { if w.id == open.id { w.buffer = open.buffer } }
+            assert stage_draws(rig.r)?.quads.len() == 1
+        }
+    } }
+}
+
+@timeout(secs: 90)
+test "M23 R1 live Stage workspace target leaves out swallowed, minimized and inactive tab windows" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+            let rig = open_rig(handle,dir,"[[window-rule]]\napp_id='float'\nfloating=true\n[stage]\nwidth=640\nheight=360\n",false)?
+            defer close_rig(move rig)
+            let clients = Vec.new_linear<std.sys.IoChild>()
+            defer Vec.drain_with(move clients) { move child => std.sys.IoChild.abort(move child) }
+            let apps: Vec<(str,str,(u8,u8,u8))> = [("parent","0xff102030",(16,32,48)),("child","0xff2090e0",(32,144,224)),("small","0xff403050",(64,48,80)),
+                ("one","0xffd32535",(211,37,53)),("two","0xff60a040",(96,160,64)),("float","0xffb040c0",(176,64,192))]
+            for (app,argb,_) in apps {
+                clients.push_linear(solid_client(dir,app,argb,320,200)?)
+                rig.until_file("$dir/$app")?
+            }
+            let (parent,child,small,one,two,float) = (app_window(rig.r,"parent").id,app_window(rig.r,"child").id,app_window(rig.r,"small").id,app_window(rig.r,"one").id,app_window(rig.r,"two").id,app_window(rig.r,"float").id)
+            let space = active_ws(rig.r.layout).raw
+            let target = std.json.encode(StageParams { mode: "workspace",workspace_id: .Some(space) })
+            let all = jsonrpc.parse_response(rig.ask("stage_set",target)?)?.decode_result<StageStatus>()?
+            assert all.workspace_id == .Some(space) && all.win_ids.len() == 6
+            let _ = desk_batch(mut rig.r,DeskBatch { ops: [BatchOp { action: .SwallowWindow { parent_win_id: parent.raw,child_win_id: child.raw } }] })?
+            select_human(mut rig.r,small)?
+            assert runtime_desk(mut rig.r,.ToggleMinimize,false).changed
+            select_human(mut rig.r,one)?
+            for step in [BleedAction.ConsumeIntoColumn,.ToggleColumnTabbed] { assert runtime_desk(mut rig.r,step,false).changed }
+            for (front,back) in [(one,two),(two,one)] {
+                select_human(mut rig.r,front)?
+                let status = jsonrpc.parse_response(rig.ask("stage_status","{}")?)?.decode_result<StageStatus>()?
+                let shown = status.win_ids.clone()
+                shown.sort()
+                let want = [child.raw,front.raw,float.raw]
+                want.sort()
+                assert shown == want
+                let frame = stage_pixels(mut rig.r,STAGE_FULL)?
+                for (app,_,rgb) in apps {
+                    let w = app_window(rig.r,app).id
+                    assert (count_rgb(frame,rgb.0,rgb.1,rgb.2) > 1000) == (w != parent && w != small && w != back)
+                }
+            }
+            // Out of the Human's sight, the workspace itself still shows the same.
+            let before = stage_draws(rig.r)?
+            assert runtime_desk(mut rig.r,.WorkspaceNext,false).changed && active_ws(rig.r.layout).raw != space
+            assert stage_draws(rig.r)? == before
+        }
+    } }
+}
+
+/// A client that asks for its next frame of Stage once something changed is waiting, and nothing has.
+pub fn LoopRig.stage_waits(mut rig: LoopRig, last: str)
+    needs { CgroupFreezer, DesktopServices, Display, Renderer, BleedVk, BleedHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend,
+        std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process }
+    fails { std.sys.IoError, RendererError, LayoutError } {
+    std.sys.write_text("${rig.dir}/$last.ok","")?
+    let until = std.sys.Clock.now()+8_000_000_000
+    while rig.r.casts.pending.is_empty() { assert std.sys.Clock.now() < until; rig.turn()? }
+    for _ in 0..5 { rig.turn()?; flush_screencopy(mut rig.r) }
+    assert rig.r.casts.pending.len() == 1 && !cast_due(rig.r.casts,rig.r.casts.pending[0],rig.r.casts.pending[0].since)
+}
+
+/// The change alone makes the frame due, long before the cap on the wait. Then it arrives.
+pub fn LoopRig.stage_change(mut rig: LoopRig, next: str) -> Vec<u8>
+    needs { CgroupFreezer, DesktopServices, Display, Renderer, BleedVk, BleedHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend,
+        std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process }
+    fails { std.sys.IoError, RendererError, LayoutError } {
+    sync_stage_stamp(mut rig.r)
+    assert rig.r.casts.pending.len() == 1 && cast_due(rig.r.casts,rig.r.casts.pending[0],rig.r.casts.pending[0].since)
+    rig.show_until("${rig.dir}/$next")?
+    std.sys.Fs.read("${rig.dir}/$next.raw")?
+}
+
+@timeout(secs: 120)
+test "M23 R1 live Stage wakes a client that waits for damage on close, focus, lock and redaction" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+            let settings = "[[window-rule]]\ntitle_contains='secret'\nblock_out=['screencast']\n[stage]\nwidth=640\nheight=360\n[agents]\nenabled=true\nworlds=['robot']\n"
+            let rig = open_rig(handle,dir,settings,false)?
+            defer close_rig(move rig)
+            let alpha = solid_client(dir,"alpha","0xffd32535",320,180)?
+            defer std.sys.IoChild.abort(move alpha)
+            rig.show_until("$dir/alpha")?
+            let beta = solid_client(dir,"beta","0xff2090e0",320,180)?
+            defer std.sys.IoChild.abort(move beta)
+            rig.show_until("$dir/beta")?
+            let left = solid_client(dir,"left","0xff60a040",1280,720,"robot")?
+            defer std.sys.IoChild.abort(move left)
+            rig.show_until("$dir/left")?
+            let right = solid_client(dir,"right","0xffb040c0",1280,720,"robot")?
+            defer std.sys.IoChild.abort(move right)
+            rig.show_until("$dir/right")?
+            let ids = [app_window(rig.r,app).id for app in ["alpha","beta","left","right"]]
+            assert !rig.ask("stage_set",std.json.encode(StageParams { mode: "windows",win_ids: [ids[0].raw,ids[1].raw] }))?.contains("error")
+            let cam = wire_peer(dir,"""
+                bind('zwlr_screencopy_manager_v1',70,3)
+                sync()
+                send(2,0,outputs[1],text('wl_output'),4,90)
+                fd=shm(71,72,0,640,360)
+                for i in range(8):
+                    obj=100+i
+                    send(70,0,obj,0,90)
+                    expect(obj,0)
+                    send(obj,2,72)
+                    expect(obj,2)
+                    (root/f'f{i}.raw').write_bytes(os.pread(fd,640*360*4,0))
+                    stage(f'f{i}',90)
+                """)?
+            defer std.sys.IoChild.abort(move cam)
+            rig.show_until("$dir/f0")?
+            let first = std.sys.Fs.read("$dir/f0.raw")?
+            assert stage_rgb(first,160,180) == (211,37,53) && stage_rgb(first,480,180) == (32,144,224)
+
+            rig.stage_waits("f0")?
+            refresh_rules(mut rig.r,surface_of(ids[0]),.Some("secret"),.None)
+            let ruled = rig.stage_change("f1")?
+            assert stage_rgb(ruled,160,180) == STAGE_BLACK && stage_rgb(ruled,480,180) == (32,144,224)
+
+            rig.stage_waits("f1")?
+            rig.r.keys.set_locked(true)
+            assert stage_count(rig.stage_change("f2")?,STAGE_BLACK) == 640*360
+            rig.stage_waits("f2")?
+            rig.r.keys.set_locked(false)
+            assert stage_rgb(rig.stage_change("f3")?,480,180) == (32,144,224)
+
+            rig.stage_waits("f3")?
+            let until = std.sys.Clock.now()+5_000_000_000
+            let pid = beta.pid()
+            let _ = std.sys.Process.run(std.sys.argv_command(["kill","-KILL","$pid"]))?
+            while rig.r.windows.any({ w => w.id == ids[1] }) { assert std.sys.Clock.now() < until; rig.turn()? }
+            assert stage_count(rig.stage_change("f4")?,(32,144,224)) == 0
+
+            rig.stage_waits("f4")?
+            assert !rig.ask("stage_set",r#"{"mode":"world","world_id":2}"#)?.contains("error")
+            assert stage_rgb(rig.stage_change("f5")?,320,180) == (176,64,192)
+            rig.stage_waits("f5")?
+            set_agent_focus(mut rig.r,2,.Some(ids[2]))
+            assert stage_rgb(rig.stage_change("f6")?,320,180) == (96,160,64)
+
+            rig.stage_waits("f6")?
+            let gone = std.sys.Clock.now()+5_000_000_000
+            let agent = left.pid()
+            let _ = std.sys.Process.run(std.sys.argv_command(["kill","-KILL","$agent"]))?
+            while rig.r.windows.any({ w => w.id == ids[2] }) { assert std.sys.Clock.now() < gone; rig.turn()? }
+            assert stage_rgb(rig.stage_change("f7")?,320,180) == (176,64,192)
+        }
+    } }
+}
+
+@timeout(secs: 60)
+test "M23 R1 invalid Stage TOML on a live reload keeps the mode, the target and the picture" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+            let settings = "[stage]\nwidth=640\nheight=360\n"
+            let rig = open_rig(handle,dir,settings,false)?
+            defer close_rig(move rig)
+            let alpha = solid_client(dir,"alpha","0xffd32535",320,180)?
+            defer std.sys.IoChild.abort(move alpha)
+            rig.until_file("$dir/alpha")?
+            let id = app_window(rig.r,"alpha").id
+            assert !rig.ask("stage_add",std.json.encode(StageWindow { win_id: .Some(id.raw) }))?.contains("error")
+            let before = stage_pixels(mut rig.r,STAGE_FULL)?
+            assert stage_px(before,320,180) == (211,37,53)
+            let stage = rig.r.config.stage.clone()
+            for bad in ["width=1","height='tall'","unknown=1"] {
+                let until = std.sys.Clock.now()+5_000_000_000
+                std.sys.write_text("$dir/etc/config","[stage]\n$bad\n")?
+                while rig.r.config_error.is_none() { assert std.sys.Clock.now() < until; rig.turn()? }
+                assert rig.r.config_error is .Some(banner) && banner.text.contains("stage")
+                assert rig.r.config.stage == stage && rig.r.stage == .Windows { win_ids: [id] }
+                assert stage_pixels(mut rig.r,STAGE_FULL)? == before
+                std.sys.write_text("$dir/etc/config",settings)?
+                while rig.r.config_error.is_some() { assert std.sys.Clock.now() < until; rig.turn()? }
+            }
+        }
+    } }
+}
+
+@timeout(secs: 60)
+test "M23 R1 ambient border keeps the corners, shadow, ring and dimming of the decoration" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+            let looks = "[decoration]\ncorner_radius_px=14\nborder_width_px=5\nfocus_ring_width_px=3\nshadow_radius_px=18\nshadow_offset_y=9\ndim_inactive=0.25\n"
+            let rig = open_rig(handle,dir,looks,false)?
+            defer close_rig(move rig)
+            for app in ["alpha","beta"] { rig.r.children.push_linear(solid_client(dir,app,"0xff304050",600,700)?); rig.until_file("$dir/$app")? }
+            let (a,b) = (app_window(rig.r,"alpha").id,app_window(rig.r,"beta").id)
+            select_human(mut rig.r,b)?
+            set_stage(mut rig.r,stage_windows([a,b]))
+            let scene = frame_scene(mut rig.r,DESKTOP)?
+            let plan = build_frame_plan(rig.r,scene,.Presented,.None,[])
+            assert plan.decor_items.len() == 2 && scene.windows.len() == 2
+            for w in scene.windows {
+                let base = window_style(rig.r.config.decoration,w.focused)
+                assert base.corner_radius_px == 14.0 && base.shadow_radius_px == 18.0 && (base.dim_alpha == 0.25) == (w.win_id == a)
+                let style = SdfDecorStyle { border_width_px: 2.0,border_color_a: 0xa83846ff,border_color_b: 0xa83846ff,..base }
+                assert plan.decor_items.contains((w.z,style))
+            }
+            set_stage(mut rig.r,.Empty)
+            for (z,style) in build_frame_plan(rig.r,scene,.Presented,.None,[]).decor_items {
+                assert scene.windows.any({ w => w.z == z && style == window_style(rig.r.config.decoration,w.focused) })
+            }
+        }
+    } }
+}
+
 priv fn telemetry_counts(pixels: Vec<u8>) -> Vec<u64> { [count_rgb(pixels,c.0,c.1,c.2) for c in telemetry_colors()] }
 
 priv fn telemetry_colors() -> Vec<(u8,u8,u8)> { [(0xc8,0x96,0x4b),(0xa8,0x38,0x46),(0x4c,0x8a,0x96)] }
@@ -2690,6 +3009,181 @@ test "M23 live World freeze is silent and complete, and thaw coalesces without a
             let until = std.sys.Clock.now()+5_000_000_000
             while !rig.r.windows.is_empty() { assert std.sys.Clock.now() < until; rig.turn()? }
         }
+    } }
+}
+
+
+@timeout(secs: 60)
+test "M23 R1 failed freeze leaves no DVR mark and a frozen World records no heartbeat or damage" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let root = "$dir/cg"
+        provide { CgroupFreezer.Test(root), Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+            let rig = open_rig(handle,dir,"[dvr]\nram_mib=32\nheartbeat_ms=5000\n[agents]\nenabled=true\nworlds=['robot']\n",false)?
+            defer close_rig(move rig)
+            reconcile_dvr(mut rig.r,handle)
+            defer close_dvr(mut rig.r,handle)
+            rig.r.freezer_available = true
+            let app = solid_client(dir,"app","0xff60a040",1280,800,"robot")?
+            defer std.sys.IoChild.abort(move app)
+            rig.until_file("$dir/app")?
+            drain_dvr(mut rig.r,handle)
+            let w = app_window(rig.r,"app")
+            let beat: u64 = 6_000_000_000
+            // Awake, a quiet World has its heartbeat.
+            rig.r.now += beat
+            drain_dvr(mut rig.r,handle)
+            assert dvr_list(rig.r.dvrs[0].capture.ring,0,[.Heartbeat],10).len() == 1
+
+            // No slice, so nothing can freeze, and the film must not say that it did.
+            let count = dvr_stats(rig.r.dvrs[0].capture.ring).count
+            assert (try change_freeze(mut rig.r,2,true)) is .Err(.BackendFailed { detail: "cannot freeze World slice" })
+            drain_dvr(mut rig.r,handle)
+            assert !suspended(rig.r,2) && dvr_stats(rig.r.dvrs[0].capture.ring).count == count
+            assert dvr_list(rig.r.dvrs[0].capture.ring,0,[.Freeze],10).is_empty()
+
+            let _ = fake_slice(root,std.os.current_pid(),2,"")?
+            assert change_freeze(mut rig.r,2,true)?.frozen
+            drain_dvr(mut rig.r,handle)
+            assert dvr_list(rig.r.dvrs[0].capture.ring,0,[.Freeze],10).len() == 1
+            let frozen = dvr_stats(rig.r.dvrs[0].capture.ring)
+            assert frozen.count == count+1
+            rig.r.dvrs[0].damage = .Some((w.id.raw,w.rect))
+            for _ in 0..5 { rig.r.now += beat; drain_dvr(mut rig.r,handle) }
+            let still = dvr_stats(rig.r.dvrs[0].capture.ring)
+            assert still.count == frozen.count && still.next_seq == frozen.next_seq
+
+            // After the thaw the damage that was on its way comes first, and the heartbeat starts over.
+            assert !change_freeze(mut rig.r,2,false)?.frozen
+            drain_dvr(mut rig.r,handle)
+            assert dvr_list(rig.r.dvrs[0].capture.ring,frozen.next_seq-1,[],10).len() == 1
+            rig.r.now += beat
+            drain_dvr(mut rig.r,handle)
+            let after = dvr_list(rig.r.dvrs[0].capture.ring,frozen.next_seq-1,[],10)
+            assert [m.kind for m in after] == [DvrKind.Damage,.Heartbeat]
+        }
+    } }
+}
+
+/// Every peer is one whose process the kernel would not name.
+priv layer UnknownPeers: bwl.SocketIo needs { bwl.SocketIo } {
+    fn listen(path: str, backlog: i32) -> i32 fails { std.sys.IoError } { bwl.SocketIo.listen(path, backlog)? }
+    fn accept(listener: i32) -> Option<i32> fails { std.sys.IoError } { bwl.SocketIo.accept(listener)? }
+    fn recv_scm(fd: i32, mut buf: [u8], mut fds: [i32]) -> bwl.ScmRecvStep fails { std.sys.IoError } { bwl.SocketIo.recv_scm(fd, mut buf, mut fds)? }
+    fn send_scm(fd: i32, data: [u8], fds: [i32]) -> bwl.ScmSendStep fails { std.sys.IoError } { bwl.SocketIo.send_scm(fd, data, fds)? }
+    fn peer_pid(_fd: i32) -> i32 { 0 }
+    fn close_fd(fd: i32) { bwl.SocketIo.close_fd(fd) }
+}
+
+@timeout(secs: 60)
+test "M23 R1 live freeze is partial when a client has the unknown PID 0" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let root = "$dir/cg"
+        provide { UnknownPeers, CgroupFreezer.Test(root), Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+            let rig = open_rig(handle,dir,"[agents]\nenabled=true\nworlds=['robot']\n",false)?
+            defer close_rig(move rig)
+            rig.r.freezer_available = CgroupFreezer.probe_available()
+            let app = wire_peer(dir,"stage('idle',60)","robot")?
+            defer std.sys.IoChild.abort(move app)
+            rig.until_file("$dir/idle")?
+            let pid = app.pid()
+            // Its process is in the slice, but nobody can tell.
+            let _ = fake_slice(root,std.os.current_pid(),2,"$pid\n0\n")?
+            assert rig.r.c.world_client_pids(bwl.WorldId { raw: 2 }) == [0i32]
+            let freeze = std.json.encode(FreezeRequest { world_id: 2 })
+            let said = jsonrpc.parse_response(rig.ask("world_freeze",freeze)?)?.decode_result<FreezeOutcome>()?
+            assert said.frozen && said.partial && rig.r.frozen_partial.lookup(2) == .Some(true)
+            assert !rig.ask("world_thaw",freeze)?.contains("error")
+        }
+    } }
+}
+
+@timeout(secs: 60)
+test "M23 R1 frozen World refuses the clipboard verb and every spawn before they change anything" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let root = "$dir/cg"
+        provide { CgroupFreezer.Test(root), Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+            let rig = open_rig(handle,dir,"[agents]\nenabled=true\nworlds=['robot']\n",false)?
+            defer close_rig(move rig)
+            rig.r.freezer_available = CgroupFreezer.probe_available()
+            let _ = fake_slice(root,std.os.current_pid(),2,"")?
+            assert !rig.agent_request("robot","clipboard",r#"{"text":"kept"}"#)?.contains("error")
+            rig.r.c.set_world_clipboard(HUMAN,CLIP_TEXT,std.bytes.of_str("human"))
+            let spawn = std.json.encode(ControlActionParams { action: .Spawn { world_id: 2,argv: ["true"] } })
+            let chain = std.json.encode(ControlActionParams { action: .Chain { actions: [.ZoomIn,.Spawn { world_id: 2,argv: ["true"] }] } })
+            let preview = std.json.encode(ControlActionParams { action: .Spawn { world_id: 2,argv: ["true"] },dry_run: true })
+            let _ = change_freeze(mut rig.r,2,true)?
+            let (zoom,next) = (rig.r.factor,rig.r.agents.queue.next)
+            for policy in [PermissionLevel.Allow,.Ask] {
+                rig.r.config.agents.policy_table.own_world = policy
+                rig.r.config.agents.policy_table.human_mutation = policy
+                for params in ["{}",r#"{"text":"lost"}"#,r#"{"human":true}"#,r#"{"human":true,"text":"lost"}"#] {
+                    assert rig.agent_request("robot","clipboard",params)?.contains("World 2 is frozen")
+                }
+                for params in [spawn.clone(),chain.clone()] { assert rig.agent_request("robot","action",params)?.contains("World 2 is frozen") }
+                for params in [spawn.clone(),chain.clone(),preview.clone()] { assert rig.ask("action",params)?.contains("World 2 is frozen") }
+            }
+            assert rig.r.children.is_empty() && rig.r.pending_tokens.is_empty() && rig.r.factor == zoom
+            assert rig.r.agents.queue.next == next && rig.r.agents.queue.pending.is_empty()
+            assert world_text(rig.r.c,2) == "kept" && world_text(rig.r.c,1) == "human"
+            // A Human program is none of its business, and after the thaw both work again.
+            let own = std.json.encode(ControlActionParams { action: .Spawn { world_id: 1,argv: ["true"] } })
+            assert !rig.ask("action",own)?.contains("error") && rig.r.pending_tokens.len() == 1
+            rig.r.config.agents.policy_table.own_world = .Allow
+            let _ = change_freeze(mut rig.r,2,false)?
+            assert rig.agent_request("robot","clipboard","{}")?.contains("kept")
+            // Without a user manager here, the scope cannot open. The spawn itself is what counts.
+            assert !rig.agent_request("robot","action",spawn)?.contains("error") && rig.r.pending_tokens.len() == 2
+        }
+    } }
+}
+
+@timeout(secs: 60)
+test "M23 R1 graceful shutdown of the desktop loop thaws every frozen World itself" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let root = "$dir/cg"
+        std.sys.write_text("$dir/config","[agents]\nenabled=true\nworlds=['a','b']\n")?
+        let slices = [fake_slice(root,std.os.current_pid(),2,"")?,fake_slice(root,std.os.current_pid(),3,"")?]
+        let cfg = RuntimeConfig { nested: false,socket_dir: dir.clone(),human_socket: "human",control_socket: "ctl",width: 160,height: 100,config_path: .Some("$dir/config") }
+        let signals = std.sys.Signals.open([.Int,.Term])?
+        defer { std.sys.Signals.close(move signals) ?? () }
+        let stop = std.sync.Atomic.new(false)
+        // The fake freezer has no guard, so only the desktop can write the last "0".
+        provide { CgroupFreezer.Test(root), Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle) } {
+            scope {
+                let client = fork {
+                    defer stop.store(true,std.sync.Ordering.Release)
+                    let frozen: Option<()> = try {
+                        await_endpoint("$dir/ctl",std.sys.Clock.now()+10_000_000_000)?
+                        for world_id in [2u64,3] {
+                            let said = ask_control_socket<FreezeOutcome>("$dir/ctl","world_freeze",.Some(std.json.encode(FreezeRequest { world_id })))?
+                            assert said.frozen
+                        }
+                        for path in slices { assert std.sys.Fs.read_text("$path/cgroup.freeze")? == "1" }
+                    }
+                    frozen.is_some()
+                }
+                let ran: Option<()> = try drive_runtime(cfg,handle,signals,stop)
+                assert client.join_ok()
+                assert ran.is_some()
+            }
+        }
+        for path in slices { assert std.sys.Fs.read_text("$path/cgroup.freeze")? == "0" }
     } }
 }
 

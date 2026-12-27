@@ -76,6 +76,8 @@ priv struct DesktopHudHit {
 pub linear struct BleedRuntime {
     priv freeze_jobs: Vec<(u64,bool)> = []
     priv stage: StageTarget = .Empty
+    /// The Stage scene that its last damage stamp stands for.
+    priv stage_shown: Option<OutputDrawList> = .None
     priv freezer_available: bool = false
     priv frozen_partial: Map<u64,bool> = Map.new()
     priv guard: Vec<std.sys.IoChild>
@@ -540,6 +542,7 @@ priv fn BleedRuntime.spawn(mut r: BleedRuntime, world: u64, argv: Vec<str>)
     needs { std.sys.Process, BleedHw, std.sys.Env } fails { ControlError } {
     if argv.is_empty() || argv[0].is_empty() { fail .InvalidParams { detail: "empty argv" } }
     let .Some(index) = r.worlds.find_index({ w => w.world_id == world }) else { fail .UnknownWorld { world_id: world } }
+    require_awake(r,world)?
     let path = r.worlds[index].socket_path
     let display = ""
     for x in r.satellites { if x.world == world { display = x.display.clone() } }
@@ -660,7 +663,10 @@ priv fn runtime_action(mut r: BleedRuntime, action: BleedAction, dry_run: bool, 
         view_step(mut result, step)?
         if step is .SetOutputHdr { output_id, .. } && !(r.layout.outputs.any { o => o.connected && o.id.raw == output_id }) { fail .UnknownOutput { output_id } }
         if step is .SetOutputHdr { .. } | .SetNightLight { .. } { result.changed = true }
-        if step is .Spawn { world_id, .. } && !(r.worlds.any { w => w.world_id == world_id }) { fail .UnknownWorld { world_id } }
+        if step is .Spawn { world_id, .. } {
+            if !(r.worlds.any { w => w.world_id == world_id }) { fail .UnknownWorld { world_id } }
+            require_awake(r,world_id)?
+        }
         if step is .SwitchVt { .. } && !r.kms_mode { fail .InvalidParams { detail: "no hardware seat" } }
     }
     if agent_workspace(mut r, action, dry_run) is .Some(changed) {
@@ -1788,6 +1794,7 @@ priv fn drive_desktop(cfg: RuntimeConfig, handle: RendererHandle, signals: std.s
     CgroupFreezer.sweep_stale_slices()
     r.freezer_available = CgroupFreezer.probe_available()
     defer close_runtime(move r, mut poller)
+    defer thaw_worlds(r)
     defer close_dvr(mut r,handle)
     reconcile_dvr(mut r,handle)
     load_user_shader(mut r, handle)
@@ -1933,6 +1940,7 @@ priv struct HandoffQueued { priv pending_req_id: u64 }
 
 priv fn queue_handoff(mut r: BleedRuntime, caller: u64, p: HandoffParams) -> u64 fails { ControlError } {
     if r.keys.locked { fail .InvalidParams { detail: "session locked" } }
+    require_awake(r,caller)?
     let focus = agent_focus(r, caller)
     for w in r.windows {
         if w.world != caller || w.blocked.contains(.Agent) { continue }
@@ -2026,6 +2034,11 @@ priv fn live_control(mut r: BleedRuntime, req: jsonrpc.Request, mut out: std.byt
                 let p: RpcTakeover = control_params(req)?
                 (p.client_id, .None)
             }
+            // Before a gate or a DVR mark: a frozen World on either side leaves everything as it is.
+            if caller != 1 { require_awake(r,caller)? } else {
+                if r.c.client_world(bwl.ClientId { raw: client }) is .Some(home) { require_awake(r,home.raw)? }
+                if dest is .Some(world) { require_awake(r,world)? }
+            }
             let found = r.windows.find({ w => agent_client(r, w.id) == .Some(ClientId { raw: client }) })
             if found.is_none() && caller == 1 && req.method == "release" && r.agents.controller.state.is_client_locked(ClientId { raw: client }) {
                 abandon_client(mut r, ClientId { raw: client })
@@ -2079,6 +2092,7 @@ priv fn start_job(mut r: BleedRuntime, req: jsonrpc.Request) -> Option<PeerJob>
         "input_batch" => {
             let batch: ControlBatchRequest = control_params(req)?
             check_batch(batch, r.agents.caller)?
+            require_awake(r,batch.world_id)?
             let selected = batch_target(batch)?
             let target = if selected is .Some(raw) { WinId { raw } } else { agent_focus(r, batch.world_id) ?? WinId { raw: 0 } }
             let client = agent_client(r, target) ?? ClientId { raw: 0 }
@@ -2461,6 +2475,8 @@ priv fn tick_dvr(mut r: BleedRuntime, handle: RendererHandle) needs { BleedVk } 
         }
         flush_marks(mut r,handle,i)
         for mark in move events { submit_mark(mut r,handle,move mark) }
+        // Nothing runs there. Damage that was already on its way is recorded after the thaw.
+        if r.c.world_suspended(bwl.WorldId { raw: world_id }) { r.dvrs[i].idle_since = r.now; continue }
         if r.dvrs[i].damage is .Some((id,rect)) && dvr_trigger(mut r.dvrs[i].capture.ring,.Damage,r.now,interval) {
             r.dvrs[i].damage = .None
             submit_mark(mut r,handle,DvrBookmark { kind: .Damage,world_id,t_ns: r.now,win_id: .Some(id),damage: .Some(rect) })

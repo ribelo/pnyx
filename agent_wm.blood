@@ -8,8 +8,10 @@ priv const CLIP_TEXT: str = "text/plain;charset=utf-8"
 
 /// Keep the command an argv (no shell). Insert presets before the end of
 /// options so that a URL after -- cannot defeat browser instance separation.
+/// The environment keeps the Human's session bus for a systemd-run around the
+/// command, which finds the user manager by it. The Agent itself never sees it.
 priv fn prepare_agent_spawn_argv(argv: Vec<str>, wayland: str, display: str, profile: str) -> (Vec<str>, Vec<str>) needs { std.sys.Env } {
-    let command: Vec<str> = ["dbus-run-session", "--"]
+    let command: Vec<str> = ["env", "-u", "DBUS_SESSION_BUS_ADDRESS", "-u", "DBUS_STARTER_ADDRESS", "-u", "DBUS_STARTER_BUS_TYPE", "dbus-run-session", "--"]
     let name = std.path.file_name(argv.get_cloned(0) ?? "") ?? ""
     let end = argv.find_index({ arg => arg == "--" }) ?? argv.len()
     let options = argv.slice(0, end)
@@ -31,7 +33,7 @@ priv fn prepare_agent_spawn_argv(argv: Vec<str>, wayland: str, display: str, pro
     }
     for i in end..argv.len() { command.push(argv[i].clone()) }
     let env = desktop_env(wayland, display)
-    env.retain { v => !v.starts_with("DBUS_SESSION_BUS_ADDRESS=") && !v.starts_with("DBUS_STARTER_") && !v.starts_with("BLEED_SOCKET=") }
+    env.retain { v => !v.starts_with("BLEED_SOCKET=") }
     env.push("BLEED_SOCKET=$wayland.ctl")
     (command, env)
 }
@@ -723,6 +725,8 @@ priv fn rehome_transition(mut r: BleedRuntime, id: WinId, to: Option<u64>, human
     let .Some(from) = r.c.client_world(connection) else { fail .UnknownWindow { win_id: id.raw } }
     let dest = to ?? from.raw
     if !(r.worlds.any { w => w.world_id == dest }) { fail .UnknownWorld { world_id: dest } }
+    // Neither seat of a frozen World can be told anything, so nothing may change on either side.
+    for world in [from.raw,dest] { require_awake(r,world)? }
     let moved = dest != from.raw
     let controller = r.agents.controller.clone()
     if !moved && controller.state.is_client_locked(client) == human { return 0 }
@@ -831,6 +835,7 @@ priv fn world_text(c: bwl.Compositor, world: u64) -> str {
 
 priv fn world_clipboard(mut r: BleedRuntime, caller: u64, human: bool, write: Option<str>) -> str needs { BleedVk, bwl.SocketIo } fails { ControlError } {
     if !r.config.agents.enabled || !(r.agents.visuals.any { v => v.world == caller }) { fail .UnknownWorld { world_id: caller } }
+    require_awake(r,caller)?
     let world = if human { 1u64 } else { caller }
     if human {
         let operation = if write is .Some(value) { "clipboard.write:$value" } else { "clipboard.read" }
@@ -985,6 +990,8 @@ priv fn agent_call(mut r: BleedRuntime, req: jsonrpc.Request, mut out: std.bytes
                 let steps: Vec<BleedAction> = []
                 flatten_bind(p.action, mut steps)
                 check_action_principal(caller, steps)?
+                // Before the first gate: no step may ask for or use up a grant in a chain that cannot run.
+                if steps.any({ s => s is .Spawn { .. } }) { require_awake(r,caller)? }
                 for step in steps {
                     if step is .Spawn { .. } {
                         gate_action(mut r, .Spawn, .None, std.json.encode(step), p.dry_run)?
@@ -1001,6 +1008,7 @@ priv fn agent_call(mut r: BleedRuntime, req: jsonrpc.Request, mut out: std.bytes
                 let id = WinId { raw: p.win_id }
                 let world = p.world_id ?? caller
                 if world != 1 && world != caller { fail .UnknownWorld { world_id: world } }
+                require_awake(r,caller)?
                 gate_action(mut r, .RehomeClient, .Some(id), "rehome:${id.raw}:$world")?
                 let mark = pre_action(mut r,caller,"rehome",.Some(id.raw))
                 defer { if mark is .Some(m) { post_action(mut r,m) } }

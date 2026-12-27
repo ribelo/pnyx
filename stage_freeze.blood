@@ -12,6 +12,7 @@ priv enum StageTarget {
 }
 
 @derive(std.Json)
+@std.Json(deny_unknown_fields)
 priv struct StageParams {
     priv mode: str
     priv win_ids: Vec<u64> = []
@@ -21,6 +22,7 @@ priv struct StageParams {
 }
 
 @derive(std.Json)
+@std.Json(deny_unknown_fields)
 priv struct StageWindow { priv win_id: Option<u64> = .None, priv handle: Option<str> = .None }
 
 @derive(std.Json)
@@ -42,17 +44,20 @@ priv fn stage_ids(r: BleedRuntime, target: StageTarget) -> Vec<WinId> {
         .Empty => [],
         .Windows { win_ids } => win_ids.clone(),
         .World { world_id } => if agent_focus(r,world_id) is .Some(id) { [id] } else { [] },
-        .Workspace { workspace_id } => {
-            let ids: Vec<WinId> = []
-            for w in r.windows {
-                if w.world != 1 { continue }
-                if find_window(r.layout,w.id) is .Some(p) {
-                    if r.layout.outputs[p.output].workspaces[p.workspace].id.raw == workspace_id { ids.push(w.id) }
-                } else if r.floats.windows.any({ f => f.win_id == w.id && f.workspace_id == .Some(WorkspaceId { raw: workspace_id }) }) { ids.push(w.id) }
-            }
-            ids
-        }
+        .Workspace { workspace_id } => workspace_windows(r,WorkspaceId { raw: workspace_id }),
     }
+}
+
+/// What the desktop scene draws for this workspace, also while another one is on show:
+/// no swallowed parent, minimized tile or inactive tab, and no float under a fullscreen window.
+priv fn workspace_windows(r: BleedRuntime,id: WorkspaceId) -> Vec<WinId> {
+    let .Some(at) = workspace_home(r.layout,id) else { return [] }
+    let o: view OutputState = r.layout.outputs[at]
+    let .Some(index) = workspace_index(o,id) else { return [] }
+    let ids: Vec<WinId> = []
+    for (tile,_) in workspace_geometry(o,o.workspaces[index],SCENE_GAP) { ids.push(tile) }
+    for f in r.floats.visible_on(o.id,id,scene_fullscreen(o.workspaces[index],r.config.fullscreen_float_policy)) { ids.push(f.win_id) }
+    ids
 }
 
 priv fn stage_status(r: BleedRuntime) -> StageStatus {
@@ -138,24 +143,60 @@ priv fn stage_box(cfg: StageConfig,count: u64,index: u64,width: u32,height: u32)
     PixelRect { x: (x+(cw-w)/2).to_i32(), y: (y+(ch-h)/2).to_i32(), w: w.to_u32(), h: h.to_u32() }
 }
 
+/// What the protected windows show: their textures, and the shm wl_buffers that
+/// every surface uploads into a texture of its own.
+priv struct StageBlocked {
+    priv textures: Set<u64> = Set.new()
+    priv shm: Set<u32> = Set.new()
+}
+
+priv fn stage_shm(r: BleedRuntime,id: WinId) -> Option<u32> {
+    if r.c.surface_buffer(surface_of(id)) is .Some(.Shm { buffer_id,.. }) { .Some(buffer_id) } else { .None }
+}
+
+/// A protected window need not be on Stage itself for its buffer to be: another window can show it too.
+/// Stage makes a window of an Agent World public, so the rules of both audiences hold for it.
+priv fn stage_blocked(r: BleedRuntime) -> StageBlocked {
+    let out = StageBlocked {}
+    for w in r.windows {
+        let audience: Vec<BlockOut> = if w.world == 1 { [.Screencast] } else { [.Agent,.Screencast] }
+        if !hidden_for(r.layout,w.id,w.blocked,audience) { continue }
+        if w.buffer != 0 { let _ = out.textures.insert(w.buffer) }
+        if stage_shm(r,w.id) is .Some(id) { let _ = out.shm.insert(id) }
+    }
+    out
+}
+
 priv fn stage_draws(r: BleedRuntime) -> OutputDrawList fails { ControlError } {
     let cfg: view StageConfig = r.config.stage
     let d = new_draws(OutputId { raw: STAGE_OUTPUT.to_u64() },cfg.width,cfg.height) ?? fail .InvalidParams { detail: "invalid Stage mode" }
     d.solid(PixelRect { x: 0,y: 0,w: cfg.width,h: cfg.height },if r.keys.locked { 0x000000ff } else { 0x11151cff })
     if r.keys.locked { d.header.rect_count = 1; return d }
     let ids = stage_ids(r,r.stage)
+    let blocked = stage_blocked(r)
     for i in 0..ids.len() {
         let .Some(w) = r.windows.find({ w => w.id == ids[i] }) else { continue }
         if w.width == 0 || w.height == 0 || w.buffer == 0 { continue }
         let slot = stage_box(cfg,ids.len(),i,w.width,w.height)
         if slot.w == 0 || slot.h == 0 { continue }
-        if hidden_for(r.layout,w.id,w.blocked,[.Screencast]) { d.solid(slot,0x000000ff); continue }
+        if blocked.textures.contains(w.buffer) || (stage_shm(r,w.id) is .Some(id) && blocked.shm.contains(id)) { d.solid(slot,0x000000ff); continue }
         let z = d.next_z()
         d.quads.push(DrawQuad { x: slot.x,y: slot.y,width: slot.w,height: slot.h,buffer_id: w.buffer,opacity: 255,z })
     }
     d.header.rect_count = d.rects.len().to_u32()
     d.header.quad_count = d.quads.len().to_u32()
     move d
+}
+
+/// Window damage has its own stamp. Whatever else changes Stage (a closed window, the focus of an
+/// Agent World, the lock, a rule, the layout of a workspace) shows in its draw list, so a client
+/// that waits for damage gets a frame of it too.
+priv fn sync_stage_stamp(mut r: BleedRuntime) {
+    if !(r.casts.pending.any { p => p.request.world == HUMAN && p.request.output == STAGE_OUTPUT }) { return }
+    let next: Option<OutputDrawList> = try stage_draws(r)
+    if next == r.stage_shown { return }
+    r.stage_shown = move next
+    cast_touch(mut r.casts,STAGE_OUTPUT.to_u64())
 }
 
 priv fn stage_pixels(mut r: BleedRuntime,area: bwl.Rect) -> Vec<u8> needs { Renderer,BleedVk } fails { ControlError,RendererError } {
@@ -177,9 +218,10 @@ priv fn stage_pixels(mut r: BleedRuntime,area: bwl.Rect) -> Vec<u8> needs { Rend
     crop_rgba(move pixels,width,height,area) ?? fail .InvalidDescriptor
 }
 
-@derive(Copy,std.Json)
+@derive(Copy,std.Eq,std.Json)
 priv struct FreezeOutcome { priv world_id: u64, priv frozen: bool, priv partial: bool = false }
 @derive(Copy,std.Json)
+@std.Json(deny_unknown_fields)
 priv struct FreezeRequest { priv world_id: u64 }
 
 // A linear pipe stays owned by the runtime, never by a layer closure. The
@@ -240,11 +282,39 @@ priv fn thaw_guard() needs { std.sys.Stdio,std.sys.Fs } {
     for path in paths.items_view() { let _ = cgroup_write(path,"0") }
 }
 
-priv fn guard_register(mut guard: Vec<std.sys.IoChild>,path: str) -> bool needs { std.sys.Process } {
-    let child = guard.pop_linear() ?? (std.sys.spawn_io(std.sys.argv_command(["/proc/self/exe","thaw-guard"]),
-        std.sys.SpawnOptions { stdin: .Pipe,stdout: .Null,stderr: .Null,own_group: true,reset_sigpipe: true }) ?? return false)
-    if (try child.write_all("$path\n")).is_err() { std.sys.IoChild.abort(move child); return false }
+/// "path" is the cgroup.freeze of a World slice. A guard that died is replaced, and the new one is
+/// told of every slice of this compositor: those frozen earlier were known to the dead one alone.
+priv fn guard_register(mut guard: Vec<std.sys.IoChild>,path: str,exe: str = "/proc/self/exe") -> bool needs { std.sys.Process,std.sys.Fs } {
+    let told = "$path\n"
+    if (try guard.pop_linear()) is .Ok(child) {
+        if (child.try_wait() ?? .None).is_none() { guard.push_linear(move child) } else { std.sys.IoChild.abort(move child) }
+    }
+    if guard.is_empty() {
+        guard.push_linear(std.sys.spawn_io(std.sys.argv_command([exe.clone(),"thaw-guard"]),
+            std.sys.SpawnOptions { stdin: .Pipe,stdout: .Null,stderr: .Null,own_group: true,reset_sigpipe: true }) ?? return false)
+        let base = std.path.parent(std.path.parent(path) ?? "") ?? ""
+        for entry in (std.sys.Fs.list(base) ?? []) {
+            let name = entry.name
+            if name.ends_with(".slice") { told.push("$base/$name/cgroup.freeze\n") }
+        }
+    }
+    let child = guard.pop_linear() ?? return false
+    if (try child.write_all(told)).is_err() { std.sys.IoChild.abort(move child); return false }
     guard.push_linear(move child)
+    true
+}
+
+/// Processes in the kernel reach the frozen state a little after the write.
+priv const FREEZE_WAIT_NS: u64 = 500_000_000
+
+/// Freeze a slice and wait until the kernel says that all of it stopped. Undone when it does not.
+priv fn slice_freeze(path: str) -> bool needs { std.sys.Fs,std.sys.Clock } {
+    if !cgroup_write("$path/cgroup.freeze","1") { return false }
+    let until = std.sys.Clock.now()+FREEZE_WAIT_NS
+    while !(std.sys.Fs.read_text("$path/cgroup.events") ?? "").lines().contains("frozen 1") {
+        if std.sys.Clock.now() >= until { let _ = cgroup_write("$path/cgroup.freeze","0"); return false }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
     true
 }
 
@@ -290,7 +360,7 @@ priv fn slice_kill(path: str) needs { std.sys.Fs } {
     let _ = cgroup_write("$path/cgroup.freeze","0")
 }
 
-pub layer CgroupFreezer.Live: CgroupFreezer needs { std.sys.Fs,std.sys.Process } {
+pub layer CgroupFreezer.Live: CgroupFreezer needs { std.sys.Fs,std.sys.Process,std.sys.Clock } {
     let root: str = user_app_slice()
     fn probe_available() -> bool {
         if root.is_empty() || !(std.sys.Fs.exists("/sys/fs/cgroup/cgroup.controllers") ?? false) { return false }
@@ -303,9 +373,8 @@ pub layer CgroupFreezer.Live: CgroupFreezer needs { std.sys.Fs,std.sys.Process }
     fn wrap_spawn(world_id: u64,argv: Vec<str>) -> Vec<str> { scope_argv(world_id,argv) }
     fn freeze_world(mut guard: Vec<std.sys.IoChild>,world_id: u64,client_pids: Vec<i32>) -> FreezeOutcome {
         let path = slice_path(root,std.os.current_pid(),world_id)
-        let file = "$path/cgroup.freeze"
         let partial = foreign_peer(path,client_pids)
-        let frozen = world_id >= 2 && !root.is_empty() && guard_register(mut guard,file) && cgroup_write(file,"1")
+        let frozen = world_id >= 2 && !root.is_empty() && guard_register(mut guard,"$path/cgroup.freeze") && slice_freeze(path)
         FreezeOutcome { world_id,frozen,partial }
     }
     fn thaw_world(world_id: u64) -> bool {
@@ -383,12 +452,6 @@ priv fn transition_world(mut r: BleedRuntime,world_id: u64,freeze: bool) -> Free
         return FreezeOutcome { world_id,frozen: freeze,partial: r.frozen_partial.lookup(world_id) ?? false }
     }
     if freeze {
-        if r.dvrs.any({ d => d.capture.ring.world_id == world_id && !d.purge }) {
-            let handle = RendererHandle.from_raw(r.gpu_raw)
-            defer RendererHandle.close_noop(move handle)
-            poll_dvr(mut r,handle)
-            submit_mark(mut r,handle,DvrBookmark { kind: .Freeze,world_id,t_ns: r.now })
-        }
         if !r.c.set_world_suspended(world,true) { fail .UnknownWorld { world_id } }
         let result = CgroupFreezer.freeze_world(mut r.guard,world_id,r.c.world_client_pids(world))
         if !result.frozen {
@@ -396,6 +459,12 @@ priv fn transition_world(mut r: BleedRuntime,world_id: u64,freeze: bool) -> Free
             fail .BackendFailed { detail: "cannot freeze World slice" }
         }
         r.frozen_partial.insert(world_id,result.partial)
+        if r.dvrs.any({ d => d.capture.ring.world_id == world_id && !d.purge }) {
+            let handle = RendererHandle.from_raw(r.gpu_raw)
+            defer RendererHandle.close_noop(move handle)
+            poll_dvr(mut r,handle)
+            submit_mark(mut r,handle,DvrBookmark { kind: .Freeze,world_id,t_ns: r.now })
+        }
         return result
     }
     if !CgroupFreezer.thaw_world(world_id) { fail .BackendFailed { detail: "cannot thaw World slice" } }
@@ -403,6 +472,11 @@ priv fn transition_world(mut r: BleedRuntime,world_id: u64,freeze: bool) -> Free
     let _ = r.frozen_partial.remove(world_id)
     r.dirty = true
     FreezeOutcome { world_id,frozen: false }
+}
+
+/// A graceful end thaws by itself. The guard is for the ends that run no code, and may die with this process.
+priv fn thaw_worlds(r: BleedRuntime) needs { CgroupFreezer } {
+    for w in r.worlds { if r.c.world_suspended(bwl.WorldId { raw: w.world_id }) { let _ = CgroupFreezer.thaw_world(w.world_id) } }
 }
 
 priv fn flush_freeze_actions(mut r: BleedRuntime) needs { BleedVk,bwl.SocketIo,CgroupFreezer } fails { ControlError } {

@@ -3,14 +3,46 @@ namespace bleed
 test "agent profiles preserve argv, display selection and explicit overrides" {
     provide { std.sys.Host } {
         let (chrome, env) = prepare_agent_spawn_argv(["/bin/google-chrome-stable", "--", "some url"], "/a", ":42", "/profile")
-        assert chrome == ["dbus-run-session", "--", "/bin/google-chrome-stable", "--user-data-dir=/profile", "--", "some url"]
+        let alone: Vec<str> = ["env", "-u", "DBUS_SESSION_BUS_ADDRESS", "-u", "DBUS_STARTER_ADDRESS", "-u", "DBUS_STARTER_BUS_TYPE", "dbus-run-session", "--"]
+        assert chrome.slice(0, 9) == alone && chrome.slice(9, chrome.len()) == ["/bin/google-chrome-stable", "--user-data-dir=/profile", "--", "some url"]
         assert env.contains("WAYLAND_DISPLAY=/a") && env.contains("DISPLAY=:42")
         let (firefox, _) = prepare_agent_spawn_argv(["firefox"], "b", ":43", "/b")
-        assert firefox == ["dbus-run-session", "--", "firefox", "--no-remote", "--profile", "/b"]
+        assert firefox.slice(0, 9) == alone && firefox.slice(9, firefox.len()) == ["firefox", "--no-remote", "--profile", "/b"]
         let variants: Vec<Vec<str>> = [["firefox", "--no-remote", "--profile", "mine"], ["chromium", "--user-data-dir=mine"], ["custom", "-c", "a b", "--anything"]]
         for argv in variants {
             let (args, _) = prepare_agent_spawn_argv(argv, "c", "", "other")
-            assert args.slice(2, args.len()) == argv && !args.contains("bwrap")
+            assert args.slice(9, args.len()) == argv && !args.contains("bwrap")
+        }
+    }
+}
+
+test "M23 R1 scoped Agent spawn keeps the session bus for systemd-run and hides it from the Agent" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "/bin" }
+    let session = std.sys.EnvMap.from_in(.Exact, [("PATH", path.clone()), ("XDG_RUNTIME_DIR", "/run/user/7"),
+        ("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/7/bus"), ("DBUS_STARTER_ADDRESS", "unix:path=/starter"),
+        ("DBUS_STARTER_BUS_TYPE", "session"), ("BLEED_SOCKET", "/human.ctl")])?
+    provide { std.sys.Env.Fixed(move session) } {
+        let (args, env) = spawn_args(2, ["foot", "-e", "a b"], "/run/robot", ":7")
+        assert env == ["WAYLAND_DISPLAY=/run/robot", "XDG_CURRENT_DESKTOP=bleed", "DISPLAY=:7", "PATH=$path", "XDG_RUNTIME_DIR=/run/user/7",
+            "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/7/bus", "DBUS_STARTER_ADDRESS=unix:path=/starter", "DBUS_STARTER_BUS_TYPE=session",
+            "BLEED_SOCKET=/run/robot.ctl"]
+        let pid = std.os.current_pid()
+        assert scoped_spawn(true, 2, args) == ["systemd-run", "--user", "--scope", "--collect", "--slice=app-bleed-$pid-w2.slice", "--",
+            "env", "-u", "DBUS_SESSION_BUS_ADDRESS", "-u", "DBUS_STARTER_ADDRESS", "-u", "DBUS_STARTER_BUS_TYPE",
+            "dbus-run-session", "--", "foot", "-e", "a b"]
+        // Without a scope the Agent is just as separate.
+        assert scoped_spawn(false, 2, args) == args && args[0] == "env"
+        let (human, own) = spawn_args(1, ["foot"], "/run/human", "")
+        assert human == ["foot"] && own.contains("DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/7/bus")
+        // What is left of this environment once env has run.
+        provide { std.sys.SystemProcess } {
+            let probe = args.slice(0, 7)
+            probe.push("env")
+            let cmd = std.sys.argv_command(probe)
+            cmd.stdout = .Capture
+            cmd.env = .Some(move env)
+            let seen = std.sys.Process.run(cmd)?.stdout
+            assert !seen.contains("DBUS_") && seen.contains("XDG_RUNTIME_DIR=/run/user/7") && seen.contains("BLEED_SOCKET=/run/robot.ctl")
         }
     }
 }
@@ -1210,6 +1242,124 @@ test "M22 swallowed tiles retain parent redaction across batch sync, graph neigh
             assert (try resolve_address(rig.r,.Some(child.raw),.None)).is_err()
             let shot = agent_capture(mut rig.r,.Window { win_id: child.raw })?
             assert capture_draws(rig.r,shot)?.quads.is_empty()
+        }
+    } }
+}
+
+priv fn app_client(r: BleedRuntime, app: str) -> ClientId { agent_client(r,app_window(r,app).id) ?? ClientId { raw: 0 } }
+
+/// Everything a move of a client to another seat could leave behind.
+priv fn seat_picture(r: BleedRuntime) -> Vec<str> {
+    let rows: Vec<str> = []
+    for w in r.windows { rows.push("${w.id.raw} ${w.world} ${std.json.encode(w.rect)} ${w.place.is_some()} ${w.return_focus.is_some()} ${w.info.output_name}") }
+    for v in r.agents.visuals { let id = v.focus ?? WinId { raw: 0 }; rows.push("${v.world} ${id.raw}") }
+    for app in ["home","bot","other"] {
+        let c = app_client(r,app)
+        let at = r.c.client_world(bwl.ClientId { raw: c.raw }) ?? bwl.WorldId { raw: 0 }
+        rows.push("${c.raw} ${at.raw} ${r.agents.controller.state.is_client_locked(c)}")
+    }
+    let q: view PermissionHudQueue = r.agents.queue
+    let focus = r.focus ?? WinId { raw: 0 }
+    rows.push("${focus.raw} ${r.agents.peek ?? 0} ${q.next} ${q.pending.len()} ${q.audit.len()} ${r.synth_mods.len()}")
+    for d in r.dvrs { let stats = dvr_stats(d.capture.ring); rows.push("${stats.next_seq}") }
+    rows
+}
+
+priv fn rehome_params(who: ClientId, world: u64) -> str { std.json.encode(RpcRehome { client_id: who.raw,target_world_id: world }) }
+priv fn act_params(action: BleedAction) -> str { std.json.encode(ControlActionParams { action: action.clone() }) }
+
+@timeout(secs: 60)
+test "M23 R1 takeover, release and rehome refuse a frozen World on either side and change nothing" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let root = "$dir/cg"
+        provide { CgroupFreezer.Test(root), Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+            let rig = open_rig(handle,dir,"[agents]\nenabled=true\nworlds=['robot','bare']\n",false)?
+            defer close_rig(move rig)
+            rig.r.freezer_available = CgroupFreezer.probe_available()
+            reconcile_dvr(mut rig.r,handle)
+            defer close_dvr(mut rig.r,handle)
+            for (app,socket) in [("home","human"),("bot","robot"),("other","bare")] {
+                rig.r.children.push_linear(solid_client(dir,app,"0xff60a040",400,300,socket)?)
+                rig.until_file("$dir/$app")?
+            }
+            let (home,bot,other) = (app_client(rig.r,"home"),app_client(rig.r,"bot"),app_client(rig.r,"other"))
+            rig.r.config.agents.policy_table.human_mutation = .Ask
+            let _ = fake_slice(root,std.os.current_pid(),2,"")?
+            let _ = change_freeze(mut rig.r,2,true)?
+            drain_dvr(mut rig.r,handle)
+            let only = std.json.encode(RpcTakeover { client_id: bot.raw })
+            let tries: Vec<(str,str)> = [("takeover",only.clone()),("release",only),("rehome",rehome_params(bot,1)),("rehome",rehome_params(bot,3)),("rehome",rehome_params(home,2)),("rehome",rehome_params(other,2))]
+            let (layout,floats) = (rig.r.layout.clone(),rig.r.floats.clone())
+            let before = seat_picture(rig.r)
+            for (method,params) in tries {
+                assert rig.ask(method,params)?.contains("World 2 is frozen")
+                drain_dvr(mut rig.r,handle)
+                assert seat_picture(rig.r) == before && rig.r.layout == layout && rig.r.floats == floats
+            }
+            // An Agent of the frozen World is not even asked about.
+            for (method,params) in [("rehome",rehome_params(bot,1)),("rehome",rehome_params(home,2)),("handoff","{}"),("takeover","{}")] {
+                assert rig.agent_request("robot",method,params)?.contains("World 2 is frozen")
+                drain_dvr(mut rig.r,handle)
+                assert seat_picture(rig.r) == before && rig.r.layout == layout && rig.r.floats == floats
+            }
+            // The transition itself refuses too, whoever calls it.
+            for (app,world) in [("bot",1u64),("bot",2),("home",2)] {
+                let id = app_window(rig.r,app).id
+                assert (try rehome_transition(mut rig.r,id,.Some(world),true)) is .Err(.BackendFailed { detail: "World 2 is frozen" })
+                assert seat_picture(rig.r) == before && rig.r.layout == layout && rig.r.floats == floats
+            }
+            let _ = change_freeze(mut rig.r,2,false)?
+            for (method,params) in tries { assert !rig.ask(method,params)?.contains("error") }
+            assert app_window(rig.r,"bot").world == 1 || app_window(rig.r,"bot").world == 3
+            assert app_window(rig.r,"home").world == 2 && app_window(rig.r,"other").world == 2
+        }
+    } }
+}
+
+@timeout(secs: 60)
+test "M23 R1 an Agent can move neither Stage nor the freezer, and the Human's FreezeWorld action freezes" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let root = "$dir/cg"
+        provide { CgroupFreezer.Test(root), Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+            let rig = open_rig(handle,dir,"[agents]\nenabled=true\nworlds=['robot','bare']\n",false)?
+            defer close_rig(move rig)
+            rig.r.freezer_available = CgroupFreezer.probe_available()
+            rig.r.config.agents.policy_table.human_mutation = .Allow
+            rig.r.children.push_linear(solid_client(dir,"app","0xff60a040",400,300,"robot")?)
+            rig.until_file("$dir/app")?
+            let id = app_window(rig.r,"app").id
+            assert !rig.ask("stage_add",std.json.encode(StageWindow { win_id: .Some(id.raw) }))?.contains("error")
+            let one = std.json.encode(StageWindow { win_id: .Some(id.raw) })
+            for (method,params) in [("stage_set",r#"{"mode":"empty"}"#),("stage_add",one.clone()),("stage_remove",one),("stage_clear","{}")] {
+                assert rig.agent_request("robot",method,params)?.contains("human control required")
+                assert rig.r.stage == .Windows { win_ids: [id] }
+            }
+            assert rig.agent_request("robot","stage_status","{}")?.contains("\"win_ids\":[${id.raw}]")
+            let path = fake_slice(root,std.os.current_pid(),2,"")?
+            for action in [BleedAction.StageAdd { win_id: id.raw },.StageRemove { win_id: id.raw },.StageClear,.FreezeWorld { world_id: 2 },.ThawWorld { world_id: 2 }] {
+                assert rig.agent_request("robot","action",act_params(action))?.contains("human control required")
+            }
+            assert rig.r.stage == .Windows { win_ids: [id] } && !suspended(rig.r,2)
+
+            for freeze in [true,false] {
+                let step: BleedAction = if freeze { .FreezeWorld { world_id: 2 } } else { .ThawWorld { world_id: 2 } }
+                for changed in [true,false] {
+                    let done = jsonrpc.parse_response(rig.ask("action",act_params(step))?)?.decode_result<ControlActionResult>()?
+                    assert done.changed == changed && !done.dry_run && suspended(rig.r,2) == freeze
+                    assert std.sys.Fs.read_text("$path/cgroup.freeze")? == (if freeze { "1" } else { "0" })
+                }
+            }
+            // World 3 has no slice, and the action says so.
+            assert rig.ask("action",act_params(.FreezeWorld { world_id: 3 }))?.contains("cannot freeze World slice") && !suspended(rig.r,3)
+            assert rig.ask("action",act_params(.FreezeWorld { world_id: 9 }))?.contains("unknown world 9") && rig.r.freeze_jobs.is_empty()
         }
     } }
 }

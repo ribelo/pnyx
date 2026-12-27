@@ -77,9 +77,62 @@ test "M23 the startup sweep thaws slices of dead compositors and leaves every ot
     }
 }
 
+test "M23 R1 unknown PID 0 makes a freeze partial even beside a proven member" {
+    provide { std.sys.Host } {
+        let pid = std.os.current_pid().to_i32()
+        let own = "/sys/fs/cgroup"
+        for line in std.sys.Fs.read_text("/proc/self/cgroup")?.lines() { if line.starts_with("0::/") { own.push(line[3..]) } }
+        assert !foreign_peer(own,[pid]) && foreign_peer(own,[0,pid]) && foreign_peer(own,[pid,0])
+        let dir = std.r#test.TempDir.with_prefix("unknown")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("cg")?
+        let _ = fake_slice(root,pid.to_u32(),2,"$pid\n0\n")?
+        let guard = Vec.new_linear<std.sys.IoChild>()
+        defer Vec.drain_with(move guard) { move child => std.sys.IoChild.abort(move child) }
+        provide { CgroupFreezer.Test(root) } {
+            assert CgroupFreezer.freeze_world(mut guard,2,[pid]) == FreezeOutcome { world_id: 2,frozen: true,partial: false }
+            assert CgroupFreezer.freeze_world(mut guard,2,[0,pid]) == FreezeOutcome { world_id: 2,frozen: true,partial: true }
+        }
+    }
+}
+
+test "M23 R1 freeze waits for frozen 1 in cgroup.events and undoes one that never comes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("events")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = fake_slice(dir.join("cg")?,7,2,"")?
+        let (events,file) = ("$path/cgroup.events","$path/cgroup.freeze")
+        std.sys.write_text(events,"populated 1\nfrozen 1\n")?
+        assert slice_freeze(path) && std.sys.Fs.read_text(file)? == "1"
+        for never in ["populated 1\nfrozen 0\n","frozen 10\n"] {
+            std.sys.write_text(events,never)?
+            let began = std.sys.Clock.now()
+            assert !slice_freeze(path) && std.sys.Fs.read_text(file)? == "0"
+            let took = std.sys.Clock.now()-began
+            assert took >= FREEZE_WAIT_NS && took < 10*FREEZE_WAIT_NS
+        }
+        // The kernel is late, but within the wait.
+        let late = std.sys.spawn_io(std.sys.argv_command(["sh","-c","while [ $(cat $file) != 1 ]; do :; done; sleep .05; echo frozen 1 > $events"]),
+            std.sys.SpawnOptions { stdin: .Null,stdout: .Null,stderr: .Inherit,own_group: true,reset_sigpipe: true })?
+        defer std.sys.IoChild.abort(move late)
+        assert slice_freeze(path) && std.sys.Fs.read_text(file)? == "1"
+        assert !slice_freeze("$path/absent")
+    }
+}
+
 priv fn await_text(path: str, want: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
     let until = std.sys.Clock.now()+5_000_000_000
     while std.sys.Fs.read_text(path)? != want {
+        if std.sys.Clock.now() > until { return false }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    true
+}
+
+/// Until a killed child has ended. Its parent has not asked for it yet.
+priv fn await_zombie(pid: u32) -> bool needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let until = std.sys.Clock.now()+5_000_000_000
+    while !std.sys.Fs.read_text("/proc/$pid/stat")?.contains(") Z ") {
         if std.sys.Clock.now() > until { return false }
         std.sys.Clock.sleep(std.time.millis(1))
     }
@@ -101,6 +154,31 @@ test "M23 the real thaw-guard thaws on pipe close and after SIGKILL of its compo
         let left = std.sys.IoChild.close_exit(move guard)?
         assert told.is_ok() && left is .Code { code: 0 }
         assert std.sys.Fs.read_text(first)? == "0" && std.sys.Fs.read_text(second)? == "0"
+
+        // A guard that died is replaced, and the new one knows the slices of the old one.
+        let slices = [fake_slice("$dir/own",std.os.current_pid(),2,"")?,fake_slice("$dir/own",std.os.current_pid(),3,"")?]
+        let guards = Vec.new_linear<std.sys.IoChild>()
+        defer Vec.drain_with(move guards) { move child => std.sys.IoChild.abort(move child) }
+        let pids: Vec<u32> = []
+        for i in 0..3u64 {
+            // The third call finds a live guard and keeps it.
+            let path = slices[std.num.min(i,1)].clone()
+            assert guard_register(mut guards,"$path/cgroup.freeze",exe) && guards.len() == 1
+            std.sys.write_text("$path/cgroup.freeze","1")?
+            let child = guards.pop_linear()?
+            let pid = child.pid()
+            guards.push_linear(move child)
+            pids.push(pid)
+            if i == 0 {
+                let _ = std.sys.Process.run(std.sys.argv_command(["kill","-KILL","$pid"]))?
+                assert await_zombie(pid)?
+            }
+        }
+        assert pids[0] != pids[1] && pids[1] == pids[2]
+        for path in slices { assert std.sys.Fs.read_text("$path/cgroup.freeze")? == "1" }
+        let last = guards.pop_linear()?
+        assert std.sys.IoChild.close_exit(move last)? is .Code { code: 0 }
+        for path in slices { assert std.sys.Fs.read_text("$path/cgroup.freeze")? == "0" }
 
         // The crash itself: the owner of the pipe dies of SIGKILL, with no handler and no cleanup.
         std.sys.write_text(first,"1")?
