@@ -11,6 +11,9 @@ priv fn test_window(path: str, app_id: str, canvas: bwl.PixelCanvas, mut poller:
 priv fn check_capture(mut local: ControlSimState, target: ControlShotTarget, expected: bwl.PixelCanvas)
     needs { ControlBackend } fails { ControlError, image.Error } {
     let rgba = ControlBackend.shot(mut local, target, "rgba8")?
+    let memfd = ControlBackend.shot(mut local, target, "memfd_rgba8")?
+    assert memfd.memfd_attached && memfd.bytes_base64 == rgba.bytes_base64
+    assert memfd.blake3_hex == rgba.blake3_hex && memfd.damage_seq == rgba.damage_seq
     assert rgba.width == expected.width && rgba.height == expected.height
     assert rgba.bytes_base64 == .Some(std.enc.base64_str(expected.rgba, .Standard))
     let png = ControlBackend.shot(mut local, target, "png")?
@@ -20,7 +23,7 @@ priv fn check_capture(mut local: ControlSimState, target: ControlShotTarget, exp
 }
 
 priv fn runtime_clients(human: str, agent: str, control: str)
-    needs { std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Net, bwl.ScmSys, ControlBackend }
+    needs { std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Net, bwl.ScmSys, ControlFd, ControlBackend }
     fails { std.sys.IoError, bwl.ClientError, ControlError, image.Error } {
     let until = std.sys.Clock.now() + 10_000_000_000
     while !std.sys.Fs.exists(control)? && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(2)) }
@@ -70,10 +73,39 @@ priv fn runtime_clients(human: str, agent: str, control: str)
     assert !(events.any { e => e is .Key { .. } })
     let trace = ControlBackend.drain_events(mut local)?
     assert trace.contains(.OverviewToggled { active: true })
+    let target = windows[2].win_id
+    let client = windows[2].client_id
+    let batch = ControlBatchRequest { world_id: 2, guard_win_id: .Some(target), expect_seq: .Some(windows[2].damage_seq),
+        steps: [.Key { world_id: 2, keycode: 30, pressed: false }] }
+    let pending = provide { ControlBackend.Socket("$agent.ctl") } {
+        assert ControlBackend.status(local)?.principal_world_id == 2
+        assert (try ControlBackend.send_input(mut local, .Text { world_id: 1, text: "wrong world" })).is_err()
+        let seen = ControlBackend.wait(mut local, .WaitWindow { app_id_contains: "hidden", world_id: 2, timeout_ms: 100 })?
+        assert seen.satisfied && seen.win_id == .Some(target)
+        assert !ControlBackend.wait(mut local, .WaitDamage { win_id: target, since_seq: seen.damage_seq, timeout_ms: 12 })?.satisfied
+        assert ControlBackend.wait(mut local, .WaitIdle { win_id: target, quiet_ms: 1, timeout_ms: 100 })?.satisfied
+        assert ControlBackend.input_batch(mut local, batch)?.applied == 1
+        let _ = ControlBackend.clipboard_set(mut local, 2, false, "text/plain", "private")?
+        assert ControlBackend.clipboard_get(mut local, 2, false, "text/plain")?.text == .Some("private")
+        let ask = ControlBackend.clipboard_set(mut local, 2, true, "text/plain", "approved")?
+        assert ask.pending_req_id.is_some()
+        assert (try ControlBackend.resolve_permission(mut local, ask.pending_req_id ?? 0, "once")).is_err()
+        ask.pending_req_id ?? 0
+    }
+    assert ControlBackend.pending_permissions(mut local)?.len() == 1
+    ControlBackend.resolve_permission(mut local, pending, "once")?
+    provide { ControlBackend.Socket("$agent.ctl") } {
+        assert ControlBackend.clipboard_set(mut local, 2, true, "text/plain", "approved")?.pending_req_id.is_none()
+    }
+    assert ControlBackend.clipboard_get(mut local, 1, false, "text/plain")?.text == .Some("approved")
+    ControlBackend.takeover(mut local, client)?
+    let stopped = ControlBackend.input_batch(mut local, batch)?
+    assert stopped.aborted && stopped.applied == 0 && stopped.reason == .Some("takeover")
+    ControlBackend.release(mut local, client)?
 }
 
 test "Live Vulkan desktop and hidden Agent World: off-strip captures, redaction and seat isolation" {
-    provide { std.sys.Host, std.tasks.PoolTasks, BleedVk, bwl.ScmSys } {
+    provide { std.sys.Host, std.tasks.PoolTasks, BleedVk, ControlFd, bwl.ScmSys } {
         let token = std.sys.Clock.now()
         let dir = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "b$token")
         std.sys.Fs.create_dir(dir)?

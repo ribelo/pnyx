@@ -16,7 +16,8 @@ priv const CONTROL_REQUEST_ID: i64 = 1
 @std.Json(deny_unknown_fields)
 priv struct ControlShotParams {
     target: ControlShotTarget
-    format: str
+    format: str = "rgba8"
+    prefer_memfd: bool = false
 }
 
 /// Params of `action`. JSON-RPC params must be an object or an array, and an action without a payload is a string.
@@ -26,11 +27,6 @@ priv struct ControlActionParams {
     action: ControlAction
 }
 
-/// Result of `subscribe` and `events`.
-@derive(std.Json)
-priv struct ControlEventsResult {
-    events: Vec<ControlEvent>
-}
 
 /// The stable JSON-RPC code of `e`.
 priv fn control_error_code(e: ControlError) -> i32 {
@@ -134,7 +130,8 @@ priv fn run_control_call(req: jsonrpc.Request, mut state: ControlSimState, mut o
         "windows" => jsonrpc.encode_result_into(req.id, ControlBackend.list_windows(state)?, mut out)
         "shot" => {
             let p: ControlShotParams = control_params(req)?
-            jsonrpc.encode_result_into(req.id, ControlBackend.shot(mut state, p.target, p.format)?, mut out)
+            let format = if p.prefer_memfd || p.format == "memfd_rgba8" { "rgba8" } else { p.format.clone() }
+            jsonrpc.encode_result_into(req.id, ControlBackend.shot(mut state, p.target, format)?, mut out)
         }
         "input" => {
             ControlBackend.send_input(mut state, control_params(req)?)?
@@ -145,8 +142,46 @@ priv fn run_control_call(req: jsonrpc.Request, mut state: ControlSimState, mut o
             ControlBackend.run_action(mut state, p.action)?
             jsonrpc.encode_result_null_into(req.id, mut out)
         }
+        "input_batch" => {
+            jsonrpc.encode_result_into(req.id, ControlBackend.input_batch(mut state, control_params(req)?)?, mut out)
+        }
+        "wait" => {
+            jsonrpc.encode_result_into(req.id, ControlBackend.wait(mut state, control_params(req)?)?, mut out)
+        }
+        "clipboard_get" => {
+            let p: RpcClipboardGet = control_params(req)?
+            jsonrpc.encode_result_into(req.id, ControlBackend.clipboard_get(mut state, p.world_id, p.target_human, p.mime)?, mut out)
+        }
+        "clipboard_set" => {
+            let p: RpcClipboardSet = control_params(req)?
+            jsonrpc.encode_result_into(req.id, ControlBackend.clipboard_set(mut state, p.world_id, p.target_human, p.mime, p.text)?, mut out)
+        }
+        "takeover" => {
+            let p: RpcTakeover = control_params(req)?
+            ControlBackend.takeover(mut state, p.client_id)?
+            jsonrpc.encode_result_null_into(req.id, mut out)
+        }
+        "release" => {
+            let p: RpcTakeover = control_params(req)?
+            ControlBackend.release(mut state, p.client_id)?
+            jsonrpc.encode_result_null_into(req.id, mut out)
+        }
+        "rehome" => {
+            let p: RpcRehome = control_params(req)?
+            ControlBackend.rehome(mut state, p.client_id, p.target_world_id)?
+            jsonrpc.encode_result_null_into(req.id, mut out)
+        }
+        "pending_permissions" => {
+            jsonrpc.encode_result_into(req.id, ControlBackend.pending_permissions(mut state)?, mut out)
+        }
+        "resolve_permission" => {
+            let p: RpcResolvePermission = control_params(req)?
+            ControlBackend.resolve_permission(mut state, p.req_id, p.decision)?
+            jsonrpc.encode_result_null_into(req.id, mut out)
+        }
         "subscribe" | "events" => {
-            jsonrpc.encode_result_into(req.id, ControlEventsResult { events: ControlBackend.drain_events(mut state)? }, mut out)
+            let p: RpcEvents = decode_control_json(req.params ?? "{}")?
+            jsonrpc.encode_result_into(req.id, ControlBackend.events(mut state, p.since_seq)?, mut out)
         }
         _ => jsonrpc.encode_error_into(req.id, jsonrpc.RpcError.method_not_found_name(req.method), mut out)
     }
@@ -237,8 +272,40 @@ priv fn ask_control_socket<T: std.Json>(socket_path: str, method: str, params_js
     }
 }
 
-/// The compositor behind the control socket at `socket_path`. The `state` of its operations is neither read nor changed.
-pub layer ControlBackend.Socket(socket_path: str): ControlBackend needs { std.sys.Net, std.sys.Unix } {
+/// The compositor owns state. Only the event cursor lives on the client.
+pub layer ControlBackend.Socket(socket_path: str): ControlBackend needs { std.sys.Net, std.sys.Unix, bwl.ScmSys, ControlFd } {
+    fn input_batch(mut state: ControlSimState, req: ControlBatchRequest) -> ControlBatchResult fails { ControlError } {
+        ask_control_socket(socket_path, "input_batch", .Some(std.json.encode(req)))?
+    }
+    fn wait(mut state: ControlSimState, req: ControlWaitRequest) -> ControlWaitResult fails { ControlError } {
+        ask_control_socket(socket_path, "wait", .Some(std.json.encode(req)))?
+    }
+    fn clipboard_get(mut state: ControlSimState, world_id: u64, target_human: bool, mime: str) -> ControlClipboardResult fails { ControlError } {
+        ask_control_socket(socket_path, "clipboard_get", .Some(std.json.encode(RpcClipboardGet { world_id, target_human, mime: mime.clone() })))?
+    }
+    fn clipboard_set(mut state: ControlSimState, world_id: u64, target_human: bool, mime: str, text: str) -> ControlClipboardResult fails { ControlError } {
+        ask_control_socket(socket_path, "clipboard_set", .Some(std.json.encode(RpcClipboardSet { world_id, target_human, mime: mime.clone(), text: text.clone() })))?
+    }
+    fn takeover(mut state: ControlSimState, client_id: u64) fails { ControlError } {
+        let _ = call_control_socket(socket_path, "takeover", .Some(std.json.encode(RpcTakeover { client_id })))?
+    }
+    fn release(mut state: ControlSimState, client_id: u64) fails { ControlError } {
+        let _ = call_control_socket(socket_path, "release", .Some(std.json.encode(RpcTakeover { client_id })))?
+    }
+    fn rehome(mut state: ControlSimState, client_id: u64, target_world_id: u64) fails { ControlError } {
+        let _ = call_control_socket(socket_path, "rehome", .Some(std.json.encode(RpcRehome { client_id, target_world_id })))?
+    }
+    fn pending_permissions(mut state: ControlSimState) -> Vec<ControlPermission> fails { ControlError } {
+        ask_control_socket(socket_path, "pending_permissions", .None)?
+    }
+    fn resolve_permission(mut state: ControlSimState, req_id: u64, decision: str) fails { ControlError } {
+        let _ = call_control_socket(socket_path, "resolve_permission", .Some(std.json.encode(RpcResolvePermission { req_id, decision: decision.clone() })))?
+    }
+    fn events(mut state: ControlSimState, since_seq: Option<u64>) -> ControlEventsResult fails { ControlError } {
+        let reply: ControlEventsResult = ask_control_socket(socket_path, "events", .Some(std.json.encode(RpcEvents { since_seq: .Some(since_seq ?? state.cursor) })))?
+        state.cursor = reply.seq
+        reply
+    }
     fn status(state: ControlSimState) -> ControlStatus fails { ControlError } {
         ask_control_socket<ControlStatus>(socket_path, "status")?
     }
@@ -247,6 +314,9 @@ pub layer ControlBackend.Socket(socket_path: str): ControlBackend needs { std.sy
     }
     fn shot(mut state: ControlSimState, target: ControlShotTarget, format: str) -> ControlShotOutput fails { ControlError } {
         let params = std.json.encode(ControlShotParams { target, format: format.clone() })
+        if format == "memfd_rgba8" {
+            return socket_shot(socket_path, params)?
+        }
         ask_control_socket(socket_path, "shot", .Some(params))?
     }
     fn send_input(mut state: ControlSimState, req: ControlInputRequest) fails { ControlError } {
@@ -257,7 +327,9 @@ pub layer ControlBackend.Socket(socket_path: str): ControlBackend needs { std.sy
         let _ = call_control_socket(socket_path, "action", .Some(params))?
     }
     fn drain_events(mut state: ControlSimState) -> Vec<ControlEvent> fails { ControlError } {
-        let drained = ask_control_socket<ControlEventsResult>(socket_path, "events")?
+        let params = std.json.encode(RpcEvents { since_seq: .Some(state.cursor) })
+        let drained = ask_control_socket<ControlEventsResult>(socket_path, "events", .Some(params))?
+        state.cursor = drained.seq
         drained.events.clone()
     }
 }
@@ -266,4 +338,81 @@ priv fn unreachable_control_status(why: str) -> ControlStatus {
     ControlStatus {
         worlds: [], outputs: [], overview_active: false, zoom_factor: 1.0, device_name: "unavailable: $why", device_gen: 0,
     }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RpcClipboardGet { priv world_id: u64, priv target_human: bool, priv mime: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RpcClipboardSet { priv world_id: u64, priv target_human: bool, priv mime: str, priv text: str }
+
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RpcTakeover { priv client_id: u64 }
+
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RpcRehome { priv client_id: u64, priv target_world_id: u64 }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RpcResolvePermission { priv req_id: u64, priv decision: str }
+
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RpcEvents { priv since_seq: Option<u64> }
+
+/// The wire message deliberately contains no pixels. Materialize them for
+/// string transports (MCP and scripts) only after checking the sealed fd.
+priv fn socket_shot(path: str, params: str) -> ControlShotOutput
+    needs { std.sys.Net, std.sys.Unix, bwl.ScmSys, ControlFd } fails { ControlError } {
+    let fd = std.sys.Unix.connect(path) catch { e => fail .BackendFailed { detail: "control socket '$path': ${e.kind.message()}" } }
+    defer std.sys.Net.close_quiet(move fd)
+    let req = jsonrpc.Request { id: .Int { value: CONTROL_REQUEST_ID }, method: "shot", params: .Some(params.clone()) }
+    let line = jsonrpc.encode_request(req) catch { e => fail .InvalidParams { detail: e.message.clone() } }
+    std.sys.Net.send(fd, "$line\n") catch { e => fail .BackendFailed { detail: e.kind.message() } }
+    let buf = Vec.filled<u8>(CONTROL_READ_CHUNK, 0)
+    let fds = Vec.filled<i32>(bwl.SCM_MAX_FDS, -1)
+    let reply = std.bytes.Bytes.new()
+    let attachment: i32 = -1
+    defer { if attachment >= 0 { std.sys.Net.close_quiet(std.os.from_raw(attachment)) } }
+    loop {
+        let got = bwl.scm_recv_raw(fd.borrow().raw_fd(), mut buf, mut fds) catch { e => fail .BackendFailed { detail: "recvmsg errno ${e.code}" } }
+        let extra = false
+        for i in 0..got.fds {
+            if attachment < 0 { attachment = fds[i] }
+            else { std.sys.Net.close_quiet(std.os.from_raw(fds[i])); extra = true }
+        }
+        if extra || got.bytes == 0 || reply.len() + got.bytes > MAX_CONTROL_RESPONSE { fail .CaptureFailed { detail: "invalid shot envelope" } }
+        let end = std.bytes.find_byte(buf, 0, got.bytes, '\n')
+        reply.push_bytes(buf.view_of()[0..end])
+        if end < got.bytes { break }
+    }
+    let raw = reply.to_str() catch { _ => fail .CaptureFailed { detail: "shot response not UTF-8" } }
+    let response = try { jsonrpc.parse_response_view_with(raw, jsonrpc.Options.default().with_max_payload_bytes(MAX_CONTROL_RESPONSE))?.to_response()? } catch {
+        e => fail .CaptureFailed { detail: e.message.clone() }
+    }
+    if req.id != response.id { fail .CaptureFailed { detail: "incorrect shot response id" } }
+    if response.error() is .Some(e) { fail control_error_from_rpc(e) }
+    let shot = response.decode_result<ControlShotOutput>() catch { e => fail .CaptureFailed { detail: e.message.clone() } }
+    if !shot.memfd_attached && attachment < 0 && shot.bytes_base64.is_some() && shot.format is "png" | "rgba8" { return shot }
+    let size = shot.height.to_u64() * shot.stride.to_u64()
+    if !shot.memfd_attached || attachment < 0 || shot.bytes_base64.is_some() || shot.format != "rgba8" || size == 0 ||
+        size > MAX_CONTROL_RESPONSE || shot.width.to_u64() * 4 != shot.stride.to_u64() || (bwl.scm_fd_size(attachment) ?? 0) != size {
+        fail .CaptureFailed { detail: "invalid memfd shot metadata" }
+    }
+    let seals = ControlFd.seals(attachment)
+    if seals < 0 || (seals & 14) != 14 { fail .CaptureFailed { detail: "unsealed memfd" } }
+    let pixels = Vec.filled<u8>(size, 0)
+    bwl.scm_pread_exact(attachment, mut pixels, 0) catch { _ => fail .CaptureFailed { detail: "incomplete memfd" } }
+    if std.enc.hex_str(std.hash.blake3(pixels)) != shot.blake3_hex { fail .CaptureFailed { detail: "memfd hash mismatch" } }
+    shot.bytes_base64 = .Some(std.enc.base64_str(pixels, .Standard))
+    shot
+}
+
+/// The renderer service itself is thread-confined. This leaf is only fcntl(F_GET_SEALS).
+pub shareable extern service ControlFd {
+    fn seals(fd: i32) -> i32 = "bleed_vk_seals";
 }

@@ -87,6 +87,7 @@
 Workspace {
     members: [
         "bleed"
+        "bleed/vendor/psychoscript"
         "bwl"
         "pkg/abi"
         "pkg/color"
@@ -97,6 +98,7 @@ Workspace {
         "pkg/mcp"
         "pkg/mcp/stdio"
         "pkg/motion"
+        "pkg/regex"
         "pkg/toml"
         "pkg/verify"
         "pkg/xml"
@@ -117,6 +119,7 @@ WS
               -e 's|Dep { name: "mcp", source: \.Blood|Dep { name: "mcp", source: .Path { path: "'"$prefix"'pkg/mcp" }|g' \
               -e 's|Dep { name: "mcp\.stdio", source: \.Blood|Dep { name: "mcp.stdio", source: .Path { path: "'"$prefix"'pkg/mcp/stdio" }|g' \
               -e 's|Dep { name: "motion", source: \.Blood|Dep { name: "motion", source: .Path { path: "'"$prefix"'pkg/motion" }|g' \
+              -e 's|Dep { name: "regex", source: \.Blood|Dep { name: "regex", source: .Path { path: "'"$prefix"'pkg/regex" }|g' \
               -e 's|Dep { name: "toml", source: \.Blood|Dep { name: "toml", source: .Path { path: "'"$prefix"'pkg/toml" }|g' \
               -e 's|Dep { name: "verify", source: \.Blood|Dep { name: "verify", source: .Path { path: "'"$prefix"'pkg/verify" }|g' \
               -e 's|Dep { name: "xml", source: \.Blood|Dep { name: "xml", source: .Path { path: "'"$prefix"'pkg/xml" }|g' \
@@ -125,10 +128,11 @@ WS
           }
 
           rewrite_pkg "$TMPDIR/ws/bleed/package.blood" "../"
+          rewrite_pkg "$TMPDIR/ws/bleed/vendor/psychoscript/package.blood" "../../../"
           rewrite_pkg "$TMPDIR/ws/bwl/package.blood" "../"
           rewrite_pkg "$TMPDIR/ws/pkg/mcp/package.blood" "../../"
           rewrite_pkg "$TMPDIR/ws/pkg/mcp/stdio/package.blood" "../../../"
-          rm -f "$TMPDIR/ws/bleed/package.lock" "$TMPDIR/ws/bwl/package.lock"
+          rm -f "$TMPDIR/ws/bleed/workspace.blood" "$TMPDIR/ws/bleed/package.lock" "$TMPDIR/ws/bwl/package.lock"
 
           (cd "$TMPDIR/ws/bleed" && blood build --opt 3 -o "$TMPDIR/ws/bleed/bleed")
           cp "$TMPDIR/ws/bleed/bleed" ./bleed

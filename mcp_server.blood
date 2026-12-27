@@ -25,9 +25,9 @@ priv fn shot_target_schema(kind: str, id: str) -> str {
 }
 
 priv fn shot_schema() -> str {
-    let format = r#"{"type":"string","description":"Pixel or image format, such as png or rgba8."}"#
+    let format = r#"{"type":"string","enum":["png","rgba8","memfd_rgba8"]}"#
     let targets = "${shot_target_schema("Output", "output_id")},${shot_target_schema("Window", "win_id")}"
-    "{\"type\":\"object\",\"properties\":{\"target\":{\"oneOf\":[$targets]},\"format\":$format},\"required\":[\"target\",\"format\"],\"additionalProperties\":false}"
+    "{\"type\":\"object\",\"properties\":{\"target\":{\"oneOf\":[$targets]},\"format\":$format,\"prefer_memfd\":{\"type\":\"boolean\"}},\"required\":[\"target\",\"format\"],\"additionalProperties\":false}"
 }
 
 // Properties instead of a top-level oneOf, which several MCP clients refuse.
@@ -43,6 +43,20 @@ priv const ACTION_SCHEMA: str = r#"{"type":"object","properties":{"action":{"one
 {"type":"object","properties":{"ZoomSet":{"type":"object","properties":{"factor":{"type":"number","exclusiveMinimum":0}},"required":["factor"],"additionalProperties":false}},"required":["ZoomSet"],"additionalProperties":false},
 {"type":"object","properties":{"Spawn":{"type":"object","properties":{"world_id":{"type":"integer","minimum":0},"argv":{"type":"array","items":{"type":"string"},"minItems":1}},"required":["world_id","argv"],"additionalProperties":false}},"required":["Spawn"],"additionalProperties":false}]}},
 "required":["action"],"additionalProperties":false}"#
+
+priv const INPUT_BATCH_SCHEMA: str = r#"{"type":"object","properties":{"world_id":{"type":"integer","minimum":0},"steps":{"type":"array","minItems":1,"items":"INPUT"},"expect_seq":{"type":"integer","minimum":0},"guard_win_id":{"type":"integer","minimum":0},"guard_rect":{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"},"w":{"type":"integer","minimum":0},"h":{"type":"integer","minimum":0}},"required":["x","y","w","h"],"additionalProperties":false}},"required":["world_id","steps"],"additionalProperties":false}"#
+
+priv const WAIT_SCHEMA: str = r#"{"type":"object","properties":{"WaitDamage":{"type":"object","properties":{"win_id":{"type":"integer","minimum":0},"since_seq":{"type":"integer","minimum":0},"timeout_ms":{"type":"integer","minimum":0}},"required":["win_id","since_seq","timeout_ms"],"additionalProperties":false},"WaitIdle":{"type":"object","properties":{"win_id":{"type":"integer","minimum":0},"quiet_ms":{"type":"integer","minimum":0},"timeout_ms":{"type":"integer","minimum":0}},"required":["win_id","quiet_ms","timeout_ms"],"additionalProperties":false},"WaitWindow":{"type":"object","properties":{"world_id":{"type":"integer","minimum":0},"app_id_contains":{"type":"string"},"timeout_ms":{"type":"integer","minimum":0}},"required":["world_id","app_id_contains","timeout_ms"],"additionalProperties":false}},"minProperties":1,"maxProperties":1,"additionalProperties":false}"#
+
+priv const CLIPBOARD_GET_SCHEMA: str = r#"{"type":"object","properties":{"mime":{"type":"string"},"target_human":{"type":"boolean"}},"required":["mime","target_human"],"additionalProperties":false}"#
+
+priv const CLIPBOARD_SET_SCHEMA: str = r#"{"type":"object","properties":{"mime":{"type":"string"},"target_human":{"type":"boolean"},"text":{"type":"string"}},"required":["mime","target_human","text"],"additionalProperties":false}"#
+
+priv const TAKEOVER_SCHEMA: str = r#"{"type":"object","properties":{"client_id":{"type":"integer","minimum":0},"operation":{"type":"string","enum":["takeover","release","rehome"]},"target_world_id":{"type":"integer","minimum":0}},"required":["client_id","operation"],"additionalProperties":false}"#
+
+priv const PERMISSIONS_SCHEMA: str = r#"{"type":"object","properties":{"req_id":{"type":"integer","minimum":0},"decision":{"type":"string","enum":["once","session","always","deny"]}},"required":[],"additionalProperties":false}"#
+
+priv const EVENTS_SCHEMA: str = r#"{"type":"object","properties":{"since_seq":{"type":"integer","minimum":0}},"required":[],"additionalProperties":false}"#
 
 /// The name and version the server announces.
 pub fn bleed_mcp_server_info() -> mcp.Implementation {
@@ -62,9 +76,30 @@ pub fn bleed_mcp_tools() -> Vec<mcp.Tool> fails { mcp.Error } {
         bleed_tool("bleed_shot", "Capture an output or a window.", shot_schema(), true)?
         bleed_tool("bleed_input", "Send one key, pointer or text input to a world.", INPUT_SCHEMA, false)?
         bleed_tool("bleed_action", "Run a window manager action, or spawn a program in a world.", ACTION_SCHEMA, false)?
-        bleed_tool("bleed_events", "Take the events since the last call. Each event is given out once.", NO_ARGS_SCHEMA, false)?
+        bleed_tool("bleed_input_batch", "Send steps to a World, optionally guarded by damage in a window-local rectangle.", INPUT_BATCH_SCHEMA.replace(r#""INPUT""#, INPUT_SCHEMA), false)?
+        bleed_tool("bleed_wait", "Wait for window damage, a quiet interval, or a matching app.", WAIT_SCHEMA, true)?
+        bleed_tool("bleed_clipboard_get", "Read this World clipboard, or request human clipboard access.", CLIPBOARD_GET_SCHEMA, false)?
+        bleed_tool("bleed_clipboard_set", "Write this World clipboard, or request human clipboard access.", CLIPBOARD_SET_SCHEMA, false)?
+        bleed_tool("bleed_takeover", "Take over, release or rehome an entire client connection.", TAKEOVER_SCHEMA, false)?
+        bleed_tool("bleed_permissions", "List pending permissions, or resolve one by req_id and decision.", PERMISSIONS_SCHEMA, false)?
+        bleed_tool("bleed_events", "Read events after a sequence cursor. On resync_required refresh windows.", EVENTS_SCHEMA, false)?
     ]
 }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpClipboardGet { priv mime: str, priv target_human: bool }
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpClipboardSet { priv mime: str, priv text: str, priv target_human: bool }
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpTakeover { priv operation: str, priv client_id: u64, priv target_world_id: Option<u64> }
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpPermissions { priv req_id: Option<u64>, priv decision: Option<str> }
+@derive(std.Json)
+priv struct McpPending { priv pending: Vec<ControlPermission> }
 
 /// Runs one tool. Every failure is an error result that the model can read.
 pub fn handle_bleed_mcp_call(name: str, args_json: str, mut state: ControlSimState) -> mcp.Tool.Result
@@ -88,7 +123,7 @@ priv fn call_bleed_tool(name: str, args_json: str, mut state: ControlSimState) -
         }
         "bleed_shot" => {
             let a: ControlShotParams = decode_control_json(args_json)?
-            shot_result(ControlBackend.shot(mut state, a.target, a.format)?)?
+            shot_result(ControlBackend.shot(mut state, a.target, if a.prefer_memfd { "memfd_rgba8" } else { a.format })?)?
         }
         "bleed_input" => {
             ControlBackend.send_input(mut state, decode_control_json(args_json)?)?
@@ -99,9 +134,37 @@ priv fn call_bleed_tool(name: str, args_json: str, mut state: ControlSimState) -
             ControlBackend.run_action(mut state, a.action)?
             structured_result(McpDone { ok: true })?
         }
+        "bleed_input_batch" => structured_result(ControlBackend.input_batch(mut state, decode_control_json(args_json)?)?)?,
+        "bleed_wait" => structured_result(ControlBackend.wait(mut state, decode_control_json(args_json)?)?)?,
+        "bleed_clipboard_get" => {
+            let a: McpClipboardGet = decode_control_json(args_json)?
+            let world = ControlBackend.status(state)?.principal_world_id
+            structured_result(ControlBackend.clipboard_get(mut state, world, a.target_human, a.mime)?)?
+        }
+        "bleed_clipboard_set" => {
+            let a: McpClipboardSet = decode_control_json(args_json)?
+            let world = ControlBackend.status(state)?.principal_world_id
+            structured_result(ControlBackend.clipboard_set(mut state, world, a.target_human, a.mime, a.text)?)?
+        }
+        "bleed_takeover" => {
+            let a: McpTakeover = decode_control_json(args_json)?
+            match a.operation {
+                "takeover" if a.target_world_id.is_none() => ControlBackend.takeover(mut state, a.client_id)?,
+                "release" if a.target_world_id.is_none() => ControlBackend.release(mut state, a.client_id)?,
+                "rehome" if a.target_world_id.is_some() => ControlBackend.rehome(mut state, a.client_id, a.target_world_id ?? 0)?,
+                _ => fail .InvalidParams { detail: "invalid takeover operation or destination" },
+            }
+            structured_result(McpDone { ok: true })?
+        }
+        "bleed_permissions" => {
+            let a: McpPermissions = decode_control_json(args_json)?
+            if a.req_id is .Some(id) && a.decision is .Some(decision) { ControlBackend.resolve_permission(mut state, id, decision)? }
+            else if a.req_id.is_some() || a.decision.is_some() { fail .InvalidParams { detail: "expected both req_id and decision" } }
+            structured_result(McpPending { pending: ControlBackend.pending_permissions(mut state)? })?
+        }
         "bleed_events" => {
-            let _: McpNoArgs = decode_control_json(args_json)?
-            structured_result(ControlEventsResult { events: ControlBackend.drain_events(mut state)? })?
+            let p: RpcEvents = decode_control_json(args_json)?
+            structured_result(ControlBackend.events(mut state, p.since_seq)?)?
         }
         _ => fail .InvalidParams { detail: "unknown tool '$name'" }
     }
@@ -127,14 +190,14 @@ priv fn shot_result(shot: ControlShotOutput) -> mcp.Tool.Result fails { ControlE
 /// Serves MCP on standard input and output, for the compositor whose control socket is at `socket_path`, until the
 /// client closes them. The compositor may start later, or restart: each call connects anew.
 pub fn run_bleed_mcp_stdio(socket_path: str)
-    needs { std.sys.Stdio, std.sys.Net, std.sys.Unix }
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Unix, bwl.ScmSys, ControlFd }
     fails { std.sys.IoError }
 {
     let config = mcp.Session.Config {
         server: bleed_mcp_server_info(),
         instructions: .Some("bleed is a Wayland compositor. Take world and output IDs from bleed_status and window IDs from bleed_windows."),
     }
-    // The socket backend needs a state to pass along and never reads it.
+    // The client keeps its event cursor across requests.
     let state = ControlSimState { status: unreachable_control_status("remote") }
     provide { ControlBackend.Socket(socket_path) } {
         try {

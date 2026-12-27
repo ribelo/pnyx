@@ -381,8 +381,7 @@ priv fn kms_home(l: LayoutState) -> OutputId { l.focused_output ?? DESKTOP }
 priv fn BleedRuntime.kms_ms(r: BleedRuntime) -> u32 { ((r.now / 1_000_000) & 0xffff_ffff).to_u32() }
 
 priv fn BleedRuntime.kms_record(mut r: BleedRuntime, move event: ControlEvent) {
-    if r.events.len() >= 4096 { r.events = r.events.slice(2048, 4096) }
-    r.events.push(move event)
+    publish(mut r.events, move event)
 }
 
 priv fn BleedRuntime.kms_is_float(r: BleedRuntime, id: WinId) -> bool {
@@ -688,7 +687,7 @@ priv fn BleedRuntime.kms_pointer_event(mut r: BleedRuntime, event: bwl.ClientEve
     }
 }
 
-priv fn BleedRuntime.kms_input(mut r: BleedRuntime, req: ControlInputRequest) needs { bwl.SocketIo } fails { ControlError } {
+priv fn kms_control_input(mut r: BleedRuntime, req: ControlInputRequest) needs { bwl.SocketIo } fails { ControlError } {
     let world = match req {
         .PointerMotion { world_id, .. } | .PointerButton { world_id, .. } | .Text { world_id, .. } | .Key { world_id, .. } => world_id
     }
@@ -790,11 +789,11 @@ priv fn BleedRuntime.kms_status(r: BleedRuntime) -> ControlStatus needs { Render
             scale_x120: o.scale_x120, active_workspace: o.workspaces[o.active_workspace].id.raw }) }
     }
     for v in r.agents.visuals { outputs.push(ControlOutputInfo { output_id: GPU_BASE + (v.world - 2), name: "AGENT-${v.world - 1}", width: 1280, height: 800, scale_x120: 120, active_workspace: 0 }) }
-    ControlStatus { worlds, outputs, overview_active: r.overview, zoom_factor: r.factor, device_name: r.device_name.clone(),
+    ControlStatus { principal_world_id: r.agents.caller, worlds, outputs, overview_active: r.overview, zoom_factor: r.factor, device_name: r.device_name.clone(),
         device_gen: Renderer.counters(r.renderer).device_gen }
 }
 
-priv fn BleedRuntime.kms_list(r: BleedRuntime) -> Vec<ControlWindowInfo> {
+priv fn kms_control_windows(r: BleedRuntime) -> Vec<ControlWindowInfo> {
     let windows: Vec<ControlWindowInfo> = []
     for w in r.windows {
         let .Some(snap) = r.c.window_snapshot(surface_of(w.id)) else { continue }
@@ -817,13 +816,13 @@ priv fn BleedRuntime.kms_list(r: BleedRuntime) -> Vec<ControlWindowInfo> {
         }
         let focus = agent_focus(r, w.world)
         let occluded = !(r.hits.any { h => h.0 == w.id })
-        windows.push(ControlWindowInfo { win_id: w.id.raw, world_id: w.world, output_id, workspace_id,
+        windows.push(ControlWindowInfo { win_id: w.id.raw, client_id: snap.client_id.raw, damage_seq: w.damage_seq, world_id: w.world, output_id, workspace_id,
             app_id: snap.app_id, title: snap.title, rect: w.rect, focused: focus == .Some(w.id), floating: r.kms_is_float(w.id), pinned, fullscreen, occluded })
     }
     windows
 }
 
-priv fn BleedRuntime.kms_shot_draws(r: BleedRuntime, target: ControlShotTarget) -> OutputDrawList fails { ControlError } {
+priv fn kms_capture_draws(r: BleedRuntime, target: ControlShotTarget) -> OutputDrawList fails { ControlError } {
     let redaction = capture_filter(target)
     match target {
         .Window { win_id, .. } => {
@@ -863,7 +862,7 @@ priv fn BleedRuntime.kms_shot_draws(r: BleedRuntime, target: ControlShotTarget) 
 priv fn BleedRuntime.kms_shot(mut r: BleedRuntime, target: ControlShotTarget, format: str) -> ControlShotOutput
     needs { Renderer, BleedVk } fails { ControlError } {
     if format != "png" && format != "rgba8" { fail .InvalidParams { detail: "expected png or rgba8" } }
-    let draws = r.kms_shot_draws(target)?
+    let draws = kms_capture_draws(r, target)?
     let width = draws.header.width
     let height = draws.header.height
     let sub = submit_frame(mut r.renderer, draws) catch { e => fail .CaptureFailed { detail: "submit: $e" } }
@@ -873,7 +872,8 @@ priv fn BleedRuntime.kms_shot(mut r: BleedRuntime, target: ControlShotTarget, fo
     let encoded = if format == "png" {
         image.png_encode(image.Image { w: width, h: height, pixels }) catch { _ => fail .CaptureFailed { detail: "PNG encoding failed" } }
     } else { move pixels }
-    ControlShotOutput { width, height, stride: width * 4, format: format.clone(), blake3_hex,
+    let (damage_seq, damage_rects) = shot_damage(r, target)
+    ControlShotOutput { width, height, stride: width * 4, format: format.clone(), blake3_hex, damage_seq, damage_rects,
         bytes_base64: .Some(std.enc.base64_str(encoded, .Standard)) }
 }
 
@@ -906,16 +906,16 @@ priv fn kms_power(mut k: KmsRuntime, mut layout: LayoutState, params: KmsPowerPa
 // Share its wire schema and errors; execute batches in order on the owner thread.
 priv fn BleedRuntime.kms_call(mut r: BleedRuntime, mut k: KmsRuntime, req: jsonrpc.Request, mut out: std.bytes.Bytes)
     needs { Display, Renderer, BleedVk, bwl.SocketIo, bwl.ScmSys, std.sys.Env, std.sys.Process, BleedHw } fails { ControlError } {
-    if agent_call(mut r, req, mut out)? { return }
+    if live_control(mut r, req, mut out)? || agent_call(mut r, req, mut out)? { return }
     match req.method {
         "status" => jsonrpc.encode_result_into(req.id, r.kms_status(), mut out),
         "windows" => {
-            let windows = r.kms_list()
+            let windows = kms_control_windows(r)
             filter_agent_windows(mut r, mut windows)?
             jsonrpc.encode_result_into(req.id, windows, mut out)
         }
         "input" => {
-            r.kms_input(control_params(req)?)?
+            kms_control_input(mut r, control_params(req)?)?
             jsonrpc.encode_result_null_into(req.id, mut out)
         }
         "action" => {
@@ -939,7 +939,6 @@ priv fn BleedRuntime.kms_call(mut r: BleedRuntime, mut k: KmsRuntime, req: jsonr
             }
             jsonrpc.encode_result_into(req.id, r.kms_shot(p.target, p.format)?, mut out)
         }
-        "subscribe" | "events" => jsonrpc.encode_result_into(req.id, ControlEventsResult { events: std.mem.take(mut r.events) }, mut out),
         _ => jsonrpc.encode_error_into(req.id, jsonrpc.RpcError.method_not_found_name(req.method), mut out),
     }
 }
@@ -973,6 +972,7 @@ priv fn BleedRuntime.kms_reply(mut r: BleedRuntime, mut k: KmsRuntime, line: str
 
 priv fn kms_advance(mut peer: ControlPeer, mut r: BleedRuntime, mut k: KmsRuntime) -> bool
     needs { Display, std.sys.Net, Renderer, BleedVk, bwl.SocketIo, bwl.ScmSys, std.sys.Env, std.sys.Process, BleedHw } {
+    if peer.pending.is_some() { return advance_job(mut peer, mut r, true) }
     if peer.tx.len() == 0 {
         let n = std.sys.Net.recv_upto(peer.fd, mut peer.rx, CONTROL_READ_CHUNK) catch { e => return e.kind is .WouldBlock }
         if n == 0 || peer.rx.len() > 1_048_576 { return false }
@@ -980,14 +980,16 @@ priv fn kms_advance(mut peer: ControlPeer, mut r: BleedRuntime, mut k: KmsRuntim
         if end == peer.rx.len() { return true }
         let line = std.text.from_utf8_slice(peer.rx.view_of()[0..end]) catch { std.Malformed { .. } => return false }
         r.agents.caller = peer.world
+        if begin_job(mut peer, mut r, line, true) {
+            r.agents.caller = 1
+            return true
+        }
         r.kms_reply(mut k, line, mut peer.tx)
         r.agents.caller = 1
         if peer.tx.len() == 0 { return false }
         peer.tx.push_byte('\n')
     }
-    let sent = std.sys.Net.send_from(peer.fd, peer.tx, peer.sent) catch { e => return e.kind is .WouldBlock }
-    peer.sent += sent
-    sent > 0 && peer.sent < peer.tx.len()
+    send_control_reply(mut peer)
 }
 
 priv fn BleedRuntime.kms_controls(mut r: BleedRuntime, mut k: KmsRuntime, listener: std.os.Fd, mut peers: Vec<ControlPeer>)
@@ -1299,7 +1301,10 @@ priv fn kms_loop(cfg: KmsConfig, node: DrmNode, handle: RendererHandle, signals:
                     r.kms_map_surface(surface, client, app_id, title)?
                     let _ = damaged.insert(surface)
                 }
-                .WindowDamaged { surface, .. } => { let _ = damaged.insert(surface) }
+                .WindowDamaged { surface, damage_seq, rects } => {
+                    record_damage(mut r, surface, damage_seq, rects)
+                    let _ = damaged.insert(surface)
+                }
                 .WindowUnmapped { surface, .. } => {
                     k.repeat.unmapped(WinId { raw: surface.raw })
                     r.kms_unmap_surface(surface)

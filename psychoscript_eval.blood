@@ -1,0 +1,147 @@
+/// The VM runs in a client, never in the compositor poller or policy hooks.
+/// No standard library, module resolver, OS ABI or networking is installed.
+namespace bleed
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct EvalCall {
+    pub ordinal: u64
+    pub method: str
+    pub args_hash: str
+    pub ok: bool
+}
+
+@derive(std.Json, std.Show)
+pub struct EvalResult {
+    pub value_json: str = "null"
+    pub error: Option<str> = .None
+    pub journal: Vec<EvalCall> = []
+}
+
+priv struct EvalState {
+    priv client: ControlSimState
+    priv journal: Vec<EvalCall> = []
+}
+
+priv const EVAL_START: str = r#"
+const __run = async () => {
+"#
+priv const EVAL_END: str = r#"
+};
+const invoke = (name, args) => JSON.parse(__control(name, JSON.stringify(args)));
+const bleed = Object.freeze({
+    status() { return invoke('status', {}); },
+    windows() { return invoke('windows', {}); },
+    shot(target, format) { return invoke('shot', {target, format}); },
+    input(req) { return invoke('input', req); },
+    input_batch(req) { return invoke('input_batch', req); },
+    action(action) { return invoke('action', {action}); },
+    clipboard_get(mime, human = false) { return invoke('clipboard_get', {mime, target_human: human}); },
+    clipboard_set(mime, text, human = false) { return invoke('clipboard_set', {mime, text, target_human: human}); },
+    wait(req) { return invoke('wait', req); },
+    events() { return invoke('events', {}); }
+});
+const __result = JSON.stringify(await __run());
+__result ?? 'null';
+"#
+
+/// Bound cancellation latency during long compositor waits without busy polling.
+/// WaitIdle measures time since real damage on the compositor, not since the slice.
+priv fn eval_wait(mut client: ControlSimState, req: ControlWaitRequest, cancelled: std.sync.Atomic<bool>) -> ControlWaitResult
+    needs { ControlBackend } fails { ControlError } {
+    let remaining = wait_timeout(req)
+    loop {
+        if cancelled.load(std.sync.Ordering.Acquire) { fail .BackendFailed { detail: "evaluation cancelled" } }
+        let timeout_ms = std.num.min(remaining, 100u64)
+        let slice: ControlWaitRequest = match req {
+            .WaitWindow { app_id_contains, world_id, .. } => .WaitWindow { app_id_contains: app_id_contains.clone(), world_id, timeout_ms },
+            .WaitDamage { win_id, since_seq, .. } => .WaitDamage { win_id, since_seq, timeout_ms },
+            .WaitIdle { win_id, quiet_ms, .. } => .WaitIdle { win_id, quiet_ms, timeout_ms },
+        }
+        let result = ControlBackend.wait(mut client, slice)?
+        if result.satisfied || timeout_ms == remaining { return result }
+        remaining -= timeout_ms
+    }
+}
+
+priv fn eval_call(mut client: ControlSimState, method: str, raw: str, cancelled: std.sync.Atomic<bool>) -> str needs { ControlBackend } fails { ControlError } {
+    match method {
+        "status" => std.json.encode(ControlBackend.status(client)?),
+        "windows" => std.json.encode(ControlBackend.list_windows(client)?),
+        "shot" => {
+            let p: ControlShotParams = decode_control_json(raw)?
+            std.json.encode(ControlBackend.shot(mut client, p.target, p.format)?)
+        }
+        "input" => { ControlBackend.send_input(mut client, decode_control_json(raw)?)?; "true" }
+        "input_batch" => std.json.encode(ControlBackend.input_batch(mut client, decode_control_json(raw)?)?),
+        "action" => {
+            let p: ControlActionParams = decode_control_json(raw)?
+            ControlBackend.run_action(mut client, p.action)?
+            "true"
+        }
+        "clipboard_get" => {
+            let p: McpClipboardGet = decode_control_json(raw)?
+            let world = ControlBackend.status(client)?.principal_world_id
+            std.json.encode(ControlBackend.clipboard_get(mut client, world, p.target_human, p.mime)?)
+        }
+        "clipboard_set" => {
+            let p: McpClipboardSet = decode_control_json(raw)?
+            let world = ControlBackend.status(client)?.principal_world_id
+            std.json.encode(ControlBackend.clipboard_set(mut client, world, p.target_human, p.mime, p.text)?)
+        }
+        "wait" => std.json.encode(eval_wait(mut client, decode_control_json(raw)?, cancelled)?),
+        "events" => std.json.encode(ControlBackend.events(mut client, .None)?),
+        _ => fail .InvalidParams { detail: "unknown script method" },
+    }
+}
+
+priv layer EvalHost(held: std.sync.Shared<std.sync.Mutex<EvalState>>, cancelled: std.sync.Atomic<bool>): ps.Host needs { ControlBackend } {
+    fn call(name: str, args: Vec<ps.Value>) -> ps.Return {
+        if cancelled.load(std.sync.Ordering.Acquire) { return .Fail { failure: ps.failure("Cancelled", "evaluation cancelled") } }
+        if name != "__control" || args.len() != 2 { return .Fail { failure: ps.failure("InvalidInput", "bad call") } }
+        let .Some(method) = args[0].text() else { return .Fail { failure: ps.failure("InvalidInput", "bad method") } }
+        let .Some(raw) = args[1].text() else { return .Fail { failure: ps.failure("InvalidInput", "bad arguments") } }
+        held.with_mutex(|mut s: EvalState| -> ps.Return {
+            let result = try eval_call(mut s.client, method, raw, cancelled)
+            let ordinal = s.journal.len() + 1
+            s.journal.push(EvalCall { ordinal, method: method.clone(), args_hash: std.enc.hex_str(std.hash.blake3(raw)), ok: result.is_ok() })
+            match move result {
+                .Ok(value) => .Value { value: ps.str(value) },
+                .Err(e) => .Fail { failure: ps.failure("ControlError", control_error_message(e)) },
+            }
+        })
+    }
+    fn decide(_d: ps.Decision) -> ps.Verdict { .Allow }
+    fn derive(_d: ps.Derivation) -> ps.Derived { .Allow }
+    fn resolve(_ns: str, _path: Vec<str>) -> ps.Resolved { .Missing { failure: ps.failure("NotFound", "no namespaces") } }
+    fn module(_name: str) -> ps.ModuleSource { .Missing { failure: ps.failure("ModuleNotFound", "no modules") } }
+    fn fetch(_req: ps.FetchRequest) -> ps.FetchResponse { .Unhandled }
+}
+
+/// Cooperative cancellation between calls; max_steps bounds even scripts that never call out.
+pub fn eval_script(mut client: ControlSimState, source: str, fuel: u64, cancelled: std.sync.Atomic<bool>) -> EvalResult
+    needs { ControlBackend, std.sys.Clock } {
+    if cancelled.load(std.sync.Ordering.Acquire) { return EvalResult { error: .Some("Cancelled") } }
+    if fuel == 0 { return EvalResult { error: .Some("No fuel") } }
+    let spec = ps.RunSpec {
+        globals: [.HostFn { name: "__control" }], typescript: true,
+        limits: ps.Limits { max_steps: .Some(fuel), max_source_bytes: .Some(1_048_576), max_array_length: .Some(65_536),
+            max_value_depth: .Some(64), ..ps.limits_default() }, ..ps.run_spec_default()
+    }
+    let start = std.mem.replace(mut client, ControlSimState { status: unreachable_control_status("running") })
+    let held = std.sync.Shared.new_mutex(EvalState { client: start })
+    let outcome = provide { EvalHost(held, cancelled), ps.InternalSecrets } {
+        ps.run_pure(spec, ps.Script { name: "bleed.eval", code: "$EVAL_START$source$EVAL_END" })
+    }
+    let state = held.with_mutex(|mut s: EvalState| -> EvalState {
+        std.mem.replace(mut s, EvalState { client: ControlSimState { status: unreachable_control_status("done") } })
+    })
+    std.sync.Shared.release_mutex(move held)
+    client = state.client
+    let result = EvalResult { journal: state.journal }
+    match outcome.result {
+        .Done { value } => result.value_json = value.text() ?? "null",
+        .Failed { error } => result.error = .Some("${error.kind}: ${error.message}"),
+    }
+    if cancelled.load(std.sync.Ordering.Acquire) { result.error = .Some("Cancelled") }
+    result
+}

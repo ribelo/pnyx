@@ -76,6 +76,8 @@ pub struct ControlWindowInfo {
     pub pinned: bool
     pub fullscreen: bool
     pub occluded: bool
+    pub damage_seq: u64 = 0
+    pub client_id: u64 = 0
 }
 
 @derive(std.Json, std.Show)
@@ -86,6 +88,7 @@ pub struct ControlStatus {
     pub zoom_factor: f32
     pub device_name: str
     pub device_gen: u64
+    pub principal_world_id: u64 = 1
 }
 
 @derive(std.Json, std.Show)
@@ -130,6 +133,8 @@ pub struct ControlShotOutput {
     pub blake3_hex: str
     pub bytes_base64: Option<str> = .None
     pub memfd_attached: bool = false
+    pub damage_seq: u64 = 0
+    pub damage_rects: Vec<PixelRect> = []
 }
 
 @derive(std.Json, std.Eq, std.Show)
@@ -153,6 +158,16 @@ pub enum ControlError {
 }
 
 pub service ControlBackend {
+    fn input_batch(mut state: ControlSimState, req: ControlBatchRequest) -> ControlBatchResult fails { ControlError }
+    fn wait(mut state: ControlSimState, req: ControlWaitRequest) -> ControlWaitResult fails { ControlError }
+    fn clipboard_get(mut state: ControlSimState, world_id: u64, target_human: bool, mime: str) -> ControlClipboardResult fails { ControlError }
+    fn clipboard_set(mut state: ControlSimState, world_id: u64, target_human: bool, mime: str, text: str) -> ControlClipboardResult fails { ControlError }
+    fn takeover(mut state: ControlSimState, client_id: u64) fails { ControlError }
+    fn release(mut state: ControlSimState, client_id: u64) fails { ControlError }
+    fn rehome(mut state: ControlSimState, client_id: u64, target_world_id: u64) fails { ControlError }
+    fn pending_permissions(mut state: ControlSimState) -> Vec<ControlPermission> fails { ControlError }
+    fn resolve_permission(mut state: ControlSimState, req_id: u64, decision: str) fails { ControlError }
+    fn events(mut state: ControlSimState, since_seq: Option<u64>) -> ControlEventsResult fails { ControlError }
     fn status(state: ControlSimState) -> ControlStatus fails { ControlError }
     fn list_windows(state: ControlSimState) -> Vec<ControlWindowInfo> fails { ControlError }
     fn shot(mut state: ControlSimState, target: ControlShotTarget, format: str) -> ControlShotOutput fails { ControlError }
@@ -171,16 +186,68 @@ pub struct ControlSimState {
     pub shots: Vec<(ControlShotTarget, str)> = []
     pub inputs: Vec<ControlInputRequest> = []
     pub actions: Vec<ControlAction> = []
+    priv wm: AgentWmState = AgentWmState {}
+    priv policy: AgentsConfig = AgentsConfig {}
+    priv locked: bool = false
+    priv clips: Map<str, str> = Map.new()
+    priv ring: ControlRing = ControlRing {}
+    priv cursor: u64 = 0
+    priv damage: Map<u64, Vec<DamageRecord>> = Map.new()
     pub failure: Option<ControlError> = .None
 }
 
 priv fn require_control_world(state: ControlSimState, world_id: u64) fails { ControlError } {
+    check_principal(state.status.principal_world_id, world_id)?
     if !(state.status.worlds.any { w => w.world_id == world_id }) { fail .UnknownWorld { world_id } }
 }
 
 /// No compositor or process effects. Only overview and zoom change the status snapshot;
 /// feed window and focus changes explicitly rather than simulating a second layout engine.
 pub layer ControlBackend.Sim: ControlBackend {
+    fn input_batch(mut state: ControlSimState, req: ControlBatchRequest) -> ControlBatchResult fails { ControlError } {
+        if state.failure is .Some(err) { fail err.clone() }
+        sim_batch(mut state, req)?
+    }
+    fn wait(mut state: ControlSimState, req: ControlWaitRequest) -> ControlWaitResult fails { ControlError } {
+        if state.failure is .Some(err) { fail err.clone() }
+        check_wait(req, state.windows, state.status.principal_world_id, wait_timeout(req))?
+    }
+    fn clipboard_get(mut state: ControlSimState, world_id: u64, target_human: bool, mime: str) -> ControlClipboardResult fails { ControlError } {
+        if state.failure is .Some(err) { fail err.clone() }
+        sim_clip(mut state, world_id, target_human, mime, .None)?
+    }
+    fn clipboard_set(mut state: ControlSimState, world_id: u64, target_human: bool, mime: str, text: str) -> ControlClipboardResult fails { ControlError } {
+        if state.failure is .Some(err) { fail err.clone() }
+        sim_clip(mut state, world_id, target_human, mime, .Some(text.clone()))?
+    }
+    fn takeover(mut state: ControlSimState, client_id: u64) fails { ControlError } {
+        if state.failure is .Some(err) { fail err.clone() }
+        if state.locked || state.status.principal_world_id != 1 { fail .InvalidParams { detail: "human control required" } }
+        state.wm.controller.state.lock_client(ClientId { raw: client_id })
+    }
+    fn release(mut state: ControlSimState, client_id: u64) fails { ControlError } {
+        if state.failure is .Some(err) { fail err.clone() }
+        if state.locked || state.status.principal_world_id != 1 { fail .InvalidParams { detail: "human control required" } }
+        state.wm.controller.state.unlock_client(ClientId { raw: client_id })
+    }
+    fn rehome(mut state: ControlSimState, client_id: u64, target_world_id: u64) fails { ControlError } {
+        if state.failure is .Some(err) { fail err.clone() }
+        if state.locked || state.status.principal_world_id != 1 { fail .InvalidParams { detail: "human control required" } }
+        require_control_world(state, target_world_id)?
+        for w in mut state.windows { if w.client_id == client_id { w.world_id = target_world_id } }
+    }
+    fn pending_permissions(mut state: ControlSimState) -> Vec<ControlPermission> fails { ControlError } {
+        if state.failure is .Some(err) { fail err.clone() }
+        control_permissions(state.wm.queue, state.status.principal_world_id)
+    }
+    fn resolve_permission(mut state: ControlSimState, req_id: u64, decision: str) fails { ControlError } {
+        if state.failure is .Some(err) { fail err.clone() }
+        resolve_control(mut state.wm.queue, state.status.principal_world_id, state.locked, req_id, decision)?
+    }
+    fn events(mut state: ControlSimState, since_seq: Option<u64>) -> ControlEventsResult fails { ControlError } {
+        if state.failure is .Some(err) { fail err.clone() }
+        sim_events(mut state, since_seq)
+    }
     fn status(state: ControlSimState) -> ControlStatus fails { ControlError } {
         if state.failure is .Some(err) { fail err.clone() }
         state.status.clone()
@@ -224,7 +291,8 @@ pub layer ControlBackend.Sim: ControlBackend {
         match action {
             .ToggleOverview => {
                 state.status.overview_active = !state.status.overview_active
-                state.events.push(.OverviewToggled { active: state.status.overview_active })
+                flush_events(mut state)
+                publish(mut state.ring, .OverviewToggled { active: state.status.overview_active })
             },
             .ZoomSet { factor } => {
                 if !(factor > 0.0 && factor <= std.f32.MAX) { fail .InvalidParams { detail: "invalid zoom factor" } }
@@ -241,6 +309,245 @@ pub layer ControlBackend.Sim: ControlBackend {
 
     fn drain_events(mut state: ControlSimState) -> Vec<ControlEvent> fails { ControlError } {
         if state.failure is .Some(err) { fail err.clone() }
-        std.mem.take(mut state.events)
+        sim_events(mut state, .None).events
+    }
+}
+
+@derive(std.Json, std.Show)
+@std.Json(deny_unknown_fields)
+pub struct ControlBatchRequest {
+    pub world_id: u64
+    pub steps: Vec<ControlInputRequest>
+    pub expect_seq: Option<u64> = .None
+    pub guard_win_id: Option<u64> = .None
+    pub guard_rect: Option<PixelRect> = .None
+}
+
+@derive(std.Json, std.Show, std.Eq)
+pub struct ControlBatchResult {
+    pub applied: u32 = 0
+    pub aborted: bool = false
+    pub reason: Option<str> = .None
+    pub damage_seq: u64 = 0
+}
+
+@derive(std.Json, std.Show)
+@std.Json(deny_unknown_fields)
+pub enum ControlWaitRequest {
+    WaitDamage { win_id: u64, since_seq: u64, timeout_ms: u64 }
+    WaitIdle { win_id: u64, quiet_ms: u64, timeout_ms: u64 }
+    WaitWindow { app_id_contains: str, world_id: u64, timeout_ms: u64 }
+}
+
+@derive(Copy, std.Json, std.Show, std.Eq)
+pub struct ControlWaitResult {
+    pub satisfied: bool = false
+    pub win_id: Option<u64> = .None
+    pub damage_seq: u64 = 0
+}
+
+@derive(std.Json, std.Show, std.Eq)
+pub struct ControlClipboardResult {
+    pub text: Option<str> = .None
+    pub pending_req_id: Option<u64> = .None
+}
+
+@derive(std.Json, std.Show, std.Eq)
+pub struct ControlPermission {
+    pub req_id: u64
+    pub world_id: u64
+    pub action: str
+    pub app_id: str
+}
+
+@derive(std.Json, std.Show, std.Eq)
+pub struct ControlEventsResult {
+    pub seq: u64 = 0
+    pub resync_required: bool = false
+    pub events: Vec<ControlEvent>
+}
+
+/// One cursor per subscriber. Slot (seq - 1) % EVENT_CAP is the newest.
+priv struct ControlRing {
+    priv seq: u64 = 0
+    priv slots: Vec<ControlEvent> = []
+}
+
+priv const EVENT_CAP: u64 = 256
+
+priv fn publish(mut ring: ControlRing, move event: ControlEvent) {
+    if ring.slots.len() < EVENT_CAP { ring.slots.push(move event) }
+    else { ring.slots[ring.seq % EVENT_CAP] = move event }
+    ring.seq = ring.seq.saturating_add(1)
+}
+
+priv fn events_since(ring: ControlRing, since: u64, principal: u64) -> ControlEventsResult {
+    let first = ring.seq - ring.slots.len()
+    let lost = since < first || since > ring.seq
+    let events: Vec<ControlEvent> = []
+    let start = if lost { first } else { since }
+    for i in start..ring.seq {
+        let .Some(event) = ring.slots.get_cloned(i % EVENT_CAP) else { continue }
+        if principal != 1 {
+            match event {
+                .WindowMapped { world_id, .. } | .WindowUnmapped { world_id, .. } | .FocusChanged { world_id, .. } => {
+                    if world_id != principal { continue }
+                }
+                _ => continue,
+            }
+        }
+        events.push(move event)
+    }
+    ControlEventsResult { seq: ring.seq, resync_required: lost, events }
+}
+
+priv struct DamageRecord { priv seq: u64, priv rects: Vec<PixelRect> }
+
+priv fn overlaps_guard(a: PixelRect, b: PixelRect) -> bool {
+    a.w != 0 && a.h != 0 && b.w != 0 && b.h != 0 &&
+        a.x.to_i64() < b.x.to_i64() + b.w.to_i64() && b.x.to_i64() < a.x.to_i64() + a.w.to_i64() &&
+        a.y.to_i64() < b.y.to_i64() + b.h.to_i64() && b.y.to_i64() < a.y.to_i64() + a.h.to_i64()
+}
+
+priv fn check_fresh(req: ControlBatchRequest, seq: u64, history: Vec<DamageRecord>) -> Option<str> {
+    let .Some(expected) = req.expect_seq else { return .None }
+    if expected == seq { return .None }
+    if expected > seq { return .Some("future sequence") }
+    let .Some(rect) = req.guard_rect else { return .Some("stale") }
+    if history.is_empty() || history[0].seq > expected + 1 { return .Some("damage history unavailable") }
+    for d in history {
+        if d.seq > expected && d.rects.any({ r => overlaps_guard(rect, r) }) { return .Some("stale") }
+    }
+    .None
+}
+
+priv fn input_world(req: ControlInputRequest) -> u64 {
+    match req {
+        .Key { world_id, .. } | .PointerMotion { world_id, .. } |
+        .PointerButton { world_id, .. } | .Text { world_id, .. } => world_id,
+    }
+}
+
+priv fn check_principal(caller: u64, world_id: u64) fails { ControlError } {
+    if caller != 1 && world_id != caller { fail .UnknownWorld { world_id } }
+}
+
+priv fn check_batch(req: ControlBatchRequest, caller: u64) fails { ControlError } {
+    check_principal(caller, req.world_id)?
+    if req.steps.is_empty() || req.steps.len() > std.u32.MAX.to_u64() ||
+        (req.guard_rect.is_some() && req.expect_seq.is_none()) ||
+        req.steps.any({ s => input_world(s) != req.world_id }) { fail .InvalidParams { detail: "invalid batch" } }
+}
+
+priv fn check_wait(req: ControlWaitRequest, windows: Vec<ControlWindowInfo>, caller: u64, idle_ms: u64) -> ControlWaitResult fails { ControlError } {
+    if req is .WaitWindow { app_id_contains, world_id, .. } {
+        check_principal(caller, world_id)?
+        for w in windows {
+            if w.world_id == world_id && w.app_id.contains(app_id_contains) {
+                return ControlWaitResult { satisfied: true, win_id: .Some(w.win_id), damage_seq: w.damage_seq }
+            }
+        }
+        return ControlWaitResult {}
+    }
+    for w in windows {
+        let satisfied = match req {
+            .WaitDamage { win_id, since_seq, .. } if w.win_id == win_id => w.damage_seq > since_seq,
+            .WaitIdle { win_id, quiet_ms, .. } if w.win_id == win_id => idle_ms >= quiet_ms,
+            _ => continue,
+        }
+        check_principal(caller, w.world_id)?
+        return ControlWaitResult { satisfied, win_id: .Some(w.win_id), damage_seq: w.damage_seq }
+    }
+    ControlWaitResult {}
+}
+
+priv fn control_permissions(q: PermissionHudQueue, caller: u64) -> Vec<ControlPermission> {
+    let result: Vec<ControlPermission> = []
+    for p in q.pending {
+        let req = p.request
+        if caller == 1 || caller == req.world_id.raw {
+            result.push(ControlPermission { req_id: req.req_id, world_id: req.world_id.raw, action: "${req.action}", app_id: req.app_id.clone() })
+        }
+    }
+    result
+}
+
+priv fn resolve_control(mut q: PermissionHudQueue, caller: u64, locked: bool, req_id: u64, decision: str) fails { ControlError } {
+    if caller != 1 || locked || front_ask(q) != .Some(req_id) { fail .InvalidParams { detail: "request unavailable" } }
+    let reply: PermissionReply = match decision {
+        "once" => .AllowOnce, "session" => .AllowSession, "always" => .AllowAlways, "deny" => .Deny,
+        _ => fail .InvalidParams { detail: "invalid decision" },
+    }
+    let _ = resolve_front(mut q, reply)
+}
+
+/// Ask grants are scoped to this operation, including the MIME type and payload.
+priv fn clipboard_gate(mut wm: AgentWmState, cfg: AgentsConfig, locked: bool, caller: u64, human: bool, mime: str, text: Option<str>) -> Option<u64> fails { ControlError } {
+    if mime.is_empty() { fail .InvalidParams { detail: "empty MIME type" } }
+    if !human || caller == 1 { return .None }
+    if locked { fail .BackendFailed { detail: "session locked" } }
+    let operation = "clipboard:$mime:${std.json.encode(text)}"
+    let ctx = agent_context(wm, cfg, caller, operation)
+    let error: Option<AgentControlError> = .None
+    provide { AgentControl.Memory, AgentControl.PolicyGate, AgentControl.TakeoverGuard, AgentControl.Journal } {
+        if text is .Some(value) { AgentControl.write_human_clipboard(mut ctx, value) catch { e => error = .Some(e) } }
+        else { let _ = AgentControl.read_human_clipboard(mut ctx) catch { e => { error = .Some(e); "" } } }
+    }
+    finish_gate(mut wm.queue, ctx, operation, error) catch {
+        e => {
+            if error is .Some(.PendingPermission { .. }) {
+                for p in wm.queue.pending {
+                    if p.request.world_id.raw == caller && p.operation == operation { return .Some(p.request.req_id) }
+                }
+            }
+            fail e
+        }
+    }
+    .None
+}
+
+priv fn flush_events(mut state: ControlSimState) {
+    let pending = std.mem.take(mut state.events)
+    for e in move pending { publish(mut state.ring, move e) }
+}
+
+priv fn sim_events(mut state: ControlSimState, since: Option<u64>) -> ControlEventsResult {
+    flush_events(mut state)
+    let result = events_since(state.ring, since ?? state.cursor, state.status.principal_world_id)
+    state.cursor = result.seq
+    result
+}
+
+priv fn sim_clip(mut state: ControlSimState, world: u64, human: bool, mime: str, text: Option<str>) -> ControlClipboardResult fails { ControlError } {
+    require_control_world(state, world)?
+    let pending_req_id = clipboard_gate(mut state.wm, state.policy, state.locked, state.status.principal_world_id, human, mime, text)?
+    if pending_req_id.is_some() { return ControlClipboardResult { pending_req_id } }
+    let dest = if human { 1u64 } else { world }
+    let key = "$dest:$mime"
+    if text is .Some(value) { state.clips.insert(key, value.clone()); return ControlClipboardResult {} }
+    ControlClipboardResult { text: state.clips.lookup(key) }
+}
+
+priv fn sim_batch(mut state: ControlSimState, req: ControlBatchRequest) -> ControlBatchResult fails { ControlError } {
+    check_batch(req, state.status.principal_world_id)?
+    require_control_world(state, req.world_id)?
+    let .Some(win) = state.windows.find({ w => w.world_id == req.world_id && (if req.guard_win_id is .Some(id) { w.win_id == id } else { w.focused }) }) else {
+        fail .InvalidParams { detail: "no batch target" }
+    }
+    let result = ControlBatchResult { damage_seq: win.damage_seq }
+    for step in req.steps {
+        let history = state.damage.lookup(win.win_id) ?? []
+        let reason: Option<str> = if state.wm.controller.state.is_client_locked(ClientId { raw: win.client_id }) { .Some("takeover") }
+            else { check_fresh(req, win.damage_seq, history) }
+        if reason.is_some() { return ControlBatchResult { aborted: true, reason, ..result } }
+        state.inputs.push(step.clone())
+        result.applied += 1
+    }
+    result
+}
+
+priv fn wait_timeout(req: ControlWaitRequest) -> u64 {
+    match req {
+        .WaitWindow { timeout_ms, .. } | .WaitDamage { timeout_ms, .. } | .WaitIdle { timeout_ms, .. } => timeout_ms,
     }
 }

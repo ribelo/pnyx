@@ -13,12 +13,11 @@ priv fn mcp_failure(name: str, args: str, mut state: ControlSimState) -> str nee
 
 test "the MCP catalog names every tool once and announces the server" {
     let tools = bleed_mcp_tools()?
-    assert [t.name.clone() for t in tools] == ["bleed_status", "bleed_windows", "bleed_shot", "bleed_input", "bleed_action", "bleed_events"]
+    assert [t.name.clone() for t in tools] == ["bleed_status", "bleed_windows", "bleed_shot", "bleed_input", "bleed_action", "bleed_input_batch", "bleed_wait", "bleed_clipboard_get", "bleed_clipboard_set", "bleed_takeover", "bleed_permissions", "bleed_events"]
     for t in tools {
         assert t.description is .Some(_)
         assert t.input_schema.as_str().contains(r#""additionalProperties":false"#)
-        // Draining events changes the backend, so only the first three are read-only.
-        let read_only = t.name == "bleed_status" || t.name == "bleed_windows" || t.name == "bleed_shot"
+        let read_only = t.name == "bleed_status" || t.name == "bleed_windows" || t.name == "bleed_shot" || t.name == "bleed_wait"
         assert t.annotations is .Some(a) && a.read_only_hint == .Some(read_only)
     }
     let _ = mcp.Catalog.new(tools: move tools)?
@@ -34,8 +33,8 @@ test "MCP status, windows and events return structured snapshots" {
         let windows = std.json.decode<McpWindowsResult>(check_mcp_json(handle_bleed_mcp_call("bleed_windows", "{}", mut state)))?
         assert windows.windows == state.windows
         assert check_mcp_json(handle_bleed_mcp_call("bleed_events", "{}", mut state))
-            == r#"{"events":[{"FocusChanged":{"win_id":17,"world_id":8}}]}"#
-        assert check_mcp_json(handle_bleed_mcp_call("bleed_events", "{}", mut state)) == r#"{"events":[]}"#
+            == r#"{"seq":1,"resync_required":false,"events":[{"FocusChanged":{"win_id":17,"world_id":8}}]}"#
+        assert check_mcp_json(handle_bleed_mcp_call("bleed_events", "{}", mut state)) == r#"{"seq":1,"resync_required":false,"events":[]}"#
     }
 }
 
@@ -102,7 +101,7 @@ test "MCP reports unknown tools, bad arguments and every ControlError as error r
 
 /// Runs the stdio server on `requests` after the handshake and returns its response to each.
 priv fn mcp_session_replies(socket_path: str, requests: [str]) -> Vec<str>
-    needs { std.sys.Stdio.CaptureControl, std.sys.Stdio, std.sys.Net, std.sys.Unix }
+    needs { bwl.ScmSys, ControlFd, std.sys.Stdio.CaptureControl, std.sys.Stdio, std.sys.Net, std.sys.Unix }
     fails { std.sys.IoError }
 {
     std.sys.Stdio.Capture.feed_text(
@@ -118,7 +117,7 @@ priv fn mcp_session_replies(socket_path: str, requests: [str]) -> Vec<str>
 
 @timeout(ms: 10000)
 test "the MCP stdio server drives a compositor over its control socket" {
-    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+    provide { bwl.ScmSys, ControlFd, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("mcp")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = dir.join("c.sock")?
@@ -126,7 +125,7 @@ test "the MCP stdio server drives a compositor over its control socket" {
         defer std.sys.Net.close_quiet(move listener)
         let remote = control_fixture()
         let (served, lines) = scope {
-            let server = fork { serve_control_sim(listener, remote, 5)? }
+            let server = fork { serve_control_sim(listener, remote, 11)? }
             let lines = try mcp_session_replies(path, [
                 r#""method":"tools/list""#
                 r#""method":"tools/call","params":{"name":"bleed_status"}"#
@@ -135,10 +134,18 @@ test "the MCP stdio server drives a compositor over its control socket" {
                 r#""method":"tools/call","params":{"name":"bleed_input","arguments":{"Text":{"world_id":2,"text":"x"}}}"#
                 r#""method":"tools/call","params":{"name":"bleed_events","arguments":{"bad":1}}"#
                 r#""method":"tools/call","params":{"name":"bleed_events"}"#
+                r#""method":"tools/call","params":{"name":"bleed_input_batch","arguments":{"world_id":8,"steps":[{"Text":{"world_id":8,"text":"ok"}}]}}"#
+                r#""method":"tools/call","params":{"name":"bleed_wait","arguments":{"WaitWindow":{"world_id":8,"app_id_contains":"foot","timeout_ms":1}}}"#
+                r#""method":"tools/call","params":{"name":"bleed_takeover","arguments":{"operation":"takeover","client_id":0}}"#
+                r#""method":"tools/call","params":{"name":"bleed_permissions"}"#
+                r#""method":"tools/call","params":{"name":"bleed_action","arguments":{"action":{"Spawn":{"world_id":8,"argv":["foot"]}}}}"#
+                r#""method":"tools/call","params":{"name":"bleed_takeover","arguments":{"operation":"release","client_id":0}}"#
             ])
             (server.join()?, (move lines)?)
         }
-        assert lines.len() == 8
+        assert lines.len() == 14
+        for i in 8..14 { assert !lines[i].contains(r#""isError":true"#) }
+        assert lines[8].contains(r#""applied":1"#) && lines[9].contains(r#""satisfied":true"#)
         assert lines[0].contains(r#""name":"bleed""#)
         assert lines[1].contains(r#""name":"bleed_events""#)
         assert lines[2].contains(r#""device_name":"sim""#)
@@ -154,7 +161,7 @@ test "the MCP stdio server drives a compositor over its control socket" {
 }
 
 test "the MCP stdio server reports a compositor that is gone from every tool" {
-    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Stdio.Capture } {
+    provide { bwl.ScmSys, ControlFd, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Stdio.Capture } {
         let lines = mcp_session_replies("/nonexistent/c.sock", [
             r#""method":"tools/call","params":{"name":"bleed_status"}"#
             r#""method":"tools/call","params":{"name":"bleed_windows"}"#
@@ -166,5 +173,33 @@ test "the MCP stdio server reports a compositor that is gone from every tool" {
             assert lines[i].contains(r#""isError":true"#)
             assert lines[i].contains("No such file or directory")
         }
+    }
+}
+
+@timeout(ms: 10000)
+test "MCP stdio uses socket principal for clipboard and forwards shot content" {
+    provide { bwl.ScmSys, ControlFd, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("mcp-agent")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("agent.sock")?
+        let listener = std.sys.Unix.listen(path, 4)?
+        defer std.sys.Net.close_quiet(move listener)
+        let remote = control_fixture()
+        remote.status.principal_world_id = 8
+        remote.replies.push((.Window { win_id: 17 }, ControlShotOutput { width: 1, height: 1, stride: 4, format: "rgba8", blake3_hex: "sample", bytes_base64: .Some("AQIDBA==") }))
+        let (served, lines) = scope {
+            let server = fork { serve_control_sim(listener, remote, 7)? }
+            let lines = try mcp_session_replies(path, [
+                r#""method":"tools/call","params":{"name":"bleed_clipboard_set","arguments":{"mime":"text/plain","text":"mine","target_human":false}}"#
+                r#""method":"tools/call","params":{"name":"bleed_clipboard_get","arguments":{"mime":"text/plain","target_human":false}}"#
+                r#""method":"tools/call","params":{"name":"bleed_clipboard_get","arguments":{"mime":"text/plain","target_human":true}}"#
+                r#""method":"tools/call","params":{"name":"bleed_clipboard_get","arguments":{"mime":"text/plain","target_human":false,"world_id":1}}"#
+                r#""method":"tools/call","params":{"name":"bleed_shot","arguments":{"target":{"Window":{"win_id":17}},"format":"rgba8"}}"#
+            ])
+            (server.join()?, (move lines)?)
+        }
+        assert lines.len() == 6 && lines[2].contains("mine") && lines[3].contains(r#""pending_req_id":1"#)
+        assert lines[4].contains(r#""isError":true"#) && lines[5].contains("AQIDBA==")
+        assert served.wm.queue.pending.len() == 1 && served.shots.len() == 1
     }
 }

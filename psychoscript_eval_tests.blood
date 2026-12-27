@@ -1,0 +1,35 @@
+namespace bleed
+
+test "PsychoScript async window automation journals each host call" {
+    provide { std.sys.Host, ControlBackend.Sim } {
+        let client = control_fixture()
+        client.replies.push((.Window { win_id: 17 }, ControlShotOutput { width: 2, height: 1, stride: 8, format: "rgba8", blake3_hex: "test" }))
+        let result = eval_script(mut client, r#"
+            const windows = await bleed.windows();
+            bleed.action('ToggleOverview');
+            return bleed.shot({Window:{win_id:windows[0].win_id}}, 'rgba8').width;
+        "#, 100_000, std.sync.Atomic.new(false))
+        assert result.error.is_none() && result.value_json == "2" && client.status.overview_active
+        assert [c.method.clone() for c in result.journal] == ["windows", "action", "shot"]
+    }
+}
+
+test "PsychoScript terminates at the fuel boundary and respects cancellation" {
+    provide { std.sys.Host, ControlBackend.Sim } {
+        let client = control_fixture()
+        let result = eval_script(mut client, "while (true) {}", 2000, std.sync.Atomic.new(false))
+        assert result.error is .Some(message) && message.starts_with("StepExceeded:")
+        let stopped = eval_script(mut client, "bleed.action('ToggleOverview');", 100_000, std.sync.Atomic.new(true))
+        assert stopped.error == .Some("Cancelled") && client.actions.is_empty()
+    }
+}
+
+test "PsychoScript has no ambient OS, module or network access" {
+    provide { std.sys.Host, ControlBackend.Sim } {
+        let client = control_fixture()
+        for source in ["return process.env;", "return require('fs');", "return await fetch('https://invalid.invalid');", "return Deno.readFile('x');"] {
+            let result = eval_script(mut client, source, 100_000, std.sync.Atomic.new(false))
+            assert result.error.is_some() && result.journal.is_empty()
+        }
+    }
+}

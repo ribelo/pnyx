@@ -189,7 +189,7 @@ priv fn serve_raw(listener: std.os.Fd, raw: [u8]) needs { std.sys.Unix, std.sys.
 
 @timeout(ms: 10000)
 test "ControlBackend.Socket drives a simulated backend over a live Unix socket" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { bwl.ScmSys, ControlFd, std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("ctl")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = dir.join("c.sock")?
@@ -254,7 +254,7 @@ priv fn answer_with(path: str, listener: std.os.Fd, raw: [u8]) -> Option<Control
 
 @timeout(ms: 10000)
 test "the control client refuses truncated, foreign and malformed responses" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { bwl.ScmSys, ControlFd, std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("ctl")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = dir.join("c.sock")?
@@ -287,7 +287,7 @@ test "the control client refuses truncated, foreign and malformed responses" {
 }
 
 test "the control client reports a missing socket through every operation" {
-    provide { std.sys.Unix.Live, std.sys.Net.Live, ControlBackend.Socket("/nonexistent/c.sock") } {
+    provide { bwl.ScmSys, ControlFd, std.sys.Unix.Live, std.sys.Net.Live, ControlBackend.Socket("/nonexistent/c.sock") } {
         let gone: ControlError = .BackendFailed { detail: "control socket '/nonexistent/c.sock': No such file or directory" }
         let state = control_fixture()
         assert (try control_socket_roundtrip("/nonexistent/c.sock", "{}")) == .Err(gone.clone())
@@ -298,5 +298,113 @@ test "the control client reports a missing socket through every operation" {
         assert (try ControlBackend.status(state)).err() == .Some(gone.clone())
         assert (try ControlBackend.list_windows(state)) == .Err(gone.clone())
         assert (try ControlBackend.drain_events(mut state)) == .Err(gone.clone())
+    }
+}
+
+test "input_batch checks every damage rectangle since observation and aborts on takeover" {
+    let state = control_fixture()
+    state.windows[0].client_id = 55
+    state.windows[0].damage_seq = 4
+    state.damage.insert(17, [
+        DamageRecord { seq: 3, rects: [PixelRect { x: 30, y: 1, w: 1, h: 12 }] }
+        DamageRecord { seq: 4, rects: [PixelRect { x: 99, y: 99, w: 12, h: 12 }] }
+    ])
+    let batch = ControlBatchRequest { world_id: 8, guard_win_id: .Some(17), expect_seq: .Some(2),
+        guard_rect: .Some(PixelRect { x: 10, y: 0, w: 20, h: 20 }),
+        steps: [.Key { world_id: 8, keycode: 30, pressed: true }, .Key { world_id: 8, keycode: 30, pressed: false }] }
+    provide { ControlBackend.Sim } {
+        let ok: ControlBatchResult = rpc_call("input_batch", std.json.encode(batch), mut state)?.decode_result()?
+        assert !ok.aborted && ok.applied == 2 && ok.damage_seq == 4
+        batch.guard_rect = .Some(PixelRect { x: 10, y: 0, w: 21, h: 20 })
+        let stale = ControlBackend.input_batch(mut state, batch)?
+        assert stale.aborted && stale.reason == .Some("stale") && stale.applied == 0
+        batch.expect_seq = .Some(4)
+        ControlBackend.takeover(mut state, 55)?
+        let locked = ControlBackend.input_batch(mut state, batch)?
+        assert locked.aborted && locked.reason == .Some("takeover") && locked.applied == 0
+        assert state.inputs.len() == 2
+        ControlBackend.release(mut state, 55)?
+        assert ControlBackend.input_batch(mut state, batch)?.applied == 2
+    }
+}
+
+test "event cursors are independent and older than 256 events require resync" {
+    let state = control_fixture()
+    for i in 1..=300 { state.events.push(.FrameRendered { output_id: 6, seq: i }) }
+    provide { ControlBackend.Sim } {
+        let full: ControlEventsResult = rpc_call("subscribe", r#"{"since_seq":0}"#, mut state)?.decode_result()?
+        assert full.resync_required && full.seq == 301 && full.events.len() == 256
+        assert full.events[0] == .FrameRendered { output_id: 6, seq: 45 }
+        let late = ControlBackend.events(mut state, .Some(300))?
+        assert !late.resync_required && late.events == [.FrameRendered { output_id: 6, seq: 300 }]
+        assert ControlBackend.events(mut state, .Some(300))? == late
+    }
+}
+
+test "clipboard policy uses the socket principal and resolves only on human authority" {
+    let state = control_fixture()
+    state.status.principal_world_id = 8
+    provide { ControlBackend.Sim } {
+        let _ = ControlBackend.clipboard_set(mut state, 8, false, "text/plain", "mine")?
+        assert ControlBackend.clipboard_get(mut state, 8, false, "text/plain")?.text == .Some("mine")
+        assert (try ControlBackend.clipboard_get(mut state, 1, false, "text/plain")).is_err()
+        let pending: ControlClipboardResult = rpc_call("clipboard_set", r#"{"world_id":8,"target_human":true,"mime":"text/plain","text":"shared"}"#, mut state)?.decode_result()?
+        assert pending.pending_req_id == .Some(1) && pending.text.is_none()
+        assert (try ControlBackend.resolve_permission(mut state, 1, "once")).is_err()
+        state.status.principal_world_id = 1
+        assert ControlBackend.pending_permissions(mut state)?.len() == 1
+        ControlBackend.resolve_permission(mut state, 1, "once")?
+        state.status.principal_world_id = 8
+        assert ControlBackend.clipboard_set(mut state, 8, true, "text/plain", "shared")?.pending_req_id.is_none()
+        assert ControlBackend.clipboard_get(mut state, 8, true, "text/plain")?.pending_req_id == .Some(2)
+        state.status.principal_world_id = 1
+        ControlBackend.resolve_permission(mut state, 2, "session")?
+        state.status.principal_world_id = 8
+        assert ControlBackend.clipboard_get(mut state, 8, true, "text/plain")?.text == .Some("shared")
+        state.locked = true
+        assert (try ControlBackend.clipboard_get(mut state, 8, true, "text/plain")).is_err()
+        state.locked = false
+        state.policy.policy_table.human_clipboard = .Deny
+        assert (try ControlBackend.clipboard_set(mut state, 8, true, "text/plain", "denied")).is_err()
+    }
+}
+
+@timeout(ms: 10000)
+test "AF_UNIX memfd shot verifies the seal, exact size and digest before accepting pixels" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bwl.ScmSys, ControlFd } {
+        let dir = std.r#test.TempDir.with_prefix("m7")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("capture.sock")?
+        let listener = std.sys.Unix.listen(path, 4)?
+        defer std.sys.Net.close_quiet(move listener)
+        let pixels: Vec<u8> = [4, 5, 6, 255]
+        for mode in ["sealed", "unsealed", "wrong-size", "wrong-hash", "fallback"] {
+            let fallback = mode == "fallback"
+            let meta = ControlShotOutput { width: 1, height: if mode == "wrong-size" { 2 } else { 1 }, stride: 4, format: "rgba8",
+                blake3_hex: if mode == "wrong-hash" { "bad" } else { std.enc.hex_str(std.hash.blake3(pixels)) }, memfd_attached: !fallback,
+                bytes_base64: if fallback { .Some(std.enc.base64_str(pixels, .Standard)) } else { .None } }
+            scope {
+                let worker = fork {
+                    let peer = std.sys.Unix.accept(listener)?
+                    defer std.sys.Net.close_quiet(move peer)
+                    let got = std.bytes.Bytes.new()
+                    let _ = std.sys.Net.recv(peer, mut got)?
+                    let memfd = bwl.memfd_from_bytes(c"bleed-rpc-test", pixels, mode != "unsealed") catch { e => fail std.sys.io_of(e.code, "memfd") }
+                    defer std.sys.Net.close_quiet(move memfd)
+                    let fds: Vec<i32> = if fallback { [] } else { [memfd.borrow().raw_fd()] }
+                    let reply = std.bytes.Bytes.new()
+                    jsonrpc.encode_result_into(.Int { value: 1 }, meta, mut reply)
+                    reply.push_byte('\n')
+                    let sent = bwl.scm_send_raw(peer.borrow().raw_fd(), reply.view_of(), fds) catch { e => fail std.sys.io_of(e.code, "sendmsg") }
+                    assert sent == reply.len()
+                }
+                let state = control_fixture()
+                let result = provide { ControlBackend.Socket(path) } { try ControlBackend.shot(mut state, .Window { win_id: 17 }, "memfd_rgba8") }
+                worker.join()?
+                if mode == "sealed" || fallback {
+                    assert result is .Ok(shot) && shot.memfd_attached == !fallback && shot.bytes_base64 == .Some(std.enc.base64_str(pixels, .Standard))
+                } else { assert result.is_err() }
+            }
+        }
     }
 }
