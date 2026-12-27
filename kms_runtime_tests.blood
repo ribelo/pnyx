@@ -294,7 +294,7 @@ test "KMS DPMS sleep suppresses commits and survives topology probes through the
     }
 }
 
-test "KMS reload with a mode the monitor lacks keeps the running config and raises a HUD banner" {
+test "KMS adoption preserves unchanged hits and unsupported reload keeps config and raises a HUD banner" {
     provide { std.Unsafe } { provide { std.sys.Host, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
         let dir = service_dir()?
         defer { std.sys.Fs.remove_tree(dir) ?? () }
@@ -314,6 +314,19 @@ test "KMS reload with a mode the monitor lacks keeps the running config and rais
             assert kms_dispatch(mut k, node, mut r.layout, mut r.floats, r.config.outputs, mut r.renderer, 0)?
             kms_adopt(mut r, k.heads)?
             assert r.connectors.len() == 2 && r.c.world_outputs(HUMAN).len() == 2
+            let first = k.heads[0].id
+            let second = k.heads[1].id
+            let rect = PixelRect { x: 10, y: 10, w: 40, h: 40 }
+            for id in [first, second] {
+                r.hits.push((WinId { raw: id.raw }, rect, id))
+                r.hud.push(DesktopHudHit { output: id, rect, button: 0, ask: .None })
+            }
+            // Losing the other head must not break same-tick pointer input.
+            kms_adopt(mut r, [k.heads[0].clone()])?
+            assert r.hits.len() == 1 && r.hits[0].2 == first
+            assert r.hud.len() == 1 && r.hud[0].output == first
+            kms_adopt(mut r, k.heads)?
+
 
             std.sys.write_text(path, "[binds]\nb = 'focus-prev'\n[[output]]\nname = 'DP-4'\nscale_x120 = 240\nwidth = 1234\n")?
             assert !service_tick(mut r, [bwl.CompositorEvent.External { event: std.sys.PollEvent { token: INOTIFY_TOKEN, readable: true, writable: false, error: false, hangup: false } }], mut poller)
@@ -452,5 +465,102 @@ test "Live KMS output two delivers local and global motion and centers scroll-fi
             std.sys.write_text("$dir/scroll.ok", "${floating.w / 2} ${floating.h / 2}")?
             kms_wire_stage(mut rig, "$dir/button")?
         }
+    } }
+}
+
+// Real pollable fds, one enable and a software cursor. Only the seat and
+// kernel devices are simulated; the client and capture use Wayland and Vulkan.
+priv layer Session.Loop(fd: i32): Session needs { Session } {
+    fn poll_fd(state: SessionState) -> i32 { fd }
+    fn dispatch(mut state: SessionState) -> Option<SessionEvent> fails { SessionError } {
+        if state.poll_descriptor < 0 { state.poll_descriptor = fd; state.events.push(.Enable) }
+        Session.dispatch(mut state)?
+    }
+    ..
+}
+
+priv layer Input.Loop(fd: i32): Input needs { Input } {
+    fn poll_fd(state: InputState) -> i32 { fd }
+    ..
+}
+
+priv layer Display.Loop: Display needs { Display } {
+    fn enumerate_connectors(device: DrmDevice, gpu_id: GpuIdentity) -> Vec<ConnectorState> {
+        let c = kms_test_monitor(true)
+        c.cursor_plane_id = 0
+        c.modes[0].width = 256
+        c.modes[0].height = 192
+        [c]
+    }
+    ..
+}
+
+priv layer KmsIo.Loop: KmsIo needs { KmsIo, BleedVk } {
+    fn close(fd: i32) { if fd >= 0 { BleedVk.close_fd(fd) } }
+    ..
+}
+
+priv layer Renderer.RecordSubmissions: Renderer needs { Renderer } {
+    fn submit_output(mut state: RendererState, draws: OutputDrawList) -> RenderSubmission fails { RendererError } {
+        let submission = Renderer.submit_output(mut state, draws)?
+        state.sim.submitted.push(draws.clone())
+        submission
+    }
+    ..
+}
+
+priv layer DesktopServices.CaptureTick(dir: str, fd: i32, until: u64): DesktopServices needs { DesktopServices, std.sys.Process, std.sys.Fs } {
+    fn tick(mut r: BleedRuntime, events: Vec<bwl.CompositorEvent>, mut poller: std.sys.Poller) -> bool {
+        assert r.now < until && r.kms_mode && r.connectors.len() == 1
+        let log: view Vec<OutputDrawList> = r.renderer.sim.submitted
+        // Inspect the previous tick before a later barrier can mask the bug.
+        if !log.is_empty() { assert log[log.len() - 1].header.output_id == 5 }
+        if log.is_empty() {
+            let .Ok(peer) = try wire_peer(dir, """
+                bind('wl_output',35)
+                bind('zwlr_screencopy_manager_v1',70,3)
+                fd=shm(71,72,0,256,192)
+                send(70,0,73,0,35)
+                assert expect(73,0)[4:]==words(256,192,1024)
+                send(73,0,72)
+                expect(73,2)
+                stage('captured')
+                """) else { assert false; return false }
+            r.children.push_linear(move peer)
+        } else if std.sys.Fs.exists("$dir/captured") ?? false {
+            assert log[0].header.output_id >= 16
+            let .Some(at) = log.find_index({ d => d.header.output_id == 4 }) else { assert false; return false }
+            assert log[at + 1].header.output_id == 5
+            r.done = true
+        }
+        // A dup-able stand-in forces a barrier on every tick. The non-timeline
+        // fd is rejected after submission; this test observes queue order only.
+        r.releases.push((bwl.SurfaceId { raw: 1 }, 1, fd, 77))
+        false
+    }
+    ..
+}
+
+test "SeatDriver through drive_desktop submits KMS redraw and live screencopy before the release barrier" {
+    provide { std.Unsafe } { provide { std.sys.Host, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let cfg = RuntimeConfig { nested: false, socket_dir: dir.clone(), human_socket: "human", config_path: .Some("$dir/config") }
+        std.sys.write_text("$dir/config", "")?
+        let seat = InotifyFd.watch_parent_dir("$dir/config")?
+        defer InotifyFd.close_live(move seat)
+        let input = InotifyFd.watch_parent_dir("$dir/config")?
+        defer InotifyFd.close_live(move input)
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer { std.sys.Signals.close(move signals) ?? () }
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Input.Scripted, Display.KmsTest(false), KmsIo.Scripted } {
+            provide { Session.Loop(seat.raw()), Input.Loop(input.raw()), Display.Loop, KmsIo.Loop, Renderer.RecordSubmissions,
+                DesktopServices.CaptureTick(dir, seat.raw(), std.sys.Clock.now() + 8_000_000_000) } {
+                provide { SeatDriver(kms_test_node()) } { drive_desktop(cfg, handle, signals, std.sync.Atomic.new(false))? }
+            }
+        }
+        assert std.sys.Fs.exists("$dir/captured")?
     } }
 }

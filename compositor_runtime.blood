@@ -20,7 +20,8 @@ pub struct RuntimeConfig {
 }
 
 priv const DESKTOP: OutputId = OutputId { raw: 1 }
-priv const HOST_TOKEN: std.sys.Token = std.sys.Token { raw: 0x7400_0000_0000_0000 }
+priv const HOST_TOKEN_BASE: u64 = 0x7600_0000_0000_0000
+priv const HOST_TOKEN_LIMIT: u64 = 0x7600_0000_0000_1000
 priv const HUMAN: bwl.WorldId = bwl.WorldId { raw: 1 }
 
 priv struct LiveWindow {
@@ -56,6 +57,15 @@ priv struct PendingHook { priv path: str, priv name: str, priv payload: str }
 
 @derive(Copy)
 priv struct SynthModifier { priv world: u64, priv client: ClientId, priv key: u32 }
+
+/// Local to the host that drew it. A blocked host can still show an older ask.
+@derive(Copy)
+priv struct DesktopHudHit {
+    priv output: OutputId
+    priv rect: PixelRect
+    priv button: u64
+    priv ask: Option<u64>
+}
 
 pub linear struct BleedRuntime {
     priv hooks: Vec<PendingHook> = []
@@ -96,11 +106,12 @@ pub linear struct BleedRuntime {
     priv focus: Option<WinId> = .None
     priv agents: AgentWmState = AgentWmState {}
     priv pointer: PointerPos = PointerPos {}
+    priv pointer_host: Option<OutputId> = .None
     priv drag: Option<Drag> = .None
     priv mods: ModMask = ModMask {}
     priv events: ControlRing = ControlRing {}
     priv releases: Vec<(bwl.SurfaceId, u32, i32, u64)> = []
-    priv hud: Vec<HudHitRect> = []
+    priv hud: Vec<DesktopHudHit> = []
     priv hits: Vec<(WinId, PixelRect, OutputId)> = []
     priv casts: ScreencastState = ScreencastState {}
     priv dirty: bool = true
@@ -134,7 +145,11 @@ priv fn record_event(mut r: BleedRuntime, move event: ControlEvent) {
 }
 
 priv fn active_ws(layout: LayoutState) -> WorkspaceId {
-    let .Ok(i) = try holding_output(layout, home_output(layout)) else { return WorkspaceId { raw: 0 } }
+    output_workspace(layout, home_output(layout))
+}
+
+priv fn output_workspace(layout: LayoutState, output: OutputId) -> WorkspaceId {
+    let .Ok(i) = try holding_output(layout, output) else { return WorkspaceId { raw: 0 } }
     let o: view OutputState = layout.outputs[i]
     o.workspaces[o.active_workspace].id
 }
@@ -249,10 +264,15 @@ priv fn rule_float(o: OutputState, win_id: WinId, pinned: bool) -> FloatingWindo
 }
 
 /// The output that shows a window of the Human World, tiled or floating.
-priv fn human_output_name(r: BleedRuntime, id: WinId) -> Option<str> {
-    if find_window(r.layout, id) is .Some(p) { return .Some(r.layout.outputs[p.output].name.clone()) }
+priv fn human_output(r: BleedRuntime, id: WinId) -> Option<OutputId> {
+    if find_window(r.layout, id) is .Some(p) { return .Some(r.layout.outputs[p.output].id) }
     let .Some(f) = r.floats.windows.find({ w => w.win_id == id }) else { return .None }
-    for o in r.layout.outputs { if o.id == f.output_id { return .Some(o.name.clone()) } }
+    .Some(f.output_id)
+}
+
+priv fn human_output_name(r: BleedRuntime, id: WinId) -> Option<str> {
+    let .Some(output) = human_output(r, id) else { return .None }
+    for o in r.layout.outputs { if o.id == output { return .Some(o.name.clone()) } }
     .None
 }
 
@@ -283,8 +303,8 @@ priv fn refresh_rules(mut r: BleedRuntime, surface: bwl.SurfaceId, title: Option
     if toggle {
         r.toggle_float(id) ?? ()
     }
-    if pinned != was_pinned && r.floats.windows.any({ f => f.win_id == id && f.pinned != pinned }) {
-        r.floats.toggle_pinned(r.layout, id, active_ws(r.layout)) ?? ()
+    if pinned != was_pinned && r.floats.windows.find({ f => f.win_id == id && f.pinned != pinned }) is .Some(f) {
+        r.floats.toggle_pinned(r.layout, id, output_workspace(r.layout, f.output_id)) ?? ()
         reflow(mut r) ?? ()
     }
     sync_block_out(mut r, id)
@@ -397,18 +417,19 @@ priv fn BleedRuntime.spawn(mut r: BleedRuntime, world: u64, argv: Vec<str>)
 }
 
 priv fn BleedRuntime.toggle_float(mut r: BleedRuntime, id: WinId) needs { bwl.SocketIo } fails { LayoutError } {
+    let .Some(output) = human_output(r, id) else { fail .UnknownWindow { win_id: id } }
     if r.is_float(id) {
         r.floats.remove_floating(r.layout, id)?
-        r.layout.map_window(home_output(r.layout), id, .Proportion { ratio: 0.5 })?
+        r.layout.map_window(output, id, .Proportion { ratio: 0.5 })?
     } else {
         let .Some(i) = r.windows.find_index({ w => w.id == id }) else { fail .UnknownWindow { win_id: id } }
         r.layout.unmap_window(id)?
         r.floats.sync_with_layout(r.layout)
         r.floats.add_floating(r.layout, FloatingWindow {
-            win_id: id, output_id: home_output(r.layout), workspace_id: .Some(active_ws(r.layout)), rect: r.windows[i].rect,
+            win_id: id, output_id: output, workspace_id: .Some(output_workspace(r.layout, output)), rect: r.windows[i].rect,
         })?
     }
-    r.select_window(id)?
+    if r.focus == .Some(id) { r.select_window(id)? } else { reflow(mut r)? }
 }
 
 priv fn BleedRuntime.manage(mut r: BleedRuntime, action: ControlAction) needs { bwl.SocketIo } fails { LayoutError } {
@@ -528,8 +549,7 @@ priv fn pointer_event(mut r: BleedRuntime, event: bwl.ClientEvent) needs { bwl.S
         else { r.drag_to(drag); return }
     }
     if r.config.agents.enabled && agent_pointer(mut r, event)? { return }
-    for hit in r.hud {
-        if !contains_point(hit.rect, pos) { continue }
+    if hud_at(r, pos).is_some() {
         if event is .PointerButton { pressed: true, .. } {
             r.keys.active_submap = .None
             r.dirty = true
@@ -774,11 +794,15 @@ priv fn desktop_host_event(mut r: BleedRuntime, output_id: OutputId, event: bwl.
             if agent_keyboard(r) is .Some(id) { r.c.inject_modifiers(surface_of(id), bwl.ModifierState { depressed: 0, latched: 0, locked: 0, group: 0 }) ?? () }
         }
         .PointerEnter { sx, sy } | .PointerMotion { sx, sy, .. } => {
+            r.pointer_host = .Some(output_id)
             r.pointer = PointerPos { x: sx.to_f64() + output_origin(r.layout, output_id).to_f64(), y: sy.to_f64() }
             pointer_event(mut r, event) ?? ()
         }
         .PointerButton { .. } | .PointerScroll { .. } => pointer_event(mut r, event) ?? (),
-        .PointerLeave => r.c.leave_pointer(HUMAN) ?? (),
+        .PointerLeave => if r.pointer_host == .Some(output_id) {
+            r.pointer_host = .None
+            r.c.leave_pointer(HUMAN) ?? ()
+        }
     }
 }
 
@@ -840,7 +864,7 @@ priv fn client_events(mut r: BleedRuntime, mut k: KmsRuntime, events: Vec<bwl.Co
             }
             .ClientDisconnected { client } => abandon_client(mut r, ClientId { raw: client.raw }),
             .External { event: poll } => {
-                if poll.token.raw >= HOST_TOKEN.raw {
+                if poll.token.raw >= HOST_TOKEN_BASE && poll.token.raw < HOST_TOKEN_LIMIT {
                     r.ready.push((poll.token.raw, bwl.ClientPollReady { readable: poll.readable, writable: poll.writable, hangup: poll.error || poll.hangup }))
                 }
             }
@@ -908,18 +932,22 @@ priv fn pointer_output(layout: LayoutState, pos: PointerPos) -> Option<OutputId>
     .None
 }
 
+priv fn hud_at(r: BleedRuntime, pos: PointerPos) -> Option<DesktopHudHit> {
+    if r.hud.is_empty() { return .None }
+    let .Some(output) = pointer_output(r.layout, pos) else { return .None }
+    let local = PointerPos { x: pos.x - output_origin(r.layout, output).to_f64(), y: pos.y }
+    r.hud.find { h => h.output == output && contains_point(h.rect, local) }
+}
+
 /// Desktop input is global; scene quads and the client's surface coordinates are output-local.
 priv fn frame_scene(mut r: BleedRuntime, output: OutputId) -> BuiltScene fails { LayoutError } {
     let scene = virtual_scene(r, output, .None)?
     let origin = output_origin(r.layout, output)
-    let edge = origin.saturating_add(scene.draws.header.width.to_i32())
-    r.hud.retain { hit => hit.rect.x < origin || hit.rect.x >= edge }
+    r.hud.retain { h => h.output != output }
     for hit in scene.hud_hits {
-        let h = hit
-        h.rect.x = h.rect.x.saturating_add(origin)
-        r.hud.push(h)
+        let ask: Option<u64> = if hit.banner_index == 0 { front_ask(r.agents.queue) } else { .None }
+        r.hud.push(DesktopHudHit { output, rect: hit.rect, button: hit.button_index, ask })
     }
-    r.agents.shown_ask = front_ask(r.agents.queue)
     r.hits.retain { hit => hit.2 != output }
     for q in scene.draws.quads {
         for w in r.windows {
@@ -978,8 +1006,10 @@ priv fn desktop_render(mut r: BleedRuntime, mut poller: std.sys.Poller, raw: u64
     r.seq += 1
     for w in r.windows {
         let surface = surface_of(w.id)
-        let visible = r.hits.any { h => h.0 == w.id }
-        if visible && !r.hits.any({ h => h.0 == w.id && presented.contains(h.2) }) { continue }
+        let owner: Option<OutputId> = if w.world == 1 { human_output(r, w.id) } else { .Some(r.agents.output ?? home_output(r.layout)) }
+        let .Some(output) = owner else { continue }
+        if !presented.contains(output) { continue }
+        let visible = r.hits.any { h => h.0 == w.id && h.2 == output }
         r.c.set_window_visible(surface, visible) ?? ()
         if r.c.surface_commit(surface) is .Some(commit) {
             if visible {
@@ -1292,6 +1322,7 @@ priv service DisplayDriver {
     fn prepare(mut k: KmsRuntime, mut r: BleedRuntime) -> u64 fails { SessionError, InputError, DisplayError, RendererError, LayoutError, bwl.CompositorError };
     fn reload(mut k: KmsRuntime, mut r: BleedRuntime) fails { LayoutError, bwl.CompositorError };
     fn present(mut k: KmsRuntime, mut r: BleedRuntime, raw: u64, mut poller: std.sys.Poller, mut releases: Vec<KmsRelease>, mut hosts: Vec<NestedHost>) fails { RendererError, LayoutError, DisplayError, bwl.ClientError };
+    fn release(k: KmsRuntime, mut r: BleedRuntime, raw: u64, mut poller: std.sys.Poller, mut releases: Vec<KmsRelease>) fails { RendererError };
     fn close(mut k: KmsRuntime);
 }
 
@@ -1308,7 +1339,10 @@ priv fn close_host(move host: NestedHost, mut poller: std.sys.Poller) needs { st
 priv layer VirtualDriver: DisplayDriver needs { Renderer, BleedVk, bwl.SocketIo, bwl.ScmSys, std.sys.Poll, std.sys.Net } {
     fn open(mut k: KmsRuntime, mut r: BleedRuntime, mut poller: std.sys.Poller) {}
     fn prepare(mut k: KmsRuntime, mut r: BleedRuntime) -> u64 {
-        if r.dirty && r.blocked_hosts.len() < r.layout.outputs.len() { 0 } else { 8_000_000 }
+        for o in r.layout.outputs {
+            if o.connected && !r.blocked_hosts.contains(o.id) && (r.dirty || r.pending_hosts.contains(o.id)) { return 0 }
+        }
+        8_000_000
     }
     fn reload(mut k: KmsRuntime, mut r: BleedRuntime) {}
     fn present(mut k: KmsRuntime, mut r: BleedRuntime, raw: u64, mut poller: std.sys.Poller, mut releases: Vec<KmsRelease>, mut hosts: Vec<NestedHost>) fails { RendererError, LayoutError, DisplayError, bwl.ClientError } {
@@ -1319,6 +1353,7 @@ priv layer VirtualDriver: DisplayDriver needs { Renderer, BleedVk, bwl.SocketIo,
         }
         if before != r.seq { confirm_blank(mut r) }
     }
+    fn release(k: KmsRuntime, mut r: BleedRuntime, raw: u64, mut poller: std.sys.Poller, mut releases: Vec<KmsRelease>) {}
     fn close(mut k: KmsRuntime) {}
 }
 
@@ -1351,7 +1386,7 @@ priv fn drive_desktop(cfg: RuntimeConfig, handle: RendererHandle, signals: std.s
     if cfg.nested {
         for o in r.layout.outputs {
             let config = bwl.ClientWindowConfig { title: o.name.clone(), app_id: "bleed", width: o.width, height: o.height }
-            let token = std.sys.Token { raw: HOST_TOKEN.raw + o.id.raw }
+            let token = std.sys.Token { raw: HOST_TOKEN_BASE + o.id.raw }
             let window = if cfg.parent_socket is .Some(path) { bwl.WaylandWindow.connect_path(path, config, mut poller, token)? }
                 else { bwl.WaylandWindow.connect_env(config, mut poller, token)? }
             hosts.push_linear(NestedHost { id: o.id, window: move window })
@@ -1365,7 +1400,7 @@ priv fn drive_desktop(cfg: RuntimeConfig, handle: RendererHandle, signals: std.s
         if pump_events(mut r, mut k, mut poller, handle.raw(), wait_ns)? { DisplayDriver.reload(mut k, mut r)? }
         for host in mut hosts {
             let ready = bwl.ClientPollReady {}
-            for (token, value) in r.ready { if token == HOST_TOKEN.raw + host.id.raw { ready = value } }
+            for (token, value) in r.ready { if token == HOST_TOKEN_BASE + host.id.raw { ready = value } }
             let events: Vec<bwl.ClientEvent> = []
             host.window.step_ready(mut poller, ready, mut events)?
             for event in events { desktop_host_event(mut r, host.id, event) }
@@ -1381,6 +1416,7 @@ priv fn drive_desktop(cfg: RuntimeConfig, handle: RendererHandle, signals: std.s
         if cfg.max_frames.is_some() { r.dirty = true }
         DisplayDriver.present(mut k, mut r, handle.raw(), mut poller, mut releases, mut hosts)?
         flush_screencopy(mut r)
+        DisplayDriver.release(k, mut r, handle.raw(), mut poller, mut releases)?
     }
 }
 

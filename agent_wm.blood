@@ -214,7 +214,6 @@ priv struct AgentWmState {
     priv queue: PermissionHudQueue = PermissionHudQueue {}
     priv peek: Option<u64> = .None
     priv output: Option<OutputId> = .None
-    priv shown_ask: Option<u64> = .None
     priv eaten: Vec<u32> = []
     priv caller: u64 = 1
 }
@@ -262,12 +261,16 @@ priv fn hud_banners(q: PermissionHudQueue) -> Vec<HudBannerSpec> {
 priv fn on_hud_click(mut q: PermissionHudQueue, hud_hits: Vec<HudHitRect>, x: f64, y: f64) -> Option<u64> {
     for hit in hud_hits {
         if hit.banner_index != 0 || !contains_point(hit.rect, PointerPos { x, y }) { continue }
-        let reply: PermissionReply = match hit.button_index {
-            0 => .AllowOnce, 1 => .AllowSession, 2 => .AllowAlways, 3 => .Deny, _ => return .None,
-        }
-        return resolve_front(mut q, reply)
+        return resolve_button(mut q, hit.button_index)
     }
     .None
+}
+
+priv fn resolve_button(mut q: PermissionHudQueue, button: u64) -> Option<u64> {
+    let reply: PermissionReply = match button {
+        0 => .AllowOnce, 1 => .AllowSession, 2 => .AllowAlways, 3 => .Deny, _ => return .None,
+    }
+    resolve_front(mut q, reply)
 }
 
 /// Resolve only on physical down. The engine owns the matching up even if the
@@ -507,20 +510,17 @@ priv fn agent_pointer(mut r: BleedRuntime, event: bwl.ClientEvent) -> bool needs
         r.agents.eaten.retain { b => b != button }
         return true
     }
-    if r.agents.shown_ask.is_some() {
-        for hit in r.hud {
-            if hit.banner_index != 0 || !contains_point(hit.rect, pos) { continue }
-            if event is .PointerButton { button, pressed: true, .. } {
-                r.agents.eaten.push(button)
-                if r.agents.shown_ask == front_ask(r.agents.queue) {
-                    let _ = on_hud_click(mut r.agents.queue, r.hud, pos.x, pos.y)
-                    r.dirty = true
-                }
+    if hud_at(r, pos) is .Some(hit) {
+        if hit.ask.is_none() { return false }
+        if event is .PointerButton { button, pressed: true, .. } {
+            r.agents.eaten.push(button)
+            if hit.ask == front_ask(r.agents.queue) {
+                let _ = resolve_button(mut r.agents.queue, hit.button)
+                r.dirty = true
             }
-            return true
         }
+        return true
     }
-    for hit in r.hud { if contains_point(hit.rect, pos) { return false } }
     for o in r.layout.outputs {
         if !o.connected { continue }
         let offset = output_origin(r.layout, o.id)

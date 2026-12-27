@@ -465,8 +465,17 @@ priv fn kms_publish(mut r: BleedRuntime, heads: Vec<KmsHead>) needs { bwl.Socket
 
 /// Follow a changed topology, for clients and for the modes a reload may ask of it.
 priv fn kms_adopt(mut r: BleedRuntime, heads: Vec<KmsHead>) needs { bwl.SocketIo } fails { bwl.CompositorError, LayoutError } {
-    r.hits.clear()
-    r.hud.clear()
+    // Input runs before redraw. Keep the last frame for unchanged heads.
+    let previous = r.c.world_outputs(HUMAN)
+    let keep: Vec<OutputId> = []
+    for o in desktop_outputs(r.layout) {
+        if !heads.any({ h => h.id.raw == o.id.to_u64() && !h.sleeping }) { continue }
+        if previous.any({ p => p.id == o.id && p.name == o.name && p.width == o.width && p.height == o.height && p.logical_x == o.logical_x && p.scale_x120 == o.scale_x120 }) {
+            keep.push(OutputId { raw: o.id.to_u64() })
+        }
+    }
+    r.hits.retain { hit => keep.contains(hit.2) }
+    r.hud.retain { hit => keep.contains(hit.output) }
     r.connectors = [h.connector.clone() for h in heads]
     kms_publish(mut r, heads)?
 }
@@ -665,6 +674,8 @@ priv layer SeatDriver(node: DrmNode): DisplayDriver needs { Display, Session, In
             DisplayError.DeviceLost | DisplayError.ModesetFailed => k.next_probe_ms = 0,
             e => fail e,
         }
+    }
+    fn release(k: KmsRuntime, mut r: BleedRuntime, raw: u64, mut poller: std.sys.Poller, mut releases: Vec<KmsRelease>) fails { RendererError } {
         kms_releases(mut releases, k.heads, mut r, raw, mut poller)?
     }
     fn close(mut k: KmsRuntime) { kms_pause(mut k) ?? () }

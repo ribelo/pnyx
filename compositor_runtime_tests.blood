@@ -669,6 +669,12 @@ test "Live nested output two renders its own pixels and receives pointer and key
     provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, ControlFd, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } { exercise_nested(2)? } }
 }
 
+test "Live four-host nested reload keeps inotify separate from BLEED-3 and BLEED-4 input" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, ControlFd, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        for output in [3u64, 4u64] { exercise_nested(output)? }
+    } }
+}
+
 priv fn exercise_nested(output: u64) needs { std.tasks.Tasks, ControlFd, bwl.ScmSys, bwl.SocketIo, BleedHw, BleedVk, std.sys.Random, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Signals, std.sys.Process }
     fails { ConfigError, RendererError, std.sys.IoError, std.Malformed, bwl.CompositorError, bwl.ClientError, LayoutError, InputError, SessionError, DisplayError } {
     let dir = service_dir()?
@@ -677,7 +683,7 @@ priv fn exercise_nested(output: u64) needs { std.tasks.Tasks, ControlFd, bwl.Scm
     std.sys.write_text(path, "")?
     let handle = RendererHandle.open_vulkan(false)?
     defer RendererHandle.close_vulkan(move handle)
-    let cfg = RuntimeConfig { nested: true, outputs: 2, socket_dir: dir.clone(), human_socket: "human", parent_socket: .Some("$dir/parent"),
+    let cfg = RuntimeConfig { nested: true, outputs: if output > 2 { 4 } else { 2 }, socket_dir: dir.clone(), human_socket: "human", parent_socket: .Some("$dir/parent"),
         width: 256, height: 192, config_path: .Some(path.clone()), control_socket: "ctl" }
     let stop = std.sync.Atomic.new(false)
     let signals = std.sys.Signals.open([.Int, .Term])?
@@ -696,7 +702,7 @@ priv fn exercise_nested(output: u64) needs { std.tasks.Tasks, ControlFd, bwl.Scm
                 }
             }
             defer { assert client.join_ok() }
-            drive_runtime(cfg, handle, signals, stop)?
+            provide { Display.Headless, VirtualDriver, LiveDesktop } { drive_desktop(cfg, handle, signals, stop)? }
         }
     }
 }
@@ -747,11 +753,16 @@ priv fn nested_client(dir: str, until: u64, output: u64)
     defer { std.sys.Poll.close(mut poller) ?? () }
     let local = ControlSimState { status: unreachable_control_status("remote") }
     let status = ControlBackend.status(local)?
-    assert status.outputs.len() == 2 && status.outputs[0].name == "BLEED-1" && status.outputs[1].name == "BLEED-2"
-    if output == 2 {
-        // Choose the empty second desktop before mapping. The parent then uses
+    assert status.outputs[0].name == "BLEED-1" && status.outputs[1].name == "BLEED-2"
+    if output > 2 {
+        assert status.outputs.len() == 4 && status.outputs[0].scale_x120 == 120
+        std.sys.write_text("$dir/config", "[[output]]\nname = 'BLEED-1'\nscale_x120 = 180\n")?
+        while ControlBackend.status(local)?.outputs[0].scale_x120 != 180 { assert std.sys.Clock.now() < until }
+    } else { assert status.outputs.len() == 2 }
+    if output > 1 {
+        // Choose the empty desktop before mapping. The parent then uses
         // host-local coordinates, not this global control-socket coordinate.
-        let x = status.outputs[0].width.to_f64() + 48.0
+        let x = status.outputs[0].width.to_f64() * (output - 1).to_f64() + 48.0
         ControlBackend.send_input(mut local, .PointerMotion { world_id: 1, x, y: 64.0 })?
         for pressed in [true, false] { ControlBackend.send_input(mut local, .PointerButton { world_id: 1, button: 272, pressed })? }
     }
@@ -1027,4 +1038,139 @@ priv fn desktop_pump(mut r: BleedRuntime, mut poller: std.sys.Poller, raw: u64) 
     fails { std.sys.IoError, RendererError, LayoutError } {
     let k = KmsRuntime {}
     pump_events(mut r, mut k, mut poller, raw, 1_000_000)?
+}
+
+test "Live nested BLEED-2 to BLEED-1 and back keeps pointer focus across delayed leaves and defers blocked presentation" {
+    provide { std.Unsafe } { provide { std.sys.Host, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, VirtualDriver } {
+            let cfg = RuntimeConfig { outputs: 2, nested: true, human_socket: "human", width: 256, height: 192, config_path: .Some("$dir/config") }
+            std.sys.write_text("$dir/config", "")?
+            let r = start_runtime(cfg, handle, mut poller, dir)?
+            defer close_runtime(move r, mut poller)
+            let peer = wire_peer(dir, """
+                shell_globals()
+                window()
+                shm(20,21,0xffd32535)
+                attach(10,21)
+                stage('one')
+                send(4,0,13)
+                send(6,2,14,13)
+                send(14,1,15)
+                send(13,6)
+                send(14,4,expect(14,0))
+                shm(22,23,0xff1cc628)
+                bind('wp_presentation',40)
+                send(40,1,13,41)
+                attach(13,23)
+                stage('two')
+                sync()
+                assert not [e for w,e,b in log if w==41], 'blocked commit consumed'
+                stage('blocked')
+                sync()
+                assert [e for w,e,b in log if w==41 and e in (1,2)]==[1], 'not presented'
+                changes=[(e,struct.unpack_from('<I',b,4)[0]) for w,e,b in log if w==33 and e in (0,1)]
+                assert changes==[(0,13),(1,13),(0,10),(1,10),(0,13)], changes
+                stage('crossed')
+                sync()
+                assert last(33,1)[4:]==words(13)
+                stage('left')
+                """)?
+            defer std.sys.IoChild.abort(move peer)
+            let raw = handle.raw()
+            wire_stage(mut r, mut poller, raw, "$dir/one")?
+            let second = r.layout.outputs[1].id
+            r.layout.focus_output(second)?
+            std.sys.write_text("$dir/one.ok", "")?
+            wire_stage(mut r, mut poller, raw, "$dir/two")?
+            assert r.windows.len() == 2
+            r.blocked_hosts.push(second)
+            let first = desktop_render(mut r, mut poller, raw, true)?
+            assert first.len() == 1 && first[0].0 == DESKTOP && r.pending_hosts == [second]
+            std.sys.write_text("$dir/two.ok", "")?
+            wire_stage(mut r, mut poller, raw, "$dir/blocked")?
+            let k = KmsRuntime {}
+            assert DisplayDriver.prepare(mut k, mut r)? != 0
+            desktop_host_event(mut r, second, .FrameDone { time_ms: 1 })
+            assert !r.dirty && DisplayDriver.prepare(mut k, mut r)? == 0
+            let next = desktop_render(mut r, mut poller, raw, true)?
+            assert next.len() == 1 && next[0].0 == second
+            let sx = bwl.Fixed.from_int(48)
+            let sy = bwl.Fixed.from_int(64)
+            desktop_host_event(mut r, second, .PointerEnter { sx, sy })
+            desktop_host_event(mut r, DESKTOP, .PointerEnter { sx, sy })
+            desktop_host_event(mut r, second, .PointerLeave)
+            assert r.pointer_host == .Some(DESKTOP)
+            desktop_host_event(mut r, second, .PointerMotion { time_ms: 1, sx, sy })
+            desktop_host_event(mut r, DESKTOP, .PointerLeave)
+            assert r.pointer_host == .Some(second)
+            std.sys.write_text("$dir/blocked.ok", "")?
+            wire_stage(mut r, mut poller, raw, "$dir/crossed")?
+            desktop_host_event(mut r, second, .PointerLeave)
+            assert r.pointer_host.is_none()
+            std.sys.write_text("$dir/crossed.ok", "")?
+            wire_stage(mut r, mut poller, raw, "$dir/left")?
+        }
+    } }
+}
+
+test "Nested host routing excludes service tokens and keeps HUD and background rules on their own outputs" {
+    provide { std.Unsafe } { provide { std.sys.Host, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop } {
+            let cfg = RuntimeConfig { outputs: 4, nested: true, human_socket: "human", width: 512, height: 256, config_path: .Some("$dir/config") }
+            std.sys.write_text("$dir/config", "[[window-rule]]\ntitle_contains='float'\nfloating=true\n[[window-rule]]\ntitle_contains='pin'\npinned=true\n")?
+            let r = start_runtime(cfg, handle, mut poller, dir)?
+            defer close_runtime(move r, mut poller)
+            let events: Vec<bwl.CompositorEvent> = []
+            for raw in [INOTIFY_TOKEN.raw, X11_TOKEN + 1, HOST_TOKEN_BASE + 3, HOST_TOKEN_BASE + 4, HOST_TOKEN_LIMIT] {
+                events.push(.External { event: std.sys.PollEvent { token: std.sys.Token { raw }, readable: true, writable: false, error: false, hangup: false } })
+            }
+            let k = KmsRuntime {}
+            let damaged: Map<bwl.SurfaceId, Vec<PixelRect>> = Map.new()
+            client_events(mut r, mut k, events, mut damaged)?
+            assert [v.0 for v in r.ready] == [HOST_TOKEN_BASE + 3, HOST_TOKEN_BASE + 4]
+            let second = r.layout.outputs[1].id
+            r.layout.focus_output(second)?
+            let peer = wire_peer(dir, """
+                window()
+                shm(20,21,0xffd32535)
+                attach(10,21)
+                stage('mapped')
+                """)?
+            defer std.sys.IoChild.abort(move peer)
+            wire_stage(mut r, mut poller, handle.raw(), "$dir/mapped")?
+            let id = r.windows[0].id
+            r.layout.focus_output(DESKTOP)?
+            reflow(mut r)?
+            for title in ["float", "pin", "float", "tile"] {
+                refresh_rules(mut r, surface_of(id), .Some(title.clone()), .None)
+                assert human_output(r, id) == .Some(second) && home_output(r.layout) == DESKTOP
+                assert r.floats.windows.any({ f => f.win_id == id }) == (title != "tile")
+                if title != "tile" { assert r.floats.windows[0].pinned == (title == "pin") }
+            }
+            r.keys.active_submap = .Some("mode")
+            let _ = frame_scene(mut r, DESKTOP)?
+            let _ = frame_scene(mut r, second)?
+            assert r.hud.len() == 2
+            let rect = r.hud[1].rect
+            r.layout.outputs[0].width = 1024
+            r.keys.active_submap = .None
+            let _ = frame_scene(mut r, DESKTOP)?
+            assert r.hud.len() == 1 && r.hud[0].output == second
+            assert hud_at(r, PointerPos { x: 1024.0 + rect.x.to_f64(), y: rect.y.to_f64() }).is_some()
+            let _ = frame_scene(mut r, second)?
+            assert r.hud.is_empty()
+        }
+    } }
 }
