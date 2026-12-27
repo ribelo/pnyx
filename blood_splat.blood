@@ -1,0 +1,144 @@
+namespace bleed
+
+// Author in a square 512-unit glass plane. The warp is evaluated once per
+// coordinate, not per stamp, so intersecting menisci share one displacement.
+priv const SPLAT_SIDE: u32 = 1024
+priv const SPLAT_SEEDS: [u32;2] = [0x296e4159,0x5102c3bd]
+priv struct SplatPlate {
+    priv relief: Vec<u8>
+    priv arrival: Vec<u8>
+    priv warp: Vec<f32>
+}
+priv fn spray(mut seed: u32) -> f32 {
+    seed ^= seed << 13
+    seed ^= seed >> 17
+    seed ^= seed << 5
+    (seed >> 8).to_f32()/16777216.0
+}
+
+// Stamp only the bounding square. Height and time are independent extrema:
+// an incoming fat bead must not erase the earlier thin film under it.
+priv fn dome(mut p: SplatPlate, x: f32, y: f32, r: f32, time: f32, angle: f32 = 0.0, stretch: f32 = 1.0, fill: f32 = 1.0) {
+    let side = SPLAT_SIDE.to_u64()
+    let scale = SPLAT_SIDE.to_f32()/512.0
+    let cx = (256.0+x)*scale
+    let cy = (256.0+y)*scale
+    let pad = r*stretch*scale+2.0
+    let ux = angle.cos()/(r*scale)
+    let uy = angle.sin()/(r*scale)
+    let dt = (255.0*(time/8.0).clamp(0.0,1.0).sqrt()+0.5).to_u8()
+    let left = (cx-pad).max(1.0).to_u64()
+    let right = (cx+pad).clamp(1.0,(side-1).to_f32()).to_u64()
+    for j in (cy-pad).max(1.0).to_u64()..(cy+pad).clamp(1.0,(side-1).to_f32()).to_u64() {
+        let dx = 0.5-cx+p.warp[j]
+        let dy = j.to_f32()+0.5-cy
+        for i in left..right {
+            let a = i.to_f32()+dx
+            let b = dy+p.warp[side-1-i]
+            let u = (a*ux+b*uy)/stretch
+            let v = b*ux-a*uy
+            let h = 1.0-u*u-v*v
+            if h < 0.0 { continue }
+            let index = j*side+i
+            let z = (255.0*fill*h.max(0.025).sqrt()+0.5).to_u8()
+            if p.relief[index] == 0 || p.arrival[index] > dt { p.arrival[index] = dt }
+            if p.relief[index] < z { p.relief[index] = z }
+        }
+    }
+}
+
+priv fn glass_run(mut p: SplatPlate,x: f32,y: f32,r: f32,length: f32,start: f32) {
+    for i in 0..=length.to_u64() {
+        let d = i.to_f32()
+        let f = d/length
+        let wiggle = r*(0.39*(0.081*d).sin()+0.83*(0.036*d).sin())
+        let radius = r*(0.59+0.17*(0.078*d).cos()+0.94*f.pow(16.0))
+        // Distance in reference units. Keep the final bulb inside the wet phase.
+        let time = start+0.67*(0.013*d+0.000051*d*d)
+        dome(mut p,x+wiggle,y+d,radius,time,1.5708,1.18,0.82+0.18*f)
+    }
+}
+priv fn arterial_spurt(mut p: SplatPlate,mut seed: u32,angle: f32) {
+    let length = 125.0+94.0*spray(mut seed)
+    let sag = 12.0+35.0*spray(mut seed)
+    let pressure = 3.5+5.0*spray(mut seed)
+    for i in 0..31 {
+        let v = (i.to_f32()+spray(mut seed))/31.0
+        let d = length*v
+        let jitter = (spray(mut seed)-0.5)*v*18.0
+        let radius = 0.7+pressure*(1.0-v)*spray(mut seed)
+        dome(mut p,d*angle.cos(),d*angle.sin()+sag*v*v+jitter,radius,0.04+0.18*v,angle,1.5)
+    }
+}
+priv fn splat_geometry(mut p: SplatPlate,mut seed: u32) {
+    dome(mut p,0.0,0.0,24.0,0.0,0.4,1.28)
+    for i in 0..68 {
+        let angle = spray(mut seed)*6.283185
+        let d = spray(mut seed).pow(1.54)*65.0
+        let r = 2.0+spray(mut seed)*(12.0-0.12*d)
+        let x = d*angle.cos()
+        let y = d*angle.sin()
+        dome(mut p,x,y,r,d/1300.0,angle,1.0+spray(mut seed))
+        if i%10 == 0 { glass_run(mut p,x,y,2.1+0.23*r,66.0+88.0*spray(mut seed),0.18+0.18*spray(mut seed)) }
+    }
+    for i in 0..24 {
+        let angle = (i.to_f32()+spray(mut seed))*6.283185/24.0
+        let length = 40.0+190.0*spray(mut seed)
+        let r = 5.0+12.0*spray(mut seed)
+        let bend = (spray(mut seed)-0.5)*0.39
+        for k in 0..=length.to_u64() {
+            let v = k.to_f32()/length
+            if v > 0.55 && spray(mut seed) > 0.095 { continue }
+            let a = angle+bend*v
+            let d = k.to_f32()
+            let tail = 1.0-v
+            let radius = r*tail*tail*tail+0.52+spray(mut seed)*1.25
+            dome(mut p,d*a.cos(),d*a.sin(),radius,0.02+0.10*v,a,1.15+v)
+        }
+        if i%3 == 1 {
+            let d = length*0.76
+            let x = d*(angle+bend*0.76).cos()
+            let y = d*(angle+bend*0.76).sin()
+            dome(mut p,x,y,r*0.52,0.10,angle,1.35)
+            glass_run(mut p,x,y,r*0.29,(55.0+94.0*spray(mut seed)).min(240.0-y),0.26)
+        }
+    }
+    for _ in 0..40 {
+        let axis = 6.283185*spray(mut seed)
+        for _ in 0..17 {
+            let a = axis+0.21*(spray(mut seed)-0.5)
+            let d = 35.0+199.0*spray(mut seed)
+            let r = 0.5+spray(mut seed).pow(5.0)*2.3
+            dome(mut p,d*a.cos(),d*a.sin(),r,0.01+0.09*d/234.0,a,1.0+3.0*spray(mut seed),0.76)
+        }
+    }
+    for i in 0..7 {
+        let angle = (i.to_f32()+spray(mut seed))*6.283185/7.0
+        arterial_spurt(mut p,mut seed,angle)
+    }
+}
+priv fn blood_splat(seed: u32) -> Vec<u8> {
+    let side = SPLAT_SIDE.to_u64()
+    let count = side*side
+    let plate = SplatPlate { relief: Vec.filled<u8>(count,0),arrival: Vec.filled<u8>(count,0),warp: Vec.with_capacity<f32>(side) }
+    for i in 0..side {
+        let t = i.to_f32()
+        plate.warp.push(0.67*(t*0.14).sin()+0.33*(t*0.37).cos())
+    }
+    let rng = seed
+    splat_geometry(mut plate,mut rng)
+    // Blur only R. G is premultiplied by binary B so filtering cannot
+    // advance the leading edge. Four clear borders protect clamp-to-edge.
+    let rgba = Vec.filled<u8>(4*count,0)
+    for i in 0..count {
+        rgba[i*4+3] = 255
+        if i < side || i >= count-side { continue }
+        let h = plate.relief[i].to_u32()
+        let cross = plate.relief[i-1].to_u32()+plate.relief[i+1].to_u32()+plate.relief[i-side].to_u32()+plate.relief[i+side].to_u32()
+        rgba[i*4] = ((4*h+cross+4)/8).to_u8()
+        if h == 0 { continue }
+        rgba[i*4+1] = plate.arrival[i]
+        rgba[i*4+2] = 255
+    }
+    move rgba
+}

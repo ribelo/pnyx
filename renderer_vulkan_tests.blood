@@ -838,7 +838,7 @@ test "M13 RTX 4K full close pass GPU timestamps" {
         let scene = graph_solid(3840,2160,0x101010ff)
         pin_target(handle,image_id)?
         for preset in [BloodPreset.Crimson,.Visceral] {
-            let item = SpectacleDraw { rect: vk_full(3840,2160),image: .Some(image_id),kind: .CloseDissolve,z: 1,t: 0.5,preset,seed: 9281 }
+            let item = SpectacleDraw { rect: vk_full(3840,2160),image: .Some(image_id),kind: .CloseDissolve,z: 1,t: 0.08/(blood_duration_ns(preset).to_f32()/1_000_000_000.0),preset,seed: 9281 }
             let graph = plan_frame(FramePlanInput { spectacle_items: [item] })
             graph.measure_spectacle = true
             let samples: Vec<u64> = []
@@ -939,6 +939,7 @@ priv fn proof_dissolve(software: bool) needs { BleedVk,std.sys.Host } fails { Re
     let plan = FramePlanInput { layer: .Some(layer) }
     let flat = graph_present(handle,plan,scene)?
     let original = graph_read(handle,snapshot,1280,800)?
+    let before_glass = vk_counts(handle)
     let frame_names = ["t00","t25","t50","t75","t100"]
     for i in 0..5u64 {
         // Force even t=1 through the GPU, independently of lifecycle expiry.
@@ -963,9 +964,26 @@ priv fn proof_dissolve(software: bool) needs { BleedVk,std.sys.Host } fails { Re
             } }
             std.sys.Stdio.eprintln("M13 start max channel delta=$delta")
             assert delta <= 1
+            let after = vk_counts(handle)
+            assert after.live_images-after.pool_targets == before_glass.live_images-before_glass.pool_targets
+            plan.spectacle_items[0].t = 0.08/2.4
+            let burst = graph_present(handle,plan,scene)?
+            assert burst != pixels && burst != flat
+            let live = vk_counts(handle)
+            assert live.live_images-live.pool_targets == before_glass.live_images-before_glass.pool_targets+2
+            plan.redaction = .Some(.Agent)
+            assert graph_present(handle,plan,scene)? == flat
+            plan.redaction = .None
         }
         if i == 2 {
             check_blood_pixels(pixels,w,h,880)
+            let other = item.clone()
+            other.rect.x -= 360
+            other.seed = 9282
+            plan.spectacle_items.push(move other)
+            let pair = graph_present(handle,plan,scene)?
+            assert pair != pixels && pair == graph_present(handle,plan,scene)?
+            plan.spectacle_items = [item.clone()]
             plan.tap = .Canonical
             let clean = graph_present(handle,plan,scene)?
             plan.spectacle_items[0].preset = .Off

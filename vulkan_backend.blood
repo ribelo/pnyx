@@ -88,6 +88,12 @@ priv struct VkDevice {
     priv bgra: bgpu_vk.Pipeline = bgpu_vk.Pipeline {}
     priv nearest: bgpu_vk.Sampler = bgpu_vk.Sampler {}
     priv bilinear: bgpu_vk.Sampler = bgpu_vk.Sampler {}
+    priv glass_sets: bgpu_vk.DescriptorSetLayout = bgpu_vk.DescriptorSetLayout {}
+    priv glass_layout: bgpu_vk.PipelineLayout = bgpu_vk.PipelineLayout {}
+    priv blood_glass: bgpu_vk.Pipeline = bgpu_vk.Pipeline {}
+    priv blood_glass_fp: bgpu_vk.Pipeline = bgpu_vk.Pipeline {}
+    priv glass_slots: Vec<bgpu_vk.DescriptorSet> = []
+    priv splats: Vec<VkImage> = []
     priv atlas: VkImage = VkImage {}
 }
 priv struct VkGpu {
@@ -482,7 +488,7 @@ priv fn vk_upload(v: VkDevice, im: VkImage, w: u32, h: u32, pixels: [u8]) needs 
 }
 
 priv fn vk_stages() -> bgpu_vk.ShaderStageFlags { bgpu_vk.ShaderStageFlags.VERTEX.or(bgpu_vk.ShaderStageFlags.FRAGMENT) }
-priv fn vk_pipeline(v: VkDevice, module: bgpu_vk.ShaderModule, format: bgpu_vk.Format, fragment: bgpu_vk.ShaderModule, blend_enabled: bool = true) -> bgpu_vk.Pipeline needs { bgpu_vk.Driver } fails { bgpu_vk.Error } {
+priv fn vk_pipeline(v: VkDevice, module: bgpu_vk.ShaderModule, format: bgpu_vk.Format, fragment: bgpu_vk.ShaderModule, blend_enabled: bool = true, glass: bool = false) -> bgpu_vk.Pipeline needs { bgpu_vk.Driver } fails { bgpu_vk.Error } {
     let stages = [bgpu_vk.PipelineShaderStageCreateInfo { stage: bgpu_vk.ShaderStageFlags.VERTEX, module, p_name: bgpu_vk.CStrPtr.of(c"vertex") },
         bgpu_vk.PipelineShaderStageCreateInfo { stage: bgpu_vk.ShaderStageFlags.FRAGMENT, module: fragment, p_name: bgpu_vk.CStrPtr.of(c"fragment") }]
     defer bgpu_vk.keep(stages)
@@ -505,7 +511,7 @@ priv fn vk_pipeline(v: VkDevice, module: bgpu_vk.ShaderModule, format: bgpu_vk.F
     defer bgpu_vk.keep(formats)
     let render = bgpu_vk.PipelineRenderingCreateInfo {}
     render.set_color_attachment_formats(formats)
-    let ci = bgpu_vk.GraphicsPipelineCreateInfo { p_next: bgpu_vk.At.pipeline_rendering_create_info(render), layout: v.layout,
+    let ci = bgpu_vk.GraphicsPipelineCreateInfo { p_next: bgpu_vk.At.pipeline_rendering_create_info(render), layout: if glass { v.glass_layout } else { v.layout },
         p_vertex_input_state: bgpu_vk.At.pipeline_vertex_input_state_create_info(vi),
         p_input_assembly_state: bgpu_vk.At.pipeline_input_assembly_state_create_info(ia),
         p_viewport_state: bgpu_vk.At.pipeline_viewport_state_create_info(vp),
@@ -525,10 +531,10 @@ priv fn vk_setup(mut v: VkDevice) needs { bgpu_vk.Driver, BleedHw } fails { bgpu
     let sets = bgpu_vk.DescriptorSetLayoutCreateInfo {}
     sets.set_bindings(bindings)
     v.sets = v.d.create_descriptor_set_layout(sets)?
-    let sizes = [bgpu_vk.DescriptorPoolSize { ty: bgpu_vk.DescriptorType.SAMPLED_IMAGE, descriptor_count: 1025 },
-        bgpu_vk.DescriptorPoolSize { ty: bgpu_vk.DescriptorType.SAMPLER, descriptor_count: 1025 }]
+    let sizes = [bgpu_vk.DescriptorPoolSize { ty: bgpu_vk.DescriptorType.SAMPLED_IMAGE, descriptor_count: 1035 },
+        bgpu_vk.DescriptorPoolSize { ty: bgpu_vk.DescriptorType.SAMPLER, descriptor_count: 1031 }]
     defer bgpu_vk.keep(sizes)
-    let pool = bgpu_vk.DescriptorPoolCreateInfo { flags: bgpu_vk.DescriptorPoolCreateFlags.FREE_DESCRIPTOR_SET, max_sets: 1025 }
+    let pool = bgpu_vk.DescriptorPoolCreateInfo { flags: bgpu_vk.DescriptorPoolCreateFlags.FREE_DESCRIPTOR_SET, max_sets: 1031 }
     pool.set_pool_sizes(sizes)
     v.descriptors = v.d.create_descriptor_pool(pool)?
     let push = [bgpu_vk.PushConstantRange { stage_flags: vk_stages(), size: 128 }]
@@ -752,8 +758,9 @@ priv fn vk_record(v: VkDevice, cmd: bgpu_vk.CommandBuffer, out: VkOutput, items:
             v.d.cmd_bind_pipeline(cmd, bgpu_vk.PipelineBindPoint.GRAPHICS, pipeline)
             bound = pipeline
         }
+        let layout = if pipeline == v.blood_glass || pipeline == v.blood_glass_fp { v.glass_layout } else { v.layout }
         if item.set != prev {
-            v.d.cmd_bind_descriptor_sets(cmd, bgpu_vk.PipelineBindPoint.GRAPHICS, v.layout, 0, [item.set], [])
+            v.d.cmd_bind_descriptor_sets(cmd, bgpu_vk.PipelineBindPoint.GRAPHICS, layout, 0, [item.set], [])
             prev = item.set
         }
         let rect = item.rect
@@ -777,7 +784,7 @@ priv fn vk_record(v: VkDevice, cmd: bgpu_vk.CommandBuffer, out: VkOutput, items:
         let bytes: u32 = if item.pipeline.is_null() { 52 } else { 128 }
         if bytes == 52 { push[12] = std.f32.from_bits(item.mode) }
         else { for j in 0..20u64 { push[12+j] = item.params[j] } }
-        v.d.cmd_push_constants(cmd, v.layout, vk_stages(), 0, bytes, bgpu_vk.At.f32_slice(push).any())
+        v.d.cmd_push_constants(cmd, layout, vk_stages(), 0, bytes, bgpu_vk.At.f32_slice(push).any())
         v.d.cmd_draw(cmd, 4, 1, 0, 0)
     }
     v.d.cmd_end_rendering(cmd)
@@ -955,9 +962,10 @@ priv fn vk_shutdown(mut s: VkSession) needs { bgpu_vk.Driver } {
         vk_drop_image(v, client.gpu)
         client.gpu = VkImage {}
     }
+    for plate in v.splats { vk_drop_image(v,plate) }
     vk_drop_image(v, v.atlas)
     if !v.queries.is_null() { v.d.destroy_query_pool(v.queries) }
-    for pipe in [v.decode, v.encode, v.encode_bgra, v.encode_ten, v.encode_fp, v.pass_fp, v.pass_ten, v.blur_fp, v.user_fp, v.blood, v.blood_fp] {
+    for pipe in [v.decode, v.encode, v.encode_bgra, v.encode_ten, v.encode_fp, v.pass_fp, v.pass_ten, v.blur_fp, v.user_fp, v.blood, v.blood_fp, v.blood_glass, v.blood_glass_fp] {
         if !pipe.is_null() { v.d.destroy_pipeline(pipe) }
     }
     if !v.sdf_straight.is_null() { v.d.destroy_pipeline(v.sdf_straight) }
@@ -969,6 +977,8 @@ priv fn vk_shutdown(mut s: VkSession) needs { bgpu_vk.Driver } {
     if !v.bgra.is_null() { v.d.destroy_pipeline(v.bgra) }
     if !v.nearest.is_null() { v.d.destroy_sampler(v.nearest) }
     if !v.bilinear.is_null() { v.d.destroy_sampler(v.bilinear) }
+    if !v.glass_layout.is_null() { v.d.destroy_pipeline_layout(v.glass_layout) }
+    if !v.glass_sets.is_null() { v.d.destroy_descriptor_set_layout(v.glass_sets) }
     if !v.layout.is_null() { v.d.destroy_pipeline_layout(v.layout) }
     if !v.descriptors.is_null() { v.d.destroy_descriptor_pool(v.descriptors) }
     if !v.sets.is_null() { v.d.destroy_descriptor_set_layout(v.sets) }
@@ -1302,13 +1312,12 @@ priv fn vk_graph_scene(mut r: VkGpu, graph: FrameGraph, draws: OutputDrawList, m
             if id.device_gen != r.generation { continue }
             set = vk_resolve(mut r,id)?.gpu.set
         }
-        let extra: u32 = if fx.kind == .CloseDissolve && fx.preset == .Visceral { a.h/4 } else { 0 }
-        if a.h > std.u32.MAX-extra { fail VkFault { code: 4 } }
-        let rect = DrawRect { x: a.x,y: a.y,width: a.w,height: a.h+extra,z: fx.z,rgba8: 0xffffffff }
         let linear = graph.blend == .Linear
+        let params = blood_params(fx,linear)
+        if fx.kind == .CloseDissolve && params[0]*params[7] >= 0.16 { continue }
+        let rect = DrawRect { x: a.x,y: a.y,width: a.w,height: a.h,z: fx.z,rgba8: 0xffffffff }
         items.push(VkDraw { rect,set,mode: 1,order: std.u64.MAX,
-            uv_override: .Some([0.0,0.0,1.0,rect.height.to_f32()/a.h.to_f32()]),
-            pipeline: if linear { r.device.blood_fp } else { r.device.blood },params: blood_params(fx,linear) })
+            pipeline: if linear { r.device.blood_fp } else { r.device.blood },params })
     }
     if !views.is_empty() || !graph.spectacle_items.is_empty() { items.sort_by { a,b => if a.rect.z == b.rect.z { a.order.cmp(b.order) } else { a.rect.z.cmp(b.rect.z) } } }
     move items
@@ -1529,6 +1538,98 @@ priv fn vk_encode_draw(v: VkDevice, src: VkOutput, sink: ColorDesc, peak: f32, f
     draw
 }
 
+// Keep successful partial allocations on the device so a retry never leaks
+// them. vk_shutdown owns every handle, including after device loss.
+priv fn vk_glass_setup(mut v: VkDevice) needs { bgpu_vk.Driver,BleedHw } fails { bgpu_vk.Error,VkFault } {
+    if v.glass_sets.is_null() {
+        let image = bgpu_vk.DescriptorType.SAMPLED_IMAGE
+        let stage = bgpu_vk.ShaderStageFlags.FRAGMENT
+        let bindings = [bgpu_vk.DescriptorSetLayoutBinding { descriptor_count: 1,descriptor_type: image,stage_flags: stage },
+            bgpu_vk.DescriptorSetLayoutBinding { binding: 1,descriptor_count: 1,descriptor_type: bgpu_vk.DescriptorType.SAMPLER,stage_flags: stage },
+            bgpu_vk.DescriptorSetLayoutBinding { binding: 2,descriptor_count: 1,descriptor_type: image,stage_flags: stage }]
+        defer bgpu_vk.keep(bindings)
+        let sets = bgpu_vk.DescriptorSetLayoutCreateInfo {}
+        sets.set_bindings(bindings)
+        v.glass_sets = v.d.create_descriptor_set_layout(sets)?
+    }
+    if v.glass_layout.is_null() {
+        let push = [bgpu_vk.PushConstantRange { stage_flags: vk_stages(),size: 128 }]
+        defer bgpu_vk.keep(push)
+        let layouts = [v.glass_sets]
+        defer bgpu_vk.keep(layouts)
+        let layout = bgpu_vk.PipelineLayoutCreateInfo {}
+        layout.set_set_layouts(layouts)
+        layout.set_push_constant_ranges(push)
+        v.glass_layout = v.d.create_pipeline_layout(layout)?
+    }
+    if v.blood_glass.is_null() || v.blood_glass_fp.is_null() {
+        let vert = vk_module(v,VK_QUAD_SPV)?
+        defer v.d.destroy_shader_module(vert)
+        let frag = vk_module(v,VK_BLOOD_GLASS_SPV)?
+        defer v.d.destroy_shader_module(frag)
+        if v.blood_glass.is_null() { v.blood_glass = vk_pipeline(v,vert,bgpu_vk.Format.R8G8B8A8_UNORM,frag,false,true)? }
+        if v.blood_glass_fp.is_null() { v.blood_glass_fp = vk_pipeline(v,vert,bgpu_vk.Format.R16G16B16A16_SFLOAT,frag,false,true)? }
+    }
+    while v.splats.len() < 2 {
+        let plate = vk_image(v,VkSpec { w: SPLAT_SIDE,h: SPLAT_SIDE },v.bilinear)?
+        errdefer vk_drop_image(v,plate)
+        vk_upload(v,plate,SPLAT_SIDE,SPLAT_SIDE,blood_splat(SPLAT_SEEDS[v.splats.len()]))?
+        v.splats.push(plate)
+    }
+}
+
+// vk_begin has waited for the prior graph fence. Give each simultaneous
+// splat its own set: recorded bindings cannot be updated in place.
+priv fn vk_glass_set(mut v: VkDevice,slot: u64,src: bgpu_vk.ImageView,seed: u32) -> bgpu_vk.DescriptorSet
+    needs { bgpu_vk.Driver } fails { bgpu_vk.Error } {
+    if slot == v.glass_slots.len() {
+        let layouts = [v.glass_sets]
+        defer bgpu_vk.keep(layouts)
+        let sets = [bgpu_vk.DescriptorSet {}]
+        let alloc = bgpu_vk.DescriptorSetAllocateInfo { descriptor_pool: v.descriptors }
+        alloc.set_set_layouts(layouts)
+        v.d.allocate_descriptor_sets(alloc,mut sets)?
+        v.glass_slots.push(sets[0])
+    }
+    let set = v.glass_slots[slot]
+    let sampled = bgpu_vk.ImageLayout.SHADER_READ_ONLY_OPTIMAL
+    let backdrop = [bgpu_vk.DescriptorImageInfo { image_view: src,image_layout: sampled,sampler: v.bilinear }]
+    let plate = [bgpu_vk.DescriptorImageInfo { image_view: v.splats[((seed >> 1)&1).to_u64()].iv,image_layout: sampled }]
+    defer bgpu_vk.keep(backdrop)
+    defer bgpu_vk.keep(plate)
+    let tex = bgpu_vk.WriteDescriptorSet { dst_set: set,descriptor_type: bgpu_vk.DescriptorType.SAMPLED_IMAGE }
+    let filter = bgpu_vk.WriteDescriptorSet { dst_set: set,dst_binding: 1,descriptor_type: bgpu_vk.DescriptorType.SAMPLER }
+    let map = bgpu_vk.WriteDescriptorSet { dst_set: set,dst_binding: 2,descriptor_type: bgpu_vk.DescriptorType.SAMPLED_IMAGE }
+    tex.set_image_info(backdrop)
+    filter.set_image_info(backdrop)
+    map.set_image_info(plate)
+    v.d.update_descriptor_sets([tex,filter,map],[])
+    set
+}
+priv fn vk_glass_draw(mut v: VkDevice,slot: u64,src: VkOutput,fx: SpectacleDraw,linear: bool) -> VkDraw
+    needs { bgpu_vk.Driver } fails { bgpu_vk.Error } {
+    let draw = vk_texture(src,vk_full(src.spec.w,src.spec.h),0)
+    draw.set = vk_glass_set(mut v,slot,src.gpu.iv,fx.seed)?
+    draw.pipeline = if linear { v.blood_glass_fp } else { v.blood_glass }
+    let w = src.spec.w.to_f32()
+    let h = src.spec.h.to_f32()
+    let params = blood_params(fx,linear)
+    let diagonal = (params[4]*params[4]+params[5]*params[5]).sqrt()
+    params[8] = fx.rect.x.to_f32()+0.5*params[4]
+    params[9] = fx.rect.y.to_f32()+0.5*params[5]
+    params[10] = match fx.preset {
+        .Off | .Subtle => 1.25*diagonal,
+        .Crimson => (1.8*diagonal).min(1.17*w.max(h)),
+        .Visceral => 1.36*(w*w+h*h).sqrt(),
+    }
+    params[11] = if (fx.seed&1) != 0 { -1.0 } else { 1.0 }
+    params[12] = 1.0/w
+    params[13] = 1.0/h
+    params[14] = 1.7/SPLAT_SIDE.to_f32()
+    draw.params = params
+    move draw
+}
+
 priv fn vk_execute(mut r: VkGpu, graph: FrameGraph, draws: OutputDrawList, mut result: GraphResult)
     needs { bgpu_vk.Driver, BleedHw, VkDisk } fails { bgpu_vk.Error, VkFault } {
     if r.lost { fail VkFault { code: VK_LOST } }
@@ -1564,7 +1665,20 @@ priv fn vk_execute(mut r: VkGpu, graph: FrameGraph, draws: OutputDrawList, mut r
     let peak = if linear { vk_decode_scene(mut r,graph,mut items)? } else { 0.0f32 }
     if graph.blur.enabled { vk_blur(mut r,graph,h.width,h.height,mut items)? }
     let kind: TargetClass = if graph.layer.is_some() { .Layer } else { .Intermediate }
-    let current = vk_acquire(mut r,if graph.user || linear { .Intermediate } else { kind },h.width,h.height,graph.tap,if graph.user || linear { .None } else { graph.layer },0,vk_work_format(graph))?
+    let glass: [u64;4] = [0;4]
+    let glass_count: u64 = 0
+    for i in 0..graph.spectacle_items.len() {
+        let .Some(fx) = graph.spectacle_items.get_view(i) else { continue }
+        if fx.kind != .CloseDissolve || fx.preset == .Off || fx.rect.w == 0 || fx.rect.h == 0 || fx.t <= 0.0 || fx.t >= 1.0 { continue }
+        if fx.image is .Some(id) && id.device_gen == r.generation {
+            if glass_count >= BLOOD_GHOST_CAP { fail VkFault { code: 4 } }
+            glass[glass_count] = i
+            glass_count += 1
+        }
+    }
+    if glass_count > 0 { vk_glass_setup(mut r.device)? }
+    let post = graph.user || linear || glass_count > 0
+    let current = vk_acquire(mut r,if post { .Intermediate } else { kind },h.width,h.height,graph.tap,if post { .None } else { graph.layer },0,vk_work_format(graph))?
     // Tests opt into a fence and two whole-pass timestamps. Normal presentation
     // stays asynchronous and never competes with the user shader query pair.
     if graph.measure_spectacle {
@@ -1573,6 +1687,13 @@ priv fn vk_execute(mut r: VkGpu, graph: FrameGraph, draws: OutputDrawList, mut r
         r.device.d.cmd_write_timestamp2(cmd,bgpu_vk.PipelineStageFlags2.ALL_COMMANDS,r.device.queries,0)
     }
     vk_pass(r.device,cmd,current,items)
+    for slot in 0..glass_count {
+        let next = graph.user || linear || slot+1 < glass_count
+        let dst = vk_acquire(mut r,if next { .Intermediate } else { kind },h.width,h.height,graph.tap,if next { .None } else { graph.layer },0,vk_work_format(graph))?
+        let draw = vk_glass_draw(mut r.device,slot,current,graph.spectacle_items[glass[slot]],linear)?
+        vk_pass(r.device,cmd,dst,[draw])
+        current = move dst
+    }
     if graph.measure_spectacle { r.device.d.cmd_write_timestamp2(cmd,bgpu_vk.PipelineStageFlags2.ALL_COMMANDS,r.device.queries,1) }
     for image in foreign { vk_transition(r.device.d,cmd,image,sampled,general,r.family,bgpu_vk.QUEUE_FAMILY_FOREIGN_EXT) }
     if graph.user {
