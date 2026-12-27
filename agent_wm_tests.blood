@@ -470,8 +470,9 @@ priv linear struct LoopRig {
 priv fn open_rig(handle: RendererHandle, dir: str, toml: str, kms: bool) -> LoopRig
     needs { DesktopServices, Session, Display, KmsIo, Renderer, std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.Random, std.sys.Fs, std.sys.Poll, bwl.SocketIo, bwl.DmabufBackend, BleedVk }
     fails { ConfigError, RendererError, std.sys.IoError, std.Malformed, bwl.CompositorError, LayoutError, SessionError, InputError, DisplayError } {
-    std.sys.write_text("$dir/config", toml)?
-    let cfg = RuntimeConfig { nested: false, width: 1280, height: 800, config_path: .Some("$dir/config"), human_socket: "human" }
+    std.sys.Fs.make_dir_all("$dir/etc")?
+    std.sys.write_text("$dir/etc/config", toml)?
+    let cfg = RuntimeConfig { nested: false, width: 1280, height: 800, config_path: .Some("$dir/etc/config"), human_socket: "human" }
     let poller = std.sys.Poll.open()?
     errdefer { std.sys.Poll.close(mut poller) ?? () }
     let r = start_runtime(cfg, handle, mut poller, dir)?
@@ -848,7 +849,7 @@ test "Live TOML reload adds and removes Agent Worlds while agents stay enabled" 
             defer std.sys.Net.close_quiet(move idle)
             assert rig.listen(waiter, 20)?.is_empty() && rig.peers.len() == 2 && !std.sys.Fs.exists("$dir/c")?
 
-            std.sys.write_text("$dir/config", "[agents]\nenabled = true\nworlds = ['b', 'c']\n$rules")?
+            std.sys.write_text("$dir/etc/config", "[agents]\nenabled = true\nworlds = ['b', 'c']\n$rules")?
             rig.until_file("$dir/c.ctl")?
             assert !std.sys.Fs.exists("$dir/a")? && !std.sys.Fs.exists("$dir/a.ctl")?
             assert rig.r.agents.names == ["b", "c"] && [v.world for v in rig.r.agents.visuals] == [2u64, 3u64]
@@ -870,18 +871,18 @@ test "Live TOML reload adds and removes Agent Worlds while agents stay enabled" 
 
             // A World that comes back finds its durable approval.
             rig.r.agents.queue.changed = true
-            std.sys.write_text("$dir/config", "[agents]\nenabled = true\nworlds = ['b', 'a']\n")?
+            std.sys.write_text("$dir/etc/config", "[agents]\nenabled = true\nworlds = ['b', 'a']\n")?
             rig.until_file("$dir/a.ctl")?
             assert rig.r.agents.queue.always.any({ p => p.world_id.raw == 2 }) && rig.r.agents.queue.grants.len() == 1
             assert rig.r.windows[0].id == stays && !std.sys.Fs.exists("$dir/c")?
 
             // The Human's own socket cannot become an Agent World. That costs a banner, not the session.
-            std.sys.write_text("$dir/config", "[agents]\nenabled = true\nworlds = ['b', 'human', 'd']\n")?
+            std.sys.write_text("$dir/etc/config", "[agents]\nenabled = true\nworlds = ['b', 'human', 'd']\n")?
             rig.until_file("$dir/d.ctl")?
             assert rig.r.config_error is .Some(banner) && banner.text.contains("human")
             assert rig.r.worlds.len() == 3 && std.sys.Fs.exists("$dir/human")? && rig.r.windows[0].id == stays
             // The host session's socket rejects the whole file.
-            std.sys.write_text("$dir/config", "[agents]\nenabled = true\nworlds = ['b', 'wayland-1']\n")?
+            std.sys.write_text("$dir/etc/config", "[agents]\nenabled = true\nworlds = ['b', 'wayland-1']\n")?
             let until = std.sys.Clock.now() + 3_000_000_000
             while !(rig.r.config_error is .Some(banner) && banner.text.contains("wayland-1")) { assert std.sys.Clock.now() < until; rig.turn()? }
             assert rig.r.config.agents.sockets == ["b", "human", "d"] && rig.r.worlds.len() == 3
@@ -1035,7 +1036,7 @@ test "M24 live TOML recycled World ID cannot inherit frames, thumbnails or film 
             assert rig.r.dvrs[0].capture.hot.len() == 3 && rig.r.dvrs[0].capture.ring.stats.count == 3
             let _ = runtime_action(mut rig.r,.DvrScrub { world_id: 2,delta: -1 },false,false)?
             assert rig.r.film.is_some()
-            std.sys.write_text("$dir/config","$cfg['b','c']\n")?
+            std.sys.write_text("$dir/etc/config","$cfg['b','c']\n")?
             rig.until_file("$dir/c.ctl")?
             assert rig.r.film.is_none() && rig.r.dvrs.len() == 1 && rig.r.dvrs[0].socket_path == "$dir/b"
             reconcile_dvr(mut rig.r,handle)
@@ -1206,7 +1207,7 @@ test "M22 swallowed tiles retain parent redaction across batch sync, graph neigh
             let graph = jsonrpc.parse_response(wire)?.decode_result<SceneReply>()?
             assert !wire.contains("secret-title") && !wire.contains("secret-app") && !wire.contains("birch")
             assert graph.windows.len() == 1 && graph.windows[0].win_id == rig.r.windows[2].id.raw
-assert graph.windows[0].neighbors is .Some(n) && n.left.is_none() && n.right.is_none() && n.up.is_none() && n.down.is_none()
+            assert graph.windows[0].neighbors is .Some(n) && n.left.is_none() && n.right.is_none() && n.up.is_none() && n.down.is_none()
             rig.r.agents.caller = 2
             assert (try resolve_address(rig.r,.None,.Some("birch"))) is .Err(.UnknownWindow { win_id: 0 })
             assert (try resolve_address(rig.r,.Some(child.raw),.None)).is_err()
