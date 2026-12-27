@@ -162,8 +162,7 @@ priv fn kms_probe(mut k: KmsRuntime, mut layout: LayoutState, mut floats: Floati
             keep.push(k.heads[i].id)
             continue
         }
-        let cfg = OutputConfig { name: c.name.clone() }
-        for entry in configs { if entry.name == c.name { cfg = entry.clone() } }
+        let cfg = output_config(configs, c.name)
         let .Some(mode) = kms_mode(c, cfg) else { fail .InvalidArgument }
         let info = MonitorInfo { name: c.name.clone(), edid_key: c.edid_key.clone(), width: mode.width,
             height: mode.height, scale_x120: cfg.scale_x120 ?? 120 }
@@ -431,7 +430,8 @@ priv fn BleedRuntime.kms_reflow(mut r: BleedRuntime) needs { bwl.SocketIo } fail
     }
     if focused != r.focus {
         r.focus = focused
-        if focused is .Some(id) { r.c.focus_surface(surface_of(id)) ?? () }
+        r.on_demand_layer = .None
+        focus_keyboard(mut r)
         let win_id = focused.map { move id => id.raw }
         r.kms_record(.FocusChanged { win_id, world_id: 1 })
     }
@@ -1069,6 +1069,12 @@ priv fn kms_publish(mut r: BleedRuntime, heads: Vec<KmsHead>) needs { bwl.Socket
     r.kms_reflow()?
 }
 
+/// Follow a changed topology, for clients and for the modes a reload may ask of it.
+priv fn kms_adopt(mut r: BleedRuntime, heads: Vec<KmsHead>) needs { bwl.SocketIo } fails { bwl.CompositorError, LayoutError } {
+    r.connectors = [h.connector.clone() for h in heads]
+    kms_publish(mut r, heads)?
+}
+
 priv fn kms_origin(layout: LayoutState, id: OutputId) -> i32 {
     let x: i32 = 0
     for o in layout.outputs {
@@ -1268,7 +1274,7 @@ priv fn kms_loop(cfg: KmsConfig, node: DrmNode, handle: RendererHandle, signals:
             if kms_probe(mut k, mut r.layout, mut r.floats, r.config.outputs, node.identity, now)? { changed = true }
         }
         if !k.paused && kms_hotplug(mut r.layout, mut r.floats, now) { changed = true }
-        if changed && !k.paused { kms_publish(mut r, k.heads)? }
+        if changed && !k.paused { kms_adopt(mut r, k.heads)? }
         if !k.paused { kms_input_batch(mut k, mut r)? }
         let wait_ns: u64 = if k.paused { 16_000_000 } else if r.dirty { 0 } else { 1_000_000 }
         let time = r.kms_ms()

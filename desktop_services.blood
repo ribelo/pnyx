@@ -120,7 +120,8 @@ priv fn cast_draws(r: BleedRuntime, q: bwl.ScreencopyRequest, kms: bool) -> Outp
         draws.header.rect_count = draws.rects.len().to_u32()
         draws.header.quad_count = draws.quads.len().to_u32()
     }
-    if !q.overlay_cursor { return draws }
+    // A lock screen shows no human pointer, so a capture must not reveal it.
+    if !q.overlay_cursor || (human && r.keys.locked) { return draws }
     let pos: Option<PointerPos> = .None
     if human { pos = .Some(PointerPos { x: r.pointer.x - kms_origin(r.layout, OutputId { raw: id }).to_f64(), y: r.pointer.y }) }
     else { for v in r.agents.visuals { if v.world == world && v.visible { pos = .Some(v.pos) } } }
@@ -147,6 +148,8 @@ priv fn flush_screencopy(mut r: BleedRuntime, kms: bool) needs { Renderer, Bleed
     let waiting = std.mem.take(mut r.casts.pending)
     for p in waiting {
         let q = p.request
+        // A cancelled frame costs no render and does not hold composition.
+        if !r.c.has_screencopy(q.frame) { continue }
         if r.c.client_world(q.client) != .Some(q.world) { r.c.fail_screencopy(q.frame); continue }
         if !cast_due(r.casts, p, r.now) { r.casts.pending.push(p); continue }
         let drawn: Option<Vec<u8>> = try cast_pixels(mut r, q, kms)
@@ -190,8 +193,15 @@ priv fn config_banner(move text: str) -> HudBannerSpec {
 @derive(Copy)
 priv enum Reload { Idle, Rejected, Applied }
 
+/// The first connected output whose configured mode it does not have.
+priv fn unsupported_mode(connectors: Vec<ConnectorState>, configs: Vec<OutputConfig>) -> Option<str> {
+    for c in connectors { if kms_mode(c, output_config(configs, c.name)).is_none() { return .Some(c.name.clone()) } }
+    .None
+}
+
 /// Reopen by name only after the last event. Never cache the symlink target.
-priv fn reload_tick(mut cfg: ConfigReloader, now_ms: u64, readable: bool, mut active: BleedConfig,
+/// A mode the KMS connectors lack rejects the file as a syntax error does.
+priv fn reload_tick(mut cfg: ConfigReloader, now_ms: u64, readable: bool, connectors: Vec<ConnectorState>, mut active: BleedConfig,
     mut banner: Option<HudBannerSpec>) -> Reload needs { BleedHw, std.sys.Fs } {
     if readable {
         let count = cfg.watch.drain()
@@ -206,6 +216,10 @@ priv fn reload_tick(mut cfg: ConfigReloader, now_ms: u64, readable: bool, mut ac
     }
     let (next, error) = reload_bleed_config(active, text)
     if error is .Some(message) { banner = .Some(config_banner(message.clone())); return .Rejected }
+    if unsupported_mode(connectors, next.outputs) is .Some(name) {
+        banner = .Some(config_banner("Config outputs: unsupported mode for $name"))
+        return .Rejected
+    }
     active = move next
     banner = .None
     .Applied
@@ -337,7 +351,7 @@ priv fn service_tick(mut r: BleedRuntime, events: Vec<bwl.CompositorEvent>, mut 
     let readable = events.any { e => e is .External { event } && event.token == INOTIFY_TOKEN }
     let watches = std.mem.replace(mut r.watchers, Vec.new_linear<ConfigReloader>())
     for cfg in move watches {
-        match reload_tick(mut cfg, now, readable, mut r.config, mut r.config_error) {
+        match reload_tick(mut cfg, now, readable, r.connectors, mut r.config, mut r.config_error) {
             .Idle => (),
             .Rejected => r.dirty = true,
             .Applied => { r.dirty = true; applied = true }
@@ -347,14 +361,13 @@ priv fn service_tick(mut r: BleedRuntime, events: Vec<bwl.CompositorEvent>, mut 
     if !applied { return false }
     if r.keys.active_submap is .Some(name) && !(r.config.submaps.any { m => m.name == name }) { r.keys.active_submap = .None }
     for o in mut r.layout.outputs {
-        for cfg in r.config.outputs {
-            if cfg.name != o.name { continue }
-            o.axis = cfg.axis ?? o.axis
-            o.scale_x120 = cfg.scale_x120 ?? o.scale_x120
-            if o.name == "BLEED-1" {
-                r.c.apply_output_change(HUMAN, .Updated { output: desktop_output(o.width, o.height, o.scale_x120) }) ?? ()
-            }
-        }
+        let cfg = output_config(r.config.outputs, o.name)
+        o.axis = cfg.axis ?? o.axis
+        o.scale_x120 = cfg.scale_x120 ?? o.scale_x120
+    }
+    if !r.kms_mode {
+        let rows = desktop_outputs(r.layout)
+        for output in move rows { r.c.apply_output_change(HUMAN, .Updated { output }) ?? () }
     }
     for w in mut r.windows {
         let .Some(snapshot) = r.c.window_snapshot(surface_of(w.id)) else { continue }
@@ -475,12 +488,12 @@ priv fn merge_desktop(layout: LayoutState, floats: FloatingLayerState, move inpu
     scene
 }
 
-priv fn blank_scene(o: OutputState, buffer: Option<u64>) -> BuiltScene fails { LayoutError } {
+priv fn blank_scene(o: OutputState, lock: Option<ShellQuad>) -> BuiltScene fails { LayoutError } {
     let draws = new_draws(o.id, o.width, o.height)?
     draws.rects.push(DrawRect { x: 0, y: 0, width: o.width, height: o.height, rgba8: 0x000000ff, z: 0 })
     draws.header.rect_count = 1
-    if buffer is .Some(id) {
-        append_shell(mut draws, ShellQuad { level: .Overlay, buffer: id, rect: PixelRect { x: 0, y: 0, w: o.width, h: o.height } })
+    if lock is .Some(quad) {
+        append_shell(mut draws, quad)
         draws.header.quad_count = 1
     }
     BuiltScene { draws }
@@ -493,8 +506,19 @@ priv fn lock_surfaces(c: bwl.Compositor) -> Vec<bwl.LockSurface> {
     }
 }
 
-@derive(Copy)
-priv struct ShellTexture { priv surface: bwl.SurfaceId, priv commit: u64 }
+/// The composited tree of one shell surface. `area` is where its canvas lies,
+/// seen from the root: a popup can reach beyond the root on any side.
+priv struct ShellTexture {
+    priv surface: bwl.SurfaceId
+    priv tree: Vec<(bwl.RenderLayer, u64)>
+    priv area: bwl.Rect
+}
+
+/// What a shell surface shows with its sub-surfaces and popups, and at which
+/// commit each. Empty without content. Single-pixel buffers count as content.
+priv fn shell_tree(c: bwl.Compositor, surface: bwl.SurfaceId) -> Vec<(bwl.RenderLayer, u64)> {
+    [(l, c.surface_commit(l.surface) ?? 0) for l in c.surface_layers(surface)]
+}
 
 priv fn import_canvas(mut renderer: RendererState, id: u64, move canvas: bwl.PixelCanvas) needs { Renderer } fails { RendererError } {
     let desc: ImportedBufferDesc = .Shm { width: canvas.width, height: canvas.height, pixels: canvas.rgba }
@@ -507,30 +531,42 @@ priv fn import_canvas(mut renderer: RendererState, id: u64, move canvas: bwl.Pix
     }
 }
 
-priv fn shell_buffer(r: BleedRuntime, surface: bwl.SurfaceId) -> Option<u64> {
-    if r.c.surface_buffer(surface) is .Some(.Gpu { handle, .. }) { return .Some(handle.raw) }
-    if r.shell_textures.any({ t => t.surface == surface }) { return .Some(surface.raw) }
+/// The quad of a shell surface at `base`, which covers `full` on the output.
+priv fn shell_quad(r: BleedRuntime, surface: bwl.SurfaceId, level: bwl.LayerLevel, base: bwl.Rect, full: PixelRect, scale: u32) -> Option<ShellQuad> {
+    for t in r.shell_textures {
+        if t.surface != surface { continue }
+        let rect = full
+        if t.area != (bwl.Rect { x: 0, y: 0, ..base }) {
+            rect = physical(bwl.Rect { x: base.x.saturating_add(t.area.x), y: base.y.saturating_add(t.area.y), ..t.area }, scale)
+        }
+        return .Some(ShellQuad { level, buffer: surface.raw, rect })
+    }
+    if r.c.surface_buffer(surface) is .Some(.Gpu { handle, .. }) { return .Some(ShellQuad { level, buffer: handle.raw, rect: full }) }
     .None
 }
 
-// Only the compositor owns these textures. The DMA-BUF backend retains GPU handles.
+// Only the compositor owns these textures. The DMA-BUF backend retains GPU
+// handles, which are drawn as they are unless a popup or sub-surface joins them.
 priv fn sync_shell_textures(mut r: BleedRuntime) needs { Renderer, bwl.ScmSys, bwl.DmabufBackend } fails { RendererError } {
     let current: Vec<bwl.SurfaceId> = []
     for layer in r.c.layer_surfaces(HUMAN) { current.push(layer.state.surface) }
     for lock in lock_surfaces(r.c) { current.push(lock.surface) }
     for tex in std.mem.take(mut r.shell_textures) {
         let surface = tex.surface
-        if current.contains(surface) && r.c.surface_commit(surface) == .Some(tex.commit) && r.c.surface_buffer(surface) is .Some(.Shm { .. }) {
-            r.shell_textures.push(tex)
-        } else { retire_texture(mut r.renderer, surface.raw)? }
+        if current.contains(surface) && shell_tree(r.c, surface) == tex.tree { r.shell_textures.push(tex.clone()); continue }
+        retire_texture(mut r.renderer, surface.raw)?
+        r.dirty = true
     }
     for surface in current {
-        if shell_buffer(r, surface).is_some() { continue }
-        let .Some(.Shm { .. }) = r.c.surface_buffer(surface) else { continue }
-        let .Some(commit) = r.c.surface_commit(surface) else { continue }
-        let .Ok(shot) = try r.c.capture_surface(surface, true) else { continue }
+        if r.shell_textures.any({ t => t.surface == surface }) { continue }
+        let tree = shell_tree(r.c, surface)
+        if tree.is_empty() || (tree.len() == 1 && r.c.surface_buffer(surface) is .Some(.Gpu { .. })) { continue }
+        // A popup too far away for one canvas must not take its bar with it.
+        let shot = (try r.c.capture_surface(surface, true)).ok() ?? ((try r.c.capture_surface(surface, false)).ok() ?? continue)
+        let area = bwl.Rect { x: shot.origin_x, y: shot.origin_y, width: shot.canvas.width.to_i32(), height: shot.canvas.height.to_i32() }
         import_canvas(mut r.renderer, surface.raw, move shot.canvas)?
-        r.shell_textures.push(ShellTexture { surface, commit })
+        r.shell_textures.push(ShellTexture { surface, tree, area })
+        r.dirty = true
     }
 }
 
@@ -538,10 +574,12 @@ priv fn desktop_scene(r: BleedRuntime, move input: SceneBuildInput) -> BuiltScen
     let o: view OutputState = r.layout.outputs[holding_output(r.layout, input.output_id)?]
     if r.keys.locked {
         if input.redaction.is_none() {
+            let base = bwl.Rect { x: 0, y: 0, width: logical_px(o.width, o.scale_x120), height: logical_px(o.height, o.scale_x120) }
+            let full = PixelRect { x: 0, y: 0, w: o.width, h: o.height }
             for lock in lock_surfaces(r.c) {
-                if lock.output.to_u64() == o.id.raw && shell_buffer(r, lock.surface) is .Some(buffer) {
-                    return blank_scene(o, .Some(buffer))?
-                }
+                if lock.output.to_u64() != o.id.raw { continue }
+                let quad = shell_quad(r, lock.surface, .Overlay, base, full, o.scale_x120)
+                if quad.is_some() { return blank_scene(o, quad)? }
             }
         }
         return blank_scene(o, .None)?
@@ -549,9 +587,8 @@ priv fn desktop_scene(r: BleedRuntime, move input: SceneBuildInput) -> BuiltScen
     let shell: Vec<ShellQuad> = []
     for layer in r.c.layer_surfaces(HUMAN) {
         if layer.output.to_u64() != o.id.raw { continue }
-        if shell_buffer(r, layer.state.surface) is .Some(buffer) {
-            shell.push(ShellQuad { level: layer.state.level, buffer, rect: physical(layer.rect, o.scale_x120) })
-        }
+        let full = physical(layer.rect, o.scale_x120)
+        if shell_quad(r, layer.state.surface, layer.state.level, layer.rect, full, o.scale_x120) is .Some(quad) { shell.push(quad) }
     }
     merge_desktop(r.layout, r.floats, move input, usable(r.c, o), shell)?
 }
@@ -559,33 +596,48 @@ priv fn desktop_scene(r: BleedRuntime, move input: SceneBuildInput) -> BuiltScen
 priv fn desktop_keyboard(r: BleedRuntime) -> Option<WinId> {
     if r.keys.locked {
         for lock in lock_surfaces(r.c) {
-            if r.c.surface_buffer(lock.surface).is_some() { return .Some(WinId { raw: lock.surface.raw }) }
+            if !r.c.surface_layers(lock.surface).is_empty() { return .Some(WinId { raw: lock.surface.raw }) }
         }
         return .None
     }
-    for l in r.c.layer_surfaces(HUMAN) {
+    let layers = r.c.layer_surfaces(HUMAN)
+    for l in layers {
         if l.state.keyboard == .Exclusive { return .Some(WinId { raw: l.state.surface.raw }) }
+    }
+    for l in layers {
+        if l.state.keyboard == .OnDemand && r.on_demand_layer == .Some(l.state.surface) { return .Some(WinId { raw: l.state.surface.raw }) }
     }
     r.focus
 }
 
-priv fn shell_event(mut r: BleedRuntime, event: bwl.DesktopEvent) -> bool {
+/// Tell the Human seat who has the keyboard now, before the next key.
+priv fn focus_keyboard(mut r: BleedRuntime) needs { bwl.SocketIo } {
+    if desktop_keyboard(r) is .Some(id) { r.c.focus_surface(surface_of(id)) ?? () }
+}
+
+priv fn shell_event(mut r: BleedRuntime, event: bwl.DesktopEvent) -> bool needs { bwl.SocketIo } {
     match event {
         .SessionLockRequested { world, .. } if world == HUMAN => {
             r.keys.set_locked(true)
             r.lock_pending = true
+            r.on_demand_layer = .None
             r.hits.clear()
             r.hud.clear()
             r.drag = .None
         }
-        .SessionUnlocked { world } if world == HUMAN => { r.keys.set_locked(false); r.lock_pending = false }
+        .SessionUnlocked { world } if world == HUMAN => { r.keys.set_locked(false); r.lock_pending = false; focus_keyboard(mut r) }
         .SessionLockOrphaned { world } if world == HUMAN => {
             r.keys.set_locked(true)
             r.lock_pending = false
             r.c.allow_lock_recovery(world)
         }
         .UsableAreaChanged { world, .. } if world == HUMAN => { r.dirty = true; return true }
-        .LayerMapped { .. } | .LayerUnmapped { .. } | .LayerConfigured { .. } | .ShellDamaged { .. } | .SessionLockSurfaceMapped { .. } => (),
+        .LayerUnmapped { surface, .. } => {
+            if r.on_demand_layer == .Some(surface) { r.on_demand_layer = .None }
+            focus_keyboard(mut r)
+        }
+        .LayerMapped { .. } | .SessionLockSurfaceMapped { .. } => focus_keyboard(mut r),
+        .LayerConfigured { .. } | .ShellDamaged { .. } => (),
         _ => return false,
     }
     r.dirty = true
@@ -596,11 +648,19 @@ priv fn confirm_blank(mut r: BleedRuntime) needs { bwl.SocketIo } {
     if r.lock_pending && r.keys.locked { r.lock_pending = !r.c.confirm_session_lock(HUMAN) }
 }
 
+/// The pointer seen from the top-left corner of a shell surface drawn at `rect`.
+priv fn shell_point(pos: PointerPos, rect: PixelRect, scale: u32) -> (bwl.Fixed, bwl.Fixed) {
+    (bwl.Fixed.from_f64((pos.x - rect.x.to_f64()) * 120.0 / scale.to_f64()), bwl.Fixed.from_f64((pos.y - rect.y.to_f64()) * 120.0 / scale.to_f64()))
+}
+
 /// Test shell planes in reverse paint order, giving ordinary windows first
 /// refusal over the background and bottom planes. Coordinates are output-local.
+/// Input regions decide, and a popup counts wherever it is. A press gives an
+/// on-demand layer the keyboard, and one anywhere else takes it back.
 priv fn shell_pointer(mut r: BleedRuntime, event: bwl.ClientEvent, window_hit: bool, time: u32) -> bool
     needs { bwl.SocketIo } fails { bwl.CompositorError } {
     let target: Option<(bwl.SurfaceId, PixelRect, u32)> = .None
+    let demand: Option<bwl.SurfaceId> = .None
     let origin: i32 = 0
     for o in r.layout.outputs {
         if !o.connected { continue }
@@ -620,7 +680,10 @@ priv fn shell_pointer(mut r: BleedRuntime, event: bwl.ClientEvent, window_hit: b
                         if l.output.to_u64() != o.id.raw || l.state.level != level { continue }
                         let rect = physical(l.rect, o.scale_x120)
                         rect.x = rect.x.saturating_add(origin)
-                        if contains_point(rect, r.pointer) { target = .Some((l.state.surface, rect, o.scale_x120)) }
+                        let (x, y) = shell_point(r.pointer, rect, o.scale_x120)
+                        if !r.c.surface_accepts_input(l.state.surface, x, y) { continue }
+                        target = .Some((l.state.surface, rect, o.scale_x120))
+                        demand = if l.state.keyboard == .OnDemand { .Some(l.state.surface) } else { .None }
                     }
                 }
             }
@@ -628,9 +691,12 @@ priv fn shell_pointer(mut r: BleedRuntime, event: bwl.ClientEvent, window_hit: b
         }
         origin = edge
     }
+    if event is .PointerButton { pressed: true, .. } && r.on_demand_layer != demand {
+        r.on_demand_layer = demand
+        focus_keyboard(mut r)
+    }
     let .Some((surface, rect, scale)) = target else { return r.keys.locked }
-    let x = bwl.Fixed.from_f64((r.pointer.x - rect.x.to_f64()) * 120.0 / scale.to_f64())
-    let y = bwl.Fixed.from_f64((r.pointer.y - rect.y.to_f64()) * 120.0 / scale.to_f64())
+    let (x, y) = shell_point(r.pointer, rect, scale)
     match event {
         .PointerButton { button, pressed, .. } => r.c.inject_pointer_button(surface, time, button, pressed, x, y)?,
         .PointerScroll { dx, dy, .. } => r.c.inject_pointer_scroll(surface, time, dx, dy, x, y)?,

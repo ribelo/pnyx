@@ -43,7 +43,7 @@ nix build --accept-flake-config .#bleed
 ./result/bin/bleed doctor
 ```
 
-`packages.x86_64-linux.bleed` patches `RUNPATH` for all runtime shared libraries and ships `share/wayland-sessions/bleed.desktop` (`passthru.providedSessions = [ "bleed" ]`) for display managers such as `greetd` / `tuigreet`.
+`packages.x86_64-linux.bleed` patches `RUNPATH` for all runtime shared libraries and ships `share/wayland-sessions/bleed.desktop` (`passthru.providedSessions = [ "bleed" ]`) for display managers such as `greetd` / `tuigreet`, and `share/xdg-desktop-portal/bleed-portals.conf`, the output of `bleed portals-conf`.
 
 ### Development shell
 
@@ -97,7 +97,7 @@ skybleed --backend bleed --bleed-socket "$XDG_RUNTIME_DIR/bleed-agent-1.ctl" eva
 
 - **Linux `x86_64` only** (Vulkan 1.3, DRM/KMS, `libseat`, `libinput`, `xkbcommon`).
 - **Live bare-metal TTY KMS bringup:** `--kms` atomic modesetting, `libseat` lifecycle, watchdog, and hardware probing (`bleed doctor` on RTX 5070 Ti `DP-4` 4K + `HDMI-A-2` 1080p) are implemented and unit/integration tested; physical multi-monitor TTY2 sign-off and empirical tearing verification are in progress.
-- **Wayland screencopy server protocols:** Offscreen capture and `bleed portals-conf` are wired; full `zwlr_screencopy_manager_v1` / `ext_image_copy_capture_manager_v1` server handlers in `bwl` for `wf-recorder` / `xdg-desktop-portal-wlr` are next.
+- **Screen capture is SHM only:** `wlr-screencopy-v1` and `ext-image-copy-capture-v1` are implemented with `block_out = ["screencast"]` redaction and live-verified with `grim` and `wf-recorder`. Zero-copy DMA-BUF screencopy is deferred to the M21 presentation tranches.
 
 ## Contributing
 

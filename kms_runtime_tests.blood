@@ -289,3 +289,44 @@ test "KMS DPMS sleep suppresses commits and survives topology probes through the
         kms_pause(mut k)?
     }
 }
+
+test "KMS reload with a mode the monitor lacks keeps the running config and raises a HUD banner" {
+    provide { std.Unsafe } { provide { std.sys.Host, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let path = "$dir/config.toml"
+        std.sys.write_text(path, "[binds]\na = 'focus-next'\n")?
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Input.Scripted, Display.KmsTest(true), KmsIo.Scripted } {
+            let r = start_runtime(RuntimeConfig { nested: false, human_socket: "human", config_path: .Some(path.clone()) }, handle, mut poller, dir)?
+            defer close_runtime(move r, mut poller)
+            r.kms_mode = true
+            r.layout = LayoutState.new()
+            let node = kms_test_node()
+            let k = KmsRuntime { seat: SessionState { poll_descriptor: 4, events: [.Enable] } }
+            assert kms_dispatch(mut k, node, mut r.layout, mut r.floats, r.config.outputs, mut r.renderer, 0)?
+            kms_adopt(mut r, k.heads)?
+            assert r.connectors.len() == 2 && r.c.world_outputs(HUMAN).len() == 2
+
+            std.sys.write_text(path, "[binds]\nb = 'focus-prev'\n[[output]]\nname = 'DP-4'\nscale_x120 = 240\nwidth = 1234\n")?
+            assert !service_tick(mut r, [bwl.CompositorEvent.External { event: std.sys.PollEvent { token: INOTIFY_TOKEN, readable: true, writable: false, error: false, hangup: false } }], mut poller)
+            r.dirty = false
+            r.now = 150_000_000
+            assert !service_tick(mut r, [], mut poller)
+            assert r.dirty && r.config.binds[0].chord.key == "a" && r.config.outputs.is_empty() && r.layout.outputs[0].scale_x120 == 120
+            assert r.config_error is .Some(banner) && banner.text.contains("DP-4")
+            assert !kms_capture_draws(r, .Output { output_id: r.layout.outputs[0].id.raw })?.glyphs.is_empty()
+            assert !kms_probe(mut k, mut r.layout, mut r.floats, r.config.outputs, node.identity, 200)? && k.heads.len() == 2
+
+            std.sys.write_text(path, "[binds]\nb = 'focus-prev'\n[[output]]\nname = 'DP-4'\nscale_x120 = 240\nwidth = 3840\n")?
+            assert !service_tick(mut r, [bwl.CompositorEvent.External { event: std.sys.PollEvent { token: INOTIFY_TOKEN, readable: true, writable: false, error: false, hangup: false } }], mut poller)
+            r.now = 400_000_000
+            assert service_tick(mut r, [], mut poller)
+            assert r.config_error.is_none() && r.config.binds[0].chord.key == "b" && r.layout.outputs[0].scale_x120 == 240
+            kms_pause(mut k)?
+        }
+    } }
+}

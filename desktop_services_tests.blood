@@ -28,19 +28,19 @@ test "Linux inotify reopens atomic TOML symlink swaps and preserves binds and ru
         let events: Vec<std.sys.PollEvent> = []
         assert std.sys.Poll.wait(mut poller, mut events, .Some(100_000_000))? > 0
         assert events[0].token == INOTIFY_TOKEN
-        assert reload_tick(mut cfg, 50, true, mut active, mut banner) is .Idle
-        assert reload_tick(mut cfg, 199, false, mut active, mut banner) is .Idle
+        assert reload_tick(mut cfg, 50, true, [], mut active, mut banner) is .Idle
+        assert reload_tick(mut cfg, 199, false, [], mut active, mut banner) is .Idle
         assert active.binds[0].chord.key == "a"
-        assert reload_tick(mut cfg, 200, false, mut active, mut banner) is .Applied
+        assert reload_tick(mut cfg, 200, false, [], mut active, mut banner) is .Applied
         assert active.binds[0].chord.key == "b" && active.window_rules.len() == 1 && banner.is_none()
         std.sys.write_text("$dir/new", "[binds\n")?
-        assert reload_tick(mut cfg, 250, true, mut active, mut banner) is .Idle
-        assert reload_tick(mut cfg, 400, false, mut active, mut banner) is .Rejected
+        assert reload_tick(mut cfg, 250, true, [], mut active, mut banner) is .Idle
+        assert reload_tick(mut cfg, 400, false, [], mut active, mut banner) is .Rejected
         assert active.binds[0].chord.key == "b" && active.window_rules[0].block_out.contains(.Screencast)
         assert banner is .Some(b) && b.text.contains("Config")
         std.sys.write_text("$dir/new", "[binds]\n")?
-        assert reload_tick(mut cfg, 410, true, mut active, mut banner) is .Idle
-        assert reload_tick(mut cfg, 560, false, mut active, mut banner) is .Applied
+        assert reload_tick(mut cfg, 410, true, [], mut active, mut banner) is .Idle
+        assert reload_tick(mut cfg, 560, false, [], mut active, mut banner) is .Applied
         assert active.binds.is_empty() && banner.is_none()
     }
 }
@@ -156,7 +156,7 @@ test "Locked display is black until a lock buffer arrives and modal bindings res
     l.add_output(DESKTOP, MonitorInfo { name: "test", width: 640, height: 480 }, .Horizontal)?
     let blank = blank_scene(l.outputs[0], .None)?
     assert blank.draws.rects[0].rgba8 == 0x000000ff && blank.draws.quads.is_empty() && blank.draws.glyphs.is_empty()
-    let lock = blank_scene(l.outputs[0], .Some(70))?
+    let lock = blank_scene(l.outputs[0], .Some(ShellQuad { level: .Overlay, buffer: 70, rect: PixelRect { x: 0, y: 0, w: 640, h: 480 } }))?
     assert lock.draws.quads.len() == 1 && lock.draws.quads[0].buffer_id == 70
     let keys = KeybindEngine.new()
     let cfg = parse_bleed_config("[binds]\nM = { action = 'spawn mute', allow_when_locked = true }\nF = 'focus-next'\n")?
@@ -339,21 +339,10 @@ priv fn check_live_cast(mut r: BleedRuntime, mut poller: std.sys.Poller, handle:
     for w in mut r.windows { if w.world == 2 { w.blocked = [.Agent] } }
     assert count_rgb(cast_pixels(mut r, own, false)?, 36, 41, 49) == 1280 * 800
 
-    // bwl ignores this unknown frame ID, so only the pacing is under test.
-    let paced = cast_request(owner, 1, 1, true)
-    cast_queue(mut r.casts, paced, r.now)
-    flush_screencopy(mut r, false)
-    assert r.casts.pending.is_empty() && r.casts.sent.len() == 1
-    cast_queue(mut r.casts, paced, r.now)
-    flush_screencopy(mut r, false)
-    assert r.casts.pending.len() == 1
-    r.dirty = true
-    let _ = desktop_render(mut r, mut poller, handle.raw(), false)?
-    flush_screencopy(mut r, false)
-    assert r.casts.pending.is_empty()
-    cast_queue(mut r.casts, cast_request(owner + 1000, 1, 1, true), r.now)
-    flush_screencopy(mut r, false)
-    assert r.casts.pending.is_empty() && r.casts.sent.len() == 1
+    r.pointer.y = 200.0
+    r.keys.set_locked(true)
+    assert cast_draws(r, bwl.ScreencopyRequest { overlay_cursor: true, ..request }, false)?.rects == cast_draws(r, request, false)?.rects
+    r.keys.set_locked(false)
 }
 
 test "Live screencopy redacts a second render, keeps Worlds apart and flushes on the next frame" {
@@ -474,6 +463,290 @@ test "Live SHM layer and session lock composite actual pixels, retire and redact
             std.sys.write_text("$dir/lock.ok", "")?
             wire_stage(mut r, mut poller, handle.raw(), "$dir/unlocked")?
             assert !r.keys.locked && r.shell_textures.is_empty()
+        }
+    } }
+}
+
+priv fn click_at(mut r: BleedRuntime, x: i32, y: i32) needs { bwl.SocketIo, std.sys.Env, std.sys.Process } {
+    let (sx, sy) = (bwl.Fixed.from_int(x), bwl.Fixed.from_int(y))
+    desktop_host_event(mut r, .PointerMotion { time_ms: 0, sx, sy })
+    for pressed in [true, false] { desktop_host_event(mut r, .PointerButton { time_ms: 0, button: 272, pressed }) }
+}
+
+test "Live single-pixel lock and layer draw beside a SHM layer, and the lock hears the keyboard" {
+    provide { std.Unsafe } { provide { std.sys.Host, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), DesktopServices.Embedded } {
+            let cfg = RuntimeConfig { nested: false, human_socket: "human", width: 128, height: 96, config_path: .Some("$dir/config") }
+            std.sys.write_text("$dir/config", "")?
+            let r = start_runtime(cfg, handle, mut poller, dir)?
+            defer close_runtime(move r, mut poller)
+            let child = wire_peer(dir, """
+                shell_globals()
+                bind('ext_session_lock_manager_v1',8)
+                layer(40,41,2,13,0,32,32)
+                shm(20,21,0xffd32535,128,32)
+                attach(40,21,0,0,128,32)
+                layer(50,51,3,14,0,16,16)
+                solid(50,52,53,128,16,28,198,40)
+                stage('layers')
+                send(8,1,12)
+                send(4,0,13)
+                send(12,1,14,13,35)
+                send(14,1,expect(14,0)[:4])
+                solid(13,54,55,128,96,19,38,207)
+                stage('lock')
+                sync()
+                assert last(32,1)[4:8]==words(13), 'enter'
+                assert last(32,3)[8:16]==words(30,1), 'key'
+                stage('heard')
+                """)?
+            defer std.sys.IoChild.abort(move child)
+            wire_stage(mut r, mut poller, handle.raw(), "$dir/layers")?
+            let layers = desktop_scene(r, SceneBuildInput { output_id: DESKTOP })?
+            assert layers.draws.quads.len() == 2
+            let shown = rendered(mut r, layers.draws)?
+            assert shown[0..128 * 32 * 4] == bwl.PixelCanvas.new_solid(128, 32, 211, 37, 53, 255).rgba.view_of()
+            assert shown[128 * 80 * 4..shown.len()] == bwl.PixelCanvas.new_solid(128, 16, 28, 198, 40, 255).rgba.view_of()
+            assert count_rgb(shown, 211, 37, 53) == 128 * 32 && count_rgb(shown, 28, 198, 40) == 128 * 16
+            std.sys.write_text("$dir/layers.ok", "")?
+
+            wire_stage(mut r, mut poller, handle.raw(), "$dir/lock")?
+            let surface = lock_surfaces(r.c)[0].surface
+            assert r.c.surface_buffer(surface).is_none() && r.c.surface_extras(surface) is .Some(extra) && extra.single_pixel_rgba.is_some()
+            let lock = desktop_scene(r, SceneBuildInput { output_id: DESKTOP })?
+            assert rendered(mut r, lock.draws)? == bwl.PixelCanvas.new_solid(128, 96, 19, 38, 207, 255).rgba
+            assert desktop_keyboard(r) == .Some(WinId { raw: surface.raw })
+            desktop_host_event(mut r, .Key { time_ms: 0, key: 30, pressed: true })
+            std.sys.write_text("$dir/lock.ok", "")?
+            wire_stage(mut r, mut poller, handle.raw(), "$dir/heard")?
+        }
+    } }
+}
+
+test "Live layer shell: on-demand focus, click-through input regions and a popup beyond its bar" {
+    provide { std.Unsafe } { provide { std.sys.Host, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), DesktopServices.Embedded } {
+            let raw = handle.raw()
+            let cfg = RuntimeConfig { nested: false, human_socket: "human", width: 256, height: 192, config_path: .Some("$dir/config") }
+            std.sys.write_text("$dir/config", "[[window-rule]]\napp_id = 'app'\ndefault_width = { proportion = 1.0 }\n")?
+            let r = start_runtime(cfg, handle, mut poller, dir)?
+            defer close_runtime(move r, mut poller)
+            let child = wire_peer(dir, """
+                shell_globals()
+                window()
+                send(12,3,text('app'))
+                shm(20,21,0xffd32535)
+                attach(10,21)
+                layer(40,41,2,13,0,24,24,2)
+                shm(22,23,0xff1cc628,256,24)
+                attach(40,23,0,0,256,24)
+                layer(50,51,3,15,0,0,0xffffffff)
+                send(4,1,56)
+                send(50,5,56)
+                solid(50,52,53,256,192,a=0)
+                stage('ready')
+                sync()
+                assert last(33,0)[4:8]==words(10) and last(33,3)[8:16]==words(272,0), 'click through'
+                assert last(32,1)[4:8]==words(10), 'window focus'
+                stage('through')
+                sync()
+                assert last(33,0)[4:8]==words(40) and last(32,1)[4:8]==words(40), 'on demand'
+                assert last(32,3)[8:16]==words(30,1), 'layer key'
+                stage('demand')
+                sync()
+                assert last(33,0)[4:8]==words(10) and last(32,1)[4:8]==words(10), 'released'
+                send(6,1,60)
+                send(60,1,40,30)
+                send(60,2,0,0,1,1)
+                send(60,3,5)
+                send(60,4,8)
+                send(60,6,10,40)
+                send(4,0,61)
+                send(6,2,62,61)
+                send(62,2,63,0,60)
+                send(41,5,63)
+                send(61,6)
+                send(62,4,expect(62,0))
+                assert last(63,0)==words(10,40,40,30), last(63,0)
+                shm(24,25,0xff1326cf,40,30)
+                attach(61,25,0,0,40,30)
+                stage('popup')
+                sync()
+                assert last(33,0)[4:]==words(61,5*256,5*256), last(33,0)
+                assert last(33,3)[8:16]==words(272,0), 'popup click'
+                assert last(32,1)[4:8]==words(40), 'popup focus'
+                send(63,0)
+                send(62,0)
+                send(61,0)
+                stage('closed')
+                send(41,7)
+                send(40,0)
+                stage('gone')
+                sync()
+                assert last(32,1)[4:8]==words(10), 'restored'
+                stage('done')
+                """)?
+            defer std.sys.IoChild.abort(move child)
+            wire_stage(mut r, mut poller, raw, "$dir/ready")?
+            let window = r.windows[0].id
+            let layers = r.c.layer_surfaces(HUMAN)
+            assert layers.len() == 2 && layers[0].state.keyboard == .OnDemand && layers[1].rect.height == 192
+            let bar = layers[0].state.surface
+            let _ = desktop_render(mut r, mut poller, raw, false)?
+            assert r.hits.len() == 1 && contains_point(r.hits[0].1, PointerPos { x: 100.0, y: 100.0 })
+            click_at(mut r, 100, 100)
+            assert desktop_keyboard(r) == .Some(window)
+            std.sys.write_text("$dir/ready.ok", "")?
+            wire_stage(mut r, mut poller, raw, "$dir/through")?
+
+            click_at(mut r, 5, 5)
+            assert desktop_keyboard(r) == .Some(WinId { raw: bar.raw }) && r.focus == .Some(window)
+            desktop_host_event(mut r, .Key { time_ms: 0, key: 30, pressed: true })
+            std.sys.write_text("$dir/through.ok", "")?
+            wire_stage(mut r, mut poller, raw, "$dir/demand")?
+            click_at(mut r, 100, 100)
+            assert desktop_keyboard(r) == .Some(window)
+            std.sys.write_text("$dir/demand.ok", "")?
+
+            wire_stage(mut r, mut poller, raw, "$dir/popup")?
+            let menu = desktop_scene_for_runtime(r, .None)?
+            let pixels = rendered(mut r, menu.draws)?
+            assert count_rgb(pixels, 19, 38, 207) == 40 * 30 && count_rgb(pixels, 28, 198, 40) == 256 * 24
+            for (x, y) in [(10u64, 40u64), (49, 69)] {
+                let at = (y * 256 + x) * 4
+                assert pixels[at] == 19 && pixels[at + 1] == 38 && pixels[at + 2] == 207
+            }
+            click_at(mut r, 15, 45)
+            assert desktop_keyboard(r) == .Some(WinId { raw: bar.raw })
+            std.sys.write_text("$dir/popup.ok", "")?
+            wire_stage(mut r, mut poller, raw, "$dir/closed")?
+            let closed = desktop_scene_for_runtime(r, .None)?
+            assert count_rgb(rendered(mut r, closed.draws)?, 19, 38, 207) == 0
+            std.sys.write_text("$dir/closed.ok", "")?
+            wire_stage(mut r, mut poller, raw, "$dir/gone")?
+            assert r.on_demand_layer.is_none() && desktop_keyboard(r) == .Some(window)
+            std.sys.write_text("$dir/gone.ok", "")?
+            wire_stage(mut r, mut poller, raw, "$dir/done")?
+        }
+    } }
+}
+
+/// Runs both halves of the runtime loop, so captures are answered.
+priv fn cast_stage(mut r: BleedRuntime, mut poller: std.sys.Poller, raw: u64, path: str)
+    needs { DesktopServices, std.sys.Process, std.sys.Poll, std.sys.Clock, std.sys.Fs, bwl.ScmSys, bwl.SocketIo, bwl.DmabufBackend, Renderer, BleedVk }
+    fails { std.sys.IoError, RendererError, LayoutError } {
+    let until = std.sys.Clock.now() + 8_000_000_000
+    while !std.sys.Fs.exists(path)? {
+        assert std.sys.Clock.now() < until
+        let _ = desktop_pump(mut r, mut poller, raw)?
+        let _ = desktop_render(mut r, mut poller, raw, false)?
+        flush_screencopy(mut r, false)
+    }
+}
+
+test "Live wlr-screencopy clients get redacted pixels, wait for damage each and cancel for free" {
+    provide { std.Unsafe } { provide { std.sys.Host, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), DesktopServices.Embedded } {
+            let raw = handle.raw()
+            let cfg = RuntimeConfig { nested: false, human_socket: "human", width: 256, height: 192, config_path: .Some("$dir/config") }
+            std.sys.write_text("$dir/config", "[[window-rule]]\napp_id = 'secret'\nblock_out = ['screencast']\n")?
+            let r = start_runtime(cfg, handle, mut poller, dir)?
+            defer close_runtime(move r, mut poller)
+            let child = wire_peer(dir, """
+                shell_globals()
+                window()
+                send(12,3,text('secret'))
+                shm(20,21,0xffd32535)
+                attach(10,21)
+                layer(40,41,2,13,0,24,24)
+                shm(22,23,0xff1cc628,256,24)
+                attach(40,23,0,0,256,24)
+                bind('zwlr_screencopy_manager_v1',70,3)
+                fd=shm(71,72,0,256,192)
+                def frame(obj):
+                    send(70,0,obj,0,35)
+                    assert expect(obj,0)[4:]==words(256,192,1024)
+                stage('mapped')
+                frame(73)
+                send(73,0,72)
+                stage('queued')
+                send(73,1)
+                stage('cancelled')
+                frame(74)
+                send(74,2,72)
+                expect(74,2)
+                got=os.pread(fd,256*192*4,0)
+                pixels=[got[i:i+3] for i in range(0,len(got),4)]
+                assert pixels.count(bytes([40,198,28]))==256*24, 'bar'
+                assert pixels.count(bytes([53,37,211]))==0, 'secret leaked'
+                assert pixels.count(bytes([49,41,36]))>1000, 'no redaction'
+                frame(75)
+                send(75,2,72)
+                stage('waiting')
+                expect(75,2)
+                stage('done')
+                """)?
+            defer std.sys.IoChild.abort(move child)
+            wire_stage(mut r, mut poller, raw, "$dir/mapped")?
+            let _ = desktop_render(mut r, mut poller, raw, false)?
+            std.sys.write_text("$dir/mapped.ok", "")?
+            wire_stage(mut r, mut poller, raw, "$dir/queued")?
+            assert r.casts.pending.len() == 1 && r.c.has_screencopy(r.casts.pending[0].request.frame)
+            std.sys.write_text("$dir/queued.ok", "")?
+            wire_stage(mut r, mut poller, raw, "$dir/cancelled")?
+            assert r.casts.pending.len() == 1 && !r.c.has_screencopy(r.casts.pending[0].request.frame)
+            flush_screencopy(mut r, false)
+            assert r.casts.pending.is_empty() && r.casts.sent.is_empty() && !cast_active(r.casts, 1, r.now)
+            r.camera = SpringTrack.at_rest(motion.Spring { duration: 0.26, bounce: 0.0 }, 0.0)
+            std.sys.write_text("$dir/cancelled.ok", "")?
+            cast_stage(mut r, mut poller, raw, "$dir/waiting")?
+            assert r.casts.pending.len() == 1 && r.casts.sent.len() == 1
+
+            // The first client waits on an idle output, a new one does not.
+            let first = r.casts.sent[0].client
+            let other = wire_peer(dir, """
+                bind('wl_output',35)
+                bind('zwlr_screencopy_manager_v1',70,3)
+                shm(71,72,0,256,192)
+                send(70,0,73,0,35)
+                expect(73,0)
+                send(73,2,72)
+                expect(73,2)
+                stage('other')
+                """)?
+            defer std.sys.IoChild.abort(move other)
+            cast_stage(mut r, mut poller, raw, "$dir/other")?
+            assert r.casts.sent.len() == 2 && r.casts.sent.any({ f => f.client != first })
+            std.sys.write_text("$dir/other.ok", "")?
+            r.dirty = true
+            std.sys.write_text("$dir/waiting.ok", "")?
+            cast_stage(mut r, mut poller, raw, "$dir/done")?
+            assert r.casts.pending.is_empty() && r.casts.sent.any({ f => f.client == first && f.stamp == cast_stamp(r.casts, 1) })
+            let until = std.sys.Clock.now() + 3_000_000_000
+            while r.casts.sent.len() != 1 {
+                assert std.sys.Clock.now() < until
+                let _ = desktop_pump(mut r, mut poller, raw)?
+                flush_screencopy(mut r, false)
+            }
+            assert r.casts.sent[0].client == first
         }
     } }
 }

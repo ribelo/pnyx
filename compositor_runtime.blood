@@ -58,6 +58,12 @@ pub linear struct BleedRuntime {
     priv pending_tokens: Vec<(u64, str, u64)> = []
     priv shell_textures: Vec<ShellTexture> = []
     priv lock_pending: bool = false
+    /// The on-demand layer surface the human clicked last, if nothing since.
+    priv on_demand_layer: Option<bwl.SurfaceId> = .None
+    /// Keys the nested host holds down. A second press of one is its repeat.
+    priv host_keys: Vec<u32> = []
+    /// What KMS drives, for a config reload to check modes against.
+    priv connectors: Vec<ConnectorState> = []
     priv config: BleedConfig
     priv worlds: Vec<ControlWorldInfo>
     priv renderer: RendererState
@@ -137,7 +143,8 @@ priv fn BleedRuntime.reflow(mut r: BleedRuntime) needs { bwl.SocketIo } fails { 
     }
     if focused != r.focus {
         r.focus = focused
-        if focused is .Some(id) { r.c.focus_surface(surface_of(id)) ?? () }
+        r.on_demand_layer = .None
+        focus_keyboard(mut r)
         let win_id = focused.map { move id => id.raw }
         r.record(.FocusChanged { win_id, world_id: 1 })
     }
@@ -510,6 +517,26 @@ priv fn desktop_output(width: u32, height: u32, scale_x120: u32) -> bwl.OutputDe
     bwl.OutputDescriptor { id: 1, name: "BLEED-1", width, height, scale_x120 }
 }
 
+/// The virtual outputs side by side, in logical units.
+priv fn desktop_outputs(layout: LayoutState) -> Vec<bwl.OutputDescriptor> {
+    let x: i32 = 0
+    let rows: Vec<bwl.OutputDescriptor> = []
+    for o in layout.outputs {
+        rows.push(bwl.OutputDescriptor { id: o.id.raw.to_u32(), name: o.name.clone(), logical_x: x, ..desktop_output(o.width, o.height, o.scale_x120) })
+        x = x.saturating_add(logical_px(o.width, o.scale_x120))
+    }
+    rows
+}
+
+priv fn logical_px(size: u32, scale_x120: u32) -> i32 { layout_px(size.to_i64() * 120 / scale_x120.to_i64()) }
+
+/// The last `[[output]]` table of this name, or one that sets nothing.
+priv fn output_config(configs: Vec<OutputConfig>, name: str) -> OutputConfig {
+    let found = OutputConfig { name: name.clone() }
+    for entry in configs { if entry.name == name { found = entry.clone() } }
+    found
+}
+
 priv fn desktop_host_event(mut r: BleedRuntime, event: bwl.ClientEvent)
     needs { bwl.SocketIo, std.sys.Env, std.sys.Process } {
     let time = r.ms()
@@ -526,14 +553,17 @@ priv fn desktop_host_event(mut r: BleedRuntime, event: bwl.ClientEvent)
             r.reflow() ?? ()
         }
         .Key { key, pressed, .. } => {
-            let phase: KeyPhase = if pressed { .Press } else { .Release }
+            let held = r.host_keys.contains(key)
+            if !pressed { r.host_keys.retain { k => k != key } } else if !held { r.host_keys.push(key) }
+            let phase: KeyPhase = if !pressed { .Release } else if held { .Repeat } else { .Press }
             match runtime_key(mut r, key, phase) {
                 .Consumed { actions, .. } => {
                     r.dirty = true
                     for action in actions { r.bound(action) }
                 }
                 .PassToClient => {
-                    if agent_keyboard(r) is .Some(id) { r.c.inject_key(surface_of(id), time, key, pressed) ?? (); track_keyboard(mut r, id, key, pressed) }
+                    // Clients repeat locally, so they never see a second press.
+                    if phase != .Repeat && agent_keyboard(r) is .Some(id) { r.c.inject_key(surface_of(id), time, key, pressed) ?? (); track_keyboard(mut r, id, key, pressed) }
                 }
                 .SwallowedRelease => (),
             }
@@ -545,6 +575,7 @@ priv fn desktop_host_event(mut r: BleedRuntime, event: bwl.ClientEvent)
         }
         .KeyboardLeave => {
             r.mods.bits = 0
+            r.host_keys.clear()
             if agent_keyboard(r) is .Some(id) { r.c.inject_modifiers(surface_of(id), bwl.ModifierState { depressed: 0, latched: 0, locked: 0, group: 0 }) ?? () }
         }
         .PointerEnter { sx, sy } | .PointerMotion { sx, sy, .. } => {
@@ -950,13 +981,11 @@ priv fn start_runtime(cfg: RuntimeConfig, handle: RendererHandle, mut poller: st
         if cfg.config_path.is_some() || std.sys.Fs.exists(path)? { config = parse_bleed_config(std.sys.Fs.read_text(path)?)? }
     }
     let layout = LayoutState.new()
-    let initial_outputs: Vec<bwl.OutputDescriptor> = []
     for i in 0..cfg.outputs {
         let id = i + 1
-        let name = "BLEED-$id"
-        layout.add_output(OutputId { raw: id.to_u64() }, MonitorInfo { name: name.clone(), width: cfg.width, height: cfg.height, scale_x120: cfg.scale_x120 }, .Horizontal)?
-        initial_outputs.push(bwl.OutputDescriptor { id, name, logical_x: (i * cfg.width * 120 / cfg.scale_x120).to_i32(),
-            ..desktop_output(cfg.width, cfg.height, cfg.scale_x120) })
+        let set = output_config(config.outputs, "BLEED-$id")
+        layout.add_output(OutputId { raw: id.to_u64() }, MonitorInfo { name: "BLEED-$id", width: cfg.width, height: cfg.height,
+            scale_x120: set.scale_x120 ?? cfg.scale_x120 }, set.axis ?? .Horizontal)?
     }
     layout.focus_output(DESKTOP)?
     let device_name = handle.device_name()?
@@ -967,7 +996,7 @@ priv fn start_runtime(cfg: RuntimeConfig, handle: RendererHandle, mut poller: st
     let human = socket_path(dir, cfg.human_socket)
     c.add_world(mut poller, bwl.WorldConfig { id: HUMAN, kind: .Human, socket_name: human.clone(), seat_name: "seat0",
         focus_policy: .SingleActive, hidden_pacing: .HiddenHuman {}, globals: bwl.GlobalScopePolicy.human(),
-        initial_outputs })?
+        initial_outputs: desktop_outputs(layout) })?
     let worlds: Vec<ControlWorldInfo> = [ControlWorldInfo { world_id: 1, kind: "Human", socket_path: human, window_count: 0 }]
     let agents = AgentWmState {}
     if config.agents.enabled {

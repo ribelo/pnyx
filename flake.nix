@@ -172,6 +172,10 @@ Exec=bleed --kms
 Type=Application
 DesktopNames=bleed
 DESKTOP
+
+          # The binary is the only source of this file.
+          mkdir -p "$out/share/xdg-desktop-portal"
+          "$out/bin/bleed" portals-conf > "$out/share/xdg-desktop-portal/bleed-portals.conf"
           runHook postInstall
         '';
 
