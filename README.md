@@ -1,26 +1,108 @@
 # bleed
 
-Pure-Blood, human-first scrollable tiling Wayland compositor ("better niri") with an orthogonal opt-in god-mode Agent WM layer (`agents.enabled`), built from the wire protocol up on [`bwl`](https://github.com/ribelo/bwl).
+[![CI](https://github.com/ribelo/bleed/actions/workflows/ci.yml/badge.svg)](https://github.com/ribelo/bleed/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Part of the stack: [`bwl`](https://github.com/ribelo/bwl) -> [`argos`](https://github.com/ribelo/argos) -> [`skybleed`](https://github.com/ribelo/skybleed) -> **`bleed`**.
+Pure-Blood, human-first scrollable tiling Wayland compositor ("better `niri`") with an orthogonal opt-in god-mode Agent WM layer (`agents.enabled = true | false`), built from the wire protocol up on [`bwl`](https://github.com/ribelo/bwl).
 
-> **Status:** Early M0 bringup (architecture locked, repo scaffold + NixOS FFI link proof + pure-domain contracts).
+Part of the pure-Blood Wayland desktop stack: [**`bwl`**](https://github.com/ribelo/bwl) -> [**`argos`**](https://github.com/ribelo/argos) -> [**`skybleed`**](https://github.com/ribelo/skybleed) -> **`bleed`**.
+
+Status: **0.0.1-dev experimental**. Built and tested with Blood `0.0.23` on `x86_64` Linux (offline reproducible Nix package `packages.x86_64-linux.bleed` ~3.3 MB, `0` `bleed` lint findings). Verified live with real Wayland clients (`foot`, Firefox, Google Chrome, `xwayland-satellite 0.8.3`), live RTX 5070 Ti Vulkan 1.3 + DMA-BUF + explicit sync (`linux-drm-syncobj-v1`) rendering, Lavapipe CPU fallback, and live [`skybleed`](https://github.com/ribelo/skybleed) `--backend bleed` end-to-end automation.
+
+## Why
+
+Wayland compositors were designed around one human seat, forcing AI desktop agents either onto brittle host-input hacks or completely invisible headless containers. `bleed` treats human productivity as the primary goal while making isolated multi-agent Worlds a clean first-class primitive:
+
+- **Zero `wlroots`, zero `libwayland-server`, zero GLES2/Pixman, zero in-tree XWayland:** Wayland wire protocol, `bwl.World` multi-socket/seat/output state machines, and 19 daily-driver desktop protocols live in pure Blood (`bwl`). Rendering uses Vulkan 1.3 + `zwp_linux_dmabuf_v1` + `wp_linux_drm_syncobj_v1` explicit sync (with Lavapipe CPU fallback). X11 apps run through a lazy per-World filesystem-only `xwayland-satellite` supervisor.
+- **Human-first scrollable tiling:** Dynamic workspaces, horizontal/vertical strips per output, sticky floating windows, scratchpads, modal dialogs, live GPU Overview + logarithmic zoom, `pkg/motion` springs, TOML configuration (`~/.config/bleed/config.toml`) with `inotify` parent-directory watch + atomic symlink-swap live reload + HUD error rollback, modal binding submaps, synchronous multi-action chains, gesture binds, `wlr-layer-shell`, and `ext-session-lock-v1`.
+- **Orthogonal Agent Worlds (`agents.enabled = true | false`):** Strictly compiled-in but disabled until enabled. Each Agent World gets its own Wayland socket, synthetic output, clipboard, focus state, and control socket (identity = socket; zero `bwrap` cages). Project any Agent World onto a real monitor in read-only `PEEK` mode with a live cyan ghost cursor and click ripples, take over or release client connections cleanly mid-drag, or re-home clients between Human and Agent Worlds.
+- **Built-in Vulkan HUD `allow / ask / deny`:** Verbs that disturb the human (human clipboard read/write, human window mutations, re-homing) return `Pending(req_id)` immediately without blocking the event loop and surface a clickable Vulkan HUD banner (`Allow once` / `Session` / `Always` / `Deny`) plus focus-free Mod-chords. `block-out-from: agent` and `block-out-from: screencast` hide sensitive windows from captures and agent listings.
+- **Native JSON-RPC, 12-tool `bleed mcp`, and embedded PsychoScript:** Control socket serves sealed `SCM_RIGHTS` memfd captures, `damage_seq`/`damage_rects`, rect-scoped `input_batch`, `wait`, clipboard gates, takeover/rehome, and bounded event subscriptions. `bleed mcp` exposes 12 stdio MCP tools (`pkg/mcp.stdio`) with socket-derived World principal; `bleed eval` runs confined in-process [PsychoScript](https://github.com/anomalyco/psychoscript) TypeScript automations with fuel budgets and structured journals.
+- **Native `skybleed` integration:** `skybleed --backend bleed --bleed-socket <agent.ctl>` connects directly to an Agent World's control socket with zero focus theft and zero host desktop interference.
 
 ## Architecture
 
-- **Zero `wlroots`, zero `libwayland-server`, zero GLES2/Pixman, zero in-tree XWayland:** Wayland wire protocol and `bwl.World` state machines in pure Blood; Vulkan 1.3 + `linux-drm-syncobj-v1` explicit sync; lazy per-World socket-activated `xwayland-satellite`.
-- **Human-first scrollable tiling:** dynamic workspaces, horizontal/vertical strips per output, sticky floating windows, scratchpads, modal binding submaps, multi-action binds, `pkg/motion` springs, TOML live reload, built-in lightweight Vulkan HUD.
-- **Orthogonal Agent Worlds (`agents.enabled = true | false`):** normal isolated `bwl.World` workspaces projected onto real monitors with visible ghost cursors, read-only human peek, client-granular takeover/release, compositor HUD `allow/ask/deny`, native JSON-RPC + `bleed mcp`, and embedded async PsychoScript.
+Every subsystem sits behind a narrow Blood `service` boundary with deterministic simulation and `pkg/verify` bounded state-space proofs:
 
-## Development
+| Layer / Module | Role |
+|---|---|
+| `layout_engine.blood`, `layout_extras.blood` | Pure-Blood scrollable strip, dynamic workspaces, floating/scratchpad/modals, Overview DnD, `pkg/motion` springs, `pkg/verify` exhaustive proofs |
+| `policy_types.blood`, `agent_control.blood`, `agent_wm.blood` | `allow/ask/deny` policy table, composable `AgentControl` layers (`TakeoverGuard` -> `PolicyGate` -> `Journal`), ghost cursor, read-only peek, HUD ask queue, 540-state/6,384-edge `pkg/verify` proof |
+| `renderer_types.blood`, `renderer_vulkan.blood`, `dmabuf_vulkan.blood`, `c/vulkan_renderer.c` | `service Renderer`: Vulkan 1.3 dynamic rendering, built-in 8x8 bitmap HUD glyph atlas, DMA-BUF + binary `SYNC_FD` release fences, sealed memfd capture, live `VK_ERROR_DEVICE_LOST` recovery |
+| `display_types.blood`, `session_types.blood`, `input_types.blood`, `hw_backends.blood`, `kms_runtime.blood`, `c/bleed_hw.c` | Bare-metal atomic DRM/KMS (`--kms`), per-CRTC page-flip scheduling, direct scanout, `libseat` (`logind`/`seatd`), `libinput` per-device config/gestures, `drmDropMaster` watchdog |
+| `config.blood`, `keybinds.blood`, `desktop_services.blood` | Ordered `pkg/toml` config, `inotify` live reload, modal submaps, `xwayland-satellite` supervisor, `wlr-layer-shell` + `ext-session-lock-v1`, `portals-conf` |
+| `control_types.blood`, `control_rpc.blood`, `mcp_server.blood`, `psychoscript_eval.blood` | Native JSON-RPC + `SCM_RIGHTS` capture, 12-tool `bleed mcp` stdio server, embedded PsychoScript VM (`bleed eval`) |
+
+## Install / Build
+
+### With Nix (recommended, 100% offline pure sandbox)
 
 ```sh
-nix develop --accept-flake-config -c blood pkg fetch
-nix develop --accept-flake-config -c blood check
-nix develop --accept-flake-config -c blood test
-BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 nix develop --accept-flake-config -c blood test
-nix develop --accept-flake-config -c blood lint
+nix build --accept-flake-config .#bleed
+./result/bin/bleed --version
+./result/bin/bleed doctor
 ```
+
+`packages.x86_64-linux.bleed` patches `RUNPATH` for all runtime shared libraries and ships `share/wayland-sessions/bleed.desktop` (`passthru.providedSessions = [ "bleed" ]`) for display managers such as `greetd` / `tuigreet`.
+
+### Development shell
+
+```sh
+nix develop --accept-flake-config -c bash -lc 'export TMPDIR=/tmp; blood pkg fetch'
+nix develop --accept-flake-config -c bash -lc 'export TMPDIR=/tmp; blood check'
+nix develop --accept-flake-config -c bash -lc 'export TMPDIR=/tmp; blood test'
+nix develop --accept-flake-config -c bash -lc 'export TMPDIR=/tmp; BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood test'
+nix develop --accept-flake-config -c bash -lc 'export TMPDIR=/tmp; blood lint bleed'
+nix develop --accept-flake-config -c bash -lc 'export TMPDIR=/tmp; blood build --opt 3 -o ./bleed'
+```
+
+## CLI Quickstart
+
+```sh
+# Hardware, Vulkan 1.3, DRM connectors/modifiers, libinput, and FFI link diagnostics
+bleed doctor
+
+# Nested Wayland window inside your existing compositor (e.g. niri)
+bleed --nested --width 1280 --height 800 --config ~/.config/bleed/config.toml
+
+# Headless Vulkan compositor (e.g. CI or Agent World automation; add --software for Lavapipe)
+bleed --headless --width 1280 --height 800 \
+  --socket bleed-0 --agent-socket bleed-agent-1 --control-socket "$XDG_RUNTIME_DIR/bleed.ctl"
+
+# Bare-metal DRM/KMS session on a TTY (managed by libseat / systemd-logind)
+bleed --kms --config ~/.config/bleed/config.toml
+
+# Print xdg-desktop-portal configuration for XDG_CURRENT_DESKTOP=bleed
+bleed portals-conf
+
+# Run the 12-tool stdio MCP server against a Human or Agent World control socket
+bleed mcp --socket "$XDG_RUNTIME_DIR/bleed-agent-1.ctl"
+
+# Run an embedded PsychoScript automation directly against a World control socket
+bleed eval --socket "$XDG_RUNTIME_DIR/bleed-agent-1.ctl" 'bleed.windows()'
+```
+
+### Connecting `skybleed` to a `bleed` Agent World
+
+```sh
+skybleed --backend bleed --bleed-socket "$XDG_RUNTIME_DIR/bleed-agent-1.ctl" conformance
+skybleed --backend bleed --bleed-socket "$XDG_RUNTIME_DIR/bleed-agent-1.ctl" eval --code '
+  desktop.click(640, 435);
+  desktop.type("hello from skybleed");
+  return desktop.settle();
+'
+```
+
+## Known Limitations & Roadmap
+
+- **Linux `x86_64` only** (Vulkan 1.3, DRM/KMS, `libseat`, `libinput`, `xkbcommon`).
+- **Live bare-metal TTY KMS bringup:** `--kms` atomic modesetting, `libseat` lifecycle, watchdog, and hardware probing (`bleed doctor` on RTX 5070 Ti `DP-4` 4K + `HDMI-A-2` 1080p) are implemented and unit/integration tested; physical multi-monitor TTY2 sign-off and empirical tearing verification are in progress.
+- **Wayland screencopy server protocols:** Offscreen capture and `bleed portals-conf` are wired; full `zwlr_screencopy_manager_v1` / `ext_image_copy_capture_manager_v1` server handlers in `bwl` for `wf-recorder` / `xdg-desktop-portal-wlr` are next.
+- **Pure-Blood Vulkan migration:** `c/vulkan_renderer.c` sits behind `service Renderer` today and is scheduled to migrate to pure-Blood [`bgpu-vk` + `bnaga`](https://github.com/Joseluk/bgpu) WGSL shaders.
+
+## Contributing
+
+Pull requests are welcome, especially for AMD/Intel/multi-GPU DRM/KMS testing, `xdg-desktop-portal` / screencopy integration, NixOS/Home Manager modules, and Wayland client compatibility traces. Run `blood check`, `blood test`, `BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood test`, and `blood lint bleed` before opening a PR.
 
 ## License
 
