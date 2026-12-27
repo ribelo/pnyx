@@ -114,3 +114,123 @@ pub layer DmabufBackend.Vulkan(handle: RendererHandle): bwl.DmabufBackend needs 
         }
     }
 }
+
+priv fn execute_gpu(raw: u64, graph: FrameGraph, draws: OutputDrawList) -> GraphResult needs { BleedVk } fails { RendererError } {
+    let result = GraphResult {}
+    vk_status(BleedVk.execute(raw,graph,draws,mut result))?
+    move result
+}
+
+priv fn shader_failed(mut r: BleedRuntime) needs { BleedVk } {
+    if r.shader_gen.is_none() { return }
+    let _ = BleedVk.clear_user(r.gpu_raw)
+    r.shader_gen = .None
+    r.shader_error = .Some(config_banner("Shader disabled: GPU budget or device failure"))
+    r.dirty = true
+}
+
+priv fn reset_graph(mut r: BleedRuntime) needs { Renderer,BleedVk } fails { RendererError } {
+    Renderer.reset_device(mut r.renderer)?
+    shader_failed(mut r)
+    for p in mut r.agents.portals { p.cached_id = .None }
+    r.dirty = true
+}
+
+priv fn layer_source(mut r: BleedRuntime, w: LiveWindow, source: LayerTexSource, redaction: Option<BlockOut>, fps: u32, mip_levels: u32)
+    -> GraphResult needs { BleedVk } fails { RendererError } {
+    let draws = build_window_offscreen_scene(OutputId { raw: READBACK_OUTPUT },w.id,w.width,w.height,w.buffer,false) ?? fail .InvalidDescriptor
+    let key = LayerTexKey { source,width: w.width,height: w.height,max_fps: fps,redaction }
+    let graph = plan_frame(FramePlanInput { layer: .Some(key),mip_levels })
+    execute_gpu(r.gpu_raw,graph,draws)?
+}
+
+priv fn layer_hidden(r: BleedRuntime, w: LiveWindow, redaction: Option<BlockOut>) -> bool {
+    r.keys.locked || (redaction is .Some(kind) && (w.blocked.contains(kind) || (r.layout.is_blocked_from(w.id,kind) ?? false)))
+}
+
+priv fn live_views(mut r: BleedRuntime, scene: BuiltScene, redaction: Option<BlockOut>) -> Vec<LayerView>
+    needs { BleedVk } fails { RendererError } {
+    let views: Vec<LayerView> = []
+    for (world,rect,z) in scene.portals {
+        let .Some(i) = r.agents.portals.find_index({ p => p.world_id == world }) else { continue }
+        let p = r.agents.portals[i].clone()
+        let .Some(w) = portal_window(r,p) else { continue }
+        if layer_hidden(r,w,redaction) { continue }
+        let valid = p.cached_id is .Some(id) && BleedVk.has_layer(r.gpu_raw,id)
+        let due = r.now.saturating_sub(p.last_update_ns) >= 1000000000/p.max_fps.to_u64()
+        if !valid || p.cached_window != .Some(w.id) || p.cached_size != (w.width,w.height) || p.cached_redaction != redaction ||
+            rect != p.rect || (p.cached_seq != w.damage_seq && due) {
+            let source: LayerTexSource = if p.win_id.is_some() { .Window(w.id.raw) } else { .World(world) }
+            let out = layer_source(mut r,w,source,redaction,p.max_fps,3)?
+            let width = w.width
+            let height = w.height
+            p.cached_id = out.levels.get_cloned(0)
+            for id in out.levels {
+                if width < rect.w || height < rect.h { break }
+                p.cached_id = .Some(id)
+                width /= 2
+                height /= 2
+            }
+            p.rect = rect
+            p.cached_window = .Some(w.id)
+            p.cached_size = (w.width,w.height)
+            p.cached_redaction = redaction
+            p.cached_seq = w.damage_seq
+            p.last_update_ns = r.now
+            r.agents.portals[i] = p.clone()
+        }
+        if p.cached_id is .Some(image) { views.push(LayerView { image,rect,z }) }
+    }
+    if scene.evidence_slot is .Some((ev,rect,z)) && r.windows.find({ w => w.id.raw == ev.win_id && w.buffer != 0 }) is .Some(w) && !layer_hidden(r,w,redaction) {
+        let out = layer_source(mut r,w,.Window(w.id.raw),redaction,0,0)?
+        if out.levels.get_cloned(0) is .Some(image) { views.push(LayerView { image,rect,z,src_rect: .Some(ev.rect) }) }
+    }
+    views
+}
+
+priv fn desktop_graph(mut r: BleedRuntime, scene: BuiltScene, redaction: Option<BlockOut>) -> FrameGraph
+    needs { Renderer,BleedVk } fails { RendererError } {
+    if r.shader_gen is .Some(gen) && Renderer.counters(r.renderer).device_gen != gen { shader_failed(mut r) }
+    let views = live_views(mut r,scene,redaction)?
+    plan_frame(build_frame_plan(r,scene,.Presented,redaction,move views))
+}
+
+priv fn present_scene(mut r: BleedRuntime, scene: BuiltScene, redaction: Option<BlockOut> = .None) -> GraphResult
+    needs { Renderer,BleedVk } fails { RendererError } {
+    let graph = desktop_graph(mut r,scene,redaction)?
+    if graph.tier is .Tier0DirectScanout | .Tier1Flat && graph.redact.is_empty() {
+        return GraphResult { sync_fd: Renderer.submit_output(mut r.renderer,scene.draws)?.sync_fd }
+    }
+    execute_gpu(r.gpu_raw,graph,scene.draws) catch {
+        RendererError.SubmitFailed if graph.user => {
+            shader_failed(mut r)
+            graph.user = false
+            execute_gpu(r.gpu_raw,graph,scene.draws)?
+        }
+        e => fail e,
+    }
+}
+
+// A retry rebuilds the entire dependency chain, not just the sink: no old
+// generation layer handle or cached pipeline survives a device reset.
+priv fn execute_frame_graph(mut r: BleedRuntime, scene: BuiltScene, redaction: Option<BlockOut> = .None) -> GraphResult
+    needs { Renderer,BleedVk } fails { RendererError } {
+    present_scene(mut r,scene,redaction) catch {
+        RendererError.DeviceLost => { reset_graph(mut r)?; present_scene(mut r,scene,redaction)? }
+        e => fail e,
+    }
+}
+
+// The shot scene already substitutes protected bands at construction. The
+// canonical plan collapses to a flat output submission. Verify the bands
+// before submitting, including on capture_frame's device-loss retry.
+priv fn canonical_capture(mut r: BleedRuntime, draws: OutputDrawList) -> CaptureResult needs { Renderer,BleedVk } fails { ControlError } {
+    let block_out = [item.z for item in draws.rects if item.rgba8 == BLOCKED_RGBA]
+    let graph = plan_frame(FramePlanInput { tap: .Canonical,block_out })
+    if graph.tier != .Tier1Flat || draws.quads.any({ q => graph.redact.contains(q.z) }) {
+        fail .CaptureFailed { detail: "invalid canonical scene" }
+    }
+    let sub = submit_frame(mut r.renderer,draws) catch { e => fail .CaptureFailed { detail: "submit: $e" } }
+    BleedVk.close_fd(sub.sync_fd)
+    capture_frame(mut r.renderer,draws) catch { e => fail .CaptureFailed { detail: "capture: $e" } }
+}

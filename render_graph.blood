@@ -7,16 +7,87 @@ pub fn plan_frame(input: FramePlanInput) -> FrameGraph {
     let blur = if canonical { KawaseBlurParams {} } else { input.blur }
     blur.passes = std.num.clamp(blur.passes, 1, 8)
     let decor: Option<SdfDecorStyle> = if canonical || input.opaque_fullscreen { .None } else { input.decor }
+    let decor_items: Vec<(u32, SdfDecorStyle)> = if canonical { [] } else { input.decor_items.clone() }
+    let blur_rects: Vec<(u32, PixelRect)> = if canonical { [] } else { input.blur_rects.clone() }
+    blur_rects.sort_by { a, b => let (x, _) = a; let (y, _) = b; x.cmp(y) }
+    if !blur_rects.is_empty() { blur.enabled = true }
+    let views: Vec<LayerView> = if canonical { [] } else { input.views.clone() }
     let user = !canonical && input.user
     let view_item: Option<LayerView> = if canonical { .None } else { input.view }
     let spectacle = !canonical && (input.transform_3d || input.warp || input.screen_post)
     let composed = blur.enabled || (!canonical && input.backdrop) || user || decor.is_some() || layer.is_some() ||
-        view_item.is_some() || input.blend != .Legacy || input.source_color != sink || sink != ColorDesc {}
+        !views.is_empty() || !decor_items.is_empty() || view_item.is_some() || input.blend != .Legacy || input.source_color != sink || sink != ColorDesc {}
     let tier: RenderTier = if spectacle { .Tier3Spectacle } else if composed { .Tier2Composed }
         else if !canonical && input.opaque_fullscreen && input.surfaces == 1 && !input.hud { .Tier0DirectScanout }
         else { .Tier1Flat }
     FrameGraph { tier, tap: if canonical { .Canonical } else { .Presented }, sink, blur, blur_z: input.blur_z,
-        blur_rect: input.blur_rect, decor, decor_z: input.decor_z, user,
-        redact: if canonical { input.block_out.clone() } else { [] }, layer,
+        blur_rect: if canonical { .None } else { input.blur_rect }, blur_rects, decor_items, views, decor, decor_z: input.decor_z, user,
+        redact: if canonical || input.redaction.is_some() { input.block_out.clone() } else { [] }, layer,
         mip_levels: std.num.min(input.mip_levels, 16), view: view_item }
+}
+
+priv fn has_sdf(d: DecorationConfig) -> bool {
+    d.corner_radius_px > 0.0 || d.border_width_px > 0.0 || d.focus_ring_width_px > 0.0 || d.shadow_radius_px > 0.0 || d.dim_inactive > 0.0
+}
+
+priv fn window_style(d: DecorationConfig, focused: bool) -> SdfDecorStyle {
+    SdfDecorStyle { corner_radius_px: d.corner_radius_px, squircle_power: d.squircle_power, border_width_px: d.border_width_px,
+        border_color_a: if focused { d.active_border_color_a } else { d.inactive_border_color },
+        border_color_b: if focused { d.active_border_color_b } else { d.inactive_border_color }, border_angle_deg: d.active_border_angle_deg,
+        focus_ring_width_px: if focused { d.focus_ring_width_px } else { 0.0 }, focus_ring_color: d.focus_ring_color,
+        shadow_radius_px: d.shadow_radius_px, shadow_offset_x: d.shadow_offset_x, shadow_offset_y: d.shadow_offset_y,
+        shadow_color: d.shadow_color, dim_alpha: if focused { 0.0 } else { d.dim_inactive }, clip_to_geometry: d.clip_to_geometry }
+}
+
+priv fn surface_blur(c: bwl.Compositor, surface: bwl.SurfaceId, rect: PixelRect, z: u32, mut plan: FramePlanInput) -> bool {
+    let .Some(ops) = c.surface_blur_region(surface) else { return false }
+    for layer in c.surface_layers(surface) {
+        if layer.surface != surface { continue }
+        let .Some(buffer) = c.surface_buffer(surface) else { break }
+        let (w,h) = match buffer {
+            .Gpu { width,height,.. } => (width,height),
+            .Shm { width,height,.. } => (width,height),
+        }
+        let (bw,bh) = bwl.upright_size(layer.transform,w,h)
+        let extent = bwl.content_extent(layer.scale,layer.viewport,bw,bh)
+        if extent.width == 0 || extent.height == 0 { break }
+        for area in bwl.shared_rects(.Ops(ops),.Infinite,extent,4096) {
+            let x = area.x.to_u64()*rect.w.to_u64()/extent.width.to_u64()
+            let y = area.y.to_u64()*rect.h.to_u64()/extent.height.to_u64()
+            let right = (area.x+area.width).to_u64()*rect.w.to_u64()/extent.width.to_u64()
+            let bottom = (area.y+area.height).to_u64()*rect.h.to_u64()/extent.height.to_u64()
+            if x >= right || y >= bottom { continue }
+            plan.blur_rects.push((z,PixelRect { x: layout_px(rect.x.to_i64()+x.to_i64()), y: layout_px(rect.y.to_i64()+y.to_i64()),
+                w: (right-x).to_u32(), h: (bottom-y).to_u32() }))
+        }
+        break
+    }
+    true
+}
+
+priv fn build_frame_plan(r: BleedRuntime, scene: BuiltScene, tap: CaptureTap, redaction: Option<BlockOut>, move views: Vec<LayerView>) -> FramePlanInput {
+    let d: view DecorationConfig = r.config.decoration
+    let plan = FramePlanInput { tap, redaction, surfaces: scene.draws.header.quad_count, hud: scene.hud || !scene.portals.is_empty(), views, blur: d.blur }
+    plan.blur.enabled = false
+    for w in scene.windows {
+        if w.redacted { plan.block_out.push(w.z); continue }
+        if tap == .Canonical { continue }
+        if w.fullscreen && w.opacity == 255 { plan.opaque_fullscreen = true }
+        else if has_sdf(d) || (r.shader_gen.is_some() && r.config.shader.slot == .Decoration) {
+            plan.decor_items.push((w.z,window_style(d,w.focused)))
+        }
+        let requested = d.client_blur && surface_blur(r.c,surface_of(w.win_id),w.rect,w.z,mut plan)
+        if !requested && d.blur.enabled && w.opacity < 255 { plan.blur_rects.push((w.z,w.rect)) }
+    }
+    if tap == .Presented && d.client_blur {
+        for (z,surface,rect) in scene.shells { let _ = surface_blur(r.c,surface,rect,z,mut plan) }
+    }
+    if redaction.is_some() {
+        for item in scene.draws.rects {
+            if item.rgba8 == BLOCKED_RGBA && !plan.block_out.contains(item.z) { plan.block_out.push(item.z) }
+        }
+    }
+    plan.blur.enabled = !plan.blur_rects.is_empty()
+    plan.user = r.shader_gen.is_some() && !r.keys.locked && (r.config.shader.slot == .Post || !plan.decor_items.is_empty())
+    plan
 }

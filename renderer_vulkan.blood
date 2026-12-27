@@ -25,6 +25,8 @@ pub service BleedVk {
     priv fn capture(raw: u64, output: u64, x: u32, y: u32, width: u32, height: u32,
         mut event: i32, mut memfd: i32) -> i32
     priv fn execute(raw: u64, graph: FrameGraph, draws: OutputDrawList, mut result: GraphResult) -> i32
+    priv fn clear_user(raw: u64) -> i32
+    priv fn has_layer(raw: u64, id: ResId) -> bool
     priv fn trial(raw: u64, words: [u32], slot: EffectSlot, path: str, budget: u64, mut ns: u64) -> i32
     priv fn layer_read(raw: u64, id: ResId, w: u32, h: u32, mut event: i32, mut memfd: i32) -> i32
     priv fn pool_budget(raw: u64, bytes: u64) -> i32
@@ -255,6 +257,23 @@ priv layer BleedVk.Driver: BleedVk needs { VkDisk, bgpu_vk.Driver, BleedHw, std.
             }
         }
     }
+    fn clear_user(raw: u64) -> i32 {
+        vk_use(table,raw) { mut s =>
+            if s.r.lost { return VK_LOST }
+            // Every user pass waits for its timestamp before returning.
+            s.r.device.d.destroy_pipeline(s.r.device.user)
+            s.r.device.user = bgpu_vk.Pipeline {}
+            s.r.shader_path = ""
+            0i32
+        }
+    }
+    fn has_layer(raw: u64, id: ResId) -> bool {
+        let rc = vk_use(table,raw) { mut s =>
+            let _ = vk_resolve(mut s.r,id) ?? return 4
+            0i32
+        }
+        rc == 0
+    }
     fn trial(raw: u64, words: [u32], slot: EffectSlot, path: str, budget: u64, mut ns: u64) -> i32 {
         vk_use(table,raw) { mut s =>
             try {
@@ -468,9 +487,7 @@ pub layer Renderer.Vulkan(handle: RendererHandle): Renderer needs { BleedVk } {
 /// never replace the monitor output; read their levels through capture_layer.
 pub fn RendererHandle.execute_graph(handle: RendererHandle, graph: FrameGraph, draws: OutputDrawList) -> GraphResult
     needs { BleedVk } fails { RendererError } {
-    let result = GraphResult {}
-    vk_status(BleedVk.execute(handle.raw(),graph,draws,mut result))?
-    move result
+    execute_gpu(handle.raw(),graph,draws)?
 }
 pub fn RendererHandle.capture_layer(handle: RendererHandle, id: ResId, w: u32, h: u32) -> CaptureResult
     needs { BleedVk } fails { RendererError } {
@@ -482,6 +499,10 @@ pub fn RendererHandle.capture_layer(handle: RendererHandle, id: ResId, w: u32, h
 pub fn RendererHandle.pool_budget(handle: RendererHandle, bytes: u64) needs { BleedVk } fails { RendererError } {
     vk_status(BleedVk.pool_budget(handle.raw(),bytes))?
 }
+pub fn RendererHandle.clear_user_shader(handle: RendererHandle) needs { BleedVk } fails { RendererError } {
+    vk_status(BleedVk.clear_user(handle.raw()))?
+}
+
 pub fn RendererHandle.admit_shader(handle: RendererHandle, def: EffectDef, budget_ns: u64, exe: str = "/proc/self/exe", cache_dir: str = "") -> u64
     needs { BleedVk, std.sys.Env, std.sys.Process, std.sys.Fs } fails { RendererError } {
     if !(def.slot is .Post | .Decoration) { fail .InvalidDescriptor }

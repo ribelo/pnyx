@@ -665,6 +665,7 @@ priv struct VkDraw {
     priv pipeline: bgpu_vk.Pipeline = bgpu_vk.Pipeline {}
     priv params: [f32; 20] = [0.0; 20]
     priv crop_uv: bool = false
+    priv uv_override: Option<[f32; 4]> = .None
 }
 priv fn vk_record(v: VkDevice, cmd: bgpu_vk.CommandBuffer, out: VkOutput, items: [VkDraw]) needs { bgpu_vk.Driver } {
     let colors = [bgpu_vk.RenderingAttachmentInfo { image_view: out.gpu.iv, image_layout: bgpu_vk.ImageLayout.COLOR_ATTACHMENT_OPTIMAL,
@@ -711,6 +712,7 @@ priv fn vk_record(v: VkDevice, cmd: bgpu_vk.CommandBuffer, out: VkOutput, items:
             push[6] = rect.width.to_f32() / vp.width
             push[7] = rect.height.to_f32() / vp.height
         }
+        if item.uv_override is .Some(uv) { for i in 0..4u64 { push[4+i] = uv[i] } }
         let bytes: u32 = if item.pipeline.is_null() { 52 } else { 128 }
         if bytes == 52 { push[12] = std.f32.from_bits(item.mode) }
         else { for j in 0..20u64 { push[12+j] = item.params[j] } }
@@ -1136,33 +1138,54 @@ priv fn vk_filter(mut r: VkGpu, src: VkOutput, w: u32, h: u32, params: KawaseBlu
     move dst
 }
 
+priv fn decor_at(g: FrameGraph, z: u32) -> Option<SdfDecorStyle> {
+    if g.decor_items.is_empty() && z == g.decor_z { return g.decor }
+    for (band, style) in g.decor_items { if band == z { return .Some(style) } }
+    .None
+}
+
+priv fn layer_crop(rect: PixelRect, w: u32, h: u32) -> Option<[f32; 4]> {
+    let x = std.num.max(0, rect.x.to_i64())
+    let y = std.num.max(0, rect.y.to_i64())
+    let right = std.num.min(w.to_i64(), rect.x.to_i64() + rect.w.to_i64())
+    let bottom = std.num.min(h.to_i64(), rect.y.to_i64() + rect.h.to_i64())
+    if right <= x || bottom <= y { return .None }
+    .Some([x.to_f32()/w.to_f32(), y.to_f32()/h.to_f32(), (right-x).to_f32()/w.to_f32(), (bottom-y).to_f32()/h.to_f32()])
+}
+
 priv fn vk_graph_scene(mut r: VkGpu, graph: FrameGraph, draws: OutputDrawList, mut foreign: Vec<bgpu_vk.Image>) -> Vec<VkDraw>
     fails { VkFault } {
     let input = vk_draws(r,draws.rects,draws.quads,draws.glyphs,mut foreign)?
     let items: Vec<VkDraw> = []
     for item in input {
         if graph.redact.contains(item.rect.z) {
-            let rect = DrawRect { rgba8: 0x000000ff, ..item.rect }
+            let rect = DrawRect { rgba8: if item.mode == 0 && item.rect.rgba8 == BLOCKED_RGBA { BLOCKED_RGBA } else { 0x000000ff }, ..item.rect }
             items.push(VkDraw { rect, set: r.device.atlas.set, order: item.order })
-        } else if graph.decor is .Some(style) && item.rect.z == graph.decor_z && item.mode != 2 {
+        } else if decor_at(graph,item.rect.z) is .Some(style) && item.mode != 2 {
             if style.shadow_radius_px > 0.0 { items.push(vk_decor(r.device,item,style,true)) }
             items.push(vk_decor(r.device,item,style,false))
         } else { items.push(item.clone()) }
     }
-    if graph.view is .Some(layer) {
+    let views = graph.views.clone()
+    if graph.view is .Some(layer) { views.push(layer) }
+    for layer in views {
+        if graph.redact.contains(layer.z) { continue }
         let src = vk_resolve(mut r,layer.image)?
-        items.push(vk_texture(src,layer.rect,layer.z))
-        items.sort_by { a,b => a.rect.z.cmp(b.rect.z) }
+        let draw = vk_texture(src,layer.rect,layer.z)
+        if layer.src_rect is .Some(rect) {
+            draw.uv_override = layer_crop(rect,src.spec.w,src.spec.h)
+            if draw.uv_override.is_none() { continue }
+        }
+        items.push(move draw)
     }
+    if !views.is_empty() { items.sort_by { a,b => a.rect.z.cmp(b.rect.z) } }
     move items
 }
-priv fn vk_blur(mut r: VkGpu, graph: FrameGraph, w: u32, h: u32, mut items: Vec<VkDraw>)
+priv fn vk_pyramid(mut r: VkGpu, graph: FrameGraph, w: u32, h: u32, items: [VkDraw]) -> VkOutput
     needs { bgpu_vk.Driver, BleedHw } fails { bgpu_vk.Error, VkFault } {
     let b = graph.blur
-    let n: u64 = 0
-    while n < items.len() && items[n].rect.z < graph.blur_z && (!b.xray || items[n].rect.z == 0) { n += 1 }
     let current = vk_acquire(mut r,.Blur,w,h,graph.tap,.None)?
-    vk_pass(r.device,r.graph_batch.cmd,current,items[0..n])
+    vk_pass(r.device,r.graph_batch.cmd,current,items)
     let passes = std.num.clamp(b.passes,1,8)
     for i in 1..=passes {
         current = vk_filter(mut r,current,std.num.max(1,w>>i),std.num.max(1,h>>i),b,false,false,graph.tap,.None)?
@@ -1170,16 +1193,35 @@ priv fn vk_blur(mut r: VkGpu, graph: FrameGraph, w: u32, h: u32, mut items: Vec<
     for i in 1..=passes {
         current = vk_filter(mut r,current,std.num.max(1,w>>(passes-i)),std.num.max(1,h>>(passes-i)),b,true,i==passes,graph.tap,.None)?
     }
-    let rect = graph.blur_rect ?? vk_full(w,h)
-    let panel = vk_texture(current,rect,graph.blur_z)
-    panel.crop_uv = true
+    move current
+}
+// Plan rectangles are sorted by z. Extend the visible prefix strictly up to
+// the next band, so equal-z regions never sample one another.
+priv fn vk_blur(mut r: VkGpu, graph: FrameGraph, w: u32, h: u32, mut items: Vec<VkDraw>)
+    needs { bgpu_vk.Driver, BleedHw } fails { bgpu_vk.Error, VkFault } {
+    let regions = graph.blur_rects.clone()
+    if regions.is_empty() { regions.push((graph.blur_z, graph.blur_rect ?? vk_full(w,h))) }
     let combined: Vec<VkDraw> = []
-    let inserted = false
-    for item in items {
-        if !inserted && item.rect.z >= graph.blur_z { combined.push(panel.clone()); inserted = true }
-        combined.push(item.clone())
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < regions.len() {
+        let (z, _) = regions[i]
+        while n < items.len() && items[n].rect.z < z && (!graph.blur.xray || items[n].rect.z == 0) {
+            combined.push(items[n].clone())
+            n += 1
+        }
+        let src = vk_pyramid(mut r,graph,w,h,combined)?
+        while i < regions.len() {
+            let (band,rect) = regions[i]
+            if !graph.blur.xray && band != z { break }
+            while n < items.len() && items[n].rect.z < band { combined.push(items[n].clone()); n += 1 }
+            let panel = vk_texture(src,rect,band)
+            panel.crop_uv = true
+            combined.push(move panel)
+            i += 1
+        }
     }
-    if !inserted { combined.push(panel) }
+    while n < items.len() { combined.push(items[n].clone()); n += 1 }
     items = move combined
 }
 priv fn vk_post(v: VkDevice, cmd: bgpu_vk.CommandBuffer, src: VkOutput, dst: VkOutput, regions: [PixelRect]) needs { bgpu_vk.Driver } {
@@ -1261,14 +1303,14 @@ priv fn vk_trial(mut r: VkGpu, words: [u32], slot: EffectSlot, path: str, budget
 priv fn vk_execute(mut r: VkGpu, graph: FrameGraph, draws: OutputDrawList, mut result: GraphResult)
     needs { bgpu_vk.Driver, BleedHw, VkDisk } fails { bgpu_vk.Error, VkFault } {
     if r.lost { fail VkFault { code: VK_LOST } }
-result.device_gen = r.generation
+    result.device_gen = r.generation
     let h = draws.header
     if !r.extent(h.width,h.height) || h.rect_count.to_u64() != draws.rects.len() || h.quad_count.to_u64() != draws.quads.len() || h.glyph_count.to_u64() != draws.glyphs.len() { fail VkFault { code: 4 } }
     if graph.user && r.device.user.is_null() { fail VkFault { code: 4 } }
-    if graph.tap == .Canonical && (graph.blur.enabled || graph.view.is_some() || graph.user || graph.decor.is_some()) { fail VkFault { code: 4 } }
+    if graph.tap == .Canonical && (graph.blur.enabled || !graph.views.is_empty() || !graph.decor_items.is_empty() || graph.view.is_some() || graph.user || graph.decor.is_some()) { fail VkFault { code: 4 } }
     r.resources.age += 1
     vk_trim(mut r,r.resources.budget)?
-    if graph.tap == .Presented && graph.layer.is_none() && graph.tier is .Tier0DirectScanout | .Tier1Flat {
+    if graph.redact.is_empty() && graph.tap == .Presented && graph.layer.is_none() && graph.tier is .Tier0DirectScanout | .Tier1Flat {
         vk_submit(mut r,h,draws.rects,draws.quads,draws.glyphs,mut result.sync_fd)?
         return
     }
@@ -1291,7 +1333,7 @@ result.device_gen = r.generation
         if r.shader_slot == .Decoration {
             for item in items {
                 let a = item.rect
-                if a.z == graph.decor_z && item.mode != 2 && item.params[19] == 0.0 {
+                if (if graph.decor_items.is_empty() { a.z == graph.decor_z } else { decor_at(graph,a.z).is_some() }) && !item.crop_uv && item.mode != 2 && item.params[19] == 0.0 {
                     regions.push(PixelRect { x: a.x,y: a.y,w: a.width,h: a.height })
                 }
             }

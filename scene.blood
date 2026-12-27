@@ -17,6 +17,7 @@ pub struct HudButtonSpec {
 }
 
 pub struct HudBannerSpec {
+    pub evidence: Option<EvidenceRect> = .None
     pub text: str
     pub bg_rgba8: u32
     pub fg_rgba8: u32
@@ -34,6 +35,7 @@ pub struct GhostCursorSpec {
 }
 
 pub struct SceneBuildInput {
+    pub sdf: bool = false
     pub output_id: OutputId
     /// Sampled position of the viewport in the active strip, not a delta.
     pub camera_main_px: i32 = 0
@@ -55,7 +57,23 @@ pub struct HudHitRect {
     pub rect: PixelRect
 }
 
+@derive(Copy)
+pub struct WindowBand {
+    pub z: u32
+    pub win_id: WinId
+    pub focused: bool
+    pub fullscreen: bool
+    pub redacted: bool
+    pub rect: PixelRect
+    pub opacity: u32
+}
+
 pub struct BuiltScene {
+    pub windows: Vec<WindowBand> = []
+    pub shells: Vec<(u32,bwl.SurfaceId,PixelRect)> = []
+    pub evidence_slot: Option<(EvidenceRect,PixelRect,u32)> = .None
+    pub portals: Vec<(u64,PixelRect,u32)> = []
+    pub hud: bool = false
     pub draws: OutputDrawList
     pub hud_hits: Vec<HudHitRect> = []
 }
@@ -230,17 +248,19 @@ priv fn scene_buffers(layout: LayoutState, input: SceneBuildInput) -> SceneBuffe
 }
 
 priv fn draw_window(
-    mut d: OutputDrawList, input: SceneBuildInput, buffers: SceneBuffers, id: WinId, r: PixelRect, focused: bool,
+    mut scene: BuiltScene, input: SceneBuildInput, buffers: SceneBuffers, id: WinId, r: PixelRect, focused: bool, fullscreen: bool,
 ) {
     // Unmapped buffers have no content yet. Cull only completely invisible quads:
     // clipping a partial one here would rescale its texture rather than crop it.
     let .Some(index) = buffers.indices.lookup(id) else { return }
-    if r.x.to_i64() >= d.header.width.to_i64() || r.y.to_i64() >= d.header.height.to_i64()
+    if r.x.to_i64() >= scene.draws.header.width.to_i64() || r.y.to_i64() >= scene.draws.header.height.to_i64()
         || r.x.to_i64() + r.w.to_i64() <= 0 || r.y.to_i64() + r.h.to_i64() <= 0 { return }
     let meta: view WindowRenderMeta = input.windows[index]
-    if meta.is_agent_world { d.outline(r, 4, AGENT_RGBA) }
-    if focused { d.outline(r, 2, FOCUS_RGBA) }
-    d.content(r, meta.buffer_id, meta.opacity, buffers.blocked.contains(meta.buffer_id))
+    if meta.is_agent_world { scene.draws.outline(r, 4, AGENT_RGBA) }
+    if focused && (!input.sdf || fullscreen) { scene.draws.outline(r, 2, FOCUS_RGBA) }
+    let redacted = buffers.blocked.contains(meta.buffer_id)
+    scene.windows.push(WindowBand { z: scene.draws.next_z(), win_id: id, focused, fullscreen, redacted, rect: r, opacity: meta.opacity })
+    scene.draws.content(r, meta.buffer_id, meta.opacity, redacted)
 }
 
 priv fn scene_fullscreen(ws: WorkspaceState, policy: FullscreenFloatPolicy) -> Option<FullscreenContext> {
@@ -251,7 +271,7 @@ priv fn scene_fullscreen(ws: WorkspaceState, policy: FullscreenFloatPolicy) -> O
 }
 
 priv fn draw_workspace(
-    mut draws: OutputDrawList, layout: LayoutState, floats: FloatingLayerState, input: SceneBuildInput,
+    mut scene: BuiltScene, layout: LayoutState, floats: FloatingLayerState, input: SceneBuildInput,
     buffers: SceneBuffers, o: OutputState, index: u64,
 ) fails { LayoutError } {
     let ws: view WorkspaceState = o.workspaces[index]
@@ -263,8 +283,8 @@ priv fn draw_workspace(
     let t = scene_transform(o, tiles, offset, input)
     if input.overview_active {
         let frame = t.apply(PixelRect { x: 0, y: 0, w: o.width, h: o.height })
-        draws.solid(padded(frame, 3), if active { FOCUS_RGBA } else { 0x404853ff })
-        draws.solid(frame, input.bg_rgba8)
+        scene.draws.solid(padded(frame, 3), if active { FOCUS_RGBA } else { 0x404853ff })
+        scene.draws.solid(frame, input.bg_rgba8)
     }
     let visible = floats.visible_on(o.id, ws.id, fullscreen)
     let focus: Option<WinId> = .None
@@ -275,8 +295,8 @@ priv fn draw_workspace(
             if visible.any({ w => floats.focused_floating == .Some(w.win_id) }) { focus = floats.focused_floating }
         }
     }
-    for (id, rect) in tiles { draw_window(mut draws, input, buffers, id, t.apply(rect), focus == .Some(id)) }
-    for w in visible { draw_window(mut draws, input, buffers, w.win_id, t.apply(w.rect), focus == .Some(w.win_id)) }
+    for (id, rect) in tiles { draw_window(mut scene, input, buffers, id, t.apply(rect), focus == .Some(id), fullscreen is .Some(f) && f.win_id == id) }
+    for w in visible { draw_window(mut scene, input, buffers, w.win_id, t.apply(w.rect), focus == .Some(w.win_id), false) }
 }
 
 /// The atlas uses ASCII codes as cell indices. Each Unicode scalar outside
@@ -307,6 +327,7 @@ priv fn OutputDrawList.label(mut d: OutputDrawList, text: str, x: i32, y: i32, r
 
 /// Wrap buttons onto new rows instead of placing hits outside the output.
 priv fn draw_hud(mut scene: BuiltScene, banners: Vec<HudBannerSpec>) {
+    if !banners.is_empty() { scene.hud = true }
     let width = scene.draws.header.width
     let margin = std.num.min(8u32, width / 4)
     let room = width - 2 * margin
@@ -335,6 +356,17 @@ priv fn draw_hud(mut scene: BuiltScene, banners: Vec<HudBannerSpec>) {
             x += w + 8
         }
         y = y.saturating_add(40)
+        if b.evidence is .Some(ev) && room >= 8 {
+            let slot = PixelRect { x: margin.to_i32(), y: y.saturating_add(6), w: std.num.min(160, room), h: 96 }
+            scene.draws.solid(PixelRect { h: 110, y, ..row }, b.bg_rgba8)
+            scene.draws.solid(padded(slot,2),FOCUS_RGBA)
+            let z = scene.draws.next_z()
+            scene.draws.solid(slot,BLOCKED_RGBA)
+            scene.evidence_slot = .Some((ev,slot,z+1))
+            let id = ev.win_id
+            let _ = scene.draws.label("Evidence W$id",slot.x+172,y.saturating_add(44),FOCUS_RGBA,room.saturating_sub(172)/16)
+            y = y.saturating_add(110)
+        }
     }
 }
 
@@ -360,12 +392,24 @@ pub fn build_output_scene(layout: LayoutState, floats: FloatingLayerState, input
     let buffers = scene_buffers(layout, input)?
     if o.active_workspace >= o.workspaces.len() { fail .InvalidMode }
     if input.overview_active {
-        if o.active_workspace > 0 { draw_workspace(mut scene.draws, layout, floats, input, buffers, o, o.active_workspace - 1)? }
-        if o.active_workspace + 1 < o.workspaces.len() { draw_workspace(mut scene.draws, layout, floats, input, buffers, o, o.active_workspace + 1)? }
+        if o.active_workspace > 0 { draw_workspace(mut scene, layout, floats, input, buffers, o, o.active_workspace - 1)? }
+        if o.active_workspace + 1 < o.workspaces.len() { draw_workspace(mut scene, layout, floats, input, buffers, o, o.active_workspace + 1)? }
     }
-    draw_workspace(mut scene.draws, layout, floats, input, buffers, o, o.active_workspace)?
+    draw_workspace(mut scene, layout, floats, input, buffers, o, o.active_workspace)?
     for ghost in input.ghost_cursors { draw_ghost(mut scene.draws, ghost) }
     draw_hud(mut scene, input.hud_banners)
     scene.draws.finish()?
     scene
+}
+
+priv fn portal_frame(mut scene: BuiltScene, world: u64, rect: PixelRect, active: bool) {
+    let color: u32 = if active { FOCUS_RGBA } else { AGENT_RGBA }
+    let strip = PixelRect { y: rect.y - 20, h: 20, ..rect }
+    scene.draws.solid(padded(PixelRect { y: strip.y, h: rect.h+20, ..rect },2),color)
+    scene.draws.solid(strip,0x1b262eff)
+    let mode = if active { "TAKEOVER" } else { "READ-ONLY" }
+    let z = scene.draws.next_z()
+    push_hud_text(mut scene.draws.glyphs,"PORTAL W$world / $mode",strip.x+6,strip.y+6,1,color,z)
+    scene.draws.solid(rect,BLOCKED_RGBA)
+    scene.portals.push((world,rect,scene.draws.next_z()))
 }

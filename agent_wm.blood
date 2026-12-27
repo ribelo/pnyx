@@ -206,7 +206,25 @@ priv struct PermissionHudQueue {
     priv audit: Vec<AgentAuditEvent> = []
 }
 
+priv struct PinnedPortal {
+    priv world_id: u64
+    priv win_id: Option<u64>
+    priv max_fps: u32
+    priv rect: PixelRect = PixelRect { x: 0, y: 0, w: 0, h: 0 }
+    priv last_update_ns: u64 = 0
+    priv last_vblank_ns: u64 = 0
+    priv cached_id: Option<ResId> = .None
+    priv cached_size: (u32,u32)
+    priv cached_window: Option<WinId> = .None
+    priv cached_seq: u64 = 0
+    priv cached_redaction: Option<BlockOut> = .None
+}
+
 priv struct AgentWmState {
+    priv portals: Vec<PinnedPortal> = []
+    priv portal_takeover: Option<u64> = .None
+    priv portal_target: Option<WinId> = .None
+    priv portal_escape: bool = false
     /// The sockets the open Agent Worlds were asked for by. Empty while agents are off.
     priv names: Vec<str> = []
     priv visuals: Vec<AgentVisualState> = []
@@ -254,7 +272,7 @@ priv fn hud_banners(q: PermissionHudQueue) -> Vec<HudBannerSpec> {
     for label in ["Allow once", "Session", "Always", "Deny"] {
         buttons.push(HudButtonSpec { label: label.clone(), fg_rgba8: 0xffffffff, bg_rgba8: if label == "Deny" { 0x67303aff } else { 0x415460ff } })
     }
-    [HudBannerSpec { text: "Ask (1/${q.pending.len()}): World ${req.world_id.raw} ${req.action} ${req.app_id}", buttons,
+    [HudBannerSpec { evidence: req.evidence, text: "Ask (1/${q.pending.len()}): World ${req.world_id.raw} ${req.action} ${req.app_id}", buttons,
         bg_rgba8: 0x262c34ff, fg_rgba8: 0xffffffff }]
 }
 
@@ -377,6 +395,7 @@ priv fn abandon_client(mut r: BleedRuntime, client: ClientId) {
     let locked = r.agents.controller.state.is_client_locked(client)
     let _ = end_takeover(mut r.agents.controller, client)
     if !locked { return }
+    if r.agents.portal_target is .Some(win) && agent_client(r,win).is_none() { clear_portal(mut r) }
     if r.agents.peek is .Some(world) && !(r.windows.any { w => w.world == world }) { r.agents.peek = .None }
     audit_agent(mut r.agents.queue, .TakeoverEnded { client_id: client.raw })
     r.dirty = true
@@ -415,6 +434,9 @@ priv fn agent_scene(r: BleedRuntime, move input: SceneBuildInput) -> BuiltScene 
     let o: view OutputState = r.layout.outputs[holding_output(r.layout, input.output_id)?]
     let slots = agent_slots(r, o)
     let banners = hud_banners(r.agents.queue)
+    for banner in mut banners {
+        if banner.evidence is .Some(ev) && !(r.windows.any { w => w.id.raw == ev.win_id && w.buffer != 0 }) { banner.evidence = .None }
+    }
     for banner in std.mem.take(mut input.hud_banners) { banners.push(banner.clone()) }
     let scene = desktop_scene(r, input.clone())?
     let z = (scene.draws.rects.len() + scene.draws.quads.len()).to_u32()
@@ -441,6 +463,15 @@ priv fn agent_scene(r: BleedRuntime, move input: SceneBuildInput) -> BuiltScene 
         }
     }
     for ghost in input.ghost_cursors { draw_ghost(mut scene.draws, ghost) }
+    if !r.overview && r.agents.peek.is_none() && o.id == home_output(r.layout) {
+        for i in 0..r.agents.portals.len() {
+            let portal: view PinnedPortal = r.agents.portals[i]
+            let .Some(win) = portal_window(r,portal) else { continue }
+            let rect = portal_rect(o,i,r.agents.portals.len())
+            if rect.w == 0 || rect.h == 0 { continue }
+            portal_frame(mut scene,portal.world_id,rect,r.agents.portal_target == .Some(win.id))
+        }
+    }
     draw_hud(mut scene, banners)
     scene.draws.header.rect_count = scene.draws.rects.len().to_u32()
     scene.draws.header.quad_count = scene.draws.quads.len().to_u32()
@@ -486,6 +517,7 @@ priv fn animate_agents(r: BleedRuntime) -> bool {
 }
 
 priv fn agent_keyboard(r: BleedRuntime) -> Option<WinId> {
+    if !r.keys.locked && r.agents.portal_target is .Some(id) && agent_client(r,id) is .Some(client) && peek_pointer_allowed(r.agents.controller,client) { return .Some(id) }
     if r.config.agents.enabled && !r.keys.locked && !r.overview && r.agents.peek is .Some(world) {
         if agent_focus(r, world) is .Some(win) && agent_client(r, win) is .Some(client) && peek_pointer_allowed(r.agents.controller, client) {
             return .Some(win)
@@ -494,7 +526,7 @@ priv fn agent_keyboard(r: BleedRuntime) -> Option<WinId> {
     desktop_keyboard(r)
 }
 
-priv fn agent_pointer(mut r: BleedRuntime, event: bwl.ClientEvent) -> bool needs { bwl.SocketIo } fails { bwl.CompositorError } {
+priv fn agent_pointer(mut r: BleedRuntime, event: bwl.ClientEvent) -> bool needs { bwl.SocketIo, bwl.ScmSys } fails { bwl.CompositorError } {
     if r.keys.locked { return false }
     let pos = r.pointer
     if event is .PointerButton { button, pressed: false, .. } && r.agents.eaten.contains(button) {
@@ -512,6 +544,7 @@ priv fn agent_pointer(mut r: BleedRuntime, event: bwl.ClientEvent) -> bool needs
         }
         return true
     }
+    if portal_pointer(mut r,event)? { return true }
     for o in r.layout.outputs {
         if !o.connected { continue }
         let offset = output_origin(r.layout, o.id)
@@ -547,7 +580,7 @@ priv fn guarded_input(mut ctx: AgentWorldCtx, id: WinId, payload: str) -> Option
     .None
 }
 
-priv fn agent_input(mut r: BleedRuntime, world: u64, target: Option<WinId>, req: ControlInputRequest)
+priv fn agent_input(mut r: BleedRuntime, world: u64, target: Option<WinId>, req: ControlInputRequest, guard: Option<PixelRect> = .None)
     needs { bwl.SocketIo } fails { ControlError } {
     if !r.config.agents.enabled || world == 1 { fail .UnknownWorld { world_id: world } }
     let .Some(i) = r.agents.visuals.find_index({ v => v.world == world }) else { fail .UnknownWorld { world_id: world } }
@@ -567,6 +600,7 @@ priv fn agent_input(mut r: BleedRuntime, world: u64, target: Option<WinId>, req:
     let ctx = agent_context(r.agents, r.config.agents, world, operation)
     ctx.windows.push(move meta)
     let error = guarded_input(mut ctx, id, payload)
+    for pending in mut ctx.pending { pending.evidence = window_evidence(window,guard) }
     if !ctx.pending.is_empty() { r.dirty = true }
     finish_gate(mut r.agents.queue, ctx, operation, error)?
     if req is .PointerMotion { x, y, .. } && !(x.abs() <= 8_000_000.0 && y.abs() <= 8_000_000.0) {
@@ -710,6 +744,7 @@ priv fn rehome_transition(mut r: BleedRuntime, id: WinId, to: Option<u64>, human
             rehome_desktop(mut r, target)?
         } catch { e => fail .BackendFailed { detail: "rehome reflow: $e" } }
     }
+    if (moved || !human) && r.agents.portal_target is .Some(active) && members.contains(active) { clear_portal(mut r) }
     r.agents.controller = move controller
     if dest != 1 { set_agent_focus(mut r, dest, .Some(id)) }
     r.drag = .None
@@ -787,7 +822,7 @@ priv fn check_action_principal(caller: u64, steps: [BleedAction]) fails { Contro
     if caller == 1 { return }
     for step in steps {
         match step {
-            .ResolvePermission { .. } | .SwitchVt { .. } | .Takeover | .Release | .EnterSubmap { .. } |
+            .ResolvePermission { .. } | .SwitchVt { .. } | .PinPortal { .. } | .UnpinPortal { .. } | .Takeover | .Release | .EnterSubmap { .. } |
             .ExitSubmap | .RunScript { .. } => fail .InvalidParams { detail: "human control required" },
             .Spawn { world_id, .. } if world_id != caller => fail .UnknownWorld { world_id },
             _ => (),
@@ -816,7 +851,9 @@ priv fn gate_action(mut r: BleedRuntime, action: AgentActionKind, id: Option<Win
     if level == .Ask {
         let req_id = ctx.next_req_id
         ctx.next_req_id = req_id.checked_add(1) catch { std.Overflow { .. } => fail .BackendFailed { detail: "request IDs exhausted" } }
-        ctx.pending.push(PermissionRequest { req_id, world_id: ctx.caller_world, action, app_id: target.app_id.clone(), win_id: id })
+        let evidence: Option<EvidenceRect> = .None
+        if id is .Some(win) && r.windows.find({ w => w.id == win }) is .Some(window) { evidence = window_evidence(window,.None) }
+        ctx.pending.push(PermissionRequest { req_id, world_id: ctx.caller_world, action, app_id: target.app_id.clone(), win_id: id, evidence })
         error = .Some(.PendingPermission { req_id })
         r.dirty = true
     }
@@ -1014,6 +1051,8 @@ priv fn close_agent_world(mut r: BleedRuntime, world: u64, mut poller: std.sys.P
     r.worlds.retain { w => w.world_id != world }
     r.pending_tokens.retain { t => t.0 != world }
     r.agents.visuals.retain { v => v.world != world }
+    r.agents.portals.retain { p => p.world_id != world }
+    if r.agents.portal_takeover == .Some(world) { clear_portal(mut r) }
     r.agents.queue.pending.retain { p => p.request.world_id.raw != world }
     r.agents.queue.once.retain { p => p.request.world_id.raw != world }
     r.agents.queue.handoffs.retain { p => p.world_id.raw != world }
@@ -1131,4 +1170,79 @@ priv fn save_agent_grants(mut q: PermissionHudQueue, worlds: Vec<ControlWorldInf
 
 priv fn agent_rpc_error(req: jsonrpc.Request, err: ControlError, mut out: std.bytes.Bytes) {
     jsonrpc.encode_error_into(req.id, control_error_to_rpc(err), mut out)
+}
+
+priv fn window_evidence(w: LiveWindow, crop: Option<PixelRect>) -> Option<EvidenceRect> {
+    .Some(EvidenceRect { win_id: w.id.raw, rect: crop ?? vk_full(w.width,w.height) })
+}
+
+priv fn portal_window(r: BleedRuntime, p: PinnedPortal) -> Option<LiveWindow> {
+    let target: Option<WinId> = if p.win_id is .Some(id) { .Some(WinId { raw: id }) } else if r.agents.portal_takeover == .Some(p.world_id) {
+        r.agents.portal_target
+    } else { agent_focus(r,p.world_id) }
+    r.windows.find { w => w.world == p.world_id && w.buffer != 0 && target == .Some(w.id) }
+}
+
+priv fn portal_rect(o: OutputState, index: u64, count: u64) -> PixelRect {
+    let w = std.num.min(360,o.width/3)
+    let h = std.num.min(std.num.min(225,o.height/3),(o.height.to_u64()/std.num.max(1,count)).to_u32().saturating_sub(36))
+    PixelRect { x: layout_px(o.width.to_i64()-w.to_i64()-12), y: layout_px(o.height.to_i64()-12-h.to_i64()-index.to_i64()*(h.to_i64()+32)), w,h }
+}
+
+priv fn clear_portal(mut r: BleedRuntime) {
+    r.agents.portal_takeover = .None
+    r.agents.portal_target = .None
+    r.dirty = true
+}
+
+priv fn release_portal(mut r: BleedRuntime) needs { bwl.SocketIo, bwl.ScmSys } {
+    let .Some(id) = r.agents.portal_target else { return }
+    let _ = rehome_transition(mut r,id,.None,false) ?? 0
+    clear_portal(mut r)
+    focus_keyboard(mut r)
+}
+
+priv fn portal_pointer(mut r: BleedRuntime, event: bwl.ClientEvent) -> bool needs { bwl.SocketIo,bwl.ScmSys } fails { bwl.CompositorError } {
+    if r.agents.portals.is_empty() || r.overview || r.agents.peek.is_some() { return false }
+    let output = home_output(r.layout)
+    let .Some(o) = r.layout.outputs.find({ item => item.id == output }) else { return false }
+    for i in 0..r.agents.portals.len() {
+        let p = r.agents.portals[i].clone()
+        let rect = portal_rect(o,i,r.agents.portals.len())
+        let slot = PixelRect { x: rect.x.saturating_add(output_origin(r.layout,output)), ..rect }
+        let .Some(win) = portal_window(r,p) else { continue }
+        let .Some(client) = agent_client(r,win.id) else { continue }
+        let dragging = r.agents.portal_target == .Some(win.id) && r.agents.controller.held.any({ h => h.client == client && !h.buttons.is_empty() })
+        if !dragging && !contains_point(slot,r.pointer) { continue }
+        if r.agents.portal_target != .Some(win.id) {
+            if !(event is .PointerButton { pressed: true,.. }) { return true }
+            release_portal(mut r)
+            let _ = rehome_transition(mut r,win.id,.None,true) ?? return true
+            r.agents.peek = .None
+            r.agents.portal_takeover = .Some(p.world_id)
+            r.agents.portal_target = .Some(win.id)
+            r.dirty = true
+        }
+        let x = bwl.Fixed.from_f64((r.pointer.x-slot.x.to_f64())*win.width.to_f64()/std.num.max(1,slot.w).to_f64())
+        let y = bwl.Fixed.from_f64((r.pointer.y-slot.y.to_f64())*win.height.to_f64()/std.num.max(1,slot.h).to_f64())
+        let time = runtime_ms(r)
+        let surface = surface_of(win.id)
+        match event {
+            .PointerButton { button,pressed,.. } => {
+                r.c.inject_pointer_button(surface,time,button,pressed,x,y)?
+                record_held(mut r.agents.controller,client,win.id,.PointerButton { world_id: p.world_id,button,pressed })
+            }
+            .PointerScroll { dx,dy,.. } => r.c.inject_pointer_scroll(surface,time,dx,dy,x,y)?,
+            _ => r.c.inject_pointer_move(surface,time,x,y)?,
+        }
+        return true
+    }
+    false
+}
+
+priv fn portal_visible(r: BleedRuntime, w: LiveWindow) -> bool {
+    for p in r.agents.portals {
+        if p.world_id == w.world && portal_window(r,p) is .Some(target) && target.id == w.id { return true }
+    }
+    false
 }

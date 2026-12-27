@@ -276,6 +276,7 @@ priv fn kms_repeat(mut k: KmsRuntime, focus: Option<WinId>, now_ms: u64) -> Opti
 }
 
 priv struct KmsScene {
+    priv graph: FrameGraph = plan_frame(FramePlanInput { opaque_fullscreen: true,surfaces: 1 })
     priv draws: OutputDrawList
     priv candidate: ScanoutCandidate = ScanoutCandidate { surfaces: 0, fullscreen: false, opaque: false,
         width: 0, height: 0, fourcc: 0, modifier: DRM_FORMAT_MOD_INVALID }
@@ -330,7 +331,7 @@ priv fn kms_frame(mut h: KmsHead, card: SeatDevice, mut renderer: RendererState,
         scene.candidate.overlays = true
     }
     let fb: u32 = 0
-    if scene.window.is_some() && can_direct_scanout(scene.candidate, h.connector, h.mode) {
+    if scene.graph.tier == .Tier0DirectScanout && scene.window.is_some() && can_direct_scanout(scene.candidate, h.connector, h.mode) {
         fb = KmsIo.client(card.fd, scene.buffer, scene.candidate)
     }
     let direct = fb != 0
@@ -342,7 +343,7 @@ priv fn kms_frame(mut h: KmsHead, card: SeatDevice, mut renderer: RendererState,
         let id = kms_slot(h) + h.slot
         scene.draws.header.output_id = id
         fb = KmsIo.target(card.fd, id, h.mode, h.connector)?
-        fence = Renderer.submit_output(mut renderer, scene.draws)?.sync_fd
+        fence = Renderer.submit_output(mut renderer,scene.draws)?.sync_fd
     }
     let commit = ScanoutCommit { crtc_id: h.clock.crtc_id, mode: if h.modeset { .Some(h.mode) } else { .None },
         fb_id: fb, cursor: if software { .None } else { plan.hardware_cursor }, async_flip: plan.async_flip, in_fence_fd: fence }
@@ -498,11 +499,12 @@ priv fn kms_cursor(mut h: KmsHead, raw: u64, fd: i32, mut renderer: RendererStat
     h.cursor = .Some(CursorCommit { fb_id: fb, x: 0, y: 0, width: w, height })
 }
 
-priv fn kms_build(mut r: BleedRuntime, h: KmsHead) -> KmsScene fails { LayoutError } {
+priv fn kms_build(mut r: BleedRuntime, h: KmsHead) -> KmsScene needs { Renderer,BleedVk } fails { LayoutError,RendererError } {
     let built = frame_scene(mut r, h.id)?
     let origin = output_origin(r.layout, h.id)
     let edge = origin.saturating_add(h.mode.width.to_i32())
-    let frame = KmsScene { draws: built.draws }
+    let graph = desktop_graph(mut r,built,.None)?
+    let frame = KmsScene { graph, draws: built.draws }
     if r.pointer.x >= origin.to_f64() && r.pointer.x < edge.to_f64() {
         let cursor = h.cursor ?? CursorCommit { fb_id: 0, x: 0, y: 0, width: 12, height: 12 }
         cursor.x = (r.pointer.x - origin.to_f64()).to_i32()
@@ -584,7 +586,7 @@ priv fn kms_redraw(mut k: KmsRuntime, mut r: BleedRuntime, raw: u64)
         let awake = !k.paused && !r.keys.locked && (k.heads.any { h => h.id == display && !h.sleeping })
         for w in r.windows {
             if w.world == 1 { continue }
-            let visible = awake && (r.overview || r.agents.peek == .Some(w.world)) && agent_focus(r, w.world) == .Some(w.id)
+            let visible = awake && ((r.overview || r.agents.peek == .Some(w.world)) && agent_focus(r, w.world) == .Some(w.id) || portal_visible(r,w))
             r.c.set_window_visible(surface_of(w.id), visible) ?? ()
         }
     }
@@ -607,7 +609,11 @@ priv fn kms_redraw(mut k: KmsRuntime, mut r: BleedRuntime, raw: u64)
             let surface = surface_of(w.id)
             if r.c.surface_commit(surface) is .Some(commit) { shown.push((surface, commit)) }
         }
-        if kms_frame(mut h, card, mut r.renderer, move scene, r.now)?.is_some() {
+        let graph = scene.graph.clone()
+        let committed = provide { Renderer.Scanout(raw,graph) } {
+            kms_frame(mut h, card, mut r.renderer, move scene, r.now)?.is_some()
+        }
+        if committed {
             h.presentations = move shown
             cast_touch(mut r.casts, h.id.raw)
             if h.fence < 0 { kms_present(mut h, mut r) }
@@ -672,10 +678,11 @@ priv layer SeatDriver(node: DrmNode): DisplayDriver needs { Display, Session, In
         kms_redraw(mut k, mut r, raw) catch {
             RendererError.DeviceLost => {
                 k.lost = true
-                Renderer.reset_device(mut r.renderer)?
+                reset_graph(mut r)?
                 k.lost = false
                 for h in mut k.heads { h.dirty = true; h.modeset = true }
             }
+            RendererError.SubmitFailed if r.shader_gen.is_some() => { shader_failed(mut r); kms_redraw(mut k,mut r,raw)? }
             DisplayError.DeviceLost | DisplayError.ModesetFailed => k.next_probe_ms = 0,
             e => fail e,
         }
@@ -711,4 +718,15 @@ priv fn run_kms(cfg: KmsConfig)
             provide { SeatDriver(node) } { drive_desktop(cfg.desktop, handle, signals, std.sync.Atomic.new(false))? }
         }
     }
+}
+
+// Bind only the output submission. KMS still owns target allocation, the
+// direct-scanout decision and the atomic fence, including the cursor quad.
+priv layer Renderer.Scanout(raw: u64, graph: FrameGraph): Renderer needs { Renderer,BleedVk } {
+    fn submit_output(mut state: RendererState, draws: OutputDrawList) -> RenderSubmission fails { RendererError } {
+        if graph.tier is .Tier0DirectScanout | .Tier1Flat { return Renderer.submit_output(mut state,draws)? }
+        let result = execute_gpu(raw,graph,draws)?
+        RenderSubmission { sync_fd: result.sync_fd,device_gen: result.device_gen }
+    }
+..
 }

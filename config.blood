@@ -57,7 +57,38 @@ pub struct HooksConfig {
     pub on_focus_change: Option<str> = .None
 }
 
+@derive(std.Eq, std.Show)
+pub struct DecorationConfig {
+    pub corner_radius_px: f32 = 0.0
+    pub squircle_power: f32 = 2.0
+    pub border_width_px: f32 = 0.0
+    pub active_border_color_a: u32 = 0x89b4faff
+    pub active_border_color_b: u32 = 0xcba6f7ff
+    pub active_border_angle_deg: f32 = 45.0
+    pub inactive_border_color: u32 = 0x45475aff
+    pub focus_ring_width_px: f32 = 0.0
+    pub focus_ring_color: u32 = 0x98b5caff
+    pub shadow_radius_px: f32 = 0.0
+    pub shadow_offset_x: f32 = 0.0
+    pub shadow_offset_y: f32 = 6.0
+    pub shadow_color: u32 = 0x00000088
+    pub dim_inactive: f32 = 0.0
+    pub clip_to_geometry: bool = true
+    pub blur: KawaseBlurParams = KawaseBlurParams {}
+    /// A client may opt in unless enabled=false was explicit.
+    pub client_blur: bool = true
+}
+
+@derive(std.Eq, std.Show)
+pub struct ShaderConfig {
+    pub slot: EffectSlot = .Post
+    pub path: Option<str> = .None
+    pub budget_ms: f32 = 4.0
+}
+
 pub struct BleedConfig {
+    pub decoration: DecorationConfig = DecorationConfig {}
+    pub shader: ShaderConfig = ShaderConfig {}
     pub hooks: HooksConfig = HooksConfig {}
     pub agents: AgentsConfig = AgentsConfig {}
     pub outputs: Vec<OutputConfig> = []
@@ -145,6 +176,83 @@ priv fn config_number(value: toml.Value, path: str) -> f64 fails { ConfigError }
         .Float(v) => v,
         .Int(v) => v.to_f64(),
         _ => fail config_problem(path, "expected a number"),
+    }
+}
+
+priv fn effect_number(value: toml.Value, path: str, low: f64, high: f64) -> f32 fails { ConfigError } {
+    let x = config_number(value,path)?
+    if !(x >= low && x <= high) { fail config_problem(path,"expected $low..$high") }
+    x.to_f32()
+}
+
+priv fn effect_color(value: toml.Value, path: str) -> u32 fails { ConfigError } {
+    if value is .Int(_) { return config_uint(value,path,0,std.u32.MAX)? }
+    let text = config_text(value,path)?
+    if !text.starts_with("#") || (text.len() != 7 && text.len() != 9) { fail config_problem(path,"expected #RRGGBB or #RRGGBBAA") }
+    let rgba: u32 = 0
+    for i in 1..text.len() {
+        let .Some(n) = std.enc.hex_nibble(text.byte(i)) else { fail config_problem(path,"expected hex digit") }
+        rgba = (rgba << 4) | n.to_u32()
+    }
+    if text.len() == 7 { (rgba << 8) | 255 } else { rgba }
+}
+
+priv fn parse_blur(value: toml.Value, mut d: DecorationConfig) fails { ConfigError } {
+    for e in config_table(value,"decoration.blur")? {
+        let path = "decoration.blur.${e.key}"
+        match e.key {
+            "enabled" => { d.blur.enabled = config_bool(e.value,path)?; d.client_blur = d.blur.enabled }
+            "xray" => d.blur.xray = config_bool(e.value,path)?,
+            "passes" => d.blur.passes = config_uint(e.value,path,1,8)?,
+            "size" => d.blur.size = effect_number(e.value,path,0.0,128.0)?,
+            "contrast" => d.blur.contrast = effect_number(e.value,path,0.0,16.0)?,
+            "brightness" => d.blur.brightness = effect_number(e.value,path,0.0,16.0)?,
+            "vibrancy" => d.blur.vibrancy = effect_number(e.value,path,0.0,1.0)?,
+            "vibrancy_darkness" => d.blur.vibrancy_darkness = effect_number(e.value,path,0.0,1.0)?,
+            "noise" => d.blur.noise = effect_number(e.value,path,0.0,1.0)?,
+            _ => fail unknown_field(path),
+        }
+    }
+}
+
+priv fn parse_decoration(value: toml.Value, mut d: DecorationConfig) fails { ConfigError } {
+    for e in config_table(value,"decoration")? {
+        let path = "decoration.${e.key}"
+        match e.key {
+            "blur" => parse_blur(e.value,mut d)?,
+            "corner_radius_px" => d.corner_radius_px = effect_number(e.value,path,0.0,4096.0)?,
+            "squircle_power" => d.squircle_power = effect_number(e.value,path,2.0,8.0)?,
+            "border_width_px" => d.border_width_px = effect_number(e.value,path,0.0,4096.0)?,
+            "active_border_color_a" => d.active_border_color_a = effect_color(e.value,path)?,
+            "active_border_color_b" => d.active_border_color_b = effect_color(e.value,path)?,
+            "active_border_angle_deg" => d.active_border_angle_deg = effect_number(e.value,path,-360.0,360.0)?,
+            "inactive_border_color" => d.inactive_border_color = effect_color(e.value,path)?,
+            "focus_ring_width_px" => d.focus_ring_width_px = effect_number(e.value,path,0.0,4096.0)?,
+            "focus_ring_color" => d.focus_ring_color = effect_color(e.value,path)?,
+            "shadow_radius_px" => d.shadow_radius_px = effect_number(e.value,path,0.0,4096.0)?,
+            "shadow_offset_x" => d.shadow_offset_x = effect_number(e.value,path,-4096.0,4096.0)?,
+            "shadow_offset_y" => d.shadow_offset_y = effect_number(e.value,path,-4096.0,4096.0)?,
+            "shadow_color" => d.shadow_color = effect_color(e.value,path)?,
+            "dim_inactive" => d.dim_inactive = effect_number(e.value,path,0.0,1.0)?,
+            "clip_to_geometry" => d.clip_to_geometry = config_bool(e.value,path)?,
+            _ => fail unknown_field(path),
+        }
+    }
+}
+
+priv fn parse_shader(value: toml.Value, mut shader: ShaderConfig) fails { ConfigError } {
+    for e in config_table(value,"shader")? {
+        let path = "shader.${e.key}"
+        match e.key {
+            "path" => shader.path = .Some(config_name(e.value,path)?),
+            "budget_ms" => shader.budget_ms = effect_number(e.value,path,0.1,50.0)?,
+            "slot" => shader.slot = match config_name(e.value,path)? {
+                "post" => .Post,
+                "decoration" => .Decoration,
+                _ => fail config_problem(path,"expected post or decoration"),
+            },
+            _ => fail unknown_field(path),
+        }
     }
 }
 
@@ -357,6 +465,24 @@ priv fn action_id(value: toml.Value, path: str) -> u64 fails { ConfigError } {
 
 priv fn config_command(tag: str, value: toml.Value, path: str) -> BleedAction fails { ConfigError } {
     let command = tag.replace("_", "-")
+    if command == "pin-portal" || command == "unpin-portal" {
+        let world_id: u64 = 0
+        let win_id: Option<u64> = .None
+        let max_fps: u32 = 15
+        if value is .Table(entries) {
+            for e in entries {
+                match e.key {
+                    "world_id" => world_id = action_id(e.value,path)?,
+                    "win_id" if command == "pin-portal" => win_id = .Some(action_id(e.value,path)?),
+                    "max_fps" if command == "pin-portal" => max_fps = config_uint(e.value,path,1,60)?,
+                    _ => fail unknown_field(path),
+                }
+            }
+        } else { world_id = action_id(value,path)? }
+        if world_id < 2 { fail config_problem(path,"expected an Agent World") }
+        if command == "unpin-portal" { return .UnpinPortal { world_id } }
+        return .PinPortal { world_id,win_id,max_fps }
+    }
     if value is .Table(entries) {
         if command == "spawn" {
             let world_id = 1u64
@@ -564,6 +690,8 @@ pub fn parse_bleed_config(toml_text: str) -> BleedConfig fails { ConfigError } {
     let has_binds = false
     for e in config_table(root, "root")? {
         match e.key {
+            "decoration" => parse_decoration(e.value,mut cfg.decoration)?,
+            "shader" => parse_shader(e.value,mut cfg.shader)?,
             "hooks" => {
                 for hook in config_table(e.value, "hooks")? {
                     let path = "hooks.${hook.key}"

@@ -133,7 +133,11 @@ priv fn cast_draws(r: BleedRuntime, q: bwl.ScreencopyRequest) -> OutputDrawList 
 priv fn cast_pixels(mut r: BleedRuntime, q: bwl.ScreencopyRequest) -> Vec<u8>
     needs { Renderer, BleedVk } fails { ControlError, RendererError } {
     let draws = cast_draws(r, q)?
-    let sub = submit_frame(mut r.renderer, draws)?
+    let scene = if q.world == HUMAN {
+        virtual_scene(r,OutputId { raw: q.output.to_u64() },.Some(.Screencast)) ?? fail .InvalidDescriptor
+    } else { BuiltScene { draws: draws.clone() } }
+    scene.draws = draws.clone()
+    let sub = execute_frame_graph(mut r,scene,.Some(.Screencast))?
     BleedVk.close_fd(sub.sync_fd)
     let pixels = read_frame(mut r.renderer, draws)?
     let .Some(cropped) = crop_rgba(move pixels, draws.header.width, draws.header.height, q.r#region) else {
@@ -399,6 +403,7 @@ priv layer LiveDesktop: DesktopServices needs { BleedHw, std.sys.Fs, std.sys.Uni
 
 @derive(Copy)
 priv struct ShellQuad {
+    priv surface: Option<bwl.SurfaceId> = .None
     priv level: bwl.LayerLevel
     priv buffer: u64
     priv rect: PixelRect
@@ -458,7 +463,12 @@ priv fn merge_desktop(layout: LayoutState, floats: FloatingLayerState, move inpu
     let windows = std.mem.take(mut scene.draws.quads)
     // z=0 is always the opaque desktop clear.
     for level in [bwl.LayerLevel.Background, bwl.LayerLevel.Bottom] {
-        for q in shell { if q.level == level { append_shell(mut scene.draws, q) } }
+        for q in shell {
+            if q.level != level { continue }
+            let z = 1 + scene.draws.quads.len().to_u32()
+            if q.surface is .Some(surface) { scene.shells.push((z,surface,q.rect)) }
+            append_shell(mut scene.draws, q)
+        }
     }
     let lower = scene.draws.quads.len().to_u32()
     let z: u32 = 1
@@ -469,11 +479,21 @@ priv fn merge_desktop(layout: LayoutState, floats: FloatingLayerState, move inpu
         rect.x = rect.x.saturating_add(area.x)
         rect.y = rect.y.saturating_add(area.y)
     }
+    for w in mut scene.windows {
+        w.z += lower
+        w.rect.x = w.rect.x.saturating_add(area.x)
+        w.rect.y = w.rect.y.saturating_add(area.y)
+    }
     for q in windows {
         scene.draws.quads.push(DrawQuad { z: q.z + lower, x: q.x.saturating_add(area.x), y: q.y.saturating_add(area.y), ..q })
     }
     for level in [bwl.LayerLevel.Top, bwl.LayerLevel.Overlay] {
-        for q in shell { if q.level == level { append_shell(mut scene.draws, q) } }
+        for q in shell {
+            if q.level != level { continue }
+            let z = (scene.draws.quads.len() + scene.draws.rects.len() + scene.draws.glyphs.len()).to_u32()
+            if q.surface is .Some(surface) { scene.shells.push((z,surface,q.rect)) }
+            append_shell(mut scene.draws, q)
+        }
     }
     draw_hud(mut scene, banners)
     scene.draws.header.rect_count = scene.draws.rects.len().to_u32()
@@ -533,9 +553,9 @@ priv fn shell_quad(r: BleedRuntime, surface: bwl.SurfaceId, level: bwl.LayerLeve
         if t.area != (bwl.Rect { x: 0, y: 0, ..base }) {
             rect = physical(bwl.Rect { x: base.x.saturating_add(t.area.x), y: base.y.saturating_add(t.area.y), ..t.area }, scale)
         }
-        return .Some(ShellQuad { level, buffer: surface.raw, rect })
+        return .Some(ShellQuad { surface: .Some(surface), level, buffer: surface.raw, rect })
     }
-    if r.c.surface_buffer(surface) is .Some(.Gpu { handle, .. }) { return .Some(ShellQuad { level, buffer: handle.raw, rect: full }) }
+    if r.c.surface_buffer(surface) is .Some(.Gpu { handle, .. }) { return .Some(ShellQuad { surface: .Some(surface), level, buffer: handle.raw, rect: full }) }
     .None
 }
 
