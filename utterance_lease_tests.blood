@@ -1,0 +1,121 @@
+namespace bleed
+
+const MS: u64 = 1_000_000
+
+priv fn give(mut t: UtteranceLeaseTable, win: u64, delivery: LeaseDelivery, ttl_ms: u32, now: u64) -> u64 fails { ControlError } {
+    lease_insert(mut t, 1, WinId { raw: win }, spoken(win), delivery, .Pending, ttl_ms, now)?.id
+}
+
+priv fn reasons(t: UtteranceLeaseTable) -> Vec<str> { [e.reason.clone() for e in t.ended] }
+
+test "M21 TTL is 15 s by default, 1 ms to 60 s, and every update starts it again" {
+    assert lease_validate_ttl(.None)? == 15_000
+    for ok in [1u32,60_000] { assert lease_validate_ttl(.Some(ok))? == ok }
+    for bad in [0u32,60_001,std.u32.MAX] { assert (try lease_validate_ttl(.Some(bad))) is .Err(.InvalidParams { .. }) }
+    let t = UtteranceLeaseTable {}
+    let id = give(mut t,1,.Live,100,5*MS)?
+    assert t.leases[0].expires_ns == 105*MS && lease_take_expired(mut t,105*MS-1).is_empty()
+    let .Some(l) = lease_refresh(mut t,id,"za",90*MS) else { assert false; return }
+    assert l.expires_ns == 190*MS && l.partial == "za"
+    assert lease_take_expired(mut t,190*MS-1).is_empty() && lease_take_expired(mut t,190*MS).len() == 1
+    assert t.leases.is_empty() && reasons(t) == ["expired"]
+    assert lease_refresh(mut t,id,"late",191*MS).is_none()
+}
+
+test "M21 a window holds one lease, and a refused one changes nothing" {
+    let t = UtteranceLeaseTable {}
+    let first = give(mut t,1,.Live,100,0)?
+    assert (try give(mut t,1,.Live,100,0)) is .Err(.BackendFailed { detail: "Busy" })
+    let other = give(mut t,2,.Live,100,0)?
+    assert other == first+1 && lease_pinned_windows(t) == [WinId { raw: 1 },WinId { raw: 2 }] && t.ended.is_empty()
+    assert lease_remove(mut t,first,.Aborted).is_some() && lease_remove(mut t,first,.Aborted).is_none()
+    assert give(mut t,1,.Live,100,0)? == other+1
+    assert lease_take_window(mut t,WinId { raw: 2 },.Preempted) is .Some(l) && l.id == other
+    assert lease_take_all(mut t,.SessionLocked).len() == 1
+    assert reasons(t) == ["aborted","preempted","session_locked"]
+}
+
+test "M21 text is refused past 16 KiB and with a NUL" {
+    for ok in ["","zażółć gęślą jaźń","x".repeat(16_384)] { lease_validate_text(ok)? }
+    for bad in ["x".repeat(16_385),"ą".repeat(8_193),"a\0b","\0"] { assert (try lease_validate_text(bad)) is .Err(.InvalidParams { .. }) }
+}
+
+test "M21 staged text waits for 300 ms without a key and ends as human_busy past its TTL" {
+    let t = UtteranceLeaseTable {}
+    let id = give(mut t,1,.Deferred,1_000,0)?
+    let silent = give(mut t,2,.Deferred,1_000,0)?
+    let live = give(mut t,3,.Live,1_000,0)?
+    t.last_human_key_ns = 500*MS
+    assert lease_ready_deferred(t,900*MS).is_empty()
+    assert lease_stage_deferred(mut t,id,"later",500*MS) is .Some(l) && l.deferred_text == .Some("later") && l.partial.is_empty()
+    assert lease_ready_deferred(t,400*MS).is_empty() && lease_ready_deferred(t,800*MS-1).is_empty()
+    assert lease_ready_deferred(t,800*MS) == [id]
+    t.last_human_key_ns = 1_400*MS
+    let gone = lease_take_expired(mut t,1_500*MS)
+    assert [(g.0.id,g.1) for g in gone] == [(id,LeaseEndReason.HumanBusy),(silent,.Expired),(live,.Expired)]
+    assert reasons(t) == ["human_busy","expired","expired"]
+}
+
+test "M21 the HUD previews what a client cannot show itself" {
+    let t = UtteranceLeaseTable {}
+    assert lease_hud_preview(t).is_none()
+    let id = give(mut t,1,.Live,1_000,0)?
+    assert lease_hud_preview(t).is_none()
+    let _ = lease_refresh(mut t,id,"good morn",0)
+    assert lease_hud_preview(t) == .Some("[birch] good morn")
+    t.leases[0].sink = .TextInput
+    assert lease_hud_preview(t).is_none()
+    t.leases[0].delivery = .Deferred
+    t.leases[0].handle = ""
+    assert lease_hud_preview(t) == .Some("[w1] good morn")
+}
+
+test "M21 the log of ended leases keeps the last 64 and who owned them" {
+    let t = UtteranceLeaseTable {}
+    for i in 0..70u64 {
+        let l = lease_insert(mut t,i%3+1,WinId { raw: i },"",.Live,.Pending,10,0)?
+        let _ = lease_remove(mut t,l.id,.Committed)
+    }
+    assert t.ended.len() == 64 && t.ended[0].lease_id == 7 && t.ended[63].lease_id == 70
+    for e in t.ended { assert e.owner_world == (e.lease_id-1)%3+1 && e.win_id == e.lease_id-1 }
+}
+
+test "M21 random operations keep one lease per window, bounded lifetimes and one end for each" {
+    verify.property(.{ name: "utterance_lease", seed: 2107, trials: 2000 }) { mut tape =>
+        let t = UtteranceLeaseTable {}
+        let now: u64 = 1
+        let made: u64 = 0
+        let ended: u64 = 0
+        let sound = true
+        for _ in 0..40 {
+            now += tape.pick(400)*MS
+            let win = WinId { raw: tape.pick(4) }
+            let id = tape.pick(made+2)
+            match tape.pick(8) {
+                0 | 1 => {
+                    let taken = lease_for_window(t,win).is_some()
+                    let delivery: LeaseDelivery = if tape.pick(2) == 0 { .Live } else { .Deferred }
+                    let got = try lease_insert(mut t,tape.pick(3)+1,win,"",delivery,.Pending,(tape.pick(2_000)+1).to_u32(),now)
+                    sound = sound && got.is_ok() == !taken
+                    if got.is_ok() { made += 1 }
+                }
+                2 => { let _ = lease_refresh(mut t,id,"p",now) }
+                3 => { let _ = lease_stage_deferred(mut t,id,"t",now) }
+                4 => if lease_remove(mut t,id,.Aborted).is_some() { ended += 1 },
+                5 => if lease_take_window(mut t,win,.TargetGone).is_some() { ended += 1 },
+                6 => t.last_human_key_ns = now,
+                _ => {
+                    ended += lease_take_expired(mut t,now).len()
+                    sound = sound && !(t.leases.any { l => l.expires_ns <= now })
+                }
+            }
+            let windows: Set<WinId> = Set.new()
+            for l in t.leases { sound = sound && windows.insert(l.win_id) && l.expires_ns <= now+2_000*MS && l.id < t.next_id }
+            for ready in lease_ready_deferred(t,now) {
+                sound = sound && now-t.last_human_key_ns >= 300*MS && t.leases.any({ l => l.id == ready && l.delivery == .Deferred && l.deferred_text.is_some() })
+            }
+            sound = sound && made == ended+t.leases.len() && t.ended.len() == std.num.min(ended,64)
+        }
+        sound
+    }
+}

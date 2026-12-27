@@ -515,6 +515,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Uni
         if result.structured is .Some(data) { std.sys.Stdio.write_out(data.as_str())?; std.sys.Stdio.write_out("\n")? }
         return 0
     }
+    if args.len() > 0 && args[0] == "lease" { return lease_cli(args)? }
     if args.len() > 0 && (args[0] == "hello" || args[0] == "scene-graph" || args[0] == "batch" || args[0] == "set-window-status") {
         let i: u64 = if args.get_cloned(1) == .Some("--socket") { 3 } else { 1 }
         if args.len() < i || args.len() > i+1 { return 2 }
@@ -586,7 +587,46 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Uni
         }
         return 0
     }
-    std.sys.Stdio.write_out("bleed 0.0.1-dev (use --version, probe, probe-header, doctor [--shader FILE], shaderc --slot NAME [--out PATH] [--cache-dir DIR] FILE, actions, portals-conf, or mcp [--socket PATH])\nbleed stage [--socket PATH] set JSON_PARAMS | add ID_OR_HANDLE | remove ID_OR_HANDLE | clear | status\nbleed world [--socket PATH] freeze|thaw WORLD_ID\nbleed thaw-guard (internal pipe reader)\nbleed dvr [--socket PATH] list|step|stats|frame JSON_PARAMS (frame writes binary stdout)\nbleed hello|scene-graph|batch|set-window-status [--socket PATH] [JSON_PARAMS]\nbleed eval [--socket PATH] [--fuel N] [--hook window-map|focus-change --event JSON] <script-or-@file>\nbleed --kms [--pci DDDD:BB:DD.F] [--watchdog-ms MS] [--socket NAME] [--agent-socket NAME]... [--control-socket PATH] [--config FILE]\nbleed (--nested | --headless) [--socket-dir DIR] [--socket NAME] [--agent-socket NAME]... [--control-socket PATH] [--config FILE] [--software] [--outputs COUNT] [--width PX] [--height PX]\n")?
+    std.sys.Stdio.write_out("bleed 0.0.1-dev (use --version, probe, probe-header, doctor [--shader FILE], shaderc --slot NAME [--out PATH] [--cache-dir DIR] FILE, actions, portals-conf, or mcp [--socket PATH])\nbleed stage [--socket PATH] set JSON_PARAMS | add ID_OR_HANDLE | remove ID_OR_HANDLE | clear | status\nbleed world [--socket PATH] freeze|thaw WORLD_ID\nbleed lease [--socket PATH] acquire ID_OR_HANDLE [TTL_MS] | update LEASE_ID TEXT | commit LEASE_ID TEXT | abort LEASE_ID | events (or JSON_PARAMS after the verb)\nbleed thaw-guard (internal pipe reader)\nbleed dvr [--socket PATH] list|step|stats|frame JSON_PARAMS (frame writes binary stdout)\nbleed hello|scene-graph|batch|set-window-status [--socket PATH] [JSON_PARAMS]\nbleed eval [--socket PATH] [--fuel N] [--hook window-map|focus-change --event JSON] <script-or-@file>\nbleed --kms [--pci DDDD:BB:DD.F] [--watchdog-ms MS] [--socket NAME] [--agent-socket NAME]... [--control-socket PATH] [--config FILE]\nbleed (--nested | --headless) [--socket-dir DIR] [--socket NAME] [--agent-socket NAME]... [--control-socket PATH] [--config FILE] [--software] [--outputs COUNT] [--width PX] [--height PX]\n")?
+    0
+}
+
+/// The JSON-RPC params of `bleed lease VERB ARGS`, or none when an argument is missing or malformed.
+priv fn lease_params(verb: str, args: Vec<str>) -> Option<str> {
+    if verb == "events" { return if args.is_empty() { .Some("{}") } else { .None } }
+    let first = args.get_cloned(0) ?? return .None
+    if args.len() == 1 && first.starts_with("{") && verb is "acquire" | "update" | "commit" | "abort" { return .Some(first) }
+    let id: Option<u64> = try std.num.parse_u64(first)
+    if verb == "acquire" && args.len() <= 2 && !first.is_empty() {
+        let p = LeaseAcquireParams { win_id: id, handle: if id.is_none() { .Some(first) } else { .None } }
+        if args.len() == 2 {
+            let ttl = std.num.parse_u64(args[1]) ?? return .None
+            if ttl > std.u32.MAX.to_u64() { return .None }
+            p.ttl_ms = .Some(ttl.to_u32())
+        }
+        return .Some(std.json.encode(p))
+    }
+    let .Some(lease_id) = id else { return .None }
+    match verb {
+        "update" if args.len() == 2 => .Some(std.json.encode(LeaseUpdateParams { lease_id, partial: args[1].clone() })),
+        "commit" if args.len() == 2 => .Some(std.json.encode(LeaseCommitParams { lease_id, text: args[1].clone() })),
+        "abort" if args.len() == 1 => .Some(std.json.encode(LeaseAbortParams { lease_id })),
+        _ => .None,
+    }
+}
+
+priv fn lease_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Unix } fails { std.sys.IoError } {
+    let i: u64 = if args.get_cloned(1) == .Some("--socket") { 3 } else { 1 }
+    let verb = args.get_cloned(i) ?? ""
+    let rest = if i+1 < args.len() { args.slice(i+1, args.len()) } else { [] }
+    let .Some(params) = lease_params(verb, rest) else {
+        std.sys.Stdio.eprintln("usage: bleed lease [--socket PATH] acquire ID_OR_HANDLE [TTL_MS] | update LEASE_ID TEXT | commit LEASE_ID TEXT | abort LEASE_ID | events (or JSON_PARAMS after the verb)")
+        return 2
+    }
+    let result = semantic_tool(resolve_mcp_socket(args), "bleed_lease_$verb", params) catch {
+        e => { std.sys.Stdio.eprintln(control_error_message(e)); return 1 }
+    }
+    if result.structured is .Some(data) { std.sys.Stdio.write_out(data.as_str())?; std.sys.Stdio.write_out("\n")? }
     0
 }
 

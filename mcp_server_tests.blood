@@ -13,11 +13,11 @@ priv fn mcp_failure(name: str, args: str, mut state: ControlSimState) -> str nee
 
 test "the MCP catalog names every tool once and announces the server" {
     let tools = bleed_mcp_tools()?
-    assert [t.name.clone() for t in tools] == ["bleed_stage_set", "bleed_stage_add", "bleed_stage_remove", "bleed_stage_clear", "bleed_stage_status", "bleed_world_freeze", "bleed_world_thaw", "bleed_hello", "bleed_scene_graph", "bleed_batch", "bleed_set_window_status", "bleed_status", "bleed_windows", "bleed_shot", "bleed_input", "bleed_action", "bleed_actions", "bleed_input_batch", "bleed_wait", "bleed_clipboard_get", "bleed_clipboard_set", "bleed_takeover", "bleed_permissions", "bleed_dvr_list", "bleed_dvr_step", "bleed_dvr_stats", "bleed_dvr_frame", "bleed_events"]
+    assert [t.name.clone() for t in tools] == ["bleed_stage_set", "bleed_stage_add", "bleed_stage_remove", "bleed_stage_clear", "bleed_stage_status", "bleed_world_freeze", "bleed_world_thaw", "bleed_lease_acquire", "bleed_lease_update", "bleed_lease_commit", "bleed_lease_abort", "bleed_lease_events", "bleed_hello", "bleed_scene_graph", "bleed_batch", "bleed_set_window_status", "bleed_status", "bleed_windows", "bleed_shot", "bleed_input", "bleed_action", "bleed_actions", "bleed_input_batch", "bleed_wait", "bleed_clipboard_get", "bleed_clipboard_set", "bleed_takeover", "bleed_permissions", "bleed_dvr_list", "bleed_dvr_step", "bleed_dvr_stats", "bleed_dvr_frame", "bleed_events"]
     for t in tools {
         assert t.description is .Some(_)
         assert t.input_schema.as_str().contains(r#""additionalProperties":false"#)
-        let read_only = t.name == "bleed_stage_status" || t.name == "bleed_hello" || t.name == "bleed_scene_graph" || t.name.starts_with("bleed_dvr_") || t.name == "bleed_actions" || t.name == "bleed_status" || t.name == "bleed_windows" || t.name == "bleed_shot" || t.name == "bleed_wait"
+        let read_only = t.name == "bleed_stage_status" || t.name == "bleed_lease_events" || t.name == "bleed_hello" || t.name == "bleed_scene_graph" || t.name.starts_with("bleed_dvr_") || t.name == "bleed_actions" || t.name == "bleed_status" || t.name == "bleed_windows" || t.name == "bleed_shot" || t.name == "bleed_wait"
         assert t.annotations is .Some(a) && a.read_only_hint == .Some(read_only)
     }
     let _ = mcp.Catalog.new(tools: move tools)?
@@ -396,4 +396,86 @@ test "M23 common MCP dispatch forwards every Stage and freeze tool and keeps an 
             }
         }
     }
+}
+
+@timeout(secs: 120)
+test "M21 bleed_lease MCP tools and the bleed lease CLI drive a live desktop" {
+    provide { std.Unsafe } { provide { std.sys.Host, ControlFd, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+            let dir = service_dir()?
+            defer { std.sys.Fs.remove_tree(dir) ?? () }
+            let exe = "$dir/bleed"
+            let _ = std.sys.Process.run(std.sys.argv_command(["blood","build","--read-only-store","--dev","bleed.main","-o",exe.clone()]))?
+            let rig = open_rig(handle,dir,"",false)?
+            defer close_rig(move rig)
+            let a = voice_client(dir,"alpha","input")?
+            defer std.sys.IoChild.abort(move a)
+            rig.until_file("$dir/alpha")?
+            let b = voice_client(dir,"beta","input")?
+            defer std.sys.IoChild.abort(move b)
+            rig.until_file("$dir/beta")?
+            select_human(mut rig.r,app_window(rig.r,"alpha").id)?
+            // Without a compositor there is no simulation of these verbs.
+            let lost = control_fixture()
+            for t in bleed_mcp_tools()? {
+                if t.name.starts_with("bleed_lease_") { provide { ControlBackend.Sim } { assert mcp_failure(t.name,"{}",mut lost).contains("require a compositor socket") } }
+            }
+            let steps: Vec<(str,str,str)> = [
+                ("bleed_lease_acquire",r#"{"handle":"birch","ttl_ms":20000}"#,r#""delivery":"live""#)
+                ("bleed_lease_acquire",r#"{"handle":"birch"}"#,"Busy")
+                ("bleed_lease_update",r#"{"lease_id":1,"partial":"za"}"#,r#"{"ok":true}"#)
+                ("bleed_lease_commit",r#"{"lease_id":1,"text":"zażółć"}"#,r#""delivered":true,"deferred":false,"sink":"text_input""#)
+                ("bleed_lease_abort",r#"{"lease_id":1}"#,"unknown lease 1")
+                ("bleed_lease_events","{}",r#""reason":"committed""#)
+            ]
+            for (name,args,want) in steps {
+                let done = std.sync.Atomic.new(false)
+                let said = scope {
+                    let worker = fork {
+                        defer done.store(true,std.sync.Ordering.Release)
+                        let state = control_fixture()
+                        state.dvr_socket = .Some("$dir/ctl")
+                        let result = provide { ControlBackend.Sim } { handle_bleed_mcp_call(name,args,mut state) }
+                        if result.is_error() && result.content[0] is .Text(text) { text.clone() } else if result.structured is .Some(o) { o.as_str().to_owned() } else { "" }
+                    }
+                    while !done.load(std.sync.Ordering.Acquire) { let _: Option<()> = try rig.turn() }
+                    worker.join_ok()
+                }
+                assert said.contains(want)
+                let _ = rig.hear("beta")?
+            }
+            assert rig.hear("beta")?.first == "zażółć" && rig.hear("alpha")?.first.is_empty()
+
+            let calls: Vec<(str,str,str)> = [
+                ("lease --socket $dir/ctl acquire birch 20000","0",r#""lease_id":2"#)
+                ("lease --socket $dir/ctl acquire birch","1","Busy")
+                ("lease --socket $dir/ctl update 2 ' gęś'","0",r#"{"ok":true}"#)
+                ("lease --socket $dir/ctl commit 2 ' gęślą jaźń'","0",r#""delivered":true"#)
+                ("lease --socket $dir/ctl acquire '{\"handle\":\"birch\"}'","0",r#""lease_id":3"#)
+                ("lease --socket $dir/ctl abort 3","0",r#"{"ok":true}"#)
+                ("lease --socket $dir/ctl events","0",r#""reason":"aborted""#)
+                ("lease --socket $dir/ctl abort 3","1","unknown lease 3")
+                ("lease --socket $dir/ctl acquire","2","usage: bleed lease")
+                ("lease --socket $dir/ctl commit 2","2","usage: bleed lease")
+                ("lease --socket $dir/ctl update","2","usage: bleed lease")
+                ("lease --socket $dir/ctl abort","2","usage: bleed lease")
+                ("lease --socket $dir/ctl juggle 1","2","usage: bleed lease")
+                ("lease","2","usage: bleed lease")
+                ("--help","0","bleed lease [--socket PATH] acquire ID_OR_HANDLE")
+            ]
+            for i in 0..calls.len() {
+                let (line,code,want) = (calls[i].0.clone(),calls[i].1.clone(),calls[i].2.clone())
+                let script = "$exe $line > $dir/$i.out 2>&1; echo $? > $dir/$i.tmp; mv $dir/$i.tmp $dir/$i.rc"
+                let cli = std.sys.spawn_io(std.sys.argv_command(["sh","-c",script]),std.sys.SpawnOptions { stdin: .Null,stdout: .Null,stderr: .Inherit,own_group: true,reset_sigpipe: true })?
+                defer std.sys.IoChild.abort(move cli)
+                rig.until_file("$dir/$i.rc")?
+                let said = std.sys.Fs.read_text("$dir/$i.out")?
+                if std.sys.Fs.read_text("$dir/$i.rc")?.trim() != code || !said.contains(want) { std.sys.Stdio.eprintln("$line: $said"); assert false }
+                let _ = rig.hear("beta")?
+            }
+            assert rig.hear("beta")?.first == PANGRAM && rig.hear("alpha")?.first.is_empty()
+        }
+    } }
 }

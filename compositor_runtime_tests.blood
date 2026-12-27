@@ -2692,3 +2692,502 @@ test "M23 live World freeze is silent and complete, and thaw coalesces without a
         }
     } }
 }
+
+
+/// What a voice client got since it was last asked, in order, and all the text typed into each of its two windows.
+@derive(std.Json)
+priv struct Heard { priv trace: Vec<str>, priv first: str, priv second: str, priv preedit: str }
+
+/// A client that keeps its real keyboard, text input and selection state. It reads its commands
+/// from files and never acts by itself. "options" may hold: input (a text input), pair (two windows).
+priv fn voice_client(dir: str, app: str, options: str, socket: str = "human") -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    wire_peer(dir,"""
+        import json, re, select
+        app='$app'
+        options='$options'.split()
+        fds=[]
+        keymaps=[{}]
+        trace=[]
+        typed={10:'',50:''}
+        preedit=['']
+        focus=[0,0,0]
+        def grab(size):
+            data=b''
+            while len(data)<size:
+                part,rights,_,_=sock.recvmsg(size-len(data),1024)
+                if not part: sys.exit()
+                for _,_,raw in rights: fds.extend(struct.unpack(f'<{len(raw)//4}i',raw))
+                data+=part
+            return data
+        def string(body,at=0):
+            n=struct.unpack_from('<I',body,at)[0]
+            return body[at+4:at+3+n].decode() if n else ''
+        def handle(who,event,body):
+            if (who,event)==(6,0): send(6,3,body)
+            if event==0 and who in (11,51): send(who,4,body)
+            if (who,event)==(32,0):
+                size=struct.unpack('<II',body)[1]
+                fd=fds.pop(0)
+                source=os.pread(fd,size,0).decode()
+                os.close(fd)
+                codes={n:int(c) for n,c in re.findall('<(U[0-9]+)> = ([0-9]+);',source)}
+                keymaps[0]={codes[n]:chr(int(s,16)) for n,s in re.findall('key <(U[0-9]+)> . . U([0-9A-F]+) ',source)}
+                trace.append('map' if codes else 'plain')
+            if (who,event)==(32,1):
+                focus[2],focus[0]=struct.unpack_from('<II',body)
+                trace.append(f'k+{focus[0]}')
+            if (who,event)==(32,2): trace.append(f"k-{struct.unpack('<II',body)[1]}")
+            if (who,event)==(32,3):
+                key,down=struct.unpack('<4I',body)[2:]
+                if key+8 in keymaps[0]:
+                    if down: typed[focus[0]]+=keymaps[0][key+8]
+                else: trace.append(f'key{key}:{down}')
+            if (who,event)==(32,4): trace.append('mods'+':'.join(map(str,struct.unpack('<5I',body)[1:4])))
+            if (who,event)==(41,0):
+                focus[1]=struct.unpack('<I',body)[0]
+                trace.append(f't+{focus[1]}')
+                send(41,1)
+                send(41,7)
+            if (who,event)==(41,1):
+                trace.append(f't-{struct.unpack("<I",body)[0]}')
+                send(41,2)
+                send(41,7)
+            if (who,event)==(41,2): preedit[0]=string(body); trace.append('preedit:'+preedit[0])
+            if (who,event)==(41,3): typed[focus[1]]+=string(body); trace.append('commit:'+string(body))
+            if (who,event)==(43,5): trace.append('selection')
+            if (who,event)==(44,2): trace.append('cancelled')
+        def expect(obj, op):
+            while True:
+                who,event,size=struct.unpack('<IHH',grab(8))
+                body=grab(size-8)
+                if (who,event)==(1,0): raise RuntimeError(body)
+                if (who,event)==(2,0): globals_by_name[string(body,4)]=struct.unpack_from('<I',body)[0]
+                handle(who,event,body)
+                if (who,event)==(obj,op): return body
+        bind('wl_seat',39,5)
+        send(39,1,32)
+        bind('wl_data_device_manager',42,3)
+        send(42,1,43,39)
+        if 'input' in options:
+            bind('zwp_text_input_manager_v3',40)
+            send(40,1,41,39)
+        bind('xdg_wm_base',6)
+        def show(surface,role,top,pool,color,name):
+            send(4,0,surface)
+            send(6,2,role,surface)
+            send(role,1,top)
+            send(top,3,text(name))
+            send(surface,6)
+            expect(role,0)
+            shm(pool,pool+1,color)
+            attach(surface,pool+1)
+        show(10,11,12,20,0xff405060,app)
+        if 'pair' in options: show(50,51,52,60,0xff605040,app+'-2')
+        sync()
+        (root/app).touch()
+        while True:
+            if select.select([sock],[],[],.002)[0]:
+                who,event,size=struct.unpack('<IHH',grab(8))
+                body=grab(size-8)
+                if (who,event)==(1,0): raise RuntimeError(body)
+                handle(who,event,body)
+            todo=root/(app+'.do')
+            if not todo.exists(): continue
+            verb=todo.read_text()
+            todo.unlink()
+            if verb=='unmap':
+                send(10,1,0,0,0)
+                send(10,6)
+            if verb=='select':
+                send(42,0,44)
+                send(44,0,text('text/plain;charset=utf-8'))
+                send(43,1,44,focus[2])
+            sync()
+            sync()
+            view=dict(trace=trace,first=typed[10],second=typed[50],preedit=preedit[0])
+            (root/(app+'.tmp')).write_text(json.dumps(view,ensure_ascii=False))
+            (root/(app+'.tmp')).rename(root/(app+'.said'))
+            trace.clear()
+        """,socket)?
+}
+
+/// Has the client do "verb", when there is one, and tell all it got up to now.
+pub fn LoopRig.hear(mut rig: LoopRig, app: str, verb: str = "") -> Heard
+    needs { CgroupFreezer, DesktopServices, Display, Renderer, BleedVk, BleedHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend,
+        std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process }
+    fails { std.sys.IoError, RendererError, LayoutError, std.Malformed, std.json.Bad } {
+    let base = "${rig.dir}/$app"
+    std.sys.write_text("$base.next",verb)?
+    std.sys.Fs.rename("$base.next","$base.do")?
+    rig.until_file("$base.said")?
+    let raw = std.sys.Fs.read_text("$base.said")?
+    std.sys.Fs.remove("$base.said")?
+    std.json.decode<Heard>(raw)?
+}
+
+/// Runs the loop for this long.
+pub fn LoopRig.idle(mut rig: LoopRig, ms: u64)
+    needs { CgroupFreezer, DesktopServices, Display, Renderer, BleedVk, BleedHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend,
+        std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process }
+    fails { std.sys.IoError, RendererError, LayoutError } {
+    let until = std.sys.Clock.now()+ms*1_000_000
+    while std.sys.Clock.now() < until { rig.turn()? }
+}
+
+pub fn LoopRig.acquire(mut rig: LoopRig, handle: str, ttl_ms: u32 = 20_000) -> LeaseAcquireReply
+    needs { CgroupFreezer, DesktopServices, Display, Renderer, BleedVk, BleedHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend,
+        std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process }
+    fails { std.sys.IoError, RendererError, LayoutError, std.Malformed, jsonrpc.Error } {
+    let reply = rig.ask("lease_acquire",std.json.encode(LeaseAcquireParams { handle: .Some(handle.clone()),ttl_ms: .Some(ttl_ms) }))?
+    jsonrpc.parse_response(reply)?.decode_result<LeaseAcquireReply>()?
+}
+
+pub fn LoopRig.partial(mut rig: LoopRig, lease_id: u64, partial: str)
+    needs { CgroupFreezer, DesktopServices, Display, Renderer, BleedVk, BleedHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend,
+        std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process }
+    fails { std.sys.IoError, RendererError, LayoutError, std.Malformed } {
+    assert !rig.ask("lease_update",std.json.encode(LeaseUpdateParams { lease_id,partial: partial.clone() }))?.contains("error")
+}
+
+pub fn LoopRig.say(mut rig: LoopRig, lease_id: u64, text: str) -> LeaseCommitReply
+    needs { CgroupFreezer, DesktopServices, Display, Renderer, BleedVk, BleedHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend,
+        std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process }
+    fails { std.sys.IoError, RendererError, LayoutError, std.Malformed, jsonrpc.Error } {
+    let reply = rig.ask("lease_commit",std.json.encode(LeaseCommitParams { lease_id,text: text.clone() }))?
+    jsonrpc.parse_response(reply)?.decode_result<LeaseCommitReply>()?
+}
+
+/// How this lease ended, or nothing while it is open.
+priv fn lease_end(r: BleedRuntime, lease_id: u64) -> str {
+    for e in r.leases.ended { if e.lease_id == lease_id { return e.reason.clone() } }
+    ""
+}
+
+const PANGRAM: str = "zażółć gęślą jaźń"
+
+@timeout(secs: 90)
+test "M21 live utterance lands in its leased window alone while the Human moves on" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+            let dir = service_dir()?
+            defer { std.sys.Fs.remove_tree(dir) ?? () }
+            let rig = open_rig(handle,dir,"",false)?
+            defer close_rig(move rig)
+            let a = voice_client(dir,"alpha","input")?
+            defer std.sys.IoChild.abort(move a)
+            rig.until_file("$dir/alpha")?
+            let b = voice_client(dir,"beta","input")?
+            defer std.sys.IoChild.abort(move b)
+            rig.until_file("$dir/beta")?
+            let c = voice_client(dir,"gamma","input")?
+            defer std.sys.IoChild.abort(move c)
+            rig.until_file("$dir/gamma")?
+            let (ia,ic) = (app_window(rig.r,"alpha").id,app_window(rig.r,"gamma").id)
+            assert app_window(rig.r,"beta").handle == "birch"
+            select_human(mut rig.r,ia)?
+            let _ = rig.hear("alpha")?
+            let picked = rig.hear("alpha","select")?
+            assert picked.trace.contains("selection") && !picked.trace.contains("cancelled")
+            for app in ["beta","gamma"] { let _ = rig.hear(app)? }
+
+            let lease = rig.acquire("birch")?
+            assert lease.delivery == "live" && lease.sink == "pending" && lease.handle == "birch" && lease.ttl_ms == 20_000
+            assert rig.ask("lease_acquire",r#"{"handle":"birch"}"#)?.contains("Busy")
+            let entered = rig.hear("beta")?
+            assert entered.trace.contains("k+10") && entered.trace.contains("t+10") && !entered.trace.contains("selection")
+            rig.turn()?
+            assert rig.r.leases.leases[0].sink == .TextInput
+            rig.partial(lease.lease_id,"zażółć")?
+            assert rig.hear("beta")?.trace == ["preedit:zażółć"] && lease_hud_preview(rig.r.leases).is_none()
+            assert rig.r.focus == .Some(ia) && rig.hear("alpha")?.trace.is_empty() && rig.hear("gamma")?.trace.is_empty()
+
+            // The person turns to a third window in the middle of the sentence, and types there.
+            select_human(mut rig.r,ic)?
+            let left = rig.hear("alpha")?
+            assert left.trace == ["k-10","t-10"]
+            let turned = rig.hear("gamma")?
+            assert turned.trace.contains("selection") && turned.trace.contains("k+10")
+            for phase in [KeyPhase.Press,.Release] { dispatch_key(mut rig.r,30,phase) }
+            assert rig.hear("gamma")?.trace == ["key30:1","key30:0"]
+            rig.partial(lease.lease_id,"zażółć gęślą")?
+            let done = rig.say(lease.lease_id,PANGRAM)?
+            assert done.delivered && !done.deferred && done.sink == "text_input"
+            let got = rig.hear("beta")?
+            assert got.first == PANGRAM && got.preedit.is_empty()
+            assert got.trace == ["preedit:zażółć gęślą","preedit:","commit:$PANGRAM","k-10","t-10"]
+            for app in ["alpha","gamma"] {
+                let other = rig.hear(app)?
+                assert other.trace.is_empty() && other.first.is_empty()
+            }
+            assert rig.r.focus == .Some(ic) && rig.r.leases.leases.is_empty() && lease_end(rig.r,lease.lease_id) == "committed"
+            assert rig.ask("lease_commit",std.json.encode(LeaseCommitParams { lease_id: lease.lease_id,text: "twice" }))?.contains("unknown lease")
+            assert rig.hear("beta")?.trace.is_empty()
+
+            // Aborted, and run out of time: what was shown goes, and nothing is typed.
+            for expire in [false,true] {
+                let next = rig.acquire("birch",if expire { 400 } else { 20_000 })?
+                let _ = rig.hear("beta")?
+                rig.partial(next.lease_id,"never")?
+                if !expire { assert !rig.ask("lease_abort",std.json.encode(LeaseAbortParams { lease_id: next.lease_id }))?.contains("error") }
+                rig.idle(if expire { 500 } else { 1 })?
+                let shown = rig.hear("beta")?
+                assert shown.first == PANGRAM && shown.preedit.is_empty() && shown.trace == ["preedit:never","preedit:","k-10","t-10"]
+                assert lease_end(rig.r,next.lease_id) == (if expire { "expired" } else { "aborted" })
+            }
+            // The next time the person comes here, the window is as it always was.
+            assert !rig.hear("alpha")?.trace.contains("cancelled")
+        }
+    } }
+}
+
+/// How much of the preview banner is in these pixels.
+priv fn banner_px(pixels: Vec<u8>) -> u64 { count_rgb(pixels,0x25,0x38,0x3d) }
+
+@timeout(secs: 90)
+test "M21 live keymap fallback types UTF-8 and its preview is in Presented pixels alone" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+            let dir = service_dir()?
+            defer { std.sys.Fs.remove_tree(dir) ?? () }
+            let rig = open_rig(handle,dir,"[stage]\nwidth=640\nheight=360\n[agents]\nenabled=true\nworlds=['robot']\n",false)?
+            defer close_rig(move rig)
+            let a = voice_client(dir,"plain","")?
+            defer std.sys.IoChild.abort(move a)
+            rig.until_file("$dir/plain")?
+            let b = voice_client(dir,"bot","","robot")?
+            defer std.sys.IoChild.abort(move b)
+            rig.until_file("$dir/bot")?
+            let front = solid_client(dir,"front","0xff304050",600,700)?
+            defer std.sys.IoChild.abort(move front)
+            rig.until_file("$dir/front")?
+            let focus = rig.r.focus
+            // Caps Lock is on at the Human's seat, and must be on again afterwards.
+            rig.r.c.inject_modifiers(surface_of(app_window(rig.r,"front").id),bwl.ModifierState { depressed: 0,latched: 0,locked: 2,group: 0 })?
+            assert !rig.ask("stage_set",std.json.encode(StageParams { mode: "windows",win_ids: [app_window(rig.r,"plain").id.raw] }))?.contains("error")
+            for app in ["plain","bot"] {
+                let w = app_window(rig.r,app)
+                let _ = rig.hear(app)?
+                let lease = rig.acquire(w.handle)?
+                let quiet = proof_render(mut rig.r,frame_scene(mut rig.r,DESKTOP)?)?
+                assert banner_px(quiet) == 0
+                rig.partial(lease.lease_id,"good morning")?
+                assert lease_hud_preview(rig.r.leases) == .Some("[${w.handle}] good morning")
+                let scene = frame_scene(mut rig.r,DESKTOP)?
+                assert scene.hud && banner_px(proof_render(mut rig.r,scene)?) > 20_000
+                for target in [ControlShotTarget.Output { output_id: 1 },.Output { output_id: 1,redaction: .Some(.Screencast) },.Window { win_id: w.id.raw }] {
+                    let shot = runtime_shot(mut rig.r,target,"rgba8")?
+                    assert banner_px(std.enc.base64_decode_vec(shot.bytes_base64 ?? "",.Standard)?) == 0
+                }
+                assert banner_px(stage_pixels(mut rig.r,bwl.Rect { x: 0,y: 0,width: 640,height: 360 })?) == 0
+                let public = virtual_scene(rig.r,DESKTOP,.Some(.Screencast))?
+                assert !public.hud && banner_px(proof_render(mut rig.r,public,.Some(.Screencast))?) == 0
+                let film = dvr_canonical(rig.r,2)
+                assert film.glyphs.is_empty() && banner_px(rendered(mut rig.r,film)?) == 0
+
+                let before = rig.hear(app)?
+                assert !before.trace.contains("map") && before.first.is_empty()
+                let done = rig.say(lease.lease_id,"Aa1 $PANGRAM 🚀")?
+                assert done.delivered && done.sink == "keymap" && lease_hud_preview(rig.r.leases).is_none()
+                let got = rig.hear(app)?
+                assert got.first == "Aa1 $PANGRAM 🚀"
+                let mods = if app == "plain" { "mods0:0:2" } else { "mods0:0:0" }
+                // An Agent window has the focus of its own World, so it is not left.
+                let expected: Vec<str> = ["map","mods0:0:0","plain",mods]
+                if app == "plain" { expected.push("k-10") }
+                assert got.trace == expected
+                assert rig.r.focus == focus && lease_end(rig.r,lease.lease_id) == "committed"
+            }
+            // With a key held down there is no way in, and the clipboard is not one.
+            let last = rig.acquire(app_window(rig.r,"plain").handle)?
+            rig.r.c.set_world_clipboard(HUMAN,"text/plain",[65])
+            dispatch_key(mut rig.r,30,.Press)
+            assert rig.ask("lease_commit",std.json.encode(LeaseCommitParams { lease_id: last.lease_id,text: "x" }))?.contains("NoTextSink")
+            dispatch_key(mut rig.r,30,.Release)
+            assert lease_end(rig.r,last.lease_id) == "no_text_sink" && rig.r.c.get_world_clipboard(HUMAN,"text/plain") is .Some(kept) && kept == [65u8]
+            let after = rig.hear("plain")?
+            assert after.first == "Aa1 $PANGRAM 🚀" && after.trace.contains("k-10")
+        }
+    } }
+}
+
+@timeout(secs: 90)
+test "M21 live sibling window gets its text in a pause of typing, or human_busy" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+            let dir = service_dir()?
+            defer { std.sys.Fs.remove_tree(dir) ?? () }
+            let rig = open_rig(handle,dir,"",false)?
+            defer close_rig(move rig)
+            let other = voice_client(dir,"other","input")?
+            defer std.sys.IoChild.abort(move other)
+            rig.until_file("$dir/other")?
+            for input in [true,false] {
+                let app = if input { "rich" } else { "bare" }
+                let child = voice_client(dir,app,if input { "input pair" } else { "pair" })?
+                defer std.sys.IoChild.abort(move child)
+                rig.until_file("$dir/$app")?
+                let (typing,target) = (app_window(rig.r,app).id,app_window(rig.r,"$app-2"))
+                select_human(mut rig.r,typing)?
+                let _ = rig.hear(app)?
+                let _ = rig.hear("other")?
+                let lease = rig.acquire(target.handle)?
+                assert lease.delivery == "deferred" && lease.sink == "pending"
+                rig.partial(lease.lease_id,"later")?
+                assert lease_hud_preview(rig.r.leases) == .Some("[${target.handle}] later")
+                assert rig.hear(app)?.trace.is_empty()
+                // Keys keep coming: 600 ms of them, none more than 100 ms after another.
+                dispatch_key(mut rig.r,30,.Press)
+                dispatch_key(mut rig.r,30,.Release)
+                let waiting = rig.say(lease.lease_id,PANGRAM)?
+                assert !waiting.delivered && waiting.deferred && waiting.sink == "pending"
+                assert rig.ask("lease_update",std.json.encode(LeaseUpdateParams { lease_id: lease.lease_id,partial: "more" }))?.contains("already committed")
+                for _ in 0..6 {
+                    rig.idle(80)?
+                    for phase in [KeyPhase.Press,.Release] { dispatch_key(mut rig.r,30,phase) }
+                }
+                let typed = rig.hear(app)?
+                assert typed.second.is_empty() && typed.trace.len() == 14 && typed.trace.all({ e => e.starts_with("key30") })
+                let last_key = rig.r.leases.last_human_key_ns
+                while !rig.r.leases.leases.is_empty() { assert rig.r.now < last_key+3_000_000_000; rig.turn()? }
+                assert rig.r.now >= last_key+300_000_000 && lease_end(rig.r,lease.lease_id) == "committed"
+                let got = rig.hear(app)?
+                assert got.second == PANGRAM && got.first.is_empty() && got.trace[0] == "k-10"
+                let keys = got.trace.filter { e => e.starts_with("k") }
+                assert keys == ["k-10","k+50","k-50","k+10"] && !got.trace.contains("selection") && !got.trace.contains("k-0")
+                assert rig.r.focus == .Some(typing) && desktop_keyboard(rig.r) == .Some(typing) && rig.hear("other")?.trace.is_empty()
+                dispatch_key(mut rig.r,31,.Press)
+                dispatch_key(mut rig.r,31,.Release)
+                assert rig.hear(app)?.trace == ["key31:1","key31:0"]
+
+                // Typing outlasts the lease.
+                let late = rig.acquire(target.handle,500)?
+                dispatch_key(mut rig.r,30,.Press)
+                dispatch_key(mut rig.r,30,.Release)
+                assert rig.say(late.lease_id,"lost")?.deferred
+                let until = std.sys.Clock.now()+5_000_000_000
+                while lease_end(rig.r,late.lease_id).is_empty() {
+                    assert std.sys.Clock.now() < until
+                    rig.idle(50)?
+                    for phase in [KeyPhase.Press,.Release] { dispatch_key(mut rig.r,30,phase) }
+                }
+                assert lease_end(rig.r,late.lease_id) == "human_busy"
+                let busy = rig.hear(app)?
+                assert busy.second == PANGRAM && busy.trace.all({ e => e.starts_with("key30") })
+
+                // Staged, and then the person leaves the connection: it is typed there without a visit.
+                let away = rig.acquire(target.handle)?
+                dispatch_key(mut rig.r,30,.Press)
+                dispatch_key(mut rig.r,30,.Release)
+                assert rig.say(away.lease_id,"!")?.deferred
+                select_human(mut rig.r,app_window(rig.r,"other").id)?
+                let _ = rig.hear("other")?
+                let end = std.sys.Clock.now()+5_000_000_000
+                while !rig.r.leases.leases.is_empty() { assert std.sys.Clock.now() < end; let _ = rig.hear(app)? }
+                assert rig.hear(app)?.second == "$PANGRAM!" && rig.hear("other")?.trace.is_empty()
+
+                // A live lease becomes deferred when the person turns to its sibling, and live again.
+                let turn = rig.acquire(target.handle)?
+                assert turn.delivery == "live"
+                select_human(mut rig.r,typing)?
+                rig.turn()?
+                assert rig.r.leases.leases[0].delivery == .Deferred
+                select_human(mut rig.r,app_window(rig.r,"other").id)?
+                rig.turn()?
+                assert rig.r.leases.leases[0].delivery == .Live
+                assert !rig.ask("lease_abort",std.json.encode(LeaseAbortParams { lease_id: turn.lease_id }))?.contains("error")
+            }
+        }
+    } }
+}
+
+@timeout(secs: 90)
+test "M21 live lease ends on a real key, unmap, disconnect and session lock, and pins its handle" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+            let dir = service_dir()?
+            defer { std.sys.Fs.remove_tree(dir) ?? () }
+            let rig = open_rig(handle,dir,"",false)?
+            defer close_rig(move rig)
+            let a = voice_client(dir,"alpha","input")?
+            defer std.sys.IoChild.abort(move a)
+            rig.until_file("$dir/alpha")?
+            let b = voice_client(dir,"beta","input")?
+            defer std.sys.IoChild.abort(move b)
+            rig.until_file("$dir/beta")?
+            let c = voice_client(dir,"gamma","input")?
+            defer std.sys.IoChild.abort(move c)
+            rig.until_file("$dir/gamma")?
+            let (ia,ib) = (app_window(rig.r,"alpha").id,app_window(rig.r,"beta").id)
+            for bad in [r#"{}"#,r#"{"win_id":1,"handle":"birch"}"#,r#"{"handle":"birch","ttl_ms":0}"#,r#"{"handle":"birch","ttl_ms":60001}"#] {
+                assert jsonrpc.parse_response(rig.ask("lease_acquire",bad)?)?.error() is .Some(e) && e.code == -32602
+            }
+            assert rig.ask("lease_acquire",r#"{"handle":"nobody"}"#)?.contains("unknown window") && rig.r.leases.leases.is_empty()
+            // The person types elsewhere: no matter. In the leased window: the voice yields before the key.
+            select_human(mut rig.r,ia)?
+            let lease = rig.acquire("birch")?
+            for bad in ["a\0b","x".repeat(16_385)] {
+                let params = std.json.encode(LeaseUpdateParams { lease_id: lease.lease_id,partial: bad.clone() })
+                assert jsonrpc.parse_response(rig.ask("lease_update",params)?)?.error() is .Some(e) && e.code == -32602
+            }
+            let _ = rig.hear("beta")?
+            for phase in [KeyPhase.Press,.Release] { dispatch_key(mut rig.r,30,phase) }
+            assert lease_end(rig.r,lease.lease_id).is_empty() && rig.r.leases.last_human_key_ns == rig.r.now
+            rig.partial(lease.lease_id,"half")?
+            select_human(mut rig.r,ib)?
+            let _ = rig.hear("beta")?
+            dispatch_key(mut rig.r,30,.Press)
+            assert lease_end(rig.r,lease.lease_id) == "preempted"
+            dispatch_key(mut rig.r,30,.Release)
+            let typed = rig.hear("beta")?
+            assert typed.preedit.is_empty() && typed.first.is_empty() && typed.trace == ["preedit:","key30:1","key30:0"]
+            assert rig.ask("lease_commit",std.json.encode(LeaseCommitParams { lease_id: lease.lease_id,text: "x" }))?.contains("unknown lease")
+
+            // A retired name stays with a leased window even when the pool wants it back.
+            select_human(mut rig.r,ia)?
+            let pinned = rig.acquire("birch")?
+            retire_handle(mut rig.r.handles,ib)
+            rig.r.handles.issued += 8
+            let d = solid_client(dir,"delta","0xff304050",600,700)?
+            defer std.sys.IoChild.abort(move d)
+            rig.until_file("$dir/delta")?
+            assert app_window(rig.r,"delta").handle == "delta" && app_window(rig.r,"beta").handle == "birch"
+            let _ = rig.hear("beta","unmap")?
+            assert lease_end(rig.r,pinned.lease_id) == "target_gone" && rig.r.leases.leases.is_empty()
+            let e = solid_client(dir,"echo","0xff304050",600,700)?
+            defer std.sys.IoChild.abort(move e)
+            rig.until_file("$dir/echo")?
+            assert app_window(rig.r,"echo").handle == "birch"
+
+            let killed = rig.acquire(app_window(rig.r,"gamma").handle)?
+            let pid = c.pid()
+            let _ = std.sys.Process.run(std.sys.argv_command(["kill","-KILL","$pid"]))?
+            let until = std.sys.Clock.now()+5_000_000_000
+            while lease_end(rig.r,killed.lease_id).is_empty() { assert std.sys.Clock.now() < until; rig.turn()? }
+            assert lease_end(rig.r,killed.lease_id) == "target_gone"
+
+            let secret = rig.acquire("amber")?
+            let _ = rig.hear("alpha")?
+            rig.partial(secret.lease_id,"private")?
+            let lock = wire_peer(dir,"""
+                bind('ext_session_lock_manager_v1',8)
+                send(8,1,12)
+                stage('locked',90)
+                """)?
+            defer std.sys.IoChild.abort(move lock)
+            rig.show_until("$dir/locked")?
+            assert rig.r.keys.locked && lease_end(rig.r,secret.lease_id) == "session_locked" && rig.r.leases.leases.is_empty()
+            assert rig.ask("lease_acquire",r#"{"handle":"amber"}"#)?.contains("SessionLocked")
+            assert frame_scene(mut rig.r,DESKTOP)?.draws.glyphs.is_empty()
+            let events = jsonrpc.parse_response(rig.ask("lease_events","{}")?)?.decode_result<LeaseEventsReply>()?.events
+            assert [e.reason.clone() for e in events] == ["preempted","target_gone","target_gone","session_locked"]
+        }
+    } }
+}

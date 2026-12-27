@@ -891,3 +891,37 @@ test "M22 KMS scales late crops, preserves the frame on layer OOM and releases g
         }
     } }
 }
+
+@timeout(secs: 90)
+test "M21 KMS preview is composited on the presented head and a physical key preempts the lease" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+            let dir = service_dir()?
+            defer { std.sys.Fs.remove_tree(dir) ?? () }
+            let rig = open_rig(handle,dir,"",true)?
+            defer close_rig(move rig)
+            let a = voice_client(dir,"alpha","")?
+            defer std.sys.IoChild.abort(move a)
+            rig.until_file("$dir/alpha")?
+            let w = app_window(rig.r,"alpha")
+            let head = rig.k.heads[0].clone()
+            let lease = rig.acquire(w.handle)?
+            assert kms_build(mut rig.r,head)?.draws.glyphs.is_empty()
+            rig.r.dirty = false
+            rig.partial(lease.lease_id,"good morning")?
+            assert rig.r.dirty
+            let shown = kms_build(mut rig.r,head)?
+            assert shown.draws.glyphs.len() == "[amber] good morning".len() && shown.graph.tier != .Tier0DirectScanout
+            assert capture_draws(rig.r,.Output { output_id: head.id.raw })?.glyphs.is_empty()
+            let _ = rig.hear("alpha")?
+            rig.k.input.events = [kms_test_input(30,true),kms_test_input(30,false)]
+            provide { Input.Scripted } { kms_input_batch(mut rig.k,mut rig.r)? }
+            assert lease_end(rig.r,lease.lease_id) == "preempted" && kms_build(mut rig.r,head)?.draws.glyphs.is_empty()
+            let got = rig.hear("alpha")?
+            assert got.first.is_empty() && got.trace.contains("key30:1") && got.trace.contains("key30:0")
+            kms_pause(mut rig.k)?
+        }
+    } }
+}

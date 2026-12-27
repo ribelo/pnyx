@@ -1,0 +1,263 @@
+namespace bleed
+
+priv const LEASE_TTL_DEFAULT_MS: u32 = 15_000
+priv const LEASE_TTL_MAX_MS: u32 = 60_000
+priv const LEASE_DEFERRED_IDLE_NS: u64 = 300_000_000
+priv const LEASE_MAX_TEXT_BYTES: u64 = 16_384
+priv const LEASE_MAX_ENDED_EVENTS: u64 = 64
+
+@derive(Copy, std.Eq, std.Show)
+priv enum LeaseDelivery {
+    Live
+    Deferred
+}
+
+@derive(Copy, std.Eq, std.Show)
+priv enum LeaseSink {
+    TextInput
+    Keymap
+    Pending
+}
+
+@derive(Copy, std.Eq, std.Show)
+priv enum LeaseEndReason {
+    Committed
+    Aborted
+    Expired
+    TargetGone
+    Preempted
+    HumanBusy
+    SessionLocked
+    WorldFrozen
+    NoTextSink
+}
+
+priv fn lease_delivery_name(d: LeaseDelivery) -> str {
+    match d {
+        .Live => "live",
+        .Deferred => "deferred",
+    }
+}
+
+priv fn lease_sink_name(s: LeaseSink) -> str {
+    match s {
+        .TextInput => "text_input",
+        .Keymap => "keymap",
+        .Pending => "pending",
+    }
+}
+
+priv fn lease_reason_name(r: LeaseEndReason) -> str {
+    match r {
+        .Committed => "committed",
+        .Aborted => "aborted",
+        .Expired => "expired",
+        .TargetGone => "target_gone",
+        .Preempted => "preempted",
+        .HumanBusy => "human_busy",
+        .SessionLocked => "session_locked",
+        .WorldFrozen => "world_frozen",
+        .NoTextSink => "no_text_sink",
+    }
+}
+
+@derive(std.Json)
+priv struct LeaseAcquireParams {
+    priv win_id: Option<u64> = .None
+    priv handle: Option<str> = .None
+    priv ttl_ms: Option<u32> = .None
+}
+
+@derive(std.Json)
+priv struct LeaseUpdateParams {
+    priv lease_id: u64
+    priv partial: str
+}
+
+@derive(std.Json)
+priv struct LeaseCommitParams {
+    priv lease_id: u64
+    priv text: str
+}
+
+@derive(Copy, std.Json)
+priv struct LeaseAbortParams {
+    priv lease_id: u64
+}
+
+@derive(std.Json)
+priv struct LeaseAcquireReply {
+    priv lease_id: u64
+    priv win_id: u64
+    priv handle: str
+    priv delivery: str
+    priv sink: str
+    priv ttl_ms: u32
+}
+
+@derive(std.Json)
+priv struct LeaseCommitReply {
+    priv lease_id: u64
+    priv delivered: bool
+    priv deferred: bool
+    priv sink: str
+}
+
+@derive(std.Eq, std.Show, std.Json)
+priv struct LeaseEndedEvent {
+    priv lease_id: u64
+    priv win_id: u64
+    priv reason: str
+    /// The World that acquired it. An Agent reads only its own.
+    priv owner_world: u64 = 1
+}
+
+@derive(std.Json)
+priv struct LeaseEventsReply { priv events: Vec<LeaseEndedEvent> }
+
+@derive(std.Eq, std.Show)
+priv struct UtteranceLease {
+    priv id: u64
+    priv owner_world: u64
+    priv win_id: WinId
+    priv handle: str
+    priv delivery: LeaseDelivery
+    priv sink: LeaseSink
+    priv created_ns: u64
+    priv expires_ns: u64
+    priv ttl_ms: u32
+    priv partial: str = ""
+    priv deferred_text: Option<str> = .None
+    /// No delivery of the staged text before this, except to a text input that is ready.
+    priv retry_ns: u64 = 0
+}
+
+priv struct UtteranceLeaseTable {
+    priv next_id: u64 = 1
+    priv leases: Vec<UtteranceLease> = []
+    priv ended: Vec<LeaseEndedEvent> = []
+    priv last_human_key_ns: u64 = 0
+}
+
+priv fn lease_validate_ttl(ttl_ms: Option<u32>) -> u32 fails { ControlError } {
+    let raw = ttl_ms ?? LEASE_TTL_DEFAULT_MS
+    if raw == 0 || raw > LEASE_TTL_MAX_MS {
+        fail .InvalidParams { detail: "ttl_ms must be between 1 and $LEASE_TTL_MAX_MS" }
+    }
+    raw
+}
+
+priv fn lease_validate_text(text: str) fails { ControlError } {
+    if text.len() > LEASE_MAX_TEXT_BYTES {
+        fail .InvalidParams { detail: "utterance text exceeds $LEASE_MAX_TEXT_BYTES bytes" }
+    }
+    if text.contains("\0") {
+        fail .InvalidParams { detail: "utterance text holds a NUL byte" }
+    }
+}
+
+priv fn lease_record_end(mut t: UtteranceLeaseTable, l: UtteranceLease, reason: LeaseEndReason) {
+    if t.ended.len() >= LEASE_MAX_ENDED_EVENTS {
+        let _ = t.ended.try_remove(0)
+    }
+    t.ended.push(LeaseEndedEvent { lease_id: l.id, win_id: l.win_id.raw, reason: lease_reason_name(reason), owner_world: l.owner_world })
+}
+
+priv fn lease_index(t: UtteranceLeaseTable, lease_id: u64) -> Option<u64> {
+    t.leases.find_index { l => l.id == lease_id }
+}
+
+priv fn lease_for_window(t: UtteranceLeaseTable, win_id: WinId) -> Option<u64> {
+    t.leases.find_index { l => l.win_id == win_id }
+}
+
+priv fn lease_pinned_windows(t: UtteranceLeaseTable) -> Vec<WinId> {
+    [l.win_id for l in t.leases]
+}
+
+priv fn lease_insert(
+    mut t: UtteranceLeaseTable,
+    owner_world: u64,
+    win_id: WinId,
+    handle: str,
+    delivery: LeaseDelivery,
+    sink: LeaseSink,
+    ttl_ms: u32,
+    now_ns: u64,
+) -> UtteranceLease fails { ControlError } {
+    if lease_for_window(t, win_id).is_some() {
+        fail .BackendFailed { detail: "Busy" }
+    }
+    let id = t.next_id
+    t.next_id += 1
+    let expires_ns = now_ns + ttl_ms.to_u64() * 1_000_000
+    let entry = UtteranceLease { id, owner_world, win_id, handle: handle.clone(), delivery, sink, created_ns: now_ns, expires_ns, ttl_ms }
+    t.leases.push(entry.clone())
+    move entry
+}
+
+priv fn lease_remove(mut t: UtteranceLeaseTable, lease_id: u64, reason: LeaseEndReason) -> Option<UtteranceLease> {
+    let .Some(i) = lease_index(t, lease_id) else { return .None }
+    let .Some(old) = t.leases.try_remove(i) else { return .None }
+    lease_record_end(mut t, old, reason)
+    .Some(old)
+}
+
+priv fn lease_refresh(mut t: UtteranceLeaseTable, lease_id: u64, partial: str, now_ns: u64) -> Option<UtteranceLease> {
+    let .Some(i) = lease_index(t, lease_id) else { return .None }
+    t.leases[i].partial = partial.clone()
+    t.leases[i].expires_ns = now_ns + t.leases[i].ttl_ms.to_u64() * 1_000_000
+    .Some(t.leases[i].clone())
+}
+
+priv fn lease_stage_deferred(mut t: UtteranceLeaseTable, lease_id: u64, text: str, now_ns: u64) -> Option<UtteranceLease> {
+    let .Some(i) = lease_index(t, lease_id) else { return .None }
+    t.leases[i].deferred_text = .Some(text.clone())
+    t.leases[i].partial = ""
+    t.leases[i].expires_ns = now_ns + t.leases[i].ttl_ms.to_u64() * 1_000_000
+    .Some(t.leases[i].clone())
+}
+
+priv fn lease_take_expired(mut t: UtteranceLeaseTable, now_ns: u64) -> Vec<(UtteranceLease, LeaseEndReason)> {
+    let out: Vec<(UtteranceLease, LeaseEndReason)> = []
+    let keep: Vec<UtteranceLease> = []
+    for l in std.mem.replace(mut t.leases, []) {
+        if now_ns >= l.expires_ns {
+            let reason: LeaseEndReason = if l.deferred_text.is_some() { .HumanBusy } else { .Expired }
+            lease_record_end(mut t, l, reason)
+            out.push((l.clone(), reason))
+        } else {
+            keep.push(l.clone())
+        }
+    }
+    t.leases = move keep
+    move out
+}
+
+priv fn lease_ready_deferred(t: UtteranceLeaseTable, now_ns: u64) -> Vec<u64> {
+    if now_ns < t.last_human_key_ns || now_ns - t.last_human_key_ns < LEASE_DEFERRED_IDLE_NS { return [] }
+    [l.id for l in t.leases if l.delivery == .Deferred && l.deferred_text.is_some()]
+}
+
+priv fn lease_take_window(mut t: UtteranceLeaseTable, win_id: WinId, reason: LeaseEndReason) -> Option<UtteranceLease> {
+    let .Some(i) = lease_for_window(t, win_id) else { return .None }
+    let .Some(old) = t.leases.try_remove(i) else { return .None }
+    lease_record_end(mut t, old, reason)
+    .Some(old)
+}
+
+priv fn lease_take_all(mut t: UtteranceLeaseTable, reason: LeaseEndReason) -> Vec<UtteranceLease> {
+    let dropped = std.mem.replace(mut t.leases, [])
+    for l in dropped { lease_record_end(mut t, l, reason) }
+    move dropped
+}
+
+priv fn lease_hud_preview(t: UtteranceLeaseTable) -> Option<str> {
+    for l in t.leases {
+        if !l.partial.is_empty() && (l.sink != .TextInput || l.delivery == .Deferred) {
+            let tag = if l.handle.is_empty() { "w${l.win_id.raw}" } else { l.handle.clone() }
+            return .Some("[$tag] ${l.partial}")
+        }
+    }
+    .None
+}
