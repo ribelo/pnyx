@@ -149,3 +149,267 @@ test "Live Vulkan desktop and hidden Agent World: off-strip captures, redaction 
         }
     }
 }
+
+/// The Renderer call that finds the device lost.
+@derive(Copy, std.Eq)
+priv enum FaultAt { Never, Import, Retire, Submit, Capture }
+
+priv fn FaultAt.code(at: FaultAt) -> u64 {
+    match at { .Never => 0, .Import => 1, .Retire => 2, .Submit => 3, .Capture => 4 }
+}
+
+priv fn fault_hit(handle: RendererHandle, fault: std.sync.Atomic<u64>, at: FaultAt) -> bool needs { BleedVk } {
+    if fault.load(std.sync.Ordering.Acquire) != at.code() { return false }
+    fault.store(FaultAt.Never.code(), std.sync.Ordering.Release)
+    handle.inject_device_lost()
+    true
+}
+
+/// Injects on the compositor thread, right before the armed call, so every
+/// recovery path is hit deterministically while clients stay connected.
+priv layer Renderer.LoseAt(handle: RendererHandle, fault: std.sync.Atomic<u64>): Renderer needs { Renderer, BleedVk } {
+    fn import_buffer(mut state: RendererState, id: u64, desc: ImportedBufferDesc) fails { RendererError } {
+        let _ = fault_hit(handle, fault, .Import)
+        Renderer.import_buffer(mut state, id, desc)?
+    }
+    fn retire_buffer(mut state: RendererState, id: u64) fails { RendererError } {
+        // An injected loss leaves fences waitable. A real one fails this wait.
+        if fault_hit(handle, fault, .Retire) { fail .DeviceLost }
+        Renderer.retire_buffer(mut state, id)?
+    }
+    fn submit_output(mut state: RendererState, draws: OutputDrawList) -> RenderSubmission fails { RendererError } {
+        let _ = fault_hit(handle, fault, .Submit)
+        Renderer.submit_output(mut state, draws)?
+    }
+    fn request_capture(mut state: RendererState, request: CaptureRequest) -> CaptureResult fails { RendererError } {
+        let _ = fault_hit(handle, fault, .Capture)
+        Renderer.request_capture(mut state, request)?
+    }
+    ..
+}
+
+priv fn window_named(local: ControlSimState, app_id: str) -> Option<ControlWindowInfo> needs { ControlBackend } fails { ControlError } {
+    let windows = ControlBackend.list_windows(local)?
+    for w in windows { if w.app_id == app_id { return .Some(w.clone()) } }
+    .None
+}
+
+/// Commit `canvas` and wait until the compositor has imported it.
+priv fn commit_canvas(mut win: bwl.WaylandWindow, app_id: str, canvas: bwl.PixelCanvas, mut poller: std.sys.Poller, local: ControlSimState, until: u64)
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Net, bwl.ScmSys, ControlBackend } fails { bwl.ClientError, ControlError } {
+    let .Some(old) = window_named(local, app_id)? else { assert false; return }
+    let events: Vec<bwl.ClientEvent> = []
+    win.step_ready(mut poller, bwl.ClientPollReady { readable: true }, mut events)?
+    win.present_rgba(canvas)?
+    loop {
+        assert std.sys.Clock.now() < until
+        if window_named(local, app_id)? is .Some(w) && w.damage_seq > old.damage_seq { return }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+}
+
+/// Two clients stay connected across five device losses, one per Renderer call.
+priv fn lost_device_clients(human: str, agent: str, control: str, fault: std.sync.Atomic<u64>)
+    needs { std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Net, bwl.ScmSys, ControlFd, ControlBackend }
+    fails { std.sys.IoError, bwl.ClientError, ControlError, image.Error } {
+    let until = std.sys.Clock.now() + 20_000_000_000
+    while !std.sys.Fs.exists(control)? && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(2)) }
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    let red = bwl.PixelCanvas.new_solid(64, 32, 211, 37, 53, 255)
+    let blue = bwl.PixelCanvas.new_solid(32, 24, 19, 38, 207, 255)
+    let green = bwl.PixelCanvas.new_solid(64, 32, 28, 198, 40, 255)
+    let gold = bwl.PixelCanvas.new_solid(32, 24, 230, 180, 20, 255)
+    let desk = test_window(human, "desk", red, mut poller, 1)?
+    defer bwl.WaylandWindow.close(move desk, mut poller)
+    let robot = test_window(agent, "robot", blue, mut poller, 2)?
+    defer bwl.WaylandWindow.close(move robot, mut poller)
+    let local = ControlSimState { status: unreachable_control_status("remote") }
+    while std.sys.Clock.now() < until && (window_named(local, "desk")?.is_none() || window_named(local, "robot")?.is_none()) {
+        std.sys.Clock.sleep(std.time.millis(4))
+    }
+    let .Some(desk_win) = window_named(local, "desk")? else { assert false; return }
+    let .Some(robot_win) = window_named(local, "robot")? else { assert false; return }
+    assert desk_win.world_id == 1 && robot_win.world_id == 2
+    let desk_shot: ControlShotTarget = .Window { win_id: desk_win.win_id }
+    let robot_shot: ControlShotTarget = .Window { win_id: robot_win.win_id }
+    assert ControlBackend.status(local)?.device_gen == 1
+    check_capture(mut local, desk_shot, red)?
+    check_capture(mut local, robot_shot, blue)?
+    let desk_hash = ControlBackend.shot(mut local, desk_shot, "rgba8")?.blake3_hex
+    let robot_hash = ControlBackend.shot(mut local, robot_shot, "rgba8")?.blake3_hex
+
+    // The next desktop frame finds the loss. No capture is involved.
+    fault.store(FaultAt.Submit.code(), std.sync.Ordering.Release)
+    ControlBackend.run_action(mut local, .ToggleOverview)?
+    while ControlBackend.status(local)?.device_gen == 1 { assert std.sys.Clock.now() < until; std.sys.Clock.sleep(std.time.millis(2)) }
+    let _ = ControlBackend.drain_events(mut local)?
+    ControlBackend.run_action(mut local, .ToggleOverview)?
+    while !(ControlBackend.drain_events(mut local)?.any { e => e is .FrameRendered { .. } }) { assert std.sys.Clock.now() < until }
+    assert ControlBackend.status(local)?.device_gen == 2
+    assert ControlBackend.shot(mut local, desk_shot, "rgba8")?.blake3_hex == desk_hash
+    assert ControlBackend.shot(mut local, robot_shot, "rgba8")?.blake3_hex == robot_hash
+
+    // Lost between the submit and its readback, for both reply transports.
+    fault.store(FaultAt.Capture.code(), std.sync.Ordering.Release)
+    assert ControlBackend.shot(mut local, robot_shot, "rgba8")?.blake3_hex == robot_hash
+    assert ControlBackend.status(local)?.device_gen == 3
+    fault.store(FaultAt.Capture.code(), std.sync.Ordering.Release)
+    assert ControlBackend.shot(mut local, desk_shot, "memfd_rgba8")?.blake3_hex == desk_hash
+    assert ControlBackend.status(local)?.device_gen == 4
+
+    // A client commit finds it, first on upload, then on retiring the old texture.
+    fault.store(FaultAt.Import.code(), std.sync.Ordering.Release)
+    commit_canvas(mut desk, "desk", green, mut poller, local, until)?
+    assert ControlBackend.status(local)?.device_gen == 5
+    check_capture(mut local, desk_shot, green)?
+    assert ControlBackend.shot(mut local, robot_shot, "rgba8")?.blake3_hex == robot_hash
+    fault.store(FaultAt.Retire.code(), std.sync.Ordering.Release)
+    commit_canvas(mut robot, "robot", gold, mut poller, local, until)?
+    assert ControlBackend.status(local)?.device_gen == 6
+    check_capture(mut local, robot_shot, gold)?
+    check_capture(mut local, desk_shot, green)?
+
+    // The original connections still take input.
+    for world_id in [1u64, 2u64] { ControlBackend.send_input(mut local, .Key { world_id, keycode: 30, pressed: true })? }
+    let events: Vec<bwl.ClientEvent> = []
+    while !(events.any { e => e is .Key { key: 30, pressed: true, .. } }) { assert std.sys.Clock.now() < until; desk.step(mut poller, .Some(10_000_000), mut events)? }
+    events.clear()
+    while !(events.any { e => e is .Key { key: 30, pressed: true, .. } }) { assert std.sys.Clock.now() < until; robot.step(mut poller, .Some(10_000_000), mut events)? }
+    let last = ControlBackend.status(local)?
+    assert last.device_gen == 6 && last.worlds.len() == 2 && last.worlds[0].window_count == 1 && last.worlds[1].window_count == 1
+}
+
+/// Shutdown retires only windows still listed, so an empty list here means the
+/// counters read after the session prove what unmapping alone released.
+priv fn await_unmapped() needs { std.sys.Clock, ControlBackend } fails { ControlError } {
+    let until = std.sys.Clock.now() + 10_000_000_000
+    let local = ControlSimState { status: unreachable_control_status("remote") }
+    while !ControlBackend.list_windows(local)?.is_empty() { assert std.sys.Clock.now() < until; std.sys.Clock.sleep(std.time.millis(2)) }
+}
+
+priv fn lost_device_session(software: bool)
+    needs { BleedVk, ControlFd, bwl.ScmSys, std.tasks.Tasks, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Signals, std.sys.Poll, std.sys.Unix, std.sys.Net,
+        std.sys.Env, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, RendererError, std.Malformed } {
+    let token = std.sys.Clock.now()
+    let dir = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "b$token")
+    std.sys.Fs.create_dir(dir)?
+    defer { std.sys.Fs.remove_tree(dir) ?? () }
+    let human = std.path.join(dir, "human")
+    let agent = std.path.join(dir, "agent")
+    let control = std.path.join(dir, "ctl")
+    let path = std.path.join(dir, "config.toml")
+    std.sys.write_text(path, "[agents]\nenabled = true\n")?
+    let cfg = RuntimeConfig { nested: false, human_socket: human.clone(), agent_socket: .Some(agent.clone()), control_socket: control.clone(),
+        width: 160, height: 100, config_path: .Some(path), prefer_software: software }
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer { std.sys.Signals.close(move signals) ?? () }
+    let handle = RendererHandle.open_vulkan(software)?
+    defer RendererHandle.close_vulkan(move handle)
+    let name = handle.device_name()?
+    if software { assert name.contains("llvmpipe") || name.contains("lavapipe") }
+    let fault = std.sync.Atomic.new(FaultAt.Never.code())
+    let counts = drive_lost_device(cfg, human, agent, control, handle, signals, fault)?
+    std.sys.Stdio.eprintln("$name: $counts")
+    assert counts == RendererCounters { device_gen: 6 }
+}
+
+priv fn drive_lost_device(cfg: RuntimeConfig, human: str, agent: str, control: str, handle: RendererHandle, signals: std.sys.SignalWatcher, fault: std.sync.Atomic<u64>) -> RendererCounters
+    needs { BleedVk, ControlFd, bwl.ScmSys, std.tasks.Tasks, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Signals, std.sys.Poll, std.sys.Unix, std.sys.Net,
+        std.sys.Env, std.sys.Process }
+    fails { RendererError } {
+    provide { Renderer.Vulkan(handle), Renderer.LoseAt(handle, fault), DmabufBackend.Vulkan(handle), bwl.SocketIo.Live } {
+        let stop = std.sync.Atomic.new(false)
+        scope {
+            let clients = fork {
+                defer stop.store(true, std.sync.Ordering.Release)
+                provide { ControlBackend.Socket(control) } {
+                    let ok: Option<()> = try { lost_device_clients(human, agent, control, fault)?; await_unmapped()? }
+                    ok.is_some()
+                }
+            }
+            let ran: Option<()> = try drive_runtime(cfg, handle, signals, stop)
+            assert clients.join_ok()
+            assert ran.is_some()
+        }
+        Renderer.counters(RendererState.new([])?)
+    }
+}
+
+test "Live desktop on the preferred GPU keeps Human and Agent clients across DeviceLost" {
+    provide { std.sys.Host, std.tasks.PoolTasks, BleedVk, ControlFd, bwl.ScmSys } { lost_device_session(false)? }
+}
+
+test "Live desktop on explicit lavapipe keeps Human and Agent clients across DeviceLost" {
+    provide { std.sys.Host, std.tasks.PoolTasks, BleedVk, ControlFd, bwl.ScmSys } { lost_device_session(true)? }
+}
+
+test "Dma-buf import finds a lost device, resets it and keeps the client's pixels" {
+    provide { BleedVk } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let state = RendererState.new([])?
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle) } {
+            let formats = bwl.DmabufBackend.supported_formats()
+            let tested = false
+            for f in formats {
+                if f.format != bwl.DRM_FORMAT_XRGB8888 { continue }
+                let stride: u32 = 0
+                let offset: u32 = 0
+                let fd: i32 = -1
+                if BleedVk.scanout_fd(handle.raw(), 16, 64, 64, f.modifier, mut stride, mut offset, mut fd) != 0 { continue }
+                defer BleedVk.close_fd(fd)
+                let draws = OutputDrawList {
+                    header: OutputDrawHeader { output_id: 16, width: 64, height: 64, rect_count: 1, quad_count: 0, glyph_count: 0 }
+                    rects: [DrawRect { x: 0, y: 0, width: 64, height: 64, rgba8: 0xd32535ff, z: 0 }]
+                }
+                let sub = Renderer.submit_output(mut state, draws)?
+                BleedVk.close_fd(sub.sync_fd)
+                handle.inject_device_lost()
+                let id = bwl.DmabufBackend.import_buffer(bwl.DmabufSpec { width: 64, height: 64, format: f.format, flags: 0,
+                    planes: [bwl.DmabufPlane { plane_idx: 0, fd, stride, offset, modifier: f.modifier }] })?
+                let counts = Renderer.counters(state)
+                assert counts.device_gen == 2 && counts.live_images == 1 && counts.live_fds == 1
+                assert bwl.DmabufBackend.readback_rgba(id, 64, 64)? == bwl.PixelCanvas.new_solid(64, 64, 211, 37, 53, 255).rgba
+                bwl.DmabufBackend.release_buffer(id)
+                assert Renderer.counters(state) == RendererCounters { device_gen: 2 }
+                tested = true
+                break
+            }
+            assert tested
+        }
+    }
+}
+
+// A full queue of readbacks outlives the device they were recorded on.
+test "Vulkan reset drains 16 overlapping captures before destroying the device" {
+    provide { BleedVk } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let state = RendererState.new([])?
+        provide { Renderer.Vulkan(handle) } {
+            for round in 0..3u64 {
+                let captures: Vec<CaptureResult> = []
+                for i in 0..16u32 {
+                    let draws = OutputDrawList {
+                        header: OutputDrawHeader { output_id: 5, width: 512, height: 512, rect_count: 1, quad_count: 0, glyph_count: 0 }
+                        rects: [DrawRect { x: 0, y: 0, width: 512, height: 512, rgba8: (i << 24) | 0xff, z: 0 }]
+                    }
+                    let sub = submit_frame(mut state, draws)?
+                    BleedVk.close_fd(sub.sync_fd)
+                    captures.push(capture_frame(mut state, draws)?)
+                }
+                handle.inject_device_lost()
+                Renderer.reset_device(mut state)?
+                assert Renderer.counters(state).device_gen == round + 2
+                for i in 0..16u64 {
+                    // The reset waited for every job, so each fence is already set.
+                    assert BleedVk.poll(captures[i].fence_fd, 0)
+                    assert captures[i].read_rgba8()? == bwl.PixelCanvas.new_solid(512, 512, i.to_u8(), 0, 0, 255).rgba
+                    captures[i].close_fds()
+                }
+            }
+        }
+    }
+}

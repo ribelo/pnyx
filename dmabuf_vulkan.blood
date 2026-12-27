@@ -17,11 +17,38 @@ priv fn submit_frame(mut state: RendererState, draws: OutputDrawList) -> RenderS
     }
 }
 
-priv fn read_frame(mut state: RendererState, draws: OutputDrawList) -> Vec<u8>
+/// Retiring waits for in-flight frames, so it can be the first call to report a loss.
+priv fn retire_texture(mut state: RendererState, id: u64) needs { Renderer } fails { RendererError } {
+    Renderer.retire_buffer(mut state, id) catch {
+        RendererError.DeviceLost => {
+            Renderer.reset_device(mut state)?
+            Renderer.retire_buffer(mut state, id)?
+        }
+        e => fail e
+    }
+}
+
+/// Queue the readback of a submitted frame. A reset discards the rendered
+/// target, so the frame is drawn again before the single retry.
+priv fn capture_frame(mut state: RendererState, draws: OutputDrawList) -> CaptureResult
     needs { Renderer, BleedVk } fails { RendererError } {
     let h = draws.header
     let .Some(crop) = gpu.DeviceBox.new(0, 0, h.width, h.height) else { fail .ReadbackFailed }
-    let cap = Renderer.request_capture(mut state, CaptureRequest { output: OutputId { raw: h.output_id }, crop })?
+    let request = CaptureRequest { output: OutputId { raw: h.output_id }, crop }
+    Renderer.request_capture(mut state, request) catch {
+        RendererError.DeviceLost => {
+            Renderer.reset_device(mut state)?
+            let sub = submit_frame(mut state, draws)?
+            BleedVk.close_fd(sub.sync_fd)
+            Renderer.request_capture(mut state, request)?
+        }
+        e => fail e
+    }
+}
+
+priv fn read_frame(mut state: RendererState, draws: OutputDrawList) -> Vec<u8>
+    needs { Renderer, BleedVk } fails { RendererError } {
+    let cap = capture_frame(mut state, draws)?
     defer cap.close_fds()
     if !BleedVk.poll(cap.fence_fd, 5000) { fail .ReadbackFailed }
     cap.read_rgba8()?
@@ -67,6 +94,10 @@ pub layer DmabufBackend.Vulkan(handle: RendererHandle): bwl.DmabufBackend needs 
         }
         let rc = BleedVk.import_dmabuf(handle.raw(), raw, spec.width, spec.height, spec.format,
             plane.modifier, 0, plane.fd, plane.stride, plane.offset, 0)
+        if rc == VK_LOST && vk_reset(handle) == 0 {
+            rc = BleedVk.import_dmabuf(handle.raw(), raw, spec.width, spec.height, spec.format,
+                plane.modifier, 0, plane.fd, plane.stride, plane.offset, 0)
+        }
         if rc != 0 { fail .ImportFailed { detail: "Vulkan import: $rc" } }
         bwl.DmabufId { raw }
     }
@@ -76,6 +107,10 @@ pub layer DmabufBackend.Vulkan(handle: RendererHandle): bwl.DmabufBackend needs 
         }
     }
     fn release_buffer(id: bwl.DmabufId) {
-        let _ = BleedVk.retire(handle.raw(), id.raw)
+        if BleedVk.retire(handle.raw(), id.raw) == VK_LOST {
+            // Even a failed reset drops the dead device, so the retry can free the fd.
+            let _ = vk_reset(handle)
+            let _ = BleedVk.retire(handle.raw(), id.raw)
+        }
     }
 }

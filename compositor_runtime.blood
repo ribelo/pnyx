@@ -195,7 +195,7 @@ priv fn BleedRuntime.unmap_surface(mut r: BleedRuntime, surface: bwl.SurfaceId) 
     let .Some(i) = r.windows.find_index({ w => w.id == id }) else { return }
     let world = r.windows[i].world
     let buffer = r.windows[i].buffer
-    if buffer != 0 && buffer < GPU_BASE { Renderer.retire_buffer(mut r.renderer, buffer) ?? () }
+    if buffer != 0 && buffer < GPU_BASE { retire_texture(mut r.renderer, buffer) ?? () }
     r.windows.retain { w => w.id != id }
     r.record(.WindowUnmapped { win_id: id.raw, world_id: world })
     if world == 1 {
@@ -213,14 +213,14 @@ priv fn BleedRuntime.damage(mut r: BleedRuntime, surface: bwl.SurfaceId)
     let snapshot = r.c.window_snapshot(surface)
     let tree = snapshot is .Some(s) && (s.popup_count != 0 || s.subsurface_count != 0)
     if !tree && r.c.surface_buffer(surface) is .Some(.Gpu { handle, width, height, .. }) {
-        if old != 0 && old < GPU_BASE { Renderer.retire_buffer(mut r.renderer, old)? }
+        if old != 0 && old < GPU_BASE { retire_texture(mut r.renderer, old)? }
         r.windows[i].buffer = handle.raw
         r.windows[i].width = width
         r.windows[i].height = height
         return
     }
     let .Ok(shot) = try r.c.capture_window(surface, true) else { return }
-    if old != 0 && old < GPU_BASE { Renderer.retire_buffer(mut r.renderer, old)? }
+    if old != 0 && old < GPU_BASE { retire_texture(mut r.renderer, old)? }
     r.windows[i].buffer = 0
     let width = shot.canvas.width
     let height = shot.canvas.height
@@ -853,7 +853,7 @@ priv fn control_listener(path: str) -> std.os.Fd needs { std.sys.Fs, std.sys.Net
 priv fn close_runtime(move r: BleedRuntime, mut poller: std.sys.Poller)
     needs { DesktopServices, Renderer, std.sys.Poll, std.sys.Fs, std.sys.Net, std.sys.Process, bwl.SocketIo, bwl.DmabufBackend } {
     for w in r.windows {
-        if w.buffer != 0 && w.buffer < GPU_BASE { Renderer.retire_buffer(mut r.renderer, w.buffer) ?? () }
+        if w.buffer != 0 && w.buffer < GPU_BASE { retire_texture(mut r.renderer, w.buffer) ?? () }
     }
     let BleedRuntime { c, children, watchers, satellites, .. } = move r
     DesktopServices.close(move watchers, mut poller)
@@ -1093,12 +1093,9 @@ priv fn start_job(mut r: BleedRuntime, req: jsonrpc.Request, kms: bool) -> Optio
             let target = agent_capture(mut r, p.target, kms)?
             let draws = if kms { kms_capture_draws(r, target)? } else { capture_draws(r, target)? }
             let h = draws.header
-            let .Some(crop) = gpu.DeviceBox.new(0, 0, h.width, h.height) else { fail .CaptureFailed { detail: "invalid crop" } }
             let sub = submit_frame(mut r.renderer, draws) catch { e => fail .CaptureFailed { detail: "submit: $e" } }
             BleedVk.close_fd(sub.sync_fd)
-            let cap = Renderer.request_capture(mut r.renderer, CaptureRequest { output: OutputId { raw: h.output_id }, crop }) catch {
-                e => fail .CaptureFailed { detail: "capture: $e" }
-            }
+            let cap = capture_frame(mut r.renderer, draws) catch { e => fail .CaptureFailed { detail: "capture: $e" } }
             let (damage_seq, damage_rects) = shot_damage(r, target)
             let shot = ControlShotOutput { width: h.width, height: h.height, stride: cap.stride, format: "rgba8", blake3_hex: "",
                 damage_seq, damage_rects, memfd_attached: true }

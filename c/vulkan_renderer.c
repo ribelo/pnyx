@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -183,6 +184,19 @@ typedef struct {
     int32_t mode;
 } Push;
 
+typedef struct Capture Capture;
+
+// The NVIDIA driver leaks per-thread state whenever a thread that destroyed
+// Vulkan objects exits, so one worker lives as long as the Renderer.
+typedef struct {
+    pthread_t thread;
+    pthread_mutex_t lock;
+    pthread_cond_t ready, idle;
+    Capture *jobs[16];
+    unsigned head, count; // count includes the job being finished
+    bool stop;
+} CaptureQueue;
+
 typedef struct {
     VkInstance instance;
     VkPhysicalDevice gpu;
@@ -204,8 +218,7 @@ typedef struct {
     Output *outputs;
     Batch frames[3];
     unsigned frame;
-    pthread_t workers[3];
-    unsigned busy;
+    CaptureQueue *captures;
 } Renderer;
 
 static int status(Renderer *r, VkResult result) {
@@ -617,8 +630,77 @@ static int create_pipeline(Renderer *r) {
     return create_atlas(r);
 }
 
+static void finish_capture(Capture *c);
+
+static void *capture_worker(void *arg) {
+    CaptureQueue *q=arg;
+    pthread_mutex_lock(&q->lock);
+    for (;;) {
+        while (!q->count && !q->stop) pthread_cond_wait(&q->ready,&q->lock);
+        if (!q->count) break;
+        Capture *c=q->jobs[q->head];
+        pthread_mutex_unlock(&q->lock);
+        finish_capture(c);
+        pthread_mutex_lock(&q->lock);
+        q->head=(q->head+1)%COUNT(q->jobs);
+        if (!--q->count) pthread_cond_signal(&q->idle);
+    }
+    pthread_mutex_unlock(&q->lock);
+    return NULL;
+}
+
+static int open_captures(Renderer *r) {
+    CaptureQueue *q=calloc(1,sizeof(*q));
+    if (!q) return OOM;
+    pthread_mutex_init(&q->lock,NULL);
+    pthread_cond_init(&q->ready,NULL);
+    pthread_cond_init(&q->idle,NULL);
+    // Process signals belong to the compositor's signalfd, never to this thread.
+    sigset_t all, old;
+    sigfillset(&all);
+    pthread_sigmask(SIG_SETMASK,&all,&old);
+    int rc=pthread_create(&q->thread,NULL,capture_worker,q);
+    pthread_sigmask(SIG_SETMASK,&old,NULL);
+    if (rc) { free(q); return OOM; }
+    r->captures=q;
+    return OK;
+}
+
+static bool captures_full(CaptureQueue *q) {
+    pthread_mutex_lock(&q->lock);
+    bool full=q->count==COUNT(q->jobs);
+    pthread_mutex_unlock(&q->lock);
+    return full;
+}
+
+// Only the owner thread pushes, so a slot seen free stays free until here.
+static void push_capture(CaptureQueue *q, Capture *c) {
+    pthread_mutex_lock(&q->lock);
+    q->jobs[(q->head+q->count++)%COUNT(q->jobs)]=c;
+    pthread_cond_signal(&q->ready);
+    pthread_mutex_unlock(&q->lock);
+}
+
+static void drain_captures(CaptureQueue *q) {
+    pthread_mutex_lock(&q->lock);
+    while (q->count) pthread_cond_wait(&q->idle,&q->lock);
+    pthread_mutex_unlock(&q->lock);
+}
+
+static void close_captures(CaptureQueue *q) {
+    pthread_mutex_lock(&q->lock);
+    q->stop=true;
+    pthread_cond_signal(&q->ready);
+    pthread_mutex_unlock(&q->lock);
+    pthread_join(q->thread,NULL);
+    pthread_cond_destroy(&q->idle);
+    pthread_cond_destroy(&q->ready);
+    pthread_mutex_destroy(&q->lock);
+    free(q);
+}
+
 static void shutdown_device(Renderer *r) {
-    while (r->busy) pthread_join(r->workers[--r->busy],NULL);
+    if (r->captures) drain_captures(r->captures);
     if (!r->dev) return;
     vkDeviceWaitIdle(r->dev);
     for (unsigned i=0;i<COUNT(r->frames);i++) drop_batch(r->dev,&r->frames[i]);
@@ -641,7 +723,7 @@ static void shutdown_device(Renderer *r) {
     vkDestroyDescriptorSetLayout(r->dev,r->sets,NULL);
     vkDestroyDevice(r->dev,NULL);
     *r=(Renderer){.instance=r->instance,.gpu=r->gpu,.props=r->props,.family=r->family,.cpu=r->cpu,
-                  .render_fd=r->render_fd,.generation=r->generation,.buffers=r->buffers,.lost=true};
+                  .render_fd=r->render_fd,.generation=r->generation,.buffers=r->buffers,.captures=r->captures,.lost=true};
 }
 
 int bleed_vk_reset_device(Renderer *r) {
@@ -667,6 +749,7 @@ static void release_buffer(Renderer *r, Buffer *b) {
 
 void bleed_vk_close(Renderer *r) {
     shutdown_device(r);
+    if (r->captures) close_captures(r->captures);
     while (r->buffers) {
         Buffer *b=r->buffers;
         r->buffers=b->next;
@@ -681,7 +764,8 @@ Renderer *bleed_vk_open(bool software, uint32_t maj, uint32_t min, int *rc) {
     Renderer *r=calloc(1,sizeof(*r));
     if (!r) { *rc=OOM; return NULL; }
     r->render_fd=-1;
-    *rc=select_gpu(r,software,maj,min);
+    *rc=open_captures(r);
+    if (!*rc) *rc=select_gpu(r,software,maj,min);
     if (!*rc) *rc=bleed_vk_reset_device(r);
     if (*rc) { bleed_vk_close(r); return NULL; }
     return r;
@@ -963,13 +1047,13 @@ int bleed_vk_submit_output(Renderer *r, const OutputDrawHeader *h, const DrawRec
 
 // A GPU sync-file would signal before CPU copying/sealing. Signal a separate
 // pollable eventfd only after the sealed memfd is complete (1=ready, 2=failed).
-typedef struct {
+struct Capture {
     VkDevice dev;
     Batch batch;
     Staging staging;
     int event, memfd;
     size_t bytes;
-} Capture;
+};
 
 static void drop_capture(Capture *c) {
     drop_staging(c->dev,&c->staging);
@@ -993,12 +1077,10 @@ static bool seal_capture(Capture *c) {
     return fcntl(c->memfd,F_ADD_SEALS,F_SEAL_WRITE|F_SEAL_SHRINK|F_SEAL_GROW|F_SEAL_SEAL)==0;
 }
 
-static void *finish_capture(void *arg) {
-    Capture *c=arg;
+static void finish_capture(Capture *c) {
     uint64_t value=seal_capture(c) ? 1 : 2;
     while (write(c->event,&value,sizeof(value))<0 && errno==EINTR) {}
     drop_capture(c);
-    return NULL;
 }
 
 static int copy_output(Renderer *r, Capture *c, Output *out, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
@@ -1018,11 +1100,7 @@ int bleed_vk_capture_output(Renderer *r, uint64_t id, uint32_t x, uint32_t y, ui
     if (r->lost) return LOST;
     Output *out=find_output(r,id);
     if (!out || !out->ready || !w || !h || x>=out->width || y>=out->height || w>out->width-x || h>out->height-y) return READBACK;
-    for (unsigned i=0;i<r->busy;) {
-        if (pthread_tryjoin_np(r->workers[i],NULL)==0) r->workers[i]=r->workers[--r->busy];
-        else i++;
-    }
-    if (r->busy==COUNT(r->workers)) return READBACK;
+    if (captures_full(r->captures)) return READBACK;
     Capture *c=calloc(1,sizeof(*c));
     if (!c) return OOM;
     c->dev=r->dev;
@@ -1032,11 +1110,7 @@ int bleed_vk_capture_output(Renderer *r, uint64_t id, uint32_t x, uint32_t y, ui
     *event=fcntl(c->event,F_DUPFD_CLOEXEC,0);
     *memfd=fcntl(c->memfd,F_DUPFD_CLOEXEC,0);
     int rc=(*event<0 || *memfd<0) ? READBACK : copy_output(r,c,out,x,y,w,h);
-    if (!rc) {
-        if (!pthread_create(&r->workers[r->busy],NULL,finish_capture,c)) { r->busy++; return OK; }
-        rc=wait_batch(r,&c->batch);
-        if (!rc) rc=READBACK;
-    }
+    if (!rc) { push_capture(r->captures,c); return OK; }
     if (*event>=0) close(*event);
     if (*memfd>=0) close(*memfd);
     drop_capture(c);
