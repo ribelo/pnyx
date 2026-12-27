@@ -1,0 +1,826 @@
+namespace bleed
+
+// One instance per linear renderer handle. Only client descriptors and the
+// capture worker survive a logical-device reset.
+@derive(Copy)
+priv struct VkFault { priv code: i32 }
+priv fn vk_code(result: bgpu_vk.VkResult) -> i32 {
+    if result == bgpu_vk.VkResult.ERROR_DEVICE_LOST { return VK_LOST }
+    if result == bgpu_vk.VkResult.ERROR_OUT_OF_HOST_MEMORY || result == bgpu_vk.VkResult.ERROR_OUT_OF_DEVICE_MEMORY || result == bgpu_vk.VkResult.ERROR_OUT_OF_POOL_MEMORY { return 2 }
+    if result == bgpu_vk.VkResult.ERROR_FORMAT_NOT_SUPPORTED { return 3 }
+    if result == bgpu_vk.VkResult.ERROR_INVALID_EXTERNAL_HANDLE { return 4 }
+    5
+}
+
+@derive(Copy)
+priv struct VkImage {
+    priv image: bgpu_vk.Image = bgpu_vk.Image {}
+    priv iv: bgpu_vk.ImageView = bgpu_vk.ImageView {}
+    priv memory: bgpu_vk.DeviceMemory = bgpu_vk.DeviceMemory {}
+    priv set: bgpu_vk.DescriptorSet = bgpu_vk.DescriptorSet {}
+}
+@derive(Copy)
+priv struct VkSpec {
+    priv w: u32
+    priv h: u32
+    priv format: bgpu_vk.Format = bgpu_vk.Format.R8G8B8A8_UNORM
+    priv fd: i32 = -1
+    priv usage: u32 = 0
+    priv fourcc: u32 = 0
+    priv modifier: u64 = 0
+    priv stride: u32 = 0
+    priv offset: u32 = 0
+    priv bytes: u64 = 0
+    priv scanout: bool = false
+}
+priv struct VkClient {
+    priv id: u64
+    priv spec: VkSpec
+    priv pixels: Vec<u8> = []
+    priv gpu: VkImage = VkImage {}
+}
+priv struct VkOutput {
+    priv id: u64
+    priv spec: VkSpec
+    priv gpu: VkImage
+    priv ready: bool = false
+}
+@derive(Copy)
+priv struct VkBatch {
+    priv pool: bgpu_vk.CommandPool = bgpu_vk.CommandPool {}
+    priv cmd: bgpu_vk.CommandBuffer = bgpu_vk.CommandBuffer {}
+    priv fence: bgpu_vk.Fence = bgpu_vk.Fence {}
+    priv release: bgpu_vk.Semaphore = bgpu_vk.Semaphore {}
+    priv pending: bool = false
+}
+priv struct VkDevice {
+    priv d: bgpu_vk.Device = bgpu_vk.Device {}
+    priv queue: bgpu_vk.Queue = bgpu_vk.Queue {}
+    priv family: u32 = 0
+    priv memory: bgpu_vk.PhysicalDeviceMemoryProperties = bgpu_vk.PhysicalDeviceMemoryProperties {}
+    priv sync: bool = false
+    priv dma: bool = false
+    priv sem: bgpu_vk.KhrExternalSemaphoreFdDevice = bgpu_vk.KhrExternalSemaphoreFdDevice {}
+    priv external: bgpu_vk.KhrExternalMemoryFdDevice = bgpu_vk.KhrExternalMemoryFdDevice {}
+    priv sets: bgpu_vk.DescriptorSetLayout = bgpu_vk.DescriptorSetLayout {}
+    priv descriptors: bgpu_vk.DescriptorPool = bgpu_vk.DescriptorPool {}
+    priv layout: bgpu_vk.PipelineLayout = bgpu_vk.PipelineLayout {}
+    priv pipeline: bgpu_vk.Pipeline = bgpu_vk.Pipeline {}
+    priv bgra: bgpu_vk.Pipeline = bgpu_vk.Pipeline {}
+    priv nearest: bgpu_vk.Sampler = bgpu_vk.Sampler {}
+    priv bilinear: bgpu_vk.Sampler = bgpu_vk.Sampler {}
+    priv atlas: VkImage = VkImage {}
+}
+priv struct VkGpu {
+    priv entry: bgpu_vk.Entry
+    priv instance: bgpu_vk.Instance
+    priv gpu: bgpu_vk.PhysicalDevice = bgpu_vk.PhysicalDevice {}
+    priv family: u32 = 0
+    priv render_fd: i32 = -1
+    priv name: str = ""
+    priv max_size: u32 = 0
+    priv lost: bool = true
+    priv generation: u64 = 0
+    priv clients: Vec<VkClient> = []
+    priv outputs: Vec<VkOutput> = []
+    priv device: VkDevice = VkDevice {}
+    priv frames: Vec<VkBatch> = []
+    priv frame: u64 = 0
+}
+priv fn VkGpu.extent(r: VkGpu, w: u32, h: u32) -> bool {
+    w > 0 && h > 0 && w <= r.max_size && h <= r.max_size && w <= std.u32.MAX / 4
+}
+priv fn vk_select(mut r: VkGpu, software: bool, major: u32, minor: u32) needs { bgpu_vk.Driver, BleedHw } fails { bgpu_vk.Error, VkFault } {
+    let best = 0u32
+    for physical in r.instance.enumerate_physical_devices()? {
+        let drm = bgpu_vk.PhysicalDeviceDrmPropertiesEXT {}
+        let pci = bgpu_vk.PhysicalDevicePCIBusInfoPropertiesEXT { p_next: bgpu_vk.At.physical_device_drm_properties_ext(mut drm) }
+        let found = bgpu_vk.PhysicalDeviceProperties2 { p_next: bgpu_vk.At.physical_device_pci_bus_info_properties_ext(mut pci) }
+        r.instance.get_physical_device_properties2(physical, mut found)
+        let p = found.properties
+        let cpu = p.device_type == bgpu_vk.PhysicalDeviceType.CPU
+        if p.api_version < bgpu_vk.API_VERSION_1_3 || (software && !cpu) { continue }
+        if major != 0 && (drm.has_render == 0 || drm.render_major != major.to_i64() || drm.render_minor != minor.to_i64()) { continue }
+        let score = 1u32
+        if !cpu {
+            if drm.has_render == 0 { continue }
+            score = if p.device_type == bgpu_vk.PhysicalDeviceType.DISCRETE_GPU { 4 } else { 2 }
+            if pci.pci_domain == 0 && pci.pci_bus == 1 && pci.pci_device == 0 && pci.pci_function == 0 { score += 1 }
+        }
+        if score <= best { continue }
+        let families = r.instance.get_physical_device_queue_family_properties(physical)
+        for j in 0..families.len() {
+            if !families[j].queue_flags.contains(bgpu_vk.QueueFlags.GRAPHICS) { continue }
+            let fd = if cpu { -1 } else { BleedHw.open_render_node(drm.render_major.to_u32(), drm.render_minor.to_u32()) }
+            if fd < 0 && !cpu { break }
+            BleedHw.fd_close(r.render_fd)
+            r.render_fd = fd
+            r.gpu = physical
+            r.name = bgpu_vk.text(p.device_name)
+            r.max_size = p.limits.max_image_dimension2_d
+            r.family = j.to_u32()
+            best = score
+            break
+        }
+    }
+    if best == 0 { fail VkFault { code: 5 } }
+}
+
+priv fn vk_device(mut r: VkGpu) needs { bgpu_vk.Driver } fails { bgpu_vk.Error, VkFault } {
+    let wanted = ["VK_KHR_dynamic_rendering", "VK_KHR_synchronization2", "VK_KHR_timeline_semaphore",
+        "VK_KHR_external_memory_fd", "VK_EXT_external_memory_dma_buf", "VK_EXT_image_drm_format_modifier",
+        "VK_EXT_queue_family_foreign", "VK_KHR_external_semaphore_fd", "VK_KHR_global_priority"]
+    let names = bgpu_vk.CStrings.new()
+    defer bgpu_vk.keep(names)
+    let props = r.instance.enumerate_device_extension_properties(r.gpu, bgpu_vk.CStrPtr {})?
+    let has = Vec.filled<bool>(wanted.len(), false)
+    for i in 0..wanted.len() {
+        for ext in props {
+            if bgpu_vk.text_is(ext.extension_name, wanted[i]) {
+                names.push(wanted[i])
+                has[i] = true
+                break
+            }
+        }
+    }
+    let sp = bgpu_vk.ExternalSemaphoreProperties {}
+    r.instance.get_physical_device_external_semaphore_properties(r.gpu, bgpu_vk.PhysicalDeviceExternalSemaphoreInfo {
+        handle_type: bgpu_vk.ExternalSemaphoreHandleTypeFlags.SYNC_FD }, mut sp)
+    let sync = has[7] && sp.external_semaphore_features.contains(bgpu_vk.ExternalSemaphoreFeatureFlags.EXPORTABLE)
+    if r.render_fd >= 0 && !sync { fail VkFault { code: 5 } }
+    let high = bgpu_vk.DeviceQueueGlobalPriorityCreateInfoKHR { global_priority: bgpu_vk.QueueGlobalPriorityKHR.HIGH }
+    let priorities = [1.0f32]
+    defer bgpu_vk.keep(priorities)
+    let q = bgpu_vk.DeviceQueueCreateInfo { queue_family_index: r.family }
+    q.set_queue_priorities(priorities)
+    let boost = has[8] && r.render_fd >= 0
+    if boost { q.p_next = bgpu_vk.At.device_queue_global_priority_create_info_khr(high) }
+    let queues = [q]
+    defer bgpu_vk.keep(queues)
+    let twelve = bgpu_vk.PhysicalDeviceVulkan12Features { timeline_semaphore: 1 }
+    let thirteen = bgpu_vk.PhysicalDeviceVulkan13Features { dynamic_rendering: 1, synchronization2: 1,
+        p_next: bgpu_vk.At.physical_device_vulkan12_features(mut twelve) }
+    let ci = bgpu_vk.DeviceCreateInfo { p_next: bgpu_vk.At.physical_device_vulkan13_features(mut thirteen),
+        enabled_extension_count: names.len().to_u32(), pp_enabled_extension_names: names.list() }
+    ci.set_queue_create_infos(queues)
+    let handle = try { r.instance.create_device(r.gpu, ci)? } catch {
+        e => {
+            if !boost || e.result != bgpu_vk.VkResult.ERROR_NOT_PERMITTED_KHR { fail e }
+            queues[0].p_next = bgpu_vk.Ptr {}
+            ci.set_queue_create_infos(queues)
+            r.instance.create_device(r.gpu, ci)?
+        }
+    }
+    let d = bgpu_vk.Device.load(r.instance, handle, bgpu_vk.API_VERSION_1_3) ?? fail VkFault { code: 5 }
+    let queue = d.get_device_queue(r.family, 0)
+    r.device = VkDevice { d: move d, queue, family: r.family, sync, dma: has[3] && has[4] && has[5] && has[6],
+        memory: r.instance.get_physical_device_memory_properties(r.gpu),
+        sem: bgpu_vk.KhrExternalSemaphoreFdDevice.load_partial(r.instance, handle),
+        external: bgpu_vk.KhrExternalMemoryFdDevice.load_partial(r.instance, handle) }
+}
+
+priv fn vk_wait(d: bgpu_vk.Device, mut b: VkBatch) needs { bgpu_vk.Driver } fails { bgpu_vk.Error } {
+    if b.pending {
+        let _ = d.wait_for_fences([b.fence], 1, std.u64.MAX)?
+        b.pending = false
+    }
+}
+priv fn vk_drop_batch(d: bgpu_vk.Device, b: VkBatch) needs { bgpu_vk.Driver } {
+    d.destroy_semaphore(b.release)
+    d.destroy_fence(b.fence)
+    d.destroy_command_pool(b.pool)
+}
+priv fn vk_begin(v: VkDevice, mut b: VkBatch) needs { bgpu_vk.Driver } fails { bgpu_vk.Error } {
+    if !b.cmd.is_null() {
+        vk_wait(v.d, mut b)?
+        v.d.reset_command_pool(b.pool, bgpu_vk.CommandPoolResetFlags {})?
+        v.d.reset_fences([b.fence])?
+    } else {
+        b.pool = v.d.create_command_pool(bgpu_vk.CommandPoolCreateInfo { queue_family_index: v.family })?
+        b.fence = v.d.create_fence(bgpu_vk.FenceCreateInfo {})?
+        let cmds = [bgpu_vk.CommandBuffer {}]
+        v.d.allocate_command_buffers(bgpu_vk.CommandBufferAllocateInfo { command_pool: b.pool, command_buffer_count: 1 }, mut cmds)?
+        b.cmd = cmds[0]
+    }
+    v.d.begin_command_buffer(b.cmd, bgpu_vk.CommandBufferBeginInfo { flags: bgpu_vk.CommandBufferUsageFlags.ONE_TIME_SUBMIT })?
+}
+priv fn vk_queue(v: VkDevice, mut b: VkBatch, signal: bool) -> i32 needs { bgpu_vk.Driver } fails { bgpu_vk.Error } {
+    v.d.end_command_buffer(b.cmd)?
+    if signal && v.sync && b.release.is_null() {
+        let exp = bgpu_vk.ExportSemaphoreCreateInfo { handle_types: bgpu_vk.ExternalSemaphoreHandleTypeFlags.SYNC_FD }
+        b.release = v.d.create_semaphore(bgpu_vk.SemaphoreCreateInfo { p_next: bgpu_vk.At.export_semaphore_create_info(exp) })?
+    }
+    let commands = [bgpu_vk.CommandBufferSubmitInfo { command_buffer: b.cmd }]
+    defer bgpu_vk.keep(commands)
+    let signals = [bgpu_vk.SemaphoreSubmitInfo { semaphore: b.release, stage_mask: bgpu_vk.PipelineStageFlags2.ALL_COMMANDS }]
+    defer bgpu_vk.keep(signals)
+    let info = bgpu_vk.SubmitInfo2 {}
+    info.set_command_buffer_infos(commands)
+    if !b.release.is_null() { info.set_signal_semaphore_infos(signals) }
+    v.d.queue_submit2(v.queue, [info], b.fence)?
+    b.pending = true
+    if !signal { return -1 }
+    if b.release.is_null() { vk_wait(v.d, mut b)?; return -1 }
+    let get = bgpu_vk.SemaphoreGetFdInfoKHR { semaphore: b.release, handle_type: bgpu_vk.ExternalSemaphoreHandleTypeFlags.SYNC_FD }
+    try { v.sem.get_semaphore_fd(get)? } catch {
+        e => {
+            vk_wait(v.d, mut b)?
+            v.d.destroy_semaphore(b.release)
+            b.release = bgpu_vk.Semaphore {}
+            fail e
+        }
+    }
+}
+
+priv fn vk_range() -> bgpu_vk.ImageSubresourceRange {
+    bgpu_vk.ImageSubresourceRange { aspect_mask: bgpu_vk.ImageAspectFlags.COLOR, level_count: 1, layer_count: 1 }
+}
+priv fn vk_copy(x: u32, y: u32, w: u32, h: u32) -> bgpu_vk.BufferImageCopy {
+    bgpu_vk.BufferImageCopy { image_subresource: bgpu_vk.ImageSubresourceLayers { aspect_mask: bgpu_vk.ImageAspectFlags.COLOR, layer_count: 1 },
+        image_offset: bgpu_vk.Offset3D { x: x.to_i32(), y: y.to_i32() }, image_extent: bgpu_vk.Extent3D { width: w, height: h, depth: 1 } }
+}
+priv fn vk_transition(d: bgpu_vk.Device, cmd: bgpu_vk.CommandBuffer, image: bgpu_vk.Image, old: bgpu_vk.ImageLayout, next: bgpu_vk.ImageLayout,
+    from_queue: u32 = std.u32.MAX, to_queue: u32 = std.u32.MAX) needs { bgpu_vk.Driver } {
+    let bars = [bgpu_vk.ImageMemoryBarrier2 { src_queue_family_index: from_queue, dst_queue_family_index: to_queue,
+        image, subresource_range: vk_range(), old_layout: old, new_layout: next,
+        src_stage_mask: bgpu_vk.PipelineStageFlags2.ALL_COMMANDS, dst_stage_mask: bgpu_vk.PipelineStageFlags2.ALL_COMMANDS,
+        src_access_mask: bgpu_vk.AccessFlags2.MEMORY_WRITE, dst_access_mask: bgpu_vk.AccessFlags2.MEMORY_READ.or(bgpu_vk.AccessFlags2.MEMORY_WRITE) }]
+    defer bgpu_vk.keep(bars)
+    let dep = bgpu_vk.DependencyInfo {}
+    dep.set_image_memory_barriers(bars)
+    d.cmd_pipeline_barrier2(cmd, dep)
+}
+priv fn vk_memory(v: VkDevice, bits: u32, flags: bgpu_vk.MemoryPropertyFlags) -> u32 fails { VkFault } {
+    for i in 0..v.memory.memory_type_count {
+        if bits & (1u32 << i) != 0 && v.memory.memory_types[i.to_u64()].property_flags.contains(flags) { return i }
+    }
+    fail VkFault { code: 2 }
+}
+@derive(Copy)
+priv struct VkStaging {
+    priv buffer: bgpu_vk.Buffer = bgpu_vk.Buffer {}
+    priv memory: bgpu_vk.DeviceMemory = bgpu_vk.DeviceMemory {}
+    priv mapped: bgpu_vk.Ptr = bgpu_vk.Ptr {}
+}
+priv fn vk_drop_staging(d: bgpu_vk.Device, s: VkStaging) needs { bgpu_vk.Driver } {
+    if !s.mapped.is_null() { d.unmap_memory(s.memory) }
+    d.destroy_buffer(s.buffer)
+    d.free_memory(s.memory)
+}
+priv fn vk_staging(v: VkDevice, size: u64, readback: bool) -> VkStaging needs { bgpu_vk.Driver } fails { bgpu_vk.Error, VkFault } {
+    let s = VkStaging {}
+    errdefer vk_drop_staging(v.d, s)
+    let usage = if readback { bgpu_vk.BufferUsageFlags.TRANSFER_DST } else { bgpu_vk.BufferUsageFlags.TRANSFER_SRC }
+    s.buffer = v.d.create_buffer(bgpu_vk.BufferCreateInfo { size, usage })?
+    let req = v.d.get_buffer_memory_requirements(s.buffer)
+    let flags = if readback { bgpu_vk.MemoryPropertyFlags.HOST_CACHED } else { bgpu_vk.MemoryPropertyFlags.HOST_COHERENT }
+    s.memory = v.d.allocate_memory(bgpu_vk.MemoryAllocateInfo { allocation_size: req.size,
+        memory_type_index: vk_memory(v, req.memory_type_bits, flags.or(bgpu_vk.MemoryPropertyFlags.HOST_VISIBLE))? })?
+    v.d.bind_buffer_memory(s.buffer, s.memory, 0)?
+    s.mapped = v.d.map_memory(s.memory, 0, bgpu_vk.WHOLE_SIZE, bgpu_vk.MemoryMapFlags {})?
+    s
+}
+priv fn vk_drop_image(v: VkDevice, im: VkImage) needs { bgpu_vk.Driver } {
+    if !im.set.is_null() { v.d.free_descriptor_sets(v.descriptors, [im.set]) catch { e => bgpu_vk.print_error("free descriptor: ${e.result.name()}\n") } }
+    v.d.destroy_image_view(im.iv)
+    v.d.destroy_image(im.image)
+    v.d.free_memory(im.memory)
+}
+priv const VK_INVALID_MOD: u64 = 0x00ffffffffffffff
+priv fn vk_format(fourcc: u32) -> bgpu_vk.Format fails { VkFault } {
+    if fourcc == bwl.DRM_FORMAT_XRGB8888 || fourcc == bwl.DRM_FORMAT_ARGB8888 { return bgpu_vk.Format.B8G8R8A8_UNORM }
+    if fourcc == bwl.DRM_FORMAT_XBGR8888 || fourcc == bwl.DRM_FORMAT_ABGR8888 { return bgpu_vk.Format.R8G8B8A8_UNORM }
+    if fourcc == 0x30334241 { return bgpu_vk.Format.A2B10G10R10_UNORM_PACK32 }
+    fail VkFault { code: 3 }
+}
+priv fn vk_modifiers(r: VkGpu, format: bgpu_vk.Format) -> Vec<bgpu_vk.DrmFormatModifierPropertiesEXT> needs { bgpu_vk.Driver } {
+    let list = bgpu_vk.DrmFormatModifierPropertiesListEXT {}
+    let props = bgpu_vk.FormatProperties2 { p_next: bgpu_vk.At.drm_format_modifier_properties_list_ext(mut list) }
+    r.instance.get_physical_device_format_properties2(r.gpu, format, mut props)
+    let mods = Vec.filled<bgpu_vk.DrmFormatModifierPropertiesEXT>(list.drm_format_modifier_count.to_u64(), bgpu_vk.DrmFormatModifierPropertiesEXT {})
+    if !mods.is_empty() {
+        list.set_drm_format_modifier_properties(mut mods)
+        r.instance.get_physical_device_format_properties2(r.gpu, format, mut props)
+    }
+    move mods
+}
+priv fn vk_dma_usage(usage: u32) -> bgpu_vk.ImageUsageFlags {
+    if usage == 0 { return bgpu_vk.ImageUsageFlags.SAMPLED }
+    bgpu_vk.ImageUsageFlags.SAMPLED.or(bgpu_vk.ImageUsageFlags.COLOR_ATTACHMENT).or(bgpu_vk.ImageUsageFlags.TRANSFER_SRC)
+}
+priv fn vk_check_mod(r: VkGpu, b: VkSpec, mods: [bgpu_vk.DrmFormatModifierPropertiesEXT]) needs { bgpu_vk.Driver } fails { bgpu_vk.Error, VkFault } {
+    if !r.device.dma || b.modifier == VK_INVALID_MOD { fail VkFault { code: 3 } }
+    let need = bgpu_vk.FormatFeatureFlags.SAMPLED_IMAGE.or(bgpu_vk.FormatFeatureFlags.SAMPLED_IMAGE_FILTER_LINEAR)
+    if b.usage != 0 { need = need.or(bgpu_vk.FormatFeatureFlags.COLOR_ATTACHMENT).or(bgpu_vk.FormatFeatureFlags.TRANSFER_SRC) }
+    let found = for m in mods {
+        if m.drm_format_modifier == b.modifier && m.drm_format_modifier_plane_count == 1 && m.drm_format_modifier_tiling_features.contains(need) { break true }
+    } else { false }
+    if !found { fail VkFault { code: 3 } }
+    let mi = bgpu_vk.PhysicalDeviceImageDrmFormatModifierInfoEXT { drm_format_modifier: b.modifier }
+    let ext = bgpu_vk.PhysicalDeviceExternalImageFormatInfo { p_next: bgpu_vk.At.physical_device_image_drm_format_modifier_info_ext(mi), handle_type: bgpu_vk.ExternalMemoryHandleTypeFlags.DMA_BUF_EXT }
+    let ii = bgpu_vk.PhysicalDeviceImageFormatInfo2 { p_next: bgpu_vk.At.physical_device_external_image_format_info(ext), format: b.format,
+        ty: bgpu_vk.ImageType.TYPE_2D, tiling: bgpu_vk.ImageTiling.DRM_FORMAT_MODIFIER_EXT, usage: vk_dma_usage(b.usage) }
+    let ex = bgpu_vk.ExternalImageFormatProperties {}
+    let out = bgpu_vk.ImageFormatProperties2 { p_next: bgpu_vk.At.external_image_format_properties(mut ex) }
+    r.instance.get_physical_device_image_format_properties2(r.gpu, ii, mut out)?
+    if !ex.external_memory_properties.external_memory_features.contains(bgpu_vk.ExternalMemoryFeatureFlags.IMPORTABLE) { fail VkFault { code: 3 } }
+    if b.w > out.image_format_properties.max_extent.width || b.h > out.image_format_properties.max_extent.height { fail VkFault { code: 4 } }
+}
+priv fn vk_supported(r: VkGpu, fourcc: u32, mut out: [u64]) -> u64 needs { bgpu_vk.Driver } {
+    if !r.device.dma || fourcc == 0x30334241 { return 0 }
+    let format = vk_format(fourcc) ?? return 0
+    let mods = vk_modifiers(r, format)
+    if out.is_empty() { return mods.len() }
+    let n = 0u64
+    for m in mods {
+        if n == out.len() { break }
+        let b = VkSpec { w: 0, h: 0, format, usage: 1, modifier: m.drm_format_modifier }
+        vk_check_mod(r, b, mods) ?? continue
+        out[n] = b.modifier
+        n += 1
+    }
+    n
+}
+priv fn vk_descriptor(v: VkDevice, iv: bgpu_vk.ImageView, sampler: bgpu_vk.Sampler) -> bgpu_vk.DescriptorSet needs { bgpu_vk.Driver } fails { bgpu_vk.Error } {
+    let layouts = [v.sets]
+    defer bgpu_vk.keep(layouts)
+    let sets = [bgpu_vk.DescriptorSet {}]
+    let alloc = bgpu_vk.DescriptorSetAllocateInfo { descriptor_pool: v.descriptors }
+    alloc.set_set_layouts(layouts)
+    v.d.allocate_descriptor_sets(alloc, mut sets)?
+    let infos = [bgpu_vk.DescriptorImageInfo { image_view: iv, image_layout: bgpu_vk.ImageLayout.SHADER_READ_ONLY_OPTIMAL, sampler }]
+    defer bgpu_vk.keep(infos)
+    let tex = bgpu_vk.WriteDescriptorSet { dst_set: sets[0], descriptor_type: bgpu_vk.DescriptorType.SAMPLED_IMAGE }
+    let filter = bgpu_vk.WriteDescriptorSet { dst_set: sets[0], dst_binding: 1, descriptor_type: bgpu_vk.DescriptorType.SAMPLER }
+    tex.set_image_info(infos)
+    filter.set_image_info(infos)
+    v.d.update_descriptor_sets([tex, filter], [])
+    sets[0]
+}
+priv fn vk_image(v: VkDevice, b: VkSpec, sampler: bgpu_vk.Sampler) -> VkImage needs { bgpu_vk.Driver, BleedHw } fails { bgpu_vk.Error, VkFault } {
+    let im = VkImage {}
+    errdefer vk_drop_image(v, im)
+    let usage = if sampler.is_null() { bgpu_vk.ImageUsageFlags.COLOR_ATTACHMENT.or(bgpu_vk.ImageUsageFlags.TRANSFER_SRC) }
+        else { bgpu_vk.ImageUsageFlags.SAMPLED.or(bgpu_vk.ImageUsageFlags.TRANSFER_DST) }
+    let ci = bgpu_vk.ImageCreateInfo { image_type: bgpu_vk.ImageType.TYPE_2D, format: b.format,
+        extent: bgpu_vk.Extent3D { width: b.w, height: b.h, depth: 1 }, mip_levels: 1, array_layers: 1, samples: bgpu_vk.SampleCountFlags.TYPE_1, usage }
+    let dma = bgpu_vk.ExternalMemoryHandleTypeFlags.DMA_BUF_EXT
+    let planes = [bgpu_vk.SubresourceLayout { offset: b.offset.to_u64(), row_pitch: b.stride.to_u64() }]
+    defer bgpu_vk.keep(planes)
+    let explicit = bgpu_vk.ImageDrmFormatModifierExplicitCreateInfoEXT { drm_format_modifier: b.modifier }
+    let mods = [b.modifier]
+    defer bgpu_vk.keep(mods)
+    let selected = bgpu_vk.ImageDrmFormatModifierListCreateInfoEXT {}
+    let ext = bgpu_vk.ExternalMemoryImageCreateInfo { handle_types: dma }
+    let props = bgpu_vk.MemoryFdPropertiesKHR { memory_type_bits: std.u32.MAX }
+    if b.fd >= 0 {
+        explicit.set_plane_layouts(planes)
+        ext.p_next = bgpu_vk.At.image_drm_format_modifier_explicit_create_info_ext(explicit)
+        ci.usage = vk_dma_usage(b.usage)
+        v.external.get_memory_fd_properties(dma, b.fd, mut props)?
+    } else if b.scanout {
+        selected.set_drm_format_modifiers(mods)
+        ext.p_next = bgpu_vk.At.image_drm_format_modifier_list_create_info_ext(selected)
+        ci.usage = bgpu_vk.ImageUsageFlags.COLOR_ATTACHMENT
+    }
+    if b.fd >= 0 || b.scanout {
+        ci.p_next = bgpu_vk.At.external_memory_image_create_info(ext)
+        ci.tiling = bgpu_vk.ImageTiling.DRM_FORMAT_MODIFIER_EXT
+    }
+    im.image = v.d.create_image(ci)?
+    let req = v.d.get_image_memory_requirements(im.image)
+    let flags = if b.fd >= 0 { bgpu_vk.MemoryPropertyFlags {} } else { bgpu_vk.MemoryPropertyFlags.DEVICE_LOCAL }
+    let ai = bgpu_vk.MemoryAllocateInfo { allocation_size: req.size, memory_type_index: vk_memory(v, req.memory_type_bits & props.memory_type_bits, flags)? }
+    let dedicated = bgpu_vk.MemoryDedicatedAllocateInfo { image: im.image }
+    let imp = bgpu_vk.ImportMemoryFdInfoKHR { p_next: bgpu_vk.At.memory_dedicated_allocate_info(dedicated), handle_type: dma, fd: -1 }
+    let exp = bgpu_vk.ExportMemoryAllocateInfo { p_next: bgpu_vk.At.memory_dedicated_allocate_info(dedicated), handle_types: dma }
+    if b.fd >= 0 {
+        if b.bytes < req.size { fail VkFault { code: 4 } }
+        imp.fd = BleedHw.fd_dup_cloexec(b.fd)
+        if imp.fd < 0 { fail VkFault { code: 2 } }
+        ai.p_next = bgpu_vk.At.import_memory_fd_info_khr(imp)
+    } else if b.scanout { ai.p_next = bgpu_vk.At.export_memory_allocate_info(exp) }
+    im.memory = try { v.d.allocate_memory(ai)? } catch { e => { BleedHw.fd_close(imp.fd); fail e } }
+    v.d.bind_image_memory(im.image, im.memory, 0)?
+    let vi = bgpu_vk.ImageViewCreateInfo { image: im.image, view_type: bgpu_vk.ImageViewType.TYPE_2D, format: b.format, subresource_range: vk_range() }
+    if b.fourcc == bwl.DRM_FORMAT_XRGB8888 || b.fourcc == bwl.DRM_FORMAT_XBGR8888 { vi.components.a = bgpu_vk.ComponentSwizzle.ONE }
+    im.iv = v.d.create_image_view(vi)?
+    if !sampler.is_null() { im.set = vk_descriptor(v, im.iv, sampler)? }
+    im
+}
+priv fn vk_upload(v: VkDevice, im: VkImage, w: u32, h: u32, pixels: [u8]) needs { bgpu_vk.Driver } fails { bgpu_vk.Error, VkFault } {
+    let s = vk_staging(v, pixels.len(), false)?
+    defer vk_drop_staging(v.d, s)
+    let b = VkBatch {}
+    defer vk_drop_batch(v.d, b)
+    vk_begin(v, mut b)?
+    s.mapped.upload_u8(pixels)
+    vk_transition(v.d, b.cmd, im.image, bgpu_vk.ImageLayout.UNDEFINED, bgpu_vk.ImageLayout.TRANSFER_DST_OPTIMAL)
+    v.d.cmd_copy_buffer_to_image(b.cmd, s.buffer, im.image, bgpu_vk.ImageLayout.TRANSFER_DST_OPTIMAL, [vk_copy(0, 0, w, h)])
+    vk_transition(v.d, b.cmd, im.image, bgpu_vk.ImageLayout.TRANSFER_DST_OPTIMAL, bgpu_vk.ImageLayout.SHADER_READ_ONLY_OPTIMAL)
+    let _ = vk_queue(v, mut b, false)?
+    vk_wait(v.d, mut b)?
+}
+
+priv fn vk_stages() -> bgpu_vk.ShaderStageFlags { bgpu_vk.ShaderStageFlags.VERTEX.or(bgpu_vk.ShaderStageFlags.FRAGMENT) }
+priv fn vk_pipeline(v: VkDevice, module: bgpu_vk.ShaderModule, format: bgpu_vk.Format) -> bgpu_vk.Pipeline needs { bgpu_vk.Driver } fails { bgpu_vk.Error } {
+    let stages = [bgpu_vk.PipelineShaderStageCreateInfo { stage: bgpu_vk.ShaderStageFlags.VERTEX, module, p_name: bgpu_vk.CStrPtr.of(c"vertex") },
+        bgpu_vk.PipelineShaderStageCreateInfo { stage: bgpu_vk.ShaderStageFlags.FRAGMENT, module, p_name: bgpu_vk.CStrPtr.of(c"fragment") }]
+    defer bgpu_vk.keep(stages)
+    let vi = bgpu_vk.PipelineVertexInputStateCreateInfo {}
+    let ia = bgpu_vk.PipelineInputAssemblyStateCreateInfo { topology: bgpu_vk.PrimitiveTopology.TRIANGLE_STRIP }
+    let vp = bgpu_vk.PipelineViewportStateCreateInfo { viewport_count: 1, scissor_count: 1 }
+    let rs = bgpu_vk.PipelineRasterizationStateCreateInfo { line_width: 1.0 }
+    let ms = bgpu_vk.PipelineMultisampleStateCreateInfo { rasterization_samples: bgpu_vk.SampleCountFlags.TYPE_1 }
+    let blend = [bgpu_vk.PipelineColorBlendAttachmentState { blend_enable: 1, src_color_blend_factor: bgpu_vk.BlendFactor.SRC_ALPHA,
+        dst_color_blend_factor: bgpu_vk.BlendFactor.ONE_MINUS_SRC_ALPHA, src_alpha_blend_factor: bgpu_vk.BlendFactor.ONE,
+        dst_alpha_blend_factor: bgpu_vk.BlendFactor.ONE_MINUS_SRC_ALPHA, color_write_mask: bgpu_vk.ColorComponentFlags { bits: 15 } }]
+    defer bgpu_vk.keep(blend)
+    let bs = bgpu_vk.PipelineColorBlendStateCreateInfo {}
+    bs.set_attachments(blend)
+    let states = [bgpu_vk.DynamicState.VIEWPORT, bgpu_vk.DynamicState.SCISSOR]
+    defer bgpu_vk.keep(states)
+    let dynamic = bgpu_vk.PipelineDynamicStateCreateInfo {}
+    dynamic.set_dynamic_states(states)
+    let formats = [format]
+    defer bgpu_vk.keep(formats)
+    let render = bgpu_vk.PipelineRenderingCreateInfo {}
+    render.set_color_attachment_formats(formats)
+    let ci = bgpu_vk.GraphicsPipelineCreateInfo { p_next: bgpu_vk.At.pipeline_rendering_create_info(render), layout: v.layout,
+        p_vertex_input_state: bgpu_vk.At.pipeline_vertex_input_state_create_info(vi),
+        p_input_assembly_state: bgpu_vk.At.pipeline_input_assembly_state_create_info(ia),
+        p_viewport_state: bgpu_vk.At.pipeline_viewport_state_create_info(vp),
+        p_rasterization_state: bgpu_vk.At.pipeline_rasterization_state_create_info(rs),
+        p_multisample_state: bgpu_vk.At.pipeline_multisample_state_create_info(ms),
+        p_color_blend_state: bgpu_vk.At.pipeline_color_blend_state_create_info(bs),
+        p_dynamic_state: bgpu_vk.At.pipeline_dynamic_state_create_info(dynamic) }
+    ci.set_stages(stages)
+    let result = [bgpu_vk.Pipeline {}]
+    let _ = v.d.create_graphics_pipelines(bgpu_vk.PipelineCache {}, [ci], mut result)?
+    result[0]
+}
+priv fn vk_setup(mut v: VkDevice) needs { bgpu_vk.Driver, BleedHw } fails { bgpu_vk.Error, VkFault } {
+    let bindings = [bgpu_vk.DescriptorSetLayoutBinding { descriptor_count: 1, descriptor_type: bgpu_vk.DescriptorType.SAMPLED_IMAGE, stage_flags: bgpu_vk.ShaderStageFlags.FRAGMENT },
+        bgpu_vk.DescriptorSetLayoutBinding { binding: 1, descriptor_count: 1, descriptor_type: bgpu_vk.DescriptorType.SAMPLER, stage_flags: bgpu_vk.ShaderStageFlags.FRAGMENT }]
+    defer bgpu_vk.keep(bindings)
+    let sets = bgpu_vk.DescriptorSetLayoutCreateInfo {}
+    sets.set_bindings(bindings)
+    v.sets = v.d.create_descriptor_set_layout(sets)?
+    let sizes = [bgpu_vk.DescriptorPoolSize { ty: bgpu_vk.DescriptorType.SAMPLED_IMAGE, descriptor_count: 1025 },
+        bgpu_vk.DescriptorPoolSize { ty: bgpu_vk.DescriptorType.SAMPLER, descriptor_count: 1025 }]
+    defer bgpu_vk.keep(sizes)
+    let pool = bgpu_vk.DescriptorPoolCreateInfo { flags: bgpu_vk.DescriptorPoolCreateFlags.FREE_DESCRIPTOR_SET, max_sets: 1025 }
+    pool.set_pool_sizes(sizes)
+    v.descriptors = v.d.create_descriptor_pool(pool)?
+    let push = [bgpu_vk.PushConstantRange { stage_flags: vk_stages(), size: 52 }]
+    defer bgpu_vk.keep(push)
+    let layouts = [v.sets]
+    defer bgpu_vk.keep(layouts)
+    let layout = bgpu_vk.PipelineLayoutCreateInfo {}
+    layout.set_set_layouts(layouts)
+    layout.set_push_constant_ranges(push)
+    v.layout = v.d.create_pipeline_layout(layout)?
+    let edge = bgpu_vk.SamplerAddressMode.CLAMP_TO_EDGE
+    let sampler = bgpu_vk.SamplerCreateInfo { address_mode_u: edge, address_mode_v: edge, address_mode_w: edge }
+    v.nearest = v.d.create_sampler(sampler)?
+    sampler.mag_filter = bgpu_vk.Filter.LINEAR
+    sampler.min_filter = bgpu_vk.Filter.LINEAR
+    v.bilinear = v.d.create_sampler(sampler)?
+    let words = vk_shader_words() ?? fail VkFault { code: 5 }
+    defer bgpu_vk.keep(words)
+    let module = v.d.create_shader_module(bgpu_vk.ShaderModuleCreateInfo { code_size: words.len() * 4, p_code: bgpu_vk.At.u32_slice(words) })?
+    defer v.d.destroy_shader_module(module)
+    v.pipeline = vk_pipeline(v, module, bgpu_vk.Format.R8G8B8A8_UNORM)?
+    if v.dma { v.bgra = vk_pipeline(v, module, bgpu_vk.Format.B8G8R8A8_UNORM)? }
+    v.atlas = vk_image(v, VkSpec { w: 128, h: 64, format: bgpu_vk.Format.R8_UNORM }, v.nearest)?
+    vk_upload(v, v.atlas, 128, 64, vk_atlas_pixels())?
+}
+priv fn vk_rebuild(r: VkGpu, b: VkSpec, pixels: [u8]) -> VkImage needs { bgpu_vk.Driver, BleedHw } fails { bgpu_vk.Error, VkFault } {
+    if b.fd >= 0 { vk_check_mod(r, b, vk_modifiers(r, b.format))? }
+    let im = vk_image(r.device, b, r.device.bilinear)?
+    errdefer vk_drop_image(r.device, im)
+    if b.fd < 0 { vk_upload(r.device, im, b.w, b.h, pixels)? }
+    im
+}
+priv fn vk_lookup(r: VkGpu, id: u64) -> Option<u64> {
+    for i in 0..r.clients.len() { if r.clients[i].id == id { return .Some(i) } }
+    .None
+}
+priv fn vk_retain(mut r: VkGpu, id: u64, desc: VkSpec, pixels: [u8]) needs { bgpu_vk.Driver, BleedHw } fails { bgpu_vk.Error, VkFault } {
+    let b = desc
+    if b.fd >= 0 || b.fourcc != 0 {
+        if !r.device.dma || b.modifier == VK_INVALID_MOD { fail VkFault { code: 3 } }
+        let size = BleedHw.fd_size(b.fd)
+        if b.bytes == 0 { b.bytes = size }
+        if size == 0 || !r.extent(b.w, b.h) || b.stride < b.w * 4 || b.usage > 2 || size < b.bytes ||
+            (b.h - 1).to_u64() * b.stride.to_u64() + b.offset.to_u64() + 4 * b.w.to_u64() > b.bytes { fail VkFault { code: 4 } }
+    } else if !r.extent(b.w, b.h) || pixels.len() != b.w.to_u64() * b.h.to_u64() * 4 { fail VkFault { code: 4 } }
+    if r.lost { fail VkFault { code: 1 } }
+    if vk_lookup(r, id).is_some() { fail VkFault { code: 4 } }
+    if b.fd >= 0 {
+        b.format = vk_format(b.fourcc)?
+        b.fd = BleedHw.fd_dup_cloexec(b.fd)
+        if b.fd < 0 { fail VkFault { code: 4 } }
+    }
+    errdefer BleedHw.fd_close(b.fd)
+    let im = vk_rebuild(r, b, pixels)?
+    r.clients.push(VkClient { id, spec: b, gpu: im, pixels: [x for x in pixels] })
+}
+priv fn vk_retire(mut r: VkGpu, id: u64) needs { bgpu_vk.Driver, BleedHw } fails { bgpu_vk.Error, VkFault } {
+    let .Some(i) = vk_lookup(r, id) else { fail VkFault { code: 4 } }
+    for b in mut r.frames { vk_wait(r.device.d, mut b)? }
+    let client = r.clients.swap_remove(i) ?? fail VkFault { code: 4 }
+    if !r.device.d.handle.is_null() { vk_drop_image(r.device, client.gpu) }
+    BleedHw.fd_close(client.spec.fd)
+}
+priv fn vk_target(mut r: VkGpu, id: u64, spec: VkSpec) -> u64 needs { bgpu_vk.Driver, BleedHw } fails { bgpu_vk.Error, VkFault } {
+    for i in 0..r.outputs.len() {
+        let out = r.outputs[i].clone()
+        if out.id != id { continue }
+        if out.spec.w == spec.w && out.spec.h == spec.h && (!spec.scanout || (out.spec.scanout && out.spec.modifier == spec.modifier)) { return i }
+        r.device.d.queue_wait_idle(r.device.queue)?
+        let gpu = vk_image(r.device, spec, bgpu_vk.Sampler {})?
+        vk_drop_image(r.device, out.gpu)
+        r.outputs[i] = VkOutput { id, spec, gpu }
+        return i
+    }
+    let gpu = vk_image(r.device, spec, bgpu_vk.Sampler {})?
+    r.outputs.push(VkOutput { id, spec, gpu })
+    r.outputs.len() - 1
+}
+priv fn vk_scanout(mut r: VkGpu, id: u64, w: u32, h: u32, modifier: u64, mut stride: u32, mut offset: u32, mut fd: i32)
+    needs { bgpu_vk.Driver, BleedHw } fails { bgpu_vk.Error, VkFault } {
+    if r.lost { fail VkFault { code: 1 } }
+    if !r.device.dma || modifier == VK_INVALID_MOD || !r.extent(w, h) { fail VkFault { code: 3 } }
+    let i = vk_target(mut r, id, VkSpec { w, h, modifier, scanout: true, format: bgpu_vk.Format.B8G8R8A8_UNORM })?
+    let im = r.outputs[i].gpu
+    let plane = bgpu_vk.ImageSubresource { aspect_mask: bgpu_vk.ImageAspectFlags.MEMORY_PLANE_0_EXT }
+    let layout = r.device.d.get_image_subresource_layout(im.image, plane)
+    if layout.row_pitch > std.u32.MAX.to_u64() || layout.offset > std.u32.MAX.to_u64() { fail VkFault { code: 4 } }
+    stride = layout.row_pitch.to_u32()
+    offset = layout.offset.to_u32()
+    fd = r.device.external.get_memory_fd(bgpu_vk.MemoryGetFdInfoKHR { memory: im.memory, handle_type: bgpu_vk.ExternalMemoryHandleTypeFlags.DMA_BUF_EXT })?
+}
+
+@derive(Copy)
+priv struct VkDraw {
+    priv rect: DrawRect
+    priv set: bgpu_vk.DescriptorSet
+    priv order: u64
+    priv mode: u32 = 0
+    priv glyph: u32 = 0
+}
+priv fn vk_record(v: VkDevice, cmd: bgpu_vk.CommandBuffer, out: VkOutput, items: [VkDraw]) needs { bgpu_vk.Driver } {
+    let colors = [bgpu_vk.RenderingAttachmentInfo { image_view: out.gpu.iv, image_layout: bgpu_vk.ImageLayout.COLOR_ATTACHMENT_OPTIMAL,
+        load_op: bgpu_vk.AttachmentLoadOp.CLEAR, store_op: bgpu_vk.AttachmentStoreOp.STORE }]
+    defer bgpu_vk.keep(colors)
+    let area = bgpu_vk.Rect2D { extent: bgpu_vk.Extent2D { width: out.spec.w, height: out.spec.h } }
+    let info = bgpu_vk.RenderingInfo { render_area: area, layer_count: 1 }
+    info.set_color_attachments(colors)
+    v.d.cmd_begin_rendering(cmd, info)
+    let vp = bgpu_vk.Viewport { width: out.spec.w.to_f32(), height: out.spec.h.to_f32(), max_depth: 1.0 }
+    v.d.cmd_set_viewport(cmd, 0, [vp])
+    v.d.cmd_set_scissor(cmd, 0, [area])
+    v.d.cmd_bind_pipeline(cmd, bgpu_vk.PipelineBindPoint.GRAPHICS, if out.spec.scanout { v.bgra } else { v.pipeline })
+    let prev = bgpu_vk.DescriptorSet {}
+    let sx = 2.0f32 / vp.width
+    let sy = 2.0f32 / vp.height
+    let push = Vec.filled<f32>(13, 0.0)
+    defer bgpu_vk.keep(push)
+    for item in items {
+        if item.set != prev {
+            v.d.cmd_bind_descriptor_sets(cmd, bgpu_vk.PipelineBindPoint.GRAPHICS, v.layout, 0, [item.set], [])
+            prev = item.set
+        }
+        let rect = item.rect
+        push[0] = rect.x.to_f32() * sx - 1.0
+        push[1] = rect.y.to_f32() * sy - 1.0
+        push[2] = rect.width.to_f32() * sx
+        push[3] = rect.height.to_f32() * sy
+        let g = if item.glyph <= 126 { item.glyph } else { 63 }
+        push[4] = (g % 16).to_f32() / 16.0
+        push[5] = (g / 16).to_f32() / 8.0
+        push[6] = if item.mode == 2 { 0.0625 } else { 1.0 }
+        push[7] = if item.mode == 2 { 0.125 } else { 1.0 }
+        for k in 0..4u32 { push[8 + k.to_u64()] = ((rect.rgba8 >> (24 - k * 8)) & 255).to_f32() / 255.0 }
+        push[12] = std.f32.from_bits(item.mode)
+        v.d.cmd_push_constants(cmd, v.layout, vk_stages(), 0, 52, bgpu_vk.At.f32_slice(push).any())
+        v.d.cmd_draw(cmd, 4, 1, 0, 0)
+    }
+    v.d.cmd_end_rendering(cmd)
+}
+priv fn vk_frame(v: VkDevice, mut batch: VkBatch, out: VkOutput, items: [VkDraw], foreign: [bgpu_vk.Image]) -> i32 needs { bgpu_vk.Driver } fails { bgpu_vk.Error } {
+    vk_begin(v, mut batch)?
+    let cmd = batch.cmd
+    let general = bgpu_vk.ImageLayout.GENERAL
+    let sampled = bgpu_vk.ImageLayout.SHADER_READ_ONLY_OPTIMAL
+    let color = bgpu_vk.ImageLayout.COLOR_ATTACHMENT_OPTIMAL
+    for image in foreign { vk_transition(v.d, cmd, image, general, sampled, bgpu_vk.QUEUE_FAMILY_FOREIGN_EXT, v.family) }
+    if out.spec.scanout && out.ready {
+        vk_transition(v.d, cmd, out.gpu.image, general, color, bgpu_vk.QUEUE_FAMILY_FOREIGN_EXT, v.family)
+    } else { vk_transition(v.d, cmd, out.gpu.image, bgpu_vk.ImageLayout.UNDEFINED, color) }
+    vk_record(v, cmd, out, items)
+    if out.spec.scanout {
+        vk_transition(v.d, cmd, out.gpu.image, color, general, v.family, bgpu_vk.QUEUE_FAMILY_FOREIGN_EXT)
+    } else { vk_transition(v.d, cmd, out.gpu.image, color, bgpu_vk.ImageLayout.TRANSFER_SRC_OPTIMAL) }
+    for image in foreign { vk_transition(v.d, cmd, image, sampled, general, v.family, bgpu_vk.QUEUE_FAMILY_FOREIGN_EXT) }
+    vk_queue(v, mut batch, true)?
+}
+priv fn vk_submit(mut r: VkGpu, h: OutputDrawHeader, rects: [DrawRect], quads: [DrawQuad], glyphs: [HudGlyphQuad], mut fd: i32)
+    needs { bgpu_vk.Driver, BleedHw } fails { bgpu_vk.Error, VkFault } {
+    if r.lost { fail VkFault { code: 1 } }
+    if !r.extent(h.width, h.height) || h.rect_count.to_u64() != rects.len() || h.quad_count.to_u64() != quads.len() || h.glyph_count.to_u64() != glyphs.len() { fail VkFault { code: 4 } }
+    let items = Vec.with_capacity<VkDraw>(rects.len() + quads.len() + glyphs.len())
+    let foreign: Vec<bgpu_vk.Image> = []
+    let atlas = r.device.atlas.set
+    for rect in rects { items.push(VkDraw { rect, set: atlas, order: items.len() }) }
+    for q in quads {
+        let .Some(i) = vk_lookup(r, q.buffer_id) else { fail VkFault { code: 4 } }
+        if q.opacity > 255 { fail VkFault { code: 4 } }
+        let im = r.clients[i].gpu
+        if r.clients[i].spec.fd >= 0 && !foreign.contains(im.image) { foreign.push(im.image) }
+        let rect = DrawRect { x: q.x, y: q.y, width: q.width, height: q.height, rgba8: 0xffffff00 | q.opacity, z: q.z }
+        items.push(VkDraw { rect, set: im.set, order: items.len(), mode: 1 })
+    }
+    for g in glyphs {
+        let rect = DrawRect { x: g.x, y: g.y, width: g.width, height: g.height, rgba8: g.rgba8, z: g.z }
+        items.push(VkDraw { rect, set: atlas, order: items.len(), mode: 2, glyph: g.glyph_index })
+    }
+    items.sort_by { a, b => if a.rect.z == b.rect.z { a.order.cmp(b.order) } else { a.rect.z.cmp(b.rect.z) } }
+    let i = vk_target(mut r, h.output_id, VkSpec { w: h.width, h: h.height })?
+    let slot = r.frame
+    fd = vk_frame(r.device, mut r.frames[slot], r.outputs[i], items, foreign)?
+    r.frame = (slot + 1) % 3
+    r.outputs[i].ready = true
+}
+
+// Job ownership crosses the channel only after submission. Acknowledgements
+// count the running job as well as queued jobs, and fence device teardown.
+priv struct VkCapture {
+    priv d: bgpu_vk.Device
+    priv staging: VkStaging
+    priv batch: VkBatch
+    priv event: i32
+    priv memfd: i32
+    priv bytes: u64
+}
+priv linear struct VkReceiver {
+    priv jobs: std.sync.Channel<VkCapture>
+    priv done: std.sync.Sink<bool>
+}
+priv linear struct VkSession {
+    priv r: VkGpu
+    priv jobs: std.sync.Sink<VkCapture>
+    priv done: std.sync.Channel<bool>
+    priv worker: std.sys.Thread<()>
+    priv pending: u64 = 0
+}
+priv fn vk_seal(c: VkCapture) -> bool needs { bgpu_vk.Driver, BleedHw } {
+    let waited = c.d.wait_for_fences([c.batch.fence], 1, std.u64.MAX) ?? return false
+    if waited != bgpu_vk.VkResult.SUCCESS { return false }
+    let range = bgpu_vk.MappedMemoryRange { memory: c.staging.memory, size: bgpu_vk.WHOLE_SIZE }
+    c.d.invalidate_mapped_memory_ranges([range]) ?? return false
+    BleedHw.memfd_write_seal(c.memfd, c.staging.mapped.addr, c.bytes)
+}
+priv fn vk_worker(move rx: VkReceiver) needs { bgpu_vk.Driver, BleedHw } {
+    BleedHw.block_signals()
+    loop {
+        let c = rx.jobs.recv() ?? break
+        let ok = vk_seal(c)
+        BleedHw.eventfd_signal(c.event, if ok { 1 } else { 2 })
+        vk_drop_staging(c.d, c.staging)
+        vk_drop_batch(c.d, c.batch)
+        BleedHw.fd_close(c.memfd)
+        BleedHw.fd_close(c.event)
+        let _ = rx.done.send(ok)
+    }
+    let VkReceiver { jobs, done } = move rx
+    std.sync.Channel.release(move jobs)
+    std.sync.Sink.release(move done)
+}
+priv fn vk_enqueue(mut s: VkSession, id: u64, x: u32, y: u32, w: u32, h: u32, mut event: i32, mut memfd: i32)
+    needs { bgpu_vk.Driver, BleedHw } fails { bgpu_vk.Error, VkFault } {
+    if s.r.lost { fail VkFault { code: 1 } }
+    let image = bgpu_vk.Image {}
+    for out in s.r.outputs {
+        if out.id == id && out.ready && !out.spec.scanout && w > 0 && h > 0 && x < out.spec.w && y < out.spec.h && w <= out.spec.w - x && h <= out.spec.h - y {
+            image = out.gpu.image
+            break
+        }
+    }
+    while s.pending > 0 && s.done.try_recv().is_ok() { s.pending -= 1 }
+    if image.is_null() || s.pending >= 16 { fail VkFault { code: 6 } }
+    let ev = BleedHw.eventfd_new()
+    errdefer BleedHw.fd_close(ev)
+    let file = BleedHw.memfd_new()
+    errdefer BleedHw.fd_close(file)
+    event = BleedHw.fd_dup_cloexec(ev)
+    errdefer BleedHw.fd_close(event)
+    memfd = BleedHw.fd_dup_cloexec(file)
+    errdefer BleedHw.fd_close(memfd)
+    if event < 0 || memfd < 0 { fail VkFault { code: 6 } }
+    let bytes = w.to_u64() * h.to_u64() * 4
+    let staging = vk_staging(s.r.device, bytes, true)?
+    errdefer vk_drop_staging(s.r.device.d, staging)
+    let batch = VkBatch {}
+    errdefer vk_drop_batch(s.r.device.d, batch)
+    vk_begin(s.r.device, mut batch)?
+    s.r.device.d.cmd_copy_image_to_buffer(batch.cmd, image, bgpu_vk.ImageLayout.TRANSFER_SRC_OPTIMAL, staging.buffer, [vk_copy(x, y, w, h)])
+    let bars = [bgpu_vk.MemoryBarrier2 { src_stage_mask: bgpu_vk.PipelineStageFlags2.TRANSFER, src_access_mask: bgpu_vk.AccessFlags2.TRANSFER_WRITE,
+        dst_stage_mask: bgpu_vk.PipelineStageFlags2.HOST, dst_access_mask: bgpu_vk.AccessFlags2.HOST_READ }]
+    defer bgpu_vk.keep(bars)
+    let dep = bgpu_vk.DependencyInfo {}
+    dep.set_memory_barriers(bars)
+    s.r.device.d.cmd_pipeline_barrier2(batch.cmd, dep)
+    let _ = vk_queue(s.r.device, mut batch, false)?
+    let c = VkCapture { d: s.r.device.d.clone(), staging, batch, event: ev, memfd: file, bytes }
+    if s.jobs.send(move c).is_err() {
+        vk_wait(s.r.device.d, mut batch)?
+        fail VkFault { code: 6 }
+    }
+    s.pending += 1
+}
+priv fn vk_shutdown(mut s: VkSession) needs { bgpu_vk.Driver } {
+    while s.pending > 0 {
+        let _ = s.done.recv() ?? break
+        s.pending -= 1
+    }
+    s.r.lost = true
+    if s.r.device.d.handle.is_null() { return }
+    let v = std.mem.replace(mut s.r.device, VkDevice {})
+    v.d.device_wait_idle() catch { e => bgpu_vk.print_error("wait idle: ${e.result.name()}\n") }
+    for batch in s.r.frames { vk_drop_batch(v.d, batch) }
+    s.r.frames.clear()
+    s.r.frame = 0
+    for out in s.r.outputs { vk_drop_image(v, out.gpu) }
+    s.r.outputs.clear()
+    for client in mut s.r.clients {
+        vk_drop_image(v, client.gpu)
+        client.gpu = VkImage {}
+    }
+    vk_drop_image(v, v.atlas)
+    v.d.destroy_pipeline(v.pipeline)
+    v.d.destroy_pipeline(v.bgra)
+    v.d.destroy_sampler(v.nearest)
+    v.d.destroy_sampler(v.bilinear)
+    v.d.destroy_pipeline_layout(v.layout)
+    v.d.destroy_descriptor_pool(v.descriptors)
+    v.d.destroy_descriptor_set_layout(v.sets)
+    v.d.destroy_device()
+}
+priv fn vk_restart(mut s: VkSession) needs { bgpu_vk.Driver, BleedHw } fails { bgpu_vk.Error, VkFault } {
+    vk_shutdown(mut s)
+    errdefer vk_shutdown(mut s)
+    vk_device(mut s.r)?
+    vk_setup(mut s.r.device)?
+    for i in 0..s.r.clients.len() {
+        let gpu = vk_rebuild(s.r, s.r.clients[i].spec, s.r.clients[i].pixels)?
+        s.r.clients[i].gpu = gpu
+    }
+    s.r.frames = Vec.filled<VkBatch>(3, VkBatch {})
+    s.r.generation += 1
+    s.r.lost = false
+}
+priv fn vk_close(move s: VkSession) needs { bgpu_vk.Driver, BleedHw } {
+    vk_shutdown(mut s)
+    let VkSession { jobs, done, worker, r, .. } = move s
+    jobs.close()
+    std.sys.Thread.join(move worker)
+    std.sync.Sink.release(move jobs)
+    std.sync.Channel.release(move done)
+    for client in r.clients { BleedHw.fd_close(client.spec.fd) }
+    BleedHw.fd_close(r.render_fd)
+    r.instance.destroy_instance()
+    r.entry.close()
+}
+priv fn vk_open(software: bool, major: u32, minor: u32) -> VkSession needs { bgpu_vk.Driver, BleedHw, std.sys.Threads } fails { bgpu_vk.Error, VkFault } {
+    let entry = bgpu_vk.Entry.load() ?? fail VkFault { code: 5 }
+    let app = bgpu_vk.ApplicationInfo { p_application_name: bgpu_vk.CStrPtr.of(c"bleed"), api_version: bgpu_vk.API_VERSION_1_3 }
+    let ci = bgpu_vk.InstanceCreateInfo { p_application_info: bgpu_vk.At.application_info(app) }
+    let handle = try { entry.create_instance(ci)? } catch { e => { entry.close(); fail e } }
+    let instance = bgpu_vk.Instance.load(entry, handle, bgpu_vk.API_VERSION_1_3) ?? fail VkFault { code: 5 }
+    let r = VkGpu { entry: move entry, instance: move instance }
+    let jobs = std.sync.Channel.new<VkCapture>(16)
+    let done = std.sync.Channel.new<bool>(16)
+    let tx = jobs.sink()
+    let rx = VkReceiver { jobs: move jobs, done: done.sink() }
+    let thread = match std.sys.Thread.spawn(move rx, { move arg => vk_worker(move arg) }) {
+        .Ok(t) => move t,
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move e
+            let VkReceiver { jobs: queue, done: notify } = move arg
+            std.sync.Channel.release(move queue)
+            std.sync.Sink.release(move notify)
+            std.sync.Sink.release(move tx)
+            std.sync.Channel.release(move done)
+            r.instance.destroy_instance()
+            r.entry.close()
+            fail VkFault { code: 2 }
+        },
+    }
+    let s = VkSession { r: move r, jobs: move tx, done: move done, worker: move thread }
+    errdefer vk_close(move s)
+    vk_select(mut s.r, software, major, minor)?
+    vk_restart(mut s)?
+    move s
+}

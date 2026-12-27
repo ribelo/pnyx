@@ -1,6 +1,11 @@
 #define _GNU_SOURCE
 #include "bleed_hw_abi.h"
 #include <errno.h>
+#include <dirent.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/eventfd.h>
+#include <sys/mman.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <pthread.h>
@@ -1042,3 +1047,100 @@ void bleed_hw_inotify_close(int fd) { if (fd >= 0) close(fd); }
 // Only the listener copy passed to -listenfd may survive exec.
 int bleed_hw_listener_dup(int fd) { return fcntl(fd, F_DUPFD, 3); }
 void bleed_hw_listener_close(int fd) { if (fd >= 0) close(fd); }
+
+// Match the PCI render node by kernel device identity, never a card number.
+int bleed_hw_open_render_node(uint32_t maj, uint32_t min) {
+    DIR *dir = opendir("/dev/dri/by-path");
+    if (!dir) return -1;
+    int fd = -1;
+    struct dirent *entry;
+    while ((entry = readdir(dir))) {
+        const char *name = entry->d_name;
+        if (strncmp(name, "pci-", 4) || !strstr(name, "-render")) continue;
+        struct stat st;
+        if (fstatat(dirfd(dir), name, &st, 0) || st.st_rdev != makedev(maj, min)) continue;
+        fd = openat(dirfd(dir), name, O_RDWR | O_CLOEXEC);
+        if (fd < 0) continue;
+        if (!fstat(fd, &st) && st.st_rdev == makedev(maj, min)) break;
+        close(fd);
+        fd = -1;
+    }
+    closedir(dir);
+    return fd;
+}
+
+uint64_t bleed_hw_fd_rdev(int fd) {
+    struct stat s;
+    return fd >= 0 && !fstat(fd, &s) ? s.st_rdev : 0;
+}
+
+uint64_t bleed_hw_fd_size(int fd) {
+    struct stat s;
+    return fd >= 0 && !fstat(fd, &s) && s.st_size > 0 ? (uint64_t)s.st_size : 0;
+}
+
+int bleed_hw_fd_dup_cloexec(int fd) { return fcntl(fd, F_DUPFD_CLOEXEC, 0); }
+void bleed_hw_fd_close(int fd) { if (fd >= 0) close(fd); }
+void bleed_hw_block_signals(void) {
+    sigset_t all;
+    sigfillset(&all);
+    pthread_sigmask(SIG_SETMASK, &all, NULL);
+}
+int bleed_hw_eventfd_new(void) { return eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK); }
+void bleed_hw_eventfd_signal(int fd, uint64_t value) {
+    while (write(fd, &value, sizeof(value)) < 0 && errno == EINTR) {}
+}
+int bleed_hw_memfd_new(void) { return memfd_create("bleed-rgba8", MFD_CLOEXEC | MFD_ALLOW_SEALING); }
+bool bleed_hw_memfd_write_seal(int fd, const uint8_t *bytes, size_t len) {
+    size_t n=0;
+    while (n<len) {
+        ssize_t written=pwrite(fd,bytes+n,len-n,n);
+        if (written<0 && errno==EINTR) continue;
+        if (written<=0) return false;
+        n+=written;
+    }
+    return fcntl(fd,F_ADD_SEALS,F_SEAL_WRITE|F_SEAL_SHRINK|F_SEAL_GROW|F_SEAL_SEAL)==0;
+}
+
+bool bleed_hw_fd_poll(int fd, int timeout_ms) {
+    struct pollfd p={.fd=fd,.events=POLLIN};
+    return poll(&p,1,timeout_ms)==1 && (p.revents&POLLIN) && !(p.revents&POLLERR);
+}
+
+int bleed_hw_fd_seals(int fd) { return fcntl(fd,F_GET_SEALS); }
+
+int bleed_hw_fd_read_exact(int fd, uint8_t *bytes, size_t len) {
+    int seals=bleed_hw_fd_seals(fd), required=F_SEAL_WRITE|F_SEAL_GROW|F_SEAL_SHRINK;
+    if (seals<0 || (seals&required)!=required) return -1;
+    size_t n=0;
+    while (n<len) {
+        ssize_t count=pread(fd,bytes+n,len-n,n);
+        if (count<0 && errno==EINTR) continue;
+        if (count<=0) return -1;
+        n+=count;
+    }
+    return 0;
+}
+
+// The kernel keeps the point alive past handle destruction. Input fds are borrowed.
+int bleed_hw_syncobj_arm_eventfd(int fd, int timeline, uint64_t point) {
+    uint32_t obj;
+    if (fd<0 || drmSyncobjFDToHandle(fd,timeline,&obj)) return -1;
+    int ev=eventfd(0,EFD_NONBLOCK|EFD_CLOEXEC);
+    if (ev>=0 && drmSyncobjEventfd(fd,obj,point,ev,0)) { close(ev); ev=-1; }
+    drmSyncobjDestroy(fd,obj);
+    return ev;
+}
+
+int bleed_hw_syncobj_signal_from_syncfd(int fd, int timeline, uint64_t point, int sync_fd) {
+    int rc=-1;
+    uint32_t dst, src;
+    if (fd<0 || drmSyncobjFDToHandle(fd,timeline,&dst)) return -1;
+    if (sync_fd<0) rc=drmSyncobjTimelineSignal(fd,&dst,&point,1);
+    else if (!drmSyncobjCreate(fd,0,&src)) {
+        if (!drmSyncobjImportSyncFile(fd,src,sync_fd)) rc=drmSyncobjTransfer(fd,dst,point,src,0,0);
+        drmSyncobjDestroy(fd,src);
+    }
+    drmSyncobjDestroy(fd,dst);
+    return rc ? -1 : 0;
+}

@@ -1,0 +1,74 @@
+namespace bleed
+
+// Four triangle-strip vertices; positive viewport height already maps -1 to the top.
+priv const VK_QUAD_WGSL: str = """
+struct Push {
+    bounds: vec4<f32>,
+    uv: vec4<f32>,
+    tint: vec4<f32>,
+    mode: u32,
+}
+var<immediate> p: Push;
+struct Vertex {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+}
+@vertex fn vertex(@builtin(vertex_index) index: u32) -> Vertex {
+    let corner = vec2<f32>(f32(index & 1u), f32(index >> 1u));
+    return Vertex(vec4<f32>(p.bounds.xy + corner * p.bounds.zw, 0.0, 1.0),
+                  p.uv.xy + corner * p.uv.zw);
+}
+@group(0) @binding(0) var image: texture_2d<f32>;
+@group(0) @binding(1) var filtering: sampler;
+@fragment fn fragment(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+    if p.mode == 0u { return p.tint; }
+    let pixel = textureSample(image, filtering, uv);
+    if p.mode == 2u { return vec4<f32>(p.tint.rgb, p.tint.a * pixel.r); }
+    return p.tint * pixel;
+}
+"""
+
+priv fn vk_shader_words() -> Vec<u32> fails { RendererError } {
+    let caps = bnaga.spv.SUPPORTED_CAPABILITIES
+    let ast = bnaga.wgsl.parse(VK_QUAD_WGSL, bnaga.wgsl.Options { capabilities: caps }) ?? fail .SubmitFailed
+    let module = bnaga.lower(ast) ?? fail .SubmitFailed
+    let info = bnaga.validate(module, bnaga.ValidationOptions { capabilities: caps }) ?? fail .SubmitFailed
+    let flags = bnaga.spv.DEFAULT_FLAGS & ~bnaga.spv.ADJUST_COORDINATE_SPACE
+    bnaga.spv.write(module, info, bnaga.spv.Options { minor: 3, flags }, .None) ?? fail .SubmitFailed
+}
+
+// Printable ASCII 32..126. Five ink columns, seven rows in an 8x8 cell.
+priv fn vk_atlas_pixels() -> Vec<u8> {
+    let rows: Vec<u8> = [
+        0,0,0,0,0,0,0,  4,4,4,4,4,0,4,  10,10,10,0,0,0,0,  10,31,10,10,31,10,0,  4,15,20,14,5,30,4,
+        24,25,2,4,8,19,3,  12,18,20,8,21,18,13,  4,4,8,0,0,0,0,  2,4,8,8,8,4,2,  8,4,2,2,2,4,8,
+        0,4,21,14,21,4,0,  0,4,4,31,4,4,0,  0,0,0,0,0,4,8,  0,0,0,31,0,0,0,  0,0,0,0,0,0,4,
+        1,1,2,4,8,16,16,  14,17,19,21,25,17,14,  4,12,4,4,4,4,14,  14,17,1,2,4,8,31,  30,1,1,14,1,1,30,
+        2,6,10,18,31,2,2,  31,16,16,30,1,1,30,  14,16,16,30,17,17,14,  31,1,2,4,8,8,8,  14,17,17,14,17,17,14,
+        14,17,17,15,1,1,14,  0,0,4,0,0,4,0,  0,0,4,0,0,4,8,  2,4,8,16,8,4,2,  0,0,31,0,31,0,0,
+        8,4,2,1,2,4,8,  14,17,1,2,4,0,4,  14,17,23,21,23,16,14,  14,17,17,31,17,17,17,  30,17,17,30,17,17,30,
+        15,16,16,16,16,16,15,  30,17,17,17,17,17,30,  31,16,16,30,16,16,31,  31,16,16,30,16,16,16,  15,16,16,23,17,17,15,
+        17,17,17,31,17,17,17,  14,4,4,4,4,4,14,  7,2,2,2,2,18,12,  17,18,20,24,20,18,17,  16,16,16,16,16,16,31,
+        17,27,21,21,17,17,17,  17,25,25,21,19,19,17,  14,17,17,17,17,17,14,  30,17,17,30,16,16,16,  14,17,17,17,21,18,13,
+        30,17,17,30,20,18,17,  15,16,16,14,1,1,30,  31,4,4,4,4,4,4,  17,17,17,17,17,17,14,  17,17,17,17,17,10,4,
+        17,17,17,21,21,21,10,  17,17,10,4,10,17,17,  17,17,10,4,4,4,4,  31,1,2,4,8,16,31,  14,8,8,8,8,8,14,
+        16,16,8,4,2,1,1,  14,2,2,2,2,2,14,  4,10,17,0,0,0,0,  0,0,0,0,0,0,31,  8,4,2,0,0,0,0,
+        0,0,14,1,15,17,15,  16,16,30,17,17,17,30,  0,0,15,16,16,16,15,  1,1,15,17,17,17,15,  0,0,14,17,31,16,14,
+        6,8,8,30,8,8,8,  0,15,17,17,15,1,14,  16,16,30,17,17,17,17,  4,0,12,4,4,4,14,  2,0,6,2,2,18,12,
+        16,16,18,20,24,20,18,  12,4,4,4,4,4,14,  0,0,26,21,21,21,21,  0,0,30,17,17,17,17,  0,0,14,17,17,17,14,
+        0,30,17,17,30,16,16,  0,15,17,17,15,1,1,  0,0,22,25,16,16,16,  0,0,15,16,14,1,30,  8,8,30,8,8,8,6,
+        0,0,17,17,17,17,15,  0,0,17,17,17,10,4,  0,0,17,17,21,21,10,  0,0,17,10,4,10,17,  0,17,17,17,15,1,14,
+        0,0,31,2,4,8,31,  2,4,4,8,4,4,2,  4,4,4,4,4,4,4,  8,4,4,2,4,4,8,  0,0,9,22,0,0,0,
+    ]
+    let pixels = Vec.filled<u8>(128 * 64, 0)
+    for g in 32u64..127u64 {
+        for y in 0..7u64 {
+            for x in 0..5u64 {
+                if rows[(g - 32) * 7 + y] & (16u8 >> x.to_u8()) != 0 {
+                    pixels[(8 * (g / 16) + y) * 128 + 8 * (g % 16) + 1 + x] = 255
+                }
+            }
+        }
+    }
+    move pixels
+}

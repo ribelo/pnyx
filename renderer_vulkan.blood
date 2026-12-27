@@ -5,35 +5,229 @@ namespace bleed
 @repr(transparent) @derive(Copy)
 priv struct VkPointer { priv raw: u64 }
 
-/// The pointer returned by open is nullable. All arrays are call-scoped borrows.
-pub extern service BleedVk {
-    priv fn open(prefer_software: bool, major: u32, minor: u32, mut status: i32) -> Option<VkPointer> = "bleed_vk_open";
-    fn scanout_fd(raw: u64, output: u64, width: u32, height: u32, modifier: u64, mut stride: u32, mut offset: u32, mut fd: i32) -> i32 = "bleed_vk_scanout_fd";
-    fn client_fd(raw: u64, id: u64, mut stride: u32, mut offset: u32) -> i32 = "bleed_vk_client_fd";
-    priv fn close(raw: u64) = "bleed_vk_close";
-    priv fn device_name(raw: u64, mut bytes: [u8]) -> u64 = "bleed_vk_device_name";
-    fn render_node_rdev(raw: u64) -> u64 = "bleed_vk_render_node_rdev";
-    fn supported_dmabuf_modifiers(raw: u64, fourcc: u32, mut out: [u64]) -> u64 = "bleed_vk_supported_dmabuf_modifiers";
-    fn syncobj_arm_eventfd(raw: u64, timeline_fd: i32, point: u64) -> i32 = "bleed_vk_syncobj_arm_eventfd";
-    fn syncobj_signal_from_syncfd(raw: u64, timeline_fd: i32, point: u64, sync_fd: i32) -> i32 = "bleed_vk_syncobj_signal_from_syncfd";
-    priv fn import_shm(raw: u64, id: u64, width: u32, height: u32, pixels: [u8]) -> i32 = "bleed_vk_import_shm";
+pub service BleedVk {
+    priv fn open(prefer_software: bool, major: u32, minor: u32, mut status: i32) -> Option<VkPointer>
+    fn scanout_fd(raw: u64, output: u64, width: u32, height: u32, modifier: u64, mut stride: u32, mut offset: u32, mut fd: i32) -> i32
+    fn client_fd(raw: u64, id: u64, mut stride: u32, mut offset: u32) -> i32
+    priv fn close(raw: u64)
+    priv fn device_name(raw: u64, mut bytes: [u8]) -> u64
+    fn render_node_rdev(raw: u64) -> u64
+    fn supported_dmabuf_modifiers(raw: u64, fourcc: u32, mut out: [u64]) -> u64
+    fn syncobj_arm_eventfd(raw: u64, timeline_fd: i32, point: u64) -> i32
+    fn syncobj_signal_from_syncfd(raw: u64, timeline_fd: i32, point: u64, sync_fd: i32) -> i32
+    priv fn import_shm(raw: u64, id: u64, width: u32, height: u32, pixels: [u8]) -> i32
     fn import_dmabuf(raw: u64, id: u64, width: u32, height: u32, fourcc: u32, modifier: u64,
-        usage: u32, fd: i32, stride: u32, offset: u32, allocation_bytes: u64) -> i32 = "bleed_vk_import_dmabuf";
-    fn retire(raw: u64, id: u64) -> i32 = "bleed_vk_retire_buffer";
+        usage: u32, fd: i32, stride: u32, offset: u32, allocation_bytes: u64) -> i32
+    fn retire(raw: u64, id: u64) -> i32
     priv fn submit(raw: u64, header: OutputDrawHeader, rects: [DrawRect], quads: [DrawQuad],
-        glyphs: [HudGlyphQuad], mut fd: i32) -> i32 = "bleed_vk_submit_output";
+        glyphs: [HudGlyphQuad], mut fd: i32) -> i32
     priv fn capture(raw: u64, output: u64, x: u32, y: u32, width: u32, height: u32,
-        mut event: i32, mut memfd: i32) -> i32 = "bleed_vk_capture_output";
-    priv fn reset(raw: u64) -> i32 = "bleed_vk_reset_device";
-    priv fn counters(raw: u64, mut images: u64, mut bytes: u64, mut fds: u64, mut generation: u64) = "bleed_vk_counters";
-    priv fn inject(raw: u64) = "bleed_vk_inject_device_lost";
-    fn close_fd(fd: i32) = "bleed_vk_close_fd";
-    fn poll(fd: i32, timeout_ms: i32) -> bool = "bleed_vk_poll";
-    fn seals(fd: i32) -> i32 = "bleed_vk_seals";
-    priv fn read_capture(fd: i32, mut bytes: [u8]) -> i32 = "bleed_vk_read_capture";
+        mut event: i32, mut memfd: i32) -> i32
+    priv fn reset(raw: u64) -> i32
+    priv fn counters(raw: u64, mut images: u64, mut bytes: u64, mut fds: u64, mut generation: u64)
+    priv fn inject(raw: u64)
+    fn close_fd(fd: i32)
+    fn poll(fd: i32, timeout_ms: i32) -> bool
+    fn seals(fd: i32) -> i32
+    priv fn read_capture(fd: i32, mut bytes: [u8]) -> i32
 }
 
-/// LOST in the C leaf: only a device reset clears it.
+// The stable handle is the instance, not a pointer into Blood memory. The
+// registry owns each session until close, including across logical-device loss.
+priv fn vk_registry() -> std.sync.Mutex<Vec<VkSession>> {
+    std.sync.Mutex.new<Vec<VkSession>>(Vec.new_linear<VkSession>())
+}
+priv fn vk_release_registry(move table: std.sync.Mutex<Vec<VkSession>>) needs { bgpu_vk.Driver, BleedHw } {
+    let sessions = std.sync.Mutex.into_inner<Vec<VkSession>>(move table)
+    Vec.drain_with<VkSession>(move sessions, { move s => vk_close(move s) })
+}
+priv fn vk_take(mut sessions: Vec<VkSession>, raw: u64) -> VkSession fails { NotFound } {
+    for i in 0..sessions.len_linear() {
+        if sessions.view_linear()[i].r.instance.handle.raw == raw { return sessions.swap_remove(i)? }
+    }
+    fail NotFound {}
+}
+priv fn vk_use(table: std.sync.Mutex<Vec<VkSession>>, raw: u64, op: (mut VkSession) -> i32 from { op }) -> i32 {
+    table.with { mut sessions =>
+        let session = vk_take(mut sessions, raw) ?? return 4
+        let rc = op(mut session)
+        if rc == VK_LOST { session.r.lost = true }
+        sessions.push_linear(move session)
+        rc
+    }
+}
+
+pub layer BleedVk.Pure: BleedVk needs { bgpu_vk.Driver, BleedHw, std.sys.Threads } {
+    let table: std.sync.Mutex<Vec<VkSession>> = vk_registry()
+    defer vk_release_registry(move table)
+    fn open(prefer_software: bool, major: u32, minor: u32, mut status: i32) -> Option<VkPointer> {
+        let session = try { vk_open(prefer_software, major, minor)? } catch {
+            VkFault { code } => { status = code; return .None },
+            bgpu_vk.Error { result } => { status = vk_code(result); return .None },
+        }
+        let raw = session.r.instance.handle.raw
+        table.with { mut sessions => sessions.push_linear(move session) }
+        status = 0
+        .Some(VkPointer { raw })
+    }
+    fn scanout_fd(raw: u64, output: u64, width: u32, height: u32, modifier: u64, mut stride: u32, mut offset: u32, mut fd: i32) -> i32 {
+        vk_use(table, raw) { mut s =>
+            try { vk_scanout(mut s.r, output, width, height, modifier, mut stride, mut offset, mut fd)?; 0i32 } catch {
+                VkFault { code } => code,
+                bgpu_vk.Error { result } => vk_code(result),
+            }
+        }
+    }
+    fn client_fd(raw: u64, id: u64, mut stride: u32, mut offset: u32) -> i32 {
+        let n: i32 = -1
+        let _ = vk_use(table, raw) { mut s =>
+            if vk_lookup(s.r, id) is .Some(i) {
+                let b = s.r.clients[i].spec
+                if b.fd >= 0 {
+                    stride = b.stride
+                    offset = b.offset
+                    n = BleedHw.fd_dup_cloexec(b.fd)
+                }
+            }
+            0i32
+        }
+        n
+    }
+    fn close(raw: u64) {
+        table.with { mut sessions =>
+            let session = vk_take(mut sessions, raw) ?? return
+            vk_close(move session)
+        }
+    }
+    fn device_name(raw: u64, mut bytes: [u8]) -> u64 {
+        let n: u64 = 0
+        let _ = vk_use(table, raw) { mut s =>
+            if s.r.name.len() <= bytes.len() {
+                n = s.r.name.len()
+                for i in 0..n { bytes[i] = s.r.name.byte(i) }
+            }
+            0i32
+        }
+        n
+    }
+    fn render_node_rdev(raw: u64) -> u64 {
+        let n: u64 = 0
+        let _ = vk_use(table, raw) { mut s =>
+            n = BleedHw.fd_rdev(s.r.render_fd)
+            0i32
+        }
+        n
+    }
+    fn supported_dmabuf_modifiers(raw: u64, fourcc: u32, mut out: [u64]) -> u64 {
+        let n: u64 = 0
+        let _ = vk_use(table, raw) { mut s =>
+            n = vk_supported(s.r, fourcc, mut out)
+            0i32
+        }
+        n
+    }
+    fn syncobj_arm_eventfd(raw: u64, timeline_fd: i32, point: u64) -> i32 {
+        let n: i32 = -1
+        let _ = vk_use(table, raw) { mut s =>
+            n = BleedHw.syncobj_arm_eventfd(s.r.render_fd, timeline_fd, point)
+            0i32
+        }
+        n
+    }
+    fn syncobj_signal_from_syncfd(raw: u64, timeline_fd: i32, point: u64, sync_fd: i32) -> i32 {
+        let n: i32 = -1
+        let _ = vk_use(table, raw) { mut s =>
+            n = BleedHw.syncobj_signal_from_syncfd(s.r.render_fd, timeline_fd, point, sync_fd)
+            0i32
+        }
+        n
+    }
+    fn import_shm(raw: u64, id: u64, width: u32, height: u32, pixels: [u8]) -> i32 {
+        vk_use(table, raw) { mut s =>
+            try { vk_retain(mut s.r, id, VkSpec { w: width, h: height, bytes: pixels.len() }, pixels)?; 0i32 } catch {
+                VkFault { code } => code,
+                bgpu_vk.Error { result } => vk_code(result),
+            }
+        }
+    }
+    fn import_dmabuf(raw: u64, id: u64, width: u32, height: u32, fourcc: u32, modifier: u64,
+        usage: u32, fd: i32, stride: u32, offset: u32, allocation_bytes: u64) -> i32 {
+        vk_use(table, raw) { mut s =>
+            try { vk_retain(mut s.r, id, VkSpec { w: width, h: height, fourcc, modifier, usage, fd, stride, offset, bytes: allocation_bytes }, [])?; 0i32 } catch {
+                VkFault { code } => code,
+                bgpu_vk.Error { result } => vk_code(result),
+            }
+        }
+    }
+    fn retire(raw: u64, id: u64) -> i32 {
+        vk_use(table, raw) { mut s =>
+            try { vk_retire(mut s.r, id)?; 0i32 } catch {
+                VkFault { code } => code,
+                bgpu_vk.Error { result } => vk_code(result),
+            }
+        }
+    }
+    fn submit(raw: u64, header: OutputDrawHeader, rects: [DrawRect], quads: [DrawQuad],
+        glyphs: [HudGlyphQuad], mut fd: i32) -> i32 {
+        vk_use(table, raw) { mut s =>
+            try { vk_submit(mut s.r, header, rects, quads, glyphs, mut fd)?; 0i32 } catch {
+                VkFault { code } => code,
+                bgpu_vk.Error { result } => vk_code(result),
+            }
+        }
+    }
+    fn capture(raw: u64, output: u64, x: u32, y: u32, width: u32, height: u32,
+        mut event: i32, mut memfd: i32) -> i32 {
+        vk_use(table, raw) { mut s =>
+            try { vk_enqueue(mut s, output, x, y, width, height, mut event, mut memfd)?; 0i32 } catch {
+                VkFault { code } => code,
+                bgpu_vk.Error { result } => vk_code(result),
+            }
+        }
+    }
+    fn reset(raw: u64) -> i32 {
+        vk_use(table, raw) { mut s =>
+            try { vk_restart(mut s)?; 0i32 } catch {
+                VkFault { code } => code,
+                bgpu_vk.Error { result } => vk_code(result),
+            }
+        }
+    }
+    fn counters(raw: u64, mut images: u64, mut bytes: u64, mut fds: u64, mut generation: u64) {
+        let _ = vk_use(table, raw) { mut s =>
+            images = 0
+            bytes = 0
+            fds = 0
+            generation = s.r.generation
+            for b in s.r.clients {
+                if !b.gpu.image.is_null() { images += 1 }
+                if !b.gpu.memory.is_null() { bytes += b.spec.bytes }
+                if b.spec.fd >= 0 { fds += 1 }
+            }
+            0i32
+        }
+    }
+    fn inject(raw: u64) {
+        let _ = vk_use(table, raw) { mut s =>
+            s.r.lost = true
+            0i32
+        }
+    }
+    fn close_fd(fd: i32) {
+        BleedHw.fd_close(fd)
+    }
+    fn poll(fd: i32, timeout_ms: i32) -> bool {
+        BleedHw.fd_poll(fd, timeout_ms)
+    }
+    fn seals(fd: i32) -> i32 {
+        BleedHw.fd_seals(fd)
+    }
+    fn read_capture(fd: i32, mut bytes: [u8]) -> i32 {
+        if BleedHw.fd_read_exact(fd, mut bytes) == 0 { 0 } else { 6 }
+    }
+}
+
+/// Device loss is sticky: only a device reset clears it.
 priv const VK_LOST: i32 = 1
 
 /// For the dma-buf layer, which has no RendererState. Returns the leaf status.

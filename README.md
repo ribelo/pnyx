@@ -7,7 +7,7 @@ Pure-Blood, human-first scrollable tiling Wayland compositor ("better `niri`") w
 
 Part of the pure-Blood Wayland desktop stack: [**`bwl`**](https://github.com/ribelo/bwl) -> [**`argos`**](https://github.com/ribelo/argos) -> [**`skybleed`**](https://github.com/ribelo/skybleed) -> **`bleed`**.
 
-Status: **0.0.1-dev experimental**. Built and tested with Blood `0.0.23` on `x86_64` Linux (offline reproducible Nix package `packages.x86_64-linux.bleed` ~3.3 MB, `0` `bleed` lint findings). Verified live with real Wayland clients (`foot`, Firefox, Google Chrome, `xwayland-satellite 0.8.3`), live RTX 5070 Ti Vulkan 1.3 + DMA-BUF + explicit sync (`linux-drm-syncobj-v1`) rendering, Lavapipe CPU fallback, and live [`skybleed`](https://github.com/ribelo/skybleed) `--backend bleed` end-to-end automation.
+Status: **0.0.1-dev experimental**. Built and tested with Blood `0.0.23` on `x86_64` Linux (offline reproducible Nix package `packages.x86_64-linux.bleed` ~8.2 MB including embedded `bnaga` WGSL->SPIR-V compiler and `bgpu-vk` Vulkan 1.3 bindings, `0` `bleed` lint findings). Verified live with real Wayland clients (`foot`, Firefox, Google Chrome, `xwayland-satellite 0.8.3`), live RTX 5070 Ti Vulkan 1.3 + DMA-BUF + explicit sync (`linux-drm-syncobj-v1`) rendering, Lavapipe CPU fallback, and live [`skybleed`](https://github.com/ribelo/skybleed) `--backend bleed` end-to-end automation.
 
 ## Why
 
@@ -28,7 +28,7 @@ Every subsystem sits behind a narrow Blood `service` boundary with deterministic
 |---|---|
 | `layout_engine.blood`, `layout_extras.blood` | Pure-Blood scrollable strip, dynamic workspaces, floating/scratchpad/modals, Overview DnD, `pkg/motion` springs, `pkg/verify` exhaustive proofs |
 | `policy_types.blood`, `agent_control.blood`, `agent_wm.blood` | `allow/ask/deny` policy table, composable `AgentControl` layers (`TakeoverGuard` -> `PolicyGate` -> `Journal`), ghost cursor, read-only peek, HUD ask queue, 540-state/6,384-edge `pkg/verify` proof |
-| `renderer_types.blood`, `renderer_vulkan.blood`, `dmabuf_vulkan.blood`, `c/vulkan_renderer.c` | `service Renderer`: Vulkan 1.3 dynamic rendering, built-in 8x8 bitmap HUD glyph atlas, DMA-BUF + binary `SYNC_FD` release fences, sealed memfd capture, live `VK_ERROR_DEVICE_LOST` recovery |
+| `renderer_types.blood`, `renderer_vulkan.blood`, `vulkan_backend.blood`, `vulkan_shaders.blood`, `dmabuf_vulkan.blood` | `service Renderer`: pure-Blood Vulkan 1.3 dynamic rendering via [`bgpu-vk`](https://github.com/Joseluk/bgpu) + WGSL shaders compiled at runtime via [`bnaga`](https://github.com/Joseluk/bgpu), built-in 8x8 bitmap HUD glyph atlas, DMA-BUF + binary `SYNC_FD` release fences, sealed memfd capture, persistent capture worker, live `VK_ERROR_DEVICE_LOST` recovery |
 | `display_types.blood`, `session_types.blood`, `input_types.blood`, `hw_backends.blood`, `kms_runtime.blood`, `c/bleed_hw.c` | Bare-metal atomic DRM/KMS (`--kms`), per-CRTC page-flip scheduling, direct scanout, `libseat` (`logind`/`seatd`), `libinput` per-device config/gestures, `drmDropMaster` watchdog |
 | `config.blood`, `keybinds.blood`, `desktop_services.blood` | Ordered `pkg/toml` config, `inotify` live reload, modal submaps, `xwayland-satellite` supervisor, `wlr-layer-shell` + `ext-session-lock-v1`, `portals-conf` |
 | `control_types.blood`, `control_rpc.blood`, `mcp_server.blood`, `psychoscript_eval.blood` | Native JSON-RPC + `SCM_RIGHTS` capture, 12-tool `bleed mcp` stdio server, embedded PsychoScript VM (`bleed eval`) |
@@ -98,7 +98,6 @@ skybleed --backend bleed --bleed-socket "$XDG_RUNTIME_DIR/bleed-agent-1.ctl" eva
 - **Linux `x86_64` only** (Vulkan 1.3, DRM/KMS, `libseat`, `libinput`, `xkbcommon`).
 - **Live bare-metal TTY KMS bringup:** `--kms` atomic modesetting, `libseat` lifecycle, watchdog, and hardware probing (`bleed doctor` on RTX 5070 Ti `DP-4` 4K + `HDMI-A-2` 1080p) are implemented and unit/integration tested; physical multi-monitor TTY2 sign-off and empirical tearing verification are in progress.
 - **Wayland screencopy server protocols:** Offscreen capture and `bleed portals-conf` are wired; full `zwlr_screencopy_manager_v1` / `ext_image_copy_capture_manager_v1` server handlers in `bwl` for `wf-recorder` / `xdg-desktop-portal-wlr` are next.
-- **Pure-Blood Vulkan migration:** `c/vulkan_renderer.c` sits behind `service Renderer` today and is scheduled to migrate to pure-Blood [`bgpu-vk` + `bnaga`](https://github.com/Joseluk/bgpu) WGSL shaders.
 
 ## Contributing
 
