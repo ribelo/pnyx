@@ -140,7 +140,7 @@ test "rebase across unplug and newly connected output retains the live inventory
 
 test "action catalog and canonical wire cover every bind spelling" {
     let specs = bleed_action_specs()
-    assert specs.len() == 59
+    assert specs.len() == 62
     let names: Set<str> = Set.new()
     for action in action_examples() {
         let meta = action_spec(action)
@@ -155,6 +155,7 @@ test "action catalog and canonical wire cover every bind spelling" {
             "decision" => "'resolve-permission deny'",
             "argv" => "'spawn foot'",
             "layout" => "'set-workspace-layout master'",
+            "preset" => "'${meta.bind} crimson'",
             "dir" => "'${meta.bind} left'",
             "world_id" if meta.name == "DvrScrub" => "{ dvr-scrub = { world_id = 2, delta = -1 } }",
             "lease_id" => "{ ${meta.bind} = { lease_id = 1${if meta.name == "LeaseUpdate" { ", partial = 'example'" } else if meta.name == "LeaseCommit" { ", text = 'example'" } else { "" }} } }",
@@ -345,4 +346,34 @@ test "M21 R1 lease verbs are catalog actions with exact schemas that stay outsid
     assert std.json.decode<BleedAction>(r#"{"LeaseAcquire":{"win_id":2}}"#)? == .LeaseAcquire { win_id: 2,ttl_ms: 15_000 }
     assert (try std.json.decode<BleedAction>(r#"{"LeaseAbort":{"lease_id":1,"why":"x"}}"#)).is_err()
     assert !is_lease_action(.StageClear)
+}
+
+test "M13 spectacle verbs run bare or narrowed, stay outside undo and belong to the Human alone" {
+    let verbs: Vec<(BleedAction,str,str)> = [
+        (.SetSpectaclePreset { preset: .Visceral },r#"{"SetSpectaclePreset":{"preset":"Visceral"}}"#,r#"{"preset":{"type":"string","enum":["Off","Subtle","Crimson","Visceral"]}},"required":["preset"]"#)
+        (.TriggerBloodPulse { win_id: .Some(7) },r#"{"TriggerBloodPulse":{"win_id":7}}"#,r#"{"win_id":{"type":"integer","minimum":1}},"required":[]"#)
+        (.DemoBloodExplosion { win_id: .Some(7),preset: .Some(.Subtle) },r#"{"DemoBloodExplosion":{"win_id":7,"preset":"Subtle"}}"#,r#"{"win_id":{"type":"integer","minimum":1},"preset":{"type":"string","enum":["Off","Subtle","Crimson","Visceral"]}},"required":[]"#)
+    ]
+    for (verb,wire,schema) in verbs {
+        assert std.json.encode(verb) == wire && std.json.decode<BleedAction>(wire)? == verb
+        let meta = action_spec(verb)
+        assert !meta.undoable && meta.category == "view"
+        assert std.json.encode(meta.args_schema) == "{\"type\":\"object\",\"properties\":$schema,\"additionalProperties\":false}"
+        let desk = sample_desk()?
+        let before = desk.clone()
+        let ring = DeskUndoRing {}
+        let _ = reduce_desk(mut desk,mut ring,verb)?
+        assert desk == before && ring.past.is_empty()
+        assert (try check_action_principal(1,[verb.clone()])).is_ok()
+        let alone: Vec<BleedAction> = [verb.clone()]
+        let chained: Vec<BleedAction> = [.FocusNext,verb.clone()]
+        for steps in [alone,chained] {
+            assert (try check_action_principal(2,steps)) is .Err(.InvalidParams { detail }) && detail == "human control required"
+        }
+    }
+    assert std.json.decode<BleedAction>(r#"{"DemoBloodExplosion":{}}"#)? == .DemoBloodExplosion {}
+    assert (try std.json.decode<BleedAction>(r#"{"SetSpectaclePreset":{"preset":"Gore"}}"#)).is_err()
+    // An action whose arguments are all optional is an object on the wire, as its schema says.
+    let schema = std.json.encode(action_items())
+    assert schema.contains(r#"{"type":"object","properties":{"TriggerBloodPulse":"#) && !schema.contains(r#""const":"TriggerBloodPulse""#)
 }

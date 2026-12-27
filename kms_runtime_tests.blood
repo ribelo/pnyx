@@ -377,7 +377,7 @@ test "Live KMS rehome round-trips keep floating, pinned, rectangle and the previ
 }
 
 priv fn kms_wire_stage(mut rig: LoopRig, path: str)
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Poll, bwl.ScmSys, bwl.SocketIo, bwl.DmabufBackend, Renderer }
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Poll, bwl.ScmSys, bwl.SocketIo, bwl.DmabufBackend, Renderer, BleedVk }
     fails { std.sys.IoError, LayoutError } {
     let until = std.sys.Clock.now() + 8_000_000_000
     while !std.sys.Fs.exists(path)? {
@@ -922,6 +922,93 @@ test "M21 KMS preview is composited on the presented head and a physical key pre
             let got = rig.hear("alpha")?
             assert got.first.is_empty() && got.trace.contains("key30:1") && got.trace.contains("key30:0")
             kms_pause(mut rig.k)?
+        }
+    } }
+}
+
+@timeout(secs: 120)
+test "M13 KMS kill -9 explodes at the refresh of its head alone, survives DeviceLost and returns to direct scanout" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+            provide { KmsIo.MixedRig, KmsColorIo.MixedRig } {
+                let dir = service_dir()?
+                defer { std.sys.Fs.remove_tree(dir) ?? () }
+                let rig = open_rig(handle,dir,BLOODY,true)?
+                defer close_rig(move rig)
+                defer close_spectacle(mut rig.r)
+                let side = rig.k.heads[1].id
+                rig.r.layout.focus_output(side)?
+                rig.r.pointer = PointerPos { x: 10.0,y: 10.0 }
+                rig.add_client("alpha","0xff243448",948,1080)?
+                rig.add_client("beta","0xff2080c0",948,1080)?
+                rig.r.now += 1_000_000_000
+                kms_redraw_heads(mut rig.k,mut rig.r,rig.raw)?
+                let victim = app_window(rig.r,"beta").id
+                let .Some((output,place)) = on_screen(rig.r,victim) else { assert false; return }
+                assert output == side && human_output(rig.r,victim) == .Some(side)
+                rig.kill_client()?
+                let ghost: view BloodGhost = rig.r.spectacle.ghosts[0]
+                assert ghost.output == side && ghost.rect == place
+                let t0 = ghost.t0_ns
+                // Virtual time in steps of a millisecond, as the loop polls.
+                let frames: Vec<u64> = [0,0]
+                let gone = false
+                for ms in 0..2700u64 {
+                    // The heads presented a second ahead.
+                    rig.r.now = t0+1_100_000_000+ms*1_000_000
+                    if ms == 0 { rig.r.spectacle.ghosts[0].t0_ns = rig.r.now }
+                    let due = [h.clock.next_ns for h in rig.k.heads]
+                    kms_redraw_heads(mut rig.k,mut rig.r,rig.raw)?
+                    if ms >= 1000 && ms < 2000 { for i in 0..2u64 { if rig.k.heads[i].clock.next_ns != due[i] { frames[i] += 1 } } }
+                    if ms == 700 {
+                        let h: view KmsHead = rig.k.heads[1]
+                        let header = OutputDrawHeader { output_id: kms_slot(h)+1-h.slot,width: 1920,height: 1080,rect_count: 0,quad_count: 0,glyph_count: 0 }
+                        let pixels = nested_pixels(mut rig.r,side,header)?
+                        let red: u64 = 0
+                        for i in 0..pixels.len()/4 { if pixels[i*4] > 55 && pixels[i*4].to_u32() > 3*pixels[i*4+1].to_u32() && pixels[i*4].to_u32() > 3*pixels[i*4+2].to_u32() { red += 1 } }
+                        assert red > 10_000
+                        assert kms_build(mut rig.r,rig.k.heads[1])?.graph.tier == .Tier3Spectacle && kms_build(mut rig.r,rig.k.heads[0])?.graph.tier == .Tier1Flat
+                    }
+                    if ms == 2450 { gone = rig.r.spectacle.ghosts.is_empty() && !rig.r.dirty && !(rig.k.heads.any { h => h.dirty }) }
+                }
+                std.sys.Stdio.eprintln("M13 KMS frames in a second: 60 Hz idle ${frames[0]}, 120 Hz burning ${frames[1]}")
+                assert frames[0] == 0 && frames[1] >= 108 && frames[1] <= 121 && gone
+                // At rest neither head commits again.
+                let still = [h.clock.next_ns for h in rig.k.heads]
+                for ms in 0..1000u64 { rig.r.now += 1_000_000; kms_redraw_heads(mut rig.k,mut rig.r,rig.raw)? }
+                assert [h.clock.next_ns for h in rig.k.heads] == still
+
+                // Over a fullscreen window: composed while it burns, direct again right after.
+                assert runtime_desk(mut rig.r,.ToggleFullscreen,false).changed
+                rig.r.now += 1_000_000_000
+                assert kms_build(mut rig.r,rig.k.heads[1])?.graph.tier == .Tier0DirectScanout
+                let _ = runtime_action(mut rig.r,.DemoBloodExplosion {},false,false)?
+                kms_redraw_heads(mut rig.k,mut rig.r,rig.raw)?
+                assert rig.r.spectacle.ghosts.len() == 1 && kms_build(mut rig.r,rig.k.heads[1])?.graph.tier == .Tier3Spectacle
+                let base = vk_counts(handle)
+                for h in mut rig.k.heads { h.cursor_disabled = true; h.dirty = true }
+                handle.inject_device_lost()
+                rig.r.now += 100_000_000
+                let releases = Vec.new_linear<KmsRelease>()
+                defer Vec.drain_with(move releases) { move rel => kms_close_release(move rel) }
+                let hosts = Vec.new_linear<NestedHost>()
+                defer Vec.drain_with(move hosts) { move host => close_host(move host,mut rig.poller) }
+                provide { Input.Scripted, SeatDriver(kms_test_node()) } { DisplayDriver.present(mut rig.k,mut rig.r,rig.raw,mut rig.poller,mut releases,mut hosts)? }
+                assert vk_counts(handle).device_gen == base.device_gen+1 && !rig.k.lost
+                rig.r.now += 100_000_000
+                for h in mut rig.k.heads { h.cursor = .None; h.cursor_disabled = false }
+                kms_redraw_heads(mut rig.k,mut rig.r,rig.raw)?
+                assert rig.r.spectacle.ghosts.is_empty() && !spectacle_active(rig.r.spectacle)
+                assert kms_build(mut rig.r,rig.k.heads[1])?.graph.tier == .Tier0DirectScanout
+                let end = vk_counts(handle)
+                assert end.live_fds == base.live_fds && end.live_syncobjs == base.live_syncobjs && end.live_staging == base.live_staging
+                rig.r.now += 1_000_000_000
+                kms_redraw_heads(mut rig.k,mut rig.r,rig.raw)?
+                assert !rig.r.dirty && !(rig.k.heads.any { h => h.dirty })
+                kms_pause(mut rig.k)?
+            }
         }
     } }
 }

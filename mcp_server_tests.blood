@@ -13,11 +13,11 @@ priv fn mcp_failure(name: str, args: str, mut state: ControlSimState) -> str nee
 
 test "the MCP catalog names every tool once and announces the server" {
     let tools = bleed_mcp_tools()?
-    assert [t.name.clone() for t in tools] == ["bleed_stage_set", "bleed_stage_add", "bleed_stage_remove", "bleed_stage_clear", "bleed_stage_status", "bleed_world_freeze", "bleed_world_thaw", "bleed_lease_acquire", "bleed_lease_update", "bleed_lease_commit", "bleed_lease_abort", "bleed_lease_events", "bleed_hello", "bleed_scene_graph", "bleed_batch", "bleed_set_window_status", "bleed_status", "bleed_windows", "bleed_shot", "bleed_input", "bleed_action", "bleed_actions", "bleed_input_batch", "bleed_wait", "bleed_clipboard_get", "bleed_clipboard_set", "bleed_takeover", "bleed_permissions", "bleed_dvr_list", "bleed_dvr_step", "bleed_dvr_stats", "bleed_dvr_frame", "bleed_events"]
+    assert [t.name.clone() for t in tools] == ["bleed_stage_set", "bleed_stage_add", "bleed_stage_remove", "bleed_stage_clear", "bleed_stage_status", "bleed_world_freeze", "bleed_world_thaw", "bleed_lease_acquire", "bleed_lease_update", "bleed_lease_commit", "bleed_lease_abort", "bleed_lease_events", "bleed_spectacle_set", "bleed_spectacle_pulse", "bleed_spectacle_demo", "bleed_spectacle_status", "bleed_hello", "bleed_scene_graph", "bleed_batch", "bleed_set_window_status", "bleed_status", "bleed_windows", "bleed_shot", "bleed_input", "bleed_action", "bleed_actions", "bleed_input_batch", "bleed_wait", "bleed_clipboard_get", "bleed_clipboard_set", "bleed_takeover", "bleed_permissions", "bleed_dvr_list", "bleed_dvr_step", "bleed_dvr_stats", "bleed_dvr_frame", "bleed_events"]
     for t in tools {
         assert t.description is .Some(_)
         assert t.input_schema.as_str().contains(r#""additionalProperties":false"#)
-        let read_only = t.name == "bleed_stage_status" || t.name == "bleed_lease_events" || t.name == "bleed_hello" || t.name == "bleed_scene_graph" || t.name.starts_with("bleed_dvr_") || t.name == "bleed_actions" || t.name == "bleed_status" || t.name == "bleed_windows" || t.name == "bleed_shot" || t.name == "bleed_wait"
+        let read_only = t.name == "bleed_stage_status" || t.name == "bleed_spectacle_status" || t.name == "bleed_lease_events" || t.name == "bleed_hello" || t.name == "bleed_scene_graph" || t.name.starts_with("bleed_dvr_") || t.name == "bleed_actions" || t.name == "bleed_status" || t.name == "bleed_windows" || t.name == "bleed_shot" || t.name == "bleed_wait"
         assert t.annotations is .Some(a) && a.read_only_hint == .Some(read_only)
     }
     let _ = mcp.Catalog.new(tools: move tools)?
@@ -513,6 +513,85 @@ test "M21 bleed_lease MCP tools and the bleed lease CLI drive a live desktop" {
                 let _ = rig.hear("beta")?
             }
             assert rig.hear("beta")?.first == PANGRAM && rig.hear("alpha")?.first.is_empty()
+        }
+    } }
+}
+
+test "M13 spectacle tools have flat schemas and the CLI turns words into their parameters" {
+    let seen: u64 = 0
+    for t in bleed_mcp_tools()? {
+        if !t.name.starts_with("bleed_spectacle_") { continue }
+        seen += 1
+        for word in ["oneOf","anyOf","allOf"] { assert !t.input_schema.as_str().contains(word) }
+    }
+    assert seen == 4
+    let good: Vec<(str,str,str)> = [("visceral","set",r#"{"preset":"visceral"}"#),("off","set",r#"{"preset":"off"}"#),("status","status","{}"),
+        ("pulse","pulse",r#"{"win_id":null,"handle":null}"#),("pulse 7","pulse",r#"{"win_id":7,"handle":null}"#),("pulse amber","pulse",r#"{"win_id":null,"handle":"amber"}"#),
+        ("demo","demo",r#"{"win_id":null,"handle":null,"preset":null}"#),("demo crimson","demo",r#"{"win_id":null,"handle":null,"preset":"crimson"}"#),
+        ("demo 7 subtle","demo",r#"{"win_id":7,"handle":null,"preset":"subtle"}"#),("demo {\"win_id\":7}","demo",r#"{"win_id":7}"#)]
+    for (line,verb,params) in good { assert spectacle_params(line.split(" ")) == .Some((verb.clone(),params.clone())) }
+    for bad in ["gore","set crimson","visceral 7","status now","pulse 7 8","demo 7 8","demo 7 crimson 8","pulse 7 crimson",""] { assert spectacle_params(bad.split(" ")).is_none() }
+}
+
+@timeout(secs: 120)
+test "M13 bleed_spectacle MCP tools and the bleed spectacle CLI drive a live desktop" {
+    provide { std.Unsafe } { provide { std.sys.Host, ControlFd, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+            let dir = service_dir()?
+            defer { std.sys.Fs.remove_tree(dir) ?? () }
+            let exe = "$dir/bleed"
+            let _ = std.sys.Process.run(std.sys.argv_command(["blood","build","--read-only-store","--dev","bleed.main","-o",exe.clone()]))?
+            let rig = open_rig(handle,dir,"",false)?
+            defer close_rig(move rig)
+            defer close_spectacle(mut rig.r)
+            let a = solid_client(dir,"alpha","0xff304050",600,700)?
+            defer std.sys.IoChild.abort(move a)
+            rig.show_until("$dir/alpha")?
+            let steps: Vec<(str,str,str)> = [
+                ("bleed_spectacle_status","{}",r#"{"preset":"off","close_explosion":true,"map_surge":true,"overview_veil":true,"permission_pulse":true,"active":false,"ghosts":0}"#)
+                ("bleed_spectacle_pulse","{}","the spectacle is off")
+                ("bleed_spectacle_set",r#"{"preset":"gore"}"#,"expected off, subtle, crimson or visceral")
+                ("bleed_spectacle_set",r#"{"preset":"crimson"}"#,r#""preset":"crimson""#)
+                ("bleed_hello",r#"{"wants":["spectacle.v1"]}"#,"spectacle.v1")
+                ("bleed_spectacle_pulse",r#"{"handle":"amber"}"#,r#""active":true"#)
+                ("bleed_spectacle_demo",r#"{"handle":"amber","preset":"subtle"}"#,r#""active":true"#)
+                ("bleed_spectacle_demo",r#"{"handle":"birch"}"#,"unknown window")
+                ("bleed_spectacle_demo",r#"{"win":1}"#,"invalid params")
+            ]
+            for (name,args,want) in steps {
+                let done = std.sync.Atomic.new(false)
+                let said = scope {
+                    let worker = fork {
+                        defer done.store(true,std.sync.Ordering.Release)
+                        let state = control_fixture()
+                        state.dvr_socket = .Some("$dir/ctl")
+                        let result = provide { ControlBackend.Sim } { handle_bleed_mcp_call(name,args,mut state) }
+                        if result.is_error() && result.content[0] is .Text(text) { text.clone() } else if result.structured is .Some(o) { o.as_str().to_owned() } else { "" }
+                    }
+                    while !done.load(std.sync.Ordering.Acquire) { let _: Option<()> = try rig.turn() }
+                    worker.join_ok()
+                }
+                if !said.contains(want) { std.sys.Stdio.eprintln("$name $args: $said"); assert false }
+            }
+            let calls: Vec<(str,str,str)> = [
+                ("off","0",r#""preset":"off""#),("visceral","0",r#""preset":"visceral""#),("demo amber crimson","0",r#""active":true"#),("pulse","0",r#""active":true"#),
+                ("status","0",r#""preset":"visceral""#),("demo birch","1","unknown window"),("gore","2","usage: bleed spectacle"),("","2","usage: bleed spectacle"),
+            ]
+            for i in 0..calls.len() {
+                let (line,code,want) = calls[i].clone()
+                let script = "$exe spectacle --socket $dir/ctl $line > $dir/$i.out 2>&1; echo $? > $dir/$i.tmp; mv $dir/$i.tmp $dir/$i.rc"
+                let cli = std.sys.spawn_io(std.sys.argv_command(["sh","-c",script]),std.sys.SpawnOptions { stdin: .Null,stdout: .Null,stderr: .Inherit,own_group: true,reset_sigpipe: true })?
+                defer std.sys.IoChild.abort(move cli)
+                rig.until_file("$dir/$i.rc")?
+                let said = std.sys.Fs.read_text("$dir/$i.out")?
+                if std.sys.Fs.read_text("$dir/$i.rc")?.trim() != code || !said.contains(want) { std.sys.Stdio.eprintln("$line: $said"); assert false }
+            }
+            // The demo bursts with the next frame and the window is still there.
+            rig.r.dirty = true
+            let _ = desktop_render(mut rig.r,mut rig.poller,rig.raw,false)?
+            assert rig.r.windows.len() == 1 && rig.r.spectacle.ghosts.any({ g => g.preset == .Crimson })
         }
     } }
 }

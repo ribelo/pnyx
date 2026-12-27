@@ -62,6 +62,9 @@ pub enum BleedAction {
     LeaseUpdate { lease_id: u64, partial: str }
     LeaseCommit { lease_id: u64, text: str }
     LeaseAbort { lease_id: u64 }
+    SetSpectaclePreset { preset: BloodPreset }
+    TriggerBloodPulse { win_id: Option<u64> = .None }
+    DemoBloodExplosion { win_id: Option<u64> = .None, preset: Option<BloodPreset> = .None }
     Chain { actions: Vec<BleedAction> }
 }
 
@@ -194,6 +197,7 @@ priv fn spec(name: str, bind: str, category: str, undoable: bool, description: s
                 ActionArg { kind: "array", items: .Some(items), min_items: .Some(1) }
             }
             "layout" => ActionArg { kind: "string", values: ["Scrolling", "Dwindle", "Master", "Monocle"] },
+            "preset" => preset_arg(),
             "dir" => ActionArg { kind: "string", values: ["Left", "Right", "Up", "Down"] },
             "delta" => ActionArg { kind: "integer" },
             "parent_win_id" => {
@@ -242,6 +246,16 @@ priv fn spec(name: str, bind: str, category: str, undoable: bool, description: s
         schema.properties.insert(arg.clone(), move field)
     }
     ActionSpec { name: name.clone(), bind: bind.clone(), category: category.clone(), undoable, description: description.clone(), args_schema: schema }
+}
+
+priv fn preset_arg() -> ActionArg { ActionArg { kind: "string", values: ["Off", "Subtle", "Crimson", "Visceral"] } }
+
+/// These run without arguments. A window, and for a demo a style, only narrow them down.
+priv fn blood_spec(name: str, bind: str, description: str) -> ActionSpec {
+    let meta = spec(name, bind, "view", false, description, "")
+    meta.args_schema.properties.insert("win_id", ActionArg { kind: "integer", minimum: .Some(1) })
+    if name == "DemoBloodExplosion" { meta.args_schema.properties.insert("preset", preset_arg()) }
+    meta
 }
 
 priv fn action_spec(action: BleedAction) -> ActionSpec {
@@ -304,6 +318,9 @@ priv fn action_spec(action: BleedAction) -> ActionSpec {
         .LeaseUpdate { .. } => spec("LeaseUpdate", "lease-update", "input", false, "Show what was heard so far, and renew the lease.", "lease_id"),
         .LeaseCommit { .. } => spec("LeaseCommit", "lease-commit", "input", false, "Type the final text into the leased window and end the lease.", "lease_id"),
         .LeaseAbort { .. } => spec("LeaseAbort", "lease-abort", "input", false, "End a lease without typing anything.", "lease_id"),
+        .SetSpectaclePreset { .. } => spec("SetSpectaclePreset", "set-spectacle-preset", "view", false, "Choose how much blood windows spill, or none.", "preset"),
+        .TriggerBloodPulse { .. } => blood_spec("TriggerBloodPulse", "trigger-blood-pulse", "Pulse crimson around a window or the focused output."),
+        .DemoBloodExplosion { .. } => blood_spec("DemoBloodExplosion", "demo-blood-explosion", "Burst a picture of a Human window and leave the window alone."),
         .Chain { .. } => spec("Chain", "chain", "composition", true, "Run actions in order, grouping desk changes for undo.", "actions"),
     }
 }
@@ -367,6 +384,9 @@ priv fn action_examples() -> Vec<BleedAction> {
         .LeaseUpdate { lease_id: 1, partial: "example" },
         .LeaseCommit { lease_id: 1, text: "example" },
         .LeaseAbort { lease_id: 1 },
+        .SetSpectaclePreset { preset: .Crimson },
+        .TriggerBloodPulse {},
+        .DemoBloodExplosion {},
         .Chain { actions: [.FocusNext] },
     ]
 }
@@ -375,7 +395,7 @@ priv fn action_items() -> ActionItems {
     let items = ActionItems { anchor: .Some("bleedAction") }
     for action in action_examples() {
         let meta = action_spec(action)
-        if meta.args_schema.required.is_empty() {
+        if meta.args_schema.properties.is_empty() {
             items.choices.push(ActionChoice { kind: "string", literal: .Some(meta.name.clone()) })
         } else {
             let choice = ActionChoice { kind: "object", required: [meta.name.clone()], additional: .Some(false) }
@@ -399,6 +419,11 @@ pub fn bleed_action_specs() -> Vec<ActionSpec> {
 /// The four verbs of an utterance lease. They touch no desk.
 priv fn is_lease_action(action: BleedAction) -> bool {
     action is .LeaseAcquire { .. } || action is .LeaseUpdate { .. } || action is .LeaseCommit { .. } || action is .LeaseAbort { .. }
+}
+
+/// A demo shows the chosen style, else the one in use, else all there is.
+priv fn demo_preset(chosen: Option<BloodPreset>, current: BloodPreset) -> BloodPreset {
+    chosen ?? (if current == .Off { .Visceral } else { current })
 }
 
 @derive(std.Eq)
@@ -680,6 +705,7 @@ priv fn reduce_desk(mut d: DeskSnapshot, mut ring: DeskUndoRing, a: BleedAction)
         .DvrClose | .DvrScrub { .. } | .ToggleOverview | .CloseWindow | .ZoomIn | .ZoomOut | .ZoomReset | .ZoomSet { .. } |
         .EnterSubmap { .. } | .ExitSubmap | .Emit { .. } | .PinPortal { .. } | .UnpinPortal { .. } | .Takeover | .Release | .ResolvePermission { .. } |
         .LeaseAcquire { .. } | .LeaseUpdate { .. } | .LeaseCommit { .. } | .LeaseAbort { .. } |
+        .SetSpectaclePreset { .. } | .TriggerBloodPulse { .. } | .DemoBloodExplosion { .. } |
         .Spawn { .. } | .RunScript { .. } | .SwitchVt { .. } => return,
     }
     d.floats.sync_with_layout(d.layout)

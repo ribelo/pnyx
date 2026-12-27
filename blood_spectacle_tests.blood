@@ -78,3 +78,90 @@ test "M13 deterministic splat plates separate height, coverage and first arrival
         assert slow > 100
     }
 }
+
+test "M13 the Overview veil falls, hangs without a frame of its own, and lifts" {
+    let rect = vk_full(100,50)
+    let s = BloodSpectacleState { preset: .Visceral }
+    blood_veil(mut s,true,1000)
+    assert spectacle_active(s) && blood_veil_draw(s,1000,rect) is .Some(d) && d.t == 0.0 && d.kind == .OverviewVeil
+    blood_veil(mut s,true,1000+blood_duration_ns(.Visceral)/2)
+    assert s.veil == .Hanging && !spectacle_active(s) && !spectacle_on(s,OutputId { raw: 1 })
+    let still = blood_veil_draw(s,2_000_000_000,rect)
+    assert still.is_some() && still == blood_veil_draw(s,90_000_000_000,rect)
+    blood_veil(mut s,false,90_000_000_000)
+    assert spectacle_active(s) && blood_veil_draw(s,90_000_000_000,rect) is .Some(d) && d.t == VEIL_REST
+    blood_veil(mut s,false,90_000_000_000+VEIL_LIFT_NS)
+    assert s.veil == .Clear && !spectacle_active(s) && blood_veil_draw(s,90_000_000_000,rect).is_none()
+    // No other style has a veil, so none asks for frames.
+    for preset in [BloodPreset.Off,.Subtle,.Crimson] {
+        s.preset = preset
+        s.veil = .Hanging
+        blood_veil(mut s,true,1)
+        assert s.veil == .Clear
+    }
+}
+
+test "M13 ghosts, pulses and their frames belong to one output" {
+    let s = BloodSpectacleState {}
+    let ghost = ghost_fixture(1,64)
+    ghost.output = OutputId { raw: 2 }
+    let _ = blood_insert(mut s,move ghost)
+    blood_pulse(mut s,BloodPulse { output: OutputId { raw: 3 },rect: vk_full(8,8),t0_ns: 0,seed: 1 })
+    let expected: Vec<(u64,Vec<BloodEffectKind>)> = [(1,[]),(2,[.CloseDissolve]),(3,[.CrimsonPulse])]
+    for (id,kinds) in expected {
+        let output = OutputId { raw: id }
+        assert [d.kind for d in blood_draws(s,1,output)] == kinds && spectacle_on(s,output) == !kinds.is_empty()
+    }
+}
+
+/// Any order of events comes to rest by itself: no ghost, no pulse, a flat or direct graph and no frame due.
+test "M13 identity at rest after random closes, maps, pulses, overviews and preset changes" {
+    for round in 0..400u64 {
+        let state = BloodSpectacleState { preset: .Visceral }
+        let rng: u64 = round*7919+17
+        let now: u64 = 1_000_000_000
+        let open = false
+        let pinned: Set<u64> = Set.new()
+        for i in 0..24u64 {
+            rng = (rng*1_103_515_245+12_345)%2_147_483_648
+            let pick = rng/65_536
+            let preset = [BloodPreset.Off,.Subtle,.Crimson,.Visceral][pick/8%4]
+            now += pick%700*1_000_000
+            let style = state.preset
+            for id in blood_expire(mut state,now,style) { assert pinned.remove(id.serial) }
+            match pick%5 {
+                0 | 1 => if state.preset != .Off {
+                    let ghost = ghost_fixture(100+i,512)
+                    ghost.kind = if pick%5 == 0 { .CloseDissolve } else { .MapSurge }
+                    ghost.preset = state.preset
+                    ghost.t0_ns = now
+                    ghost.duration_ns = blood_duration_ns(state.preset)
+                    let _ = pinned.insert(100+i)
+                    for id in blood_insert(mut state,move ghost) { assert pinned.remove(id.serial) }
+                }
+                2 => blood_pulse(mut state,BloodPulse { rect: vk_full(100,50),seed: 2,t0_ns: now }),
+                3 => open = !open,
+                _ => for id in blood_expire(mut state,now,preset) { assert pinned.remove(id.serial) },
+            }
+            blood_veil(mut state,open,now)
+        }
+        // The Overview may stay open. Its veil hangs, and that costs no frame either.
+        let frames: u64 = 0
+        for step in 0..450u64 {
+            now += 8_333_333
+            if step == 330 && open { open = false; blood_veil(mut state,false,now) }
+            let style = state.preset
+            for id in blood_expire(mut state,now,style) { assert pinned.remove(id.serial) }
+            blood_veil(mut state,open,now)
+            if step > 313 && step < 330 { assert !spectacle_active(state) }
+            if step >= 370 && spectacle_active(state) { frames += 1 }
+        }
+        assert frames == 0 && !spectacle_active(state) && state.ghosts.is_empty() && pinned.len() == 0
+        for i in 0..120u64 {
+            assert !spectacle_on(state,OutputId { raw: 1 })
+            let input = FramePlanInput { surfaces: 1,opaque_fullscreen: i%2 == 0,spectacle_items: blood_draws(state,now+i*8_333_333) }
+            if blood_veil_draw(state,now+i*8_333_333,vk_full(100,50)) is .Some(veil) { input.spectacle_items.push(veil) }
+            assert plan_frame(input).tier == (if i%2 == 0 { RenderTier.Tier0DirectScanout } else { .Tier1Flat })
+        }
+    }
+}

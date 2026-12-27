@@ -129,7 +129,23 @@ pub struct StageConfig {
     pub name: str = "BLEED-STAGE"
 }
 
+/// [spectacle] spills blood on the Human's screens: preset = 'off' | 'subtle' | 'crimson' | 'visceral'.
+/// Off, the default, costs nothing. Each event has a switch of its own. Captures for Agents never show any.
+@derive(Copy, std.Eq, std.Show)
+pub struct SpectacleConfig {
+    pub preset: BloodPreset = .Off
+    /// A window that closes or whose client dies bursts onto the glass.
+    pub close_explosion: bool = true
+    /// A new window wells up.
+    pub map_surge: bool = true
+    /// A veil hangs over the open Overview. The optics have one for visceral alone.
+    pub overview_veil: bool = true
+    /// A permission request and a takeover pulse around their window.
+    pub permission_pulse: bool = true
+}
+
 pub struct BleedConfig {
+    pub spectacle: SpectacleConfig = SpectacleConfig {}
     pub stage: StageConfig = StageConfig {}
     pub dvr: DvrConfig = DvrConfig {}
     pub layout: LayoutConfig = LayoutConfig {}
@@ -297,6 +313,24 @@ priv fn parse_shader(value: toml.Value, mut shader: ShaderConfig) fails { Config
                 "decoration" => .Decoration,
                 _ => fail config_problem(path,"expected post or decoration"),
             },
+            _ => fail unknown_field(path),
+        }
+    }
+}
+
+priv fn config_preset(value: toml.Value, path: str) -> BloodPreset fails { ConfigError } {
+    blood_preset_named(config_name(value,path)?) ?? fail config_problem(path,"expected off, subtle, crimson or visceral")
+}
+
+priv fn parse_spectacle(value: toml.Value, mut s: SpectacleConfig) fails { ConfigError } {
+    for e in config_table(value,"spectacle")? {
+        let path = "spectacle.${e.key}"
+        match e.key {
+            "preset" => s.preset = config_preset(e.value,path)?,
+            "close_explosion" => s.close_explosion = config_bool(e.value,path)?,
+            "map_surge" => s.map_surge = config_bool(e.value,path)?,
+            "overview_veil" => s.overview_veil = config_bool(e.value,path)?,
+            "permission_pulse" => s.permission_pulse = config_bool(e.value,path)?,
             _ => fail unknown_field(path),
         }
     }
@@ -594,8 +628,29 @@ priv fn config_lease(command: str, value: toml.Value, path: str) -> BleedAction 
     .LeaseCommit { lease_id: n, text: said }
 }
 
+/// A window ID, or for a demo a style, stands alone. Both together need a table.
+priv fn config_blood(command: str, value: toml.Value, path: str) -> BleedAction fails { ConfigError } {
+    let demo = command == "demo-blood-explosion"
+    let win_id: Option<u64> = .None
+    let preset: Option<BloodPreset> = .None
+    if value is .Table(entries) {
+        for e in entries {
+            match e.key {
+                "win_id" => win_id = .Some(action_id(e.value,path)?),
+                "preset" if demo => preset = .Some(config_preset(e.value,path)?),
+                _ => fail unknown_field(path),
+            }
+        }
+    } else if demo && value is .Str(name) && blood_preset_named(name).is_some() { preset = blood_preset_named(name) }
+    else { win_id = .Some(action_id(value,path)?) }
+    if preset == .Some(.Off) { fail config_problem(path,"a demo needs subtle, crimson or visceral") }
+    if demo { return .DemoBloodExplosion { win_id,preset } }
+    .TriggerBloodPulse { win_id }
+}
+
 priv fn config_command(tag: str, value: toml.Value, path: str) -> BleedAction fails { ConfigError } {
     let command = tag.replace("_", "-")
+    if command == "trigger-blood-pulse" || command == "demo-blood-explosion" { return config_blood(command,value,path)? }
     if command == "dvr-scrub" {
         let .Some(id) = value.get("world_id") else { fail config_problem(path,"expected world_id") }
         let .Some(.Int(n)) = value.get("delta") else { fail config_problem(path,"expected signed delta") }
@@ -656,6 +711,7 @@ priv fn config_command(tag: str, value: toml.Value, path: str) -> BleedAction fa
             "switch-vt" => "vt",
             "set-night-light" => "kelvin",
             "set-workspace-layout" => "layout",
+            "set-spectacle-preset" => "preset",
             "focus-direction" | "move-direction" => "dir",
             "inc-master-count" | "group-cycle" => "delta",
             "zoom-set" | "set-master-factor" => "factor",
@@ -673,6 +729,7 @@ priv fn config_command(tag: str, value: toml.Value, path: str) -> BleedAction fa
             if world_id < 2 { fail config_problem(path,"expected an Agent World") }
             if command == "freeze-world" { .FreezeWorld { world_id } } else { .ThawWorld { world_id } }
         }
+        "set-spectacle-preset" => .SetSpectaclePreset { preset: config_preset(value,path)? },
         "emit" => .Emit { name: config_name(value, path)? },
         "save-scene" => .SaveScene { name: config_name(value, path)? },
         "restore-scene" => .RestoreScene { name: config_name(value, path)? },
@@ -865,6 +922,9 @@ priv fn validate_submap_refs(action: BleedAction, maps: Vec<SubmapConfig>, path:
 ///   [binds]
 ///   'Super+Return' = { spawn = ['foot', '--title', 'two words'] }
 ///   'Mod+R' = { action = 'enter-submap resize', repeat = false }
+///   [spectacle]
+///   preset = 'crimson'
+///   map_surge = false
 ///   [hooks]
 ///   on_window_map = '/path/to/map.ps'
 ///   on_focus_change = '/path/to/focus.ps'
@@ -887,6 +947,7 @@ pub fn parse_bleed_config(toml_text: str) -> BleedConfig fails { ConfigError } {
             "layout" => parse_layout(e.value, mut cfg.layout)?,
             "decoration" => parse_decoration(e.value,mut cfg.decoration)?,
             "shader" => parse_shader(e.value,mut cfg.shader)?,
+            "spectacle" => parse_spectacle(e.value,mut cfg.spectacle)?,
             "hooks" => {
                 for hook in config_table(e.value, "hooks")? {
                     let path = "hooks.${hook.key}"

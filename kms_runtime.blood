@@ -544,6 +544,7 @@ priv fn kms_cursor(mut h: KmsHead, raw: u64, fd: i32, mut renderer: RendererStat
 priv fn kms_build(mut r: BleedRuntime, h: KmsHead) -> KmsScene needs { Renderer,BleedVk } fails { LayoutError,RendererError } {
     let built = frame_scene(mut r, h.id)?
     crop_laggards(mut r, mut built)?
+    spectacle_frame(mut r,mut built,h.id)
     let origin = output_origin(r.layout, h.id)
     let edge = origin.saturating_add(h.mode.width.to_i32())
     let graph = desktop_graph(mut r,built,.None)?
@@ -656,6 +657,7 @@ priv fn kms_redraw(mut k: KmsRuntime, mut r: BleedRuntime, raw: u64)
 priv fn kms_redraw_heads(mut k: KmsRuntime, mut r: BleedRuntime, raw: u64)
     needs { Renderer, Display, KmsIo, BleedVk, KmsColorIo, bwl.SocketIo } fails { RendererError, DisplayError, LayoutError } {
     let .Some(card) = k.card else { return }
+    tick_spectacle(mut r)
     if r.config.agents.enabled {
         let display = r.agents.output ?? home_output(r.layout)
         let awake = !k.paused && !r.keys.locked && (k.heads.any { h => h.id == display && !h.sleeping })
@@ -693,7 +695,8 @@ priv fn kms_redraw_heads(mut k: KmsRuntime, mut r: BleedRuntime, raw: u64)
         kms_human_visibility(mut r, h.id, true)
         let shown: Vec<(bwl.SurfaceId, u64)> = []
         for w in r.windows {
-            if !(scene.draws.quads.any { q => q.buffer_id == w.buffer }) { continue }
+            // A late or surging window is on the screen without a quad of its own.
+            if !(scene.draws.quads.any { q => q.buffer_id == w.buffer }) && !(w.world == 1 && r.hits.any({ hit => hit.0 == w.id && hit.2 == h.id })) { continue }
             let surface = surface_of(w.id)
             if r.c.surface_commit(surface) is .Some(commit) { shown.push((surface, commit)) }
         }
@@ -715,6 +718,8 @@ priv fn kms_redraw_heads(mut k: KmsRuntime, mut r: BleedRuntime, raw: u64)
     }
     if !(k.heads.any { h => !h.sleeping && (h.dirty || h.clock.pending) }) { confirm_blank(mut r) }
     if r.dirty { for h in mut k.heads { h.dirty = true } }
+    // The clock of each head paces its own steps.
+    for h in mut k.heads { if spectacle_on(r.spectacle,h.id) { h.dirty = true } }
     r.dirty = r.dirty || animating(r)
 }
 

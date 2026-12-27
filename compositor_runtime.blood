@@ -31,6 +31,9 @@ priv struct LiveWindow {
     priv paints: Vec<u64> = []
     priv late_serial: Option<u32> = .None
     priv presented: bool = false
+    priv surged: bool = false
+    /// Of its last buffer. The surface can be gone when the window bursts.
+    priv color: ColorDesc = ColorDesc {}
     priv id: WinId
     priv world: u64
     priv buffer: u64 = 0
@@ -75,6 +78,17 @@ priv struct DesktopHudHit {
 
 pub linear struct BleedRuntime {
     priv freeze_jobs: Vec<(u64,bool)> = []
+    priv spectacle: BloodSpectacleState = BloodSpectacleState {}
+    priv surges: Vec<BloodSurge> = []
+    /// Asked for by an action, burst with the next frame.
+    priv demos: Vec<(WinId,BloodPreset)> = []
+    /// The style of a demo that plays although the preset is Off.
+    priv spectacle_demo: Option<BloodPreset> = .None
+    priv spectacle_reset: bool = false
+    /// When an output without a host to pace it steps the animation next.
+    priv spectacle_due: Option<u64> = .None
+    /// The permission request that the last pulse was for.
+    priv asks_seen: u64 = 1
     priv stage: StageTarget = .Empty
     /// The Stage scene that its last damage stamp stands for.
     priv stage_shown: Option<OutputDrawList> = .None
@@ -475,11 +489,12 @@ priv fn BleedRuntime.map_surface(mut r: BleedRuntime, surface: bwl.SurfaceId, cl
     if home == HUMAN { r.select_window(id)? }
 }
 
-priv fn BleedRuntime.unmap_surface(mut r: BleedRuntime, surface: bwl.SurfaceId, client: bwl.ClientId) needs { Renderer, bwl.SocketIo } {
+priv fn BleedRuntime.unmap_surface(mut r: BleedRuntime, surface: bwl.SurfaceId, client: bwl.ClientId) needs { Renderer, BleedVk, bwl.SocketIo } {
     let id = WinId { raw: surface.raw }
     let .Some(i) = r.windows.find_index({ w => w.id == id }) else { return }
     let world = r.windows[i].world
     let buffer = r.windows[i].buffer
+    bleed_out(mut r,r.windows[i].clone())
     if buffer != 0 && buffer < GPU_BASE { retire_texture(mut r.renderer, buffer) ?? () }
     if r.resize.members.any({ m => m.id == id }) { release_resize(mut r) }
     end_window_lease(mut r, id, .TargetGone)
@@ -506,6 +521,7 @@ priv fn upload_damage(mut r: BleedRuntime, surface: bwl.SurfaceId, rects: [Pixel
     if r.windows[i].world == 1 || r.agents.peek == .Some(r.windows[i].world) || r.overview { r.dirty = true }
     if !(r.stage is .Empty) { cast_touch(mut r.casts,STAGE_OUTPUT.to_u64()) }
     if r.windows[i].world != 1 { cast_touch(mut r.casts, agent_cast_key(r.windows[i].world)) }
+    r.windows[i].color = if r.c.surface_color_desc(surface) is .Some(desc) { surface_desc(desc) } else { ColorDesc {} }
     let old = r.windows[i].buffer
     let snapshot = r.c.window_snapshot(surface)
     let tree = snapshot is .Some(s) && (s.popup_count != 0 || s.subsurface_count != 0)
@@ -620,8 +636,21 @@ priv fn runtime_action(mut r: BleedRuntime, action: BleedAction, dry_run: bool, 
     let film = r.film
     let hidden = r.film_hidden
     let changed = false
+    let preset = r.config.spectacle.preset
+    let bleeding = false
     for step in steps {
         match step {
+            .SetSpectaclePreset { preset: next } => { bleeding = bleeding || next != preset; preset = next }
+            .TriggerBloodPulse { win_id } => {
+                if r.keys.locked { fail .BackendFailed { detail: "session locked" } }
+                if preset == .Off { fail .InvalidParams { detail: "the spectacle is off" } }
+                if win_id is .Some(raw) && !(r.windows.any { w => w.id.raw == raw }) { fail .UnknownWindow { win_id: raw } }
+                bleeding = true
+            }
+            .DemoBloodExplosion { win_id,preset: style } => {
+                let _ = demo_target(r,win_id,demo_preset(style,preset))?
+                bleeding = true
+            }
             .StageAdd { win_id } | .StageRemove { win_id } => {
                 check_stage(r)?
                 stage = stage_edit(r,stage,win_id,step is .StageAdd { .. })?
@@ -677,7 +706,7 @@ priv fn runtime_action(mut r: BleedRuntime, action: BleedAction, dry_run: bool, 
     }
     let outcome = runtime_desk(mut r, action, dry_run)
     if outcome.error is .Some(e) { fail .BackendFailed { detail: "$e" } }
-    result.changed = result.changed || leasing || stage != r.stage || changed || outcome.changed || result.overview != r.overview || result.zoom != r.factor
+    result.changed = result.changed || leasing || bleeding || stage != r.stage || changed || outcome.changed || result.overview != r.overview || result.zoom != r.factor
     preview_tiles(mut result, outcome.desk)
     let mode = r.keys.active_submap.clone()
     let takeover: Option<bool> = .None
@@ -709,6 +738,17 @@ priv fn runtime_action(mut r: BleedRuntime, action: BleedAction, dry_run: bool, 
     for step in steps {
         match step {
             .FreezeWorld { world_id } | .ThawWorld { world_id } => { r.freeze_jobs.push((world_id,step is .FreezeWorld { .. })) }
+            .SetSpectaclePreset { preset: next } => {
+                r.config.spectacle.preset = next
+                if next == .Off { r.spectacle_reset = true; r.demos.clear() }
+                r.dirty = true
+            }
+            .TriggerBloodPulse { win_id } => start_pulse(mut r,win_id.map { move raw => WinId { raw } }),
+            .DemoBloodExplosion { win_id,preset: style } => {
+                let demo = demo_preset(style,r.config.spectacle.preset)
+                r.demos.push((demo_target(r,win_id,demo)?,demo))
+                r.dirty = true
+            }
             .Spawn { world_id, argv } => r.spawn(world_id, argv)?,
             .RunScript { source } => run_bound_script(mut r, source),
             .SetOutputHdr { output_id, enabled } => {
@@ -1128,7 +1168,7 @@ priv fn BleedRuntime.desktop_event(mut r: BleedRuntime, event: bwl.DesktopEvent,
 }
 
 priv fn client_events(mut r: BleedRuntime, mut k: KmsRuntime, events: Vec<bwl.CompositorEvent>, mut damaged: Map<bwl.SurfaceId, Vec<PixelRect>>)
-    needs { Renderer, bwl.SocketIo } fails { LayoutError } {
+    needs { Renderer, BleedVk, bwl.SocketIo } fails { LayoutError } {
     for event in events {
         match event {
             .WindowMapped { surface, client, app_id, title } => {
@@ -1181,6 +1221,7 @@ priv fn pump_events(mut r: BleedRuntime, mut k: KmsRuntime, mut poller: std.sys.
         apply_layout_config(mut r.layout, r.config.layout)?
         reload_colors(mut r)
         reflow(mut r)?
+        tick_spectacle(mut r)
     }
     for event in r.c.take_desktop_events() { r.desktop_event(event, mut poller, raw) }
     tick_resize(mut r)
@@ -1300,8 +1341,10 @@ priv fn nested_pixels(mut r: BleedRuntime,output: OutputId,h: OutputDrawHeader) 
             let handle = RendererHandle.from_raw(r.gpu_raw)
             defer RendererHandle.close_noop(move handle)
             poll_dvr(mut r,handle)
+            tick_spectacle(mut r)
             let scene = frame_scene(mut r,output)?
             crop_laggards(mut r,mut scene)?
+            spectacle_frame(mut r,mut scene,output)
             let sub = execute_frame_graph(mut r,scene)?
             BleedVk.close_fd(sub.sync_fd)
             Renderer.request_capture(mut r.renderer,request)?
@@ -1317,6 +1360,8 @@ priv fn desktop_render(mut r: BleedRuntime, mut poller: std.sys.Poller, raw: u64
     needs { Renderer, BleedVk, bwl.SocketIo, std.sys.Poll } fails { LayoutError, RendererError } {
     let frames: Vec<(OutputId, bwl.PixelCanvas)> = []
     let outputs = [o.id for o in r.layout.outputs if o.connected]
+    tick_spectacle(mut r)
+    if r.spectacle_due is .Some(due) && r.now >= due { step_spectacle(mut r,outputs) }
     if r.dirty { r.pending_hosts = outputs.clone() }
     r.dirty = false
     let presented: Vec<OutputId> = []
@@ -1324,6 +1369,7 @@ priv fn desktop_render(mut r: BleedRuntime, mut poller: std.sys.Poller, raw: u64
         if r.blocked_hosts.contains(output) || !r.pending_hosts.contains(output) { continue }
         let scene = frame_scene(mut r, output)?
         crop_laggards(mut r, mut scene)?
+        spectacle_frame(mut r,mut scene,output)
         let sub = execute_frame_graph(mut r,scene)?
         BleedVk.close_fd(sub.sync_fd)
         cast_touch(mut r.casts, output.raw)
@@ -1357,13 +1403,33 @@ let visible = r.hits.any({ h => h.0 == w.id && h.2 == output }) || (!r.keys.lock
         r.c.set_window_visible(surface, visible) ?? ()
         if r.c.surface_commit(surface) is .Some(commit) {
             if visible {
-                r.c.present_commit(surface, commit, .Presented { tv_sec: r.now / 1_000_000_000, tv_nsec: (r.now % 1_000_000_000).to_u32(), refresh_ns: 16_666_667, seq: r.seq, flags: 0 })
+                r.c.present_commit(surface, commit, .Presented { tv_sec: r.now / 1_000_000_000, tv_nsec: (r.now % 1_000_000_000).to_u32(), refresh_ns: output_period(r,output).to_u32(), seq: r.seq, flags: 0 })
             } else { r.c.present_commit(surface, commit, .Discarded) }
         }
     }
     for output in presented { frame_rendered(mut r, output, r.seq) }
     r.dirty = r.dirty || animating(r)
+    // A host paces its output with frame callbacks. Any other output keeps its own time.
+    if nested { step_spectacle(mut r,outputs) }
+    else {
+        let period = std.u64.MAX
+        for id in outputs { if spectacle_on(r.spectacle,id) { period = std.num.min(period,output_period(r,id)) } }
+        r.spectacle_due = if period == std.u64.MAX { .None } else { .Some(r.now+period) }
+    }
     move frames
+}
+
+/// Ask for one more frame of the outputs where something moves, and of no other.
+priv fn step_spectacle(mut r: BleedRuntime, outputs: [OutputId]) {
+    r.spectacle_due = .None
+    for id in outputs { if spectacle_on(r.spectacle,id) && !r.pending_hosts.contains(id) { r.pending_hosts.push(id) } }
+}
+
+/// The refresh period that the clients of this output are told.
+priv fn output_period(r: BleedRuntime, id: OutputId) -> u64 {
+    let mhz: u64 = 60_000
+    for d in r.c.world_outputs(HUMAN) { if d.id.to_u64() == id.raw && d.refresh_mhz != 0 { mhz = d.refresh_mhz.to_u64() } }
+    std.num.min((1_000_000_000_000+mhz/2)/mhz,std.u32.MAX.to_u64())
 }
 
 priv fn BleedRuntime.status(r: BleedRuntime) -> ControlStatus needs { Renderer } {
@@ -1500,6 +1566,10 @@ priv fn runtime_rpc(mut r: BleedRuntime, mut k: KmsRuntime, req: jsonrpc.Request
             return jsonrpc.encode_result_into(req.id,outcome,mut out)
         }
         "lease_acquire" | "lease_update" | "lease_commit" | "lease_abort" | "lease_events" => return lease_rpc(mut r,req,mut out)?
+        "spectacle_set" | "spectacle_pulse" | "spectacle_demo" | "spectacle_status" => {
+            if spectacle_action(r,req)? is .Some(action) { let _ = runtime_action(mut r,action,false,false)? }
+            return jsonrpc.encode_result_into(req.id,spectacle_status(r),mut out)
+        }
         "scene_graph" => {
             let p: SceneQuery = decode_control_json(req.params ?? "{}")?
             return jsonrpc.encode_result_into(req.id, semantic_scene(mut r, p)?, mut out)
@@ -1745,6 +1815,7 @@ priv layer VirtualDriver: DisplayDriver needs { Renderer, BleedVk, bwl.SocketIo,
         for o in r.layout.outputs {
             if o.connected && !r.blocked_hosts.contains(o.id) && (r.dirty || r.pending_hosts.contains(o.id)) { return 0 }
         }
+        if r.spectacle_due is .Some(due) { return std.num.min(8_000_000,due.saturating_sub(r.now)) }
         8_000_000
     }
     fn reload(mut k: KmsRuntime, mut r: BleedRuntime) {}
@@ -1805,6 +1876,7 @@ priv fn drive_desktop(cfg: RuntimeConfig, handle: RendererHandle, signals: std.s
     defer close_runtime(move r, mut poller)
     defer thaw_worlds(r)
     defer close_dvr(mut r,handle)
+    defer close_spectacle(mut r)
     reconcile_dvr(mut r,handle)
     load_user_shader(mut r, handle)
     r.control_path = path.clone()

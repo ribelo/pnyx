@@ -3916,3 +3916,548 @@ test "M21 R1 live unmap of a leased window tells the client that it lost the foc
         }
     } }
 }
+
+const BLOODY: str = "[spectacle]\npreset='visceral'\nmap_surge=false\n"
+
+/// The Human's screen as it is presented at this moment of virtual time.
+pub fn LoopRig.present_at(mut rig: LoopRig, now: u64) -> Vec<u8>
+    needs { Renderer, BleedVk, bwl.SocketIo, std.sys.Poll }
+    fails { RendererError, LayoutError } {
+    rig.r.now = now
+    rig.r.dirty = true
+    let _ = desktop_render(mut rig.r,mut rig.poller,rig.raw,false)?
+    nested_pixels(mut rig.r,DESKTOP,OutputDrawHeader { output_id: 1,width: 1280,height: 800,rect_count: 0,quad_count: 0,glyph_count: 0 })?
+}
+
+/// A client that belongs to the rig, mapped and drawn.
+pub fn LoopRig.add_client(mut rig: LoopRig, app: str, argb: str, w: u32 = 632, h: u32 = 800)
+    needs { CgroupFreezer, DesktopServices, Display, Renderer, BleedVk, BleedHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend,
+        std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process }
+    fails { std.sys.IoError, RendererError, LayoutError } {
+    rig.r.children.push_linear(solid_client(rig.dir,app,argb,w,h)?)
+    rig.until_file("${rig.dir}/$app")?
+}
+
+/// kill -9 of the client added last, until the compositor has seen its window go.
+pub fn LoopRig.kill_client(mut rig: LoopRig)
+    needs { DesktopServices, Renderer, BleedVk, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend,
+        std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Process }
+    fails { std.sys.IoError, RendererError, LayoutError, std.NotFound } {
+    let left = rig.r.windows.len()-1
+    std.sys.IoChild.abort(move rig.r.children.pop_linear()?)
+    let until = std.sys.Clock.now()+8_000_000_000
+    while rig.r.windows.len() != left { assert std.sys.Clock.now() < until; let _ = desktop_pump(mut rig.r,mut rig.poller,rig.raw)? }
+}
+
+/// Runs the desktop through a second of virtual time and counts the frames it draws.
+pub fn LoopRig.frames_in_second(mut rig: LoopRig, now: u64) -> u64
+    needs { Renderer, BleedVk, bwl.SocketIo, std.sys.Poll }
+    fails { RendererError, LayoutError } {
+    let seq = rig.r.seq
+    for i in 0..250u64 { rig.r.now = now+i*4_000_000; let _ = desktop_render(mut rig.r,mut rig.poller,rig.raw,false)? }
+    rig.r.seq-seq
+}
+
+/// Pixels of blood inside a rectangle of the screen.
+priv fn gore(pixels: Vec<u8>, area: PixelRect) -> u64 {
+    let n: u64 = 0
+    for y in std.num.max(0,area.y)..std.num.min(800,area.y+area.h.to_i32()) {
+        for x in std.num.max(0,area.x)..std.num.min(1280,area.x+area.w.to_i32()) {
+            let at = (y.to_u64()*1280+x.to_u64())*4
+            let red = pixels[at].to_u32()
+            if red > 55 && red > 3*pixels[at+1].to_u32() && red > 3*pixels[at+2].to_u32() { n += 1 }
+        }
+    }
+    n
+}
+
+priv fn canonical_shot(mut r: BleedRuntime, redaction: Option<BlockOut> = .None) -> Vec<u8> needs { Renderer,BleedVk } fails { ControlError,RendererError } {
+    let cap = canonical_capture(mut r,capture_draws(r,.Output { output_id: 1,redaction })?)?
+    defer cap.close_fds()
+    assert BleedVk.poll(cap.fence_fd,5000)
+    cap.read_rgba8()?
+}
+
+priv fn screencast(mut r: BleedRuntime) -> Vec<u8> needs { Renderer,BleedVk } fails { ControlError,RendererError } {
+    cast_pixels(mut r,bwl.ScreencopyRequest { r#region: bwl.Rect { x: 0,y: 0,width: 1280,height: 800 }, ..cast_request(1,1,1,false) })?
+}
+
+priv fn live_tier(mut r: BleedRuntime) -> RenderTier needs { Renderer,BleedVk } fails { LayoutError,RendererError } {
+    let scene = frame_scene(mut r,DESKTOP)?
+    spectacle_frame(mut r,mut scene,DESKTOP)
+    desktop_graph(mut r,scene,.None)?.tier
+}
+
+priv fn keep_proof(name: str, pixels: Vec<u8>) needs { std.sys.Fs,std.sys.Env } fails { std.sys.IoError } {
+    let .Some(folder) = std.sys.Env.var("BLEED_M13_PROOF") else { return }
+    std.sys.Fs.write("$folder/$name.png",image.png_encode(image.Image { w: 1280,h: 800,pixels: pixels.clone() }) ?? return)?
+}
+
+@timeout(secs: 120)
+test "M13 live kill -9 bursts the dead window over its neighbour, frees it at once and comes to rest" {
+    for software in [false,true] {
+        provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+            let handle = RendererHandle.open_vulkan(software)?
+            defer RendererHandle.close_vulkan(move handle)
+            provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+                let dir = service_dir()?
+                defer { std.sys.Fs.remove_tree(dir) ?? () }
+                let rig = open_rig(handle,dir,BLOODY,false)?
+                defer close_rig(move rig)
+                defer close_spectacle(mut rig.r)
+                rig.add_client("alpha","0xff243448")?
+                rig.add_client("beta","0xff2080c0")?
+                let calm = rig.present_at(rig.r.now+1_000_000_000)?
+                assert gore(calm,vk_full(1280,800)) == 0
+                let victim = app_window(rig.r,"beta").id
+                let .Some((_,place)) = on_screen(rig.r,victim) else { assert false; return }
+                let .Some((_,beside)) = on_screen(rig.r,app_window(rig.r,"alpha").id) else { assert false; return }
+                assert place.w > 600 && beside.w > 600
+                let before = vk_counts(handle)
+                rig.kill_client()?
+                let after = vk_counts(handle)
+                assert after.live_fds == before.live_fds && after.live_syncobjs == 0
+                assert after.live_images-after.pool_targets == before.live_images-before.pool_targets-1
+                assert rig.r.spectacle.ghosts.len() == 1 && rig.r.spectacle.ghosts[0].rect == place
+                let t0 = rig.r.spectacle.ghosts[0].t0_ns
+                let name = if software { "lavapipe" } else { "rtx" }
+                let burst = rig.present_at(t0+80_000_000)?
+                keep_proof("kill-$name-080ms",burst)?
+                assert burst != calm && live_tier(mut rig.r)? == .Tier3Spectacle
+                let spill = rig.present_at(t0+700_000_000)?
+                keep_proof("kill-$name-700ms",spill)?
+                let .Some((_,survivor)) = on_screen(rig.r,app_window(rig.r,"alpha").id) else { assert false; return }
+                assert gore(spill,survivor) > 2000
+                // What an Agent or a shot sees has no trace of it, whatever it asks for.
+                let shot = canonical_shot(mut rig.r)?
+                let agent = canonical_shot(mut rig.r,.Some(.Agent))?
+                let stage = stage_pixels(mut rig.r,bwl.Rect { x: 0,y: 0,width: 1920,height: 1080 })?
+                let ghost = std.mem.replace(mut rig.r.spectacle,BloodSpectacleState {})
+                assert canonical_shot(mut rig.r)? == shot && canonical_shot(mut rig.r,.Some(.Agent))? == agent && gore(shot,vk_full(1280,800)) == 0
+                assert stage_pixels(mut rig.r,bwl.Rect { x: 0,y: 0,width: 1920,height: 1080 })? == stage
+                rig.r.spectacle = move ghost
+                // It steps by itself at the pace of the output, 60 Hz here, and ends.
+                let frames = rig.frames_in_second(t0+1_000_000_000)?
+                assert frames > 45 && frames < 65
+                let rest = rig.present_at(t0+blood_duration_ns(.Visceral))?
+                keep_proof("kill-$name-rest",rest)?
+                assert !spectacle_active(rig.r.spectacle) && rig.r.spectacle.ghosts.is_empty() && rig.r.spectacle_due.is_none()
+                assert rest == shot && gore(rest,vk_full(1280,800)) == 0 && live_tier(mut rig.r)? == .Tier1Flat
+                assert rig.frames_in_second(t0+blood_duration_ns(.Visceral)+1)? == 0
+                // Off, or with the switch off, a close is just a close.
+                for quiet in [SpectacleConfig {},SpectacleConfig { preset: .Visceral,close_explosion: false,map_surge: false }] {
+                    rig.r.config.spectacle = quiet
+                    rig.add_client("gamma","0xff2080c0")?
+                    let _ = rig.present_at(rig.r.now+1_000_000_000)?
+                    rig.kill_client()?
+                    std.sys.Fs.remove("$dir/gamma")?
+                    assert rig.r.spectacle.ghosts.is_empty()
+                }
+            }
+        } }
+    }
+}
+
+@timeout(secs: 60)
+test "M13 live kill of a DMA-BUF client returns its descriptors in the same frame while the ghost burns on" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+            let dir = service_dir()?
+            defer { std.sys.Fs.remove_tree(dir) ?? () }
+            let rig = open_rig(handle,dir,BLOODY,false)?
+            defer close_rig(move rig)
+            defer close_spectacle(mut rig.r)
+            let listener = control_listener("$dir/transfer")?
+            defer std.sys.Net.close_quiet(move listener)
+            let dma: i32 = -1
+            let stride: u32 = 0
+            let offset: u32 = 0
+            let modifier: u64 = 0
+            for f in bwl.DmabufBackend.supported_formats() {
+                if f.format != bwl.DRM_FORMAT_XRGB8888 { continue }
+                if BleedVk.scanout_fd(rig.raw,16,632,800,f.modifier,mut stride,mut offset,mut dma) == 0 { modifier = f.modifier; break }
+            }
+            if dma < 0 { std.sys.Stdio.eprintln("No exportable DMA-BUF"); return }
+            defer BleedVk.close_fd(dma)
+            let paint = OutputDrawList { header: OutputDrawHeader { output_id: 16,width: 632,height: 800,rect_count: 1,quad_count: 0,glyph_count: 0 },
+                rects: [DrawRect { x: 0,y: 0,width: 632,height: 800,rgba8: 0x2080c0ff,z: 0 }] }
+            BleedVk.close_fd(submit_frame(mut rig.r.renderer,paint)?.sync_fd)
+            std.sys.write_text("$dir/spec","$stride $offset $modifier")?
+            rig.add_client("alpha","0xff243448")?
+            let _ = rig.present_at(rig.r.now+1_000_000_000)?
+            let base = vk_counts(handle)
+            rig.r.children.push_linear(wire_peer(dir,"""
+                stride,offset,mod=map(int,(root/'spec').read_text().split())
+                side=socket.socket(socket.AF_UNIX)
+                side.connect(str(root/'transfer'))
+                (root/'connected').touch()
+                _,fds,_,_=side.recvmsg(1,socket.CMSG_SPACE(4))
+                dma=struct.unpack('i',fds[0][2])[0]
+                window()
+                bind('zwp_linux_dmabuf_v1',30,3)
+                send(30,1,34)
+                send(34,1,0,offset,stride,mod>>32,mod&0xffffffff,fd=dma)
+                send(34,3,35,632,800,0x34325258,0)
+                attach(10,35,0,0,632,800)
+                stage('gpu',90)
+                """)?)
+            rig.until_file("$dir/connected")?
+            let peer = std.sys.Net.accept_nonblocking(listener)?
+            defer std.sys.Net.close_quiet(move peer)
+            let _ = bwl.scm_send_raw(peer.borrow().raw_fd(),[0u8],[dma])?
+            rig.until_file("$dir/gpu")?
+            assert rig.r.windows[1].buffer >= GPU_BASE && vk_counts(handle).live_fds > base.live_fds
+            let _ = rig.present_at(rig.r.now+1_000_000_000)?
+            std.sys.IoChild.abort(move rig.r.children.pop_linear()?)
+            let until = std.sys.Clock.now()+8_000_000_000
+            // As the loop does it: what a frame still samples is released at its end.
+            while rig.r.windows.len() == 2 {
+                assert std.sys.Clock.now() < until
+                begin_frame_graveyard(handle)?
+                let _ = desktop_pump(mut rig.r,mut rig.poller,rig.raw)?
+                flush_graveyard(handle)?
+            }
+            let gone = vk_counts(handle)
+            assert gone.live_fds == base.live_fds && gone.live_images-gone.pool_targets == base.live_images-base.pool_targets
+            assert rig.r.spectacle.ghosts.len() == 1
+            let t0 = rig.r.spectacle.ghosts[0].t0_ns
+            let first = rig.present_at(t0+1_000_000)?
+            assert count_rgb(first,0x20,0x80,0xc0) > 50_000
+            assert gore(rig.present_at(t0+700_000_000)?,vk_full(1280,800)) > 4000
+            assert gore(rig.present_at(t0+2_400_000_000)?,vk_full(1280,800)) == 0 && rig.r.spectacle.ghosts.is_empty()
+        }
+    } }
+}
+
+@timeout(secs: 60)
+test "M13 live redacted window bursts for the Human alone and leaks no pixel to a recording" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+            let dir = service_dir()?
+            defer { std.sys.Fs.remove_tree(dir) ?? () }
+            let rig = open_rig(handle,dir,"$BLOODY[[window-rule]]\napp_id='vault'\nblock_out=['agent','screencast']\n",false)?
+            defer close_rig(move rig)
+            defer close_spectacle(mut rig.r)
+            rig.add_client("alpha","0xff243448")?
+            rig.add_client("vault","0xffe0d010")?
+            let _ = rig.present_at(rig.r.now+1_000_000_000)?
+            assert count_rgb(screencast(mut rig.r)?,224,208,16) == 0
+            rig.kill_client()?
+            let t0 = rig.r.spectacle.ghosts[0].t0_ns
+            assert rig.r.spectacle.ghosts[0].block_out == [.Agent,.Screencast]
+            let secret: u64 = 0
+            for ms in [0u64,1,20,40,80,120,159,400] {
+                let human = rig.present_at(t0+ms*1_000_000)?
+                secret += count_rgb(human,224,208,16)
+                let film = screencast(mut rig.r)?
+                let agent = canonical_shot(mut rig.r,.Some(.Agent))?
+                // Not one pixel of any hue near it, and not even the splash that would tell of it.
+                for frame in [film.clone(),agent] {
+                    for i in 0..frame.len()/4 { assert !(frame[i*4] > 60 && frame[i*4+1] > 50 && frame[i*4+2] < frame[i*4+1]/2) }
+                }
+                let ghost = std.mem.replace(mut rig.r.spectacle,BloodSpectacleState {})
+                assert screencast(mut rig.r)? == film
+                rig.r.spectacle = move ghost
+            }
+            assert secret > 0
+            // An open window's burst is in the recording as it is on the screen.
+            let _ = rig.present_at(t0+3_000_000_000)?
+            rig.add_client("open","0xff2080c0")?
+            let _ = rig.present_at(rig.r.now+1_000_000_000)?
+            rig.kill_client()?
+            let _ = rig.present_at(rig.r.spectacle.ghosts[0].t0_ns+700_000_000)?
+            assert gore(screencast(mut rig.r)?,vk_full(1280,800)) > 4000
+            // A lock ends it before the screen shows any of the desktop.
+            rig.r.keys.set_locked(true)
+            assert gore(rig.present_at(rig.r.now+1)?,vk_full(1280,800)) == 0 && rig.r.spectacle.ghosts.is_empty()
+        }
+    } }
+}
+
+@timeout(secs: 60)
+test "M13 live DeviceLost mid explosion drops the ghosts and returns every counter to its baseline" {
+    for software in [false,true] {
+        provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+            let handle = RendererHandle.open_vulkan(software)?
+            defer RendererHandle.close_vulkan(move handle)
+            provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+                let dir = service_dir()?
+                defer { std.sys.Fs.remove_tree(dir) ?? () }
+                let rig = open_rig(handle,dir,BLOODY,false)?
+                defer close_rig(move rig)
+                defer close_spectacle(mut rig.r)
+                rig.add_client("alpha","0xff243448")?
+                let _ = rig.present_at(rig.r.now+1_000_000_000)?
+                let base = vk_counts(handle)
+                rig.add_client("beta","0xff2080c0")?
+                let _ = rig.present_at(rig.r.now+1_000_000_000)?
+                rig.kill_client()?
+                let t0 = rig.r.spectacle.ghosts[0].t0_ns
+                let _ = rig.present_at(t0+300_000_000)?
+                handle.inject_device_lost()
+                let _ = rig.present_at(t0+310_000_000)?
+                assert rig.r.dirty
+                let clean = rig.present_at(t0+600_000_000)?
+                assert rig.r.spectacle.ghosts.is_empty() && !spectacle_active(rig.r.spectacle)
+                assert gore(clean,vk_full(1280,800)) == 0 && clean == canonical_shot(mut rig.r)?
+                let end = vk_counts(handle)
+                assert end.device_gen == base.device_gen+1 && end.live_fds == base.live_fds && end.live_syncobjs == base.live_syncobjs && end.live_staging == base.live_staging
+                assert end.live_images-end.pool_targets-end.live_outputs == base.live_images-base.pool_targets-base.live_outputs
+                assert rig.frames_in_second(t0+700_000_000)? == 0
+                // The rebuilt device bleeds again.
+                rig.add_client("gamma","0xff2080c0")?
+                let _ = rig.present_at(rig.r.now+1_000_000_000)?
+                rig.kill_client()?
+                assert gore(rig.present_at(rig.r.spectacle.ghosts[0].t0_ns+700_000_000)?,vk_full(1280,800)) > 4000
+            }
+        } }
+    }
+}
+
+@timeout(secs: 60)
+test "M13 live map surge stands in for the new window, follows its damage and hands over exactly" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+            let dir = service_dir()?
+            defer { std.sys.Fs.remove_tree(dir) ?? () }
+            let rig = open_rig(handle,dir,"[spectacle]\npreset='visceral'\n",false)?
+            defer close_rig(move rig)
+            defer close_spectacle(mut rig.r)
+            rig.r.children.push_linear(wire_peer(dir,"""
+                window()
+                shm(20,21,0xff2080c0,632,800)
+                attach(10,21,0,0,632,800)
+                stage('blue',90)
+                shm(22,23,0xff30a050,632,800)
+                attach(10,23,0,0,632,800)
+                stage('green',90)
+                """)?)
+            rig.until_file("$dir/blue")?
+            assert rig.r.surges.is_empty() && !rig.r.windows[0].presented
+            let t0 = rig.r.now
+            let first = rig.present_at(t0)?
+            assert rig.r.surges.len() == 1 && rig.r.spectacle.ghosts.len() == 1 && rig.r.windows[0].presented
+            assert count_rgb(first,0x20,0x80,0xc0) == 0
+            let mid = rig.present_at(t0+1_200_000_000)?
+            keep_proof("surge-1200ms",mid)?
+            assert gore(mid,vk_full(1280,800)) > 500 && count_rgb(mid,0x20,0x80,0xc0) > 20_000
+            let whole = count_rgb(canonical_shot(mut rig.r)?,0x20,0x80,0xc0)
+            assert whole > 400_000 && count_rgb(mid,0x20,0x80,0xc0) < whole
+            // Typing while it wells up shows at once.
+            std.sys.write_text("$dir/blue.ok","")?
+            rig.until_file("$dir/green")?
+            let image = rig.r.surges[0].image
+            let grown = rig.present_at(t0+1_300_000_000)?
+            assert rig.r.surges[0].image != image && rig.r.spectacle.ghosts.len() == 1
+            assert count_rgb(grown,0x20,0x80,0xc0) == 0 && count_rgb(grown,0x30,0xa0,0x50) > 20_000
+            let rest = rig.present_at(t0+blood_duration_ns(.Visceral))?
+            assert rig.r.spectacle.ghosts.is_empty() && rest == canonical_shot(mut rig.r)? && live_tier(mut rig.r)? == .Tier1Flat
+            assert rig.r.surges.is_empty() && rig.frames_in_second(t0+3_000_000_000)? == 0
+            // Killed while it surges, the surge becomes the burst.
+            rig.add_client("beta","0xff2080c0")?
+            let _ = rig.present_at(rig.r.now)?
+            assert rig.r.surges.len() == 1
+            rig.kill_client()?
+            assert rig.r.surges.is_empty() && [g.kind for g in rig.r.spectacle.ghosts] == [.CloseDissolve]
+        }
+    } }
+}
+
+@timeout(secs: 60)
+test "M13 live actions preview without a trace, a demo leaves the window alone and Agents are refused" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+            let dir = service_dir()?
+            defer { std.sys.Fs.remove_tree(dir) ?? () }
+            let rig = open_rig(handle,dir,"[agents]\nenabled=true\nworlds=['robot']\n",false)?
+            defer close_rig(move rig)
+            defer close_spectacle(mut rig.r)
+            rig.r.config.agents.policy_table.human_mutation = .Allow
+            rig.add_client("alpha","0xff2080c0")?
+            let id = app_window(rig.r,"alpha").id
+            let calm = rig.present_at(rig.r.now+1_000_000_000)?
+            let chain: BleedAction = .Chain { actions: [.SetSpectaclePreset { preset: .Crimson },.TriggerBloodPulse {},.DemoBloodExplosion { win_id: .Some(id.raw) }] }
+            for action in [BleedAction.SetSpectaclePreset { preset: .Visceral },.DemoBloodExplosion {},.DemoBloodExplosion { preset: .Some(.Subtle) },chain.clone()] {
+                assert rig.act(action,true)?.changed
+                assert rig.r.config.spectacle == SpectacleConfig {} && rig.r.demos.is_empty() && !spectacle_active(rig.r.spectacle)
+                for dry_run in [true,false] {
+                    let params = std.json.encode(ControlActionParams { action: action.clone(),dry_run })
+                    assert rig.agent_request("robot","action",params)?.contains("human control required")
+                }
+            }
+            for (method,params) in [("spectacle_set",r#"{"preset":"crimson"}"#),("spectacle_pulse","{}"),("spectacle_demo","{}"),("spectacle_status","{}")] {
+                assert rig.agent_request("robot",method,params)?.contains("human control required")
+            }
+            assert rig.r.config.spectacle == SpectacleConfig {} && rig.r.demos.is_empty()
+            for (method,params,why) in [("spectacle_demo",r#"{"preset":"off"}"#,"a demo needs"),("spectacle_demo",r#"{"win_id":999}"#,"unknown window"),("spectacle_pulse","{}","the spectacle is off")] {
+                assert rig.ask(method,params)?.contains(why)
+            }
+            assert rig.present_at(rig.r.now+1_000_000_000)? == calm
+
+            // Even at Off, which it leaves as it was.
+            assert !rig.ask("spectacle_demo","{}")?.contains("error")
+            let t0 = rig.r.now
+            let _ = rig.present_at(t0)?
+            let boom = rig.present_at(t0+700_000_000)?
+            keep_proof("demo-700ms",boom)?
+            assert gore(boom,vk_full(1280,800)) > 4000 && rig.r.windows.len() == 1 && rig.r.config.spectacle.preset == .Off
+            assert canonical_shot(mut rig.r)? == calm
+            assert rig.present_at(t0+2_500_000_000)? == calm && rig.frames_in_second(t0+2_600_000_000)? == 0 && rig.r.spectacle_demo.is_none()
+
+            assert rig.act(chain,false)?.changed && rig.r.config.spectacle.preset == .Crimson
+            let t1 = rig.r.now
+            let _ = rig.present_at(t1)?
+            let _ = rig.present_at(t1+100_000_000)?
+            assert rig.r.spectacle.pulse.is_some() && rig.r.spectacle.ghosts.len() == 1
+            assert !rig.ask("spectacle_set",r#"{"preset":"off"}"#)?.contains("error")
+            assert rig.present_at(t1+200_000_000)? == calm && !spectacle_active(rig.r.spectacle)
+        }
+    } }
+}
+
+@timeout(secs: 60)
+test "M13 live spectacle TOML rolls back when invalid, and Off on reload ends what plays" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+            let dir = service_dir()?
+            defer { std.sys.Fs.remove_tree(dir) ?? () }
+            let rig = open_rig(handle,dir,BLOODY,false)?
+            defer close_rig(move rig)
+            defer close_spectacle(mut rig.r)
+            rig.add_client("alpha","0xff243448")?
+            rig.add_client("beta","0xff2080c0")?
+            let _ = rig.present_at(rig.r.now+1_000_000_000)?
+            rig.kill_client()?
+            let kept = rig.r.config.spectacle
+            for bad in ["preset='gore'","map_surge='no'","gore=1"] {
+                let until = std.sys.Clock.now()+2_000_000_000
+                std.sys.write_text("$dir/etc/config","[spectacle]\n$bad\n")?
+                while rig.r.config_error.is_none() { assert std.sys.Clock.now() < until; rig.turn()? }
+                assert rig.r.config_error is .Some(banner) && banner.text.contains("spectacle") && rig.r.config.spectacle == kept
+                rig.r.config_error = .None
+            }
+            assert rig.r.spectacle.ghosts.len() == 1
+            let until = std.sys.Clock.now()+5_000_000_000
+            // A new rule could protect the dead window, which is no longer there to ask.
+            std.sys.write_text("$dir/etc/config","$BLOODY[[window-rule]]\napp_id='beta'\nblock_out=['screencast']\n")?
+            while rig.r.config.window_rules.is_empty() { assert std.sys.Clock.now() < until; rig.turn()? }
+            assert rig.r.spectacle.ghosts.is_empty() && rig.r.config.spectacle == kept
+            let _ = rig.present_at(rig.r.now+1_000_000_000)?
+            let _ = rig.act(.DemoBloodExplosion {},false)?
+            let _ = rig.present_at(rig.r.now)?
+            assert rig.r.spectacle.ghosts.len() == 1
+            std.sys.write_text("$dir/etc/config","[spectacle]\npreset='off'\n")?
+            while rig.r.config.spectacle.preset != .Off { assert std.sys.Clock.now() < until; rig.turn()? }
+            assert rig.r.spectacle.ghosts.is_empty() && !spectacle_active(rig.r.spectacle)
+            assert gore(rig.present_at(rig.r.now+1_000_000_000)?,vk_full(1280,800)) == 0
+            assert rig.frames_in_second(rig.r.now+1)? == 0
+        }
+    } }
+}
+
+@timeout(secs: 60)
+test "M13 live Overview veil hangs without frames, and asks and takeovers pulse around their window" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+            let dir = service_dir()?
+            defer { std.sys.Fs.remove_tree(dir) ?? () }
+            let rig = open_rig(handle,dir,"$BLOODY[agents]\nenabled=true\nworlds=['robot']\ndefault_policy='ask'\n",false)?
+            defer close_rig(move rig)
+            defer close_spectacle(mut rig.r)
+            rig.add_client("alpha","0xff243448")?
+            let start = rig.r.now+1_000_000_000
+            let calm = rig.present_at(start)?
+            let _ = rig.act(.ToggleOverview,false)?
+            let t0 = start+1_000_000_000
+            let _ = rig.present_at(t0)?
+            let veiled = rig.present_at(t0+1_500_000_000)?
+            keep_proof("veil",veiled)?
+            assert rig.r.spectacle.veil == .Hanging && live_tier(mut rig.r)? == .Tier3Spectacle && veiled != canonical_shot(mut rig.r)?
+            let clear = canonical_shot(mut rig.r)?
+            let tinted: u64 = 0
+            for i in 0..veiled.len()/4 { if veiled[i*4].to_u32() > clear[i*4].to_u32()+20 { tinted += 1 } }
+            assert tinted > 1000
+            assert rig.frames_in_second(t0+1_600_000_000)? == 0
+            assert rig.present_at(t0+3_000_000_000)? == veiled
+            rig.r.now = t0+3_000_000_000
+            set_overview(mut rig.r,false)
+            let _ = rig.present_at(t0+3_000_000_001)?
+            assert rig.present_at(t0+4_000_000_000)? == calm && rig.r.spectacle.veil == .Clear
+            assert rig.frames_in_second(t0+4_100_000_000)? == 0
+
+            assert rig.agent_request("robot","clipboard_get",r#"{"world_id":2,"target_human":true,"mime":"text/plain"}"#)?.contains("pending_req_id")
+            let t1 = t0+5_500_000_000
+            let _ = rig.present_at(t1)?
+            assert rig.r.spectacle.pulse is .Some(p) && p.kind == .CrimsonPulse && p.rect == vk_full(1280,800)
+            assert gore(rig.present_at(t1+500_000_000)?,PixelRect { x: 0,y: 200,w: 12,h: 500 }) > 500
+            let _ = rig.present_at(t1+2_400_000_000)?
+            assert rig.r.spectacle.pulse.is_none() && rig.frames_in_second(t1+2_500_000_000)? == 0
+            // The pending ask is not news.
+            assert !spectacle_active(rig.r.spectacle)
+
+            let w = app_window(rig.r,"alpha")
+            let .Some((_,place)) = on_screen(rig.r,w.id) else { assert false; return }
+            assert !rig.ask("takeover",std.json.encode(RpcTakeover { client_id: w.client.raw }))?.contains("error")
+            assert rig.r.spectacle.pulse is .Some(p) && p.rect == place
+            let _ = rig.present_at(rig.r.now+2_500_000_000)?
+            assert !rig.ask("release",std.json.encode(RpcTakeover { client_id: w.client.raw }))?.contains("error")
+            rig.r.config.spectacle.permission_pulse = false
+            assert !rig.ask("takeover",std.json.encode(RpcTakeover { client_id: w.client.raw }))?.contains("error")
+            assert rig.r.spectacle.pulse.is_none()
+        }
+    } }
+}
+
+/// The property of blood_spectacle_tests on a real desktop: whatever happened, it ends flat, unpinned and still.
+@timeout(secs: 120)
+test "M13 live identity at rest after random kills, maps, demos, pulses, overviews and presets" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+            let dir = service_dir()?
+            defer { std.sys.Fs.remove_tree(dir) ?? () }
+            let rig = open_rig(handle,dir,"[spectacle]\npreset='visceral'\n",false)?
+            defer close_rig(move rig)
+            defer close_spectacle(mut rig.r)
+            rig.add_client("base","0xff243448")?
+            let rng: u64 = 41
+            let made: u64 = 0
+            for round in 0..5u64 {
+                for _ in 0..10u64 {
+                    rng = (rng*1_103_515_245+12_345)%2_147_483_648
+                    let pick = rng/65_536
+                    match pick%6 {
+                        0 => if rig.r.children.len() < 4 { made += 1; rig.add_client("w$made","0xff2080c0")? },
+                        1 => if rig.r.children.len() > 1 { rig.kill_client()? },
+                        2 => { let _: Option<ControlActionResult> = try rig.act(.DemoBloodExplosion {},false) }
+                        3 => { let _: Option<ControlActionResult> = try rig.act(.TriggerBloodPulse {},false) }
+                        4 => { let _ = rig.act(.ToggleOverview,false)? }
+                        _ => { let _ = rig.act(.SetSpectaclePreset { preset: [BloodPreset.Off,.Subtle,.Crimson,.Visceral][pick/6%4] },false)? }
+                    }
+                    let from = rig.r.now
+                    for step in 0..3u64 { let _ = rig.present_at(from+step*(pick%400)*1_000_000)? }
+                }
+                if rig.r.overview { let _ = rig.act(.ToggleOverview,false)? }
+                let now = rig.r.now+2*BLOOD_TTL_NS
+                for i in 0..80u64 { let _ = rig.present_at(now+i*40_000_000)? }
+                assert !spectacle_active(rig.r.spectacle) && rig.r.spectacle.ghosts.is_empty() && rig.r.surges.is_empty() && rig.r.spectacle.veil == .Clear
+                assert live_tier(mut rig.r)? == .Tier1Flat && rig.present_at(rig.r.now)? == canonical_shot(mut rig.r)?
+                assert rig.frames_in_second(rig.r.now+1)? == 0
+                std.sys.Stdio.eprintln("M13 round $round at rest, ${rig.r.windows.len()} windows")
+            }
+        }
+    } }
+}

@@ -516,6 +516,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Uni
         return 0
     }
     if args.len() > 0 && args[0] == "lease" { return lease_cli(args)? }
+    if args.len() > 0 && args[0] == "spectacle" { return spectacle_cli(args)? }
     if args.len() > 0 && (args[0] == "hello" || args[0] == "scene-graph" || args[0] == "batch" || args[0] == "set-window-status") {
         let i: u64 = if args.get_cloned(1) == .Some("--socket") { 3 } else { 1 }
         if args.len() < i || args.len() > i+1 { return 2 }
@@ -587,7 +588,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Uni
         }
         return 0
     }
-    std.sys.Stdio.write_out("bleed 0.0.1-dev (use --version, probe, probe-header, doctor [--shader FILE], shaderc --slot NAME [--out PATH] [--cache-dir DIR] FILE, actions, portals-conf, or mcp [--socket PATH])\nbleed stage [--socket PATH] set JSON_PARAMS | add ID_OR_HANDLE | remove ID_OR_HANDLE | clear | status\nbleed world [--socket PATH] freeze|thaw WORLD_ID\nbleed lease [--socket PATH] acquire ID_OR_HANDLE [TTL_MS] | update LEASE_ID TEXT | commit LEASE_ID TEXT | abort LEASE_ID | events (or JSON_PARAMS after the verb)\nbleed thaw-guard (internal pipe reader)\nbleed dvr [--socket PATH] list|step|stats|frame JSON_PARAMS (frame writes binary stdout)\nbleed hello|scene-graph|batch|set-window-status [--socket PATH] [JSON_PARAMS]\nbleed eval [--socket PATH] [--fuel N] [--hook window-map|focus-change --event JSON] <script-or-@file>\nbleed --kms [--pci DDDD:BB:DD.F] [--watchdog-ms MS] [--socket NAME] [--agent-socket NAME]... [--control-socket PATH] [--config FILE]\nbleed (--nested | --headless) [--socket-dir DIR] [--socket NAME] [--agent-socket NAME]... [--control-socket PATH] [--config FILE] [--software] [--outputs COUNT] [--width PX] [--height PX]\n")?
+    std.sys.Stdio.write_out("bleed 0.0.1-dev (use --version, probe, probe-header, doctor [--shader FILE], shaderc --slot NAME [--out PATH] [--cache-dir DIR] FILE, actions, portals-conf, or mcp [--socket PATH])\nbleed stage [--socket PATH] set JSON_PARAMS | add ID_OR_HANDLE | remove ID_OR_HANDLE | clear | status\nbleed world [--socket PATH] freeze|thaw WORLD_ID\nbleed lease [--socket PATH] acquire ID_OR_HANDLE [TTL_MS] | update LEASE_ID TEXT | commit LEASE_ID TEXT | abort LEASE_ID | events (or JSON_PARAMS after the verb)\nbleed spectacle [--socket PATH] off|subtle|crimson|visceral | pulse [ID_OR_HANDLE] | demo [ID_OR_HANDLE] [PRESET] | status (or JSON_PARAMS after pulse and demo)\nbleed thaw-guard (internal pipe reader)\nbleed dvr [--socket PATH] list|step|stats|frame JSON_PARAMS (frame writes binary stdout)\nbleed hello|scene-graph|batch|set-window-status [--socket PATH] [JSON_PARAMS]\nbleed eval [--socket PATH] [--fuel N] [--hook window-map|focus-change --event JSON] <script-or-@file>\nbleed --kms [--pci DDDD:BB:DD.F] [--watchdog-ms MS] [--socket NAME] [--agent-socket NAME]... [--control-socket PATH] [--config FILE]\nbleed (--nested | --headless) [--socket-dir DIR] [--socket NAME] [--agent-socket NAME]... [--control-socket PATH] [--config FILE] [--software] [--outputs COUNT] [--width PX] [--height PX]\n")?
     0
 }
 
@@ -624,6 +625,39 @@ priv fn lease_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.
         return 2
     }
     let result = semantic_tool(resolve_mcp_socket(args), "bleed_lease_$verb", params) catch {
+        e => { std.sys.Stdio.eprintln(control_error_message(e)); return 1 }
+    }
+    if result.structured is .Some(data) { std.sys.Stdio.write_out(data.as_str())?; std.sys.Stdio.write_out("\n")? }
+    0
+}
+
+/// The method and JSON-RPC params of `bleed spectacle VERB ARGS`, or none when they make no sense.
+priv fn spectacle_params(args: Vec<str>) -> Option<(str,str)> {
+    let verb = args.get_cloned(0) ?? return .None
+    if args.len() == 1 && blood_preset_named(verb).is_some() { return .Some(("set",std.json.encode(SpectacleSet { preset: verb }))) }
+    if args.len() == 1 && verb == "status" { return .Some(("status","{}")) }
+    if verb != "pulse" && verb != "demo" { return .None }
+    if args.len() == 2 && args[1].starts_with("{") { return .Some((verb,args[1].clone())) }
+    let p = SpectacleDemo {}
+    let rest = args.slice(1,args.len())
+    if verb == "demo" && !rest.is_empty() && blood_preset_named(rest[rest.len()-1]).is_some() { p.preset = .Some(rest.pop() ?? "") }
+    if rest.len() > 1 { return .None }
+    if rest.get_cloned(0) is .Some(address) {
+        if address.is_empty() { return .None }
+        p.win_id = try std.num.parse_u64(address)
+        if p.win_id.is_none() { p.handle = .Some(address) }
+    }
+    if verb == "demo" { return .Some((verb,std.json.encode(p))) }
+    .Some((verb,std.json.encode(SpectacleTarget { win_id: p.win_id,handle: p.handle })))
+}
+
+priv fn spectacle_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Unix } fails { std.sys.IoError } {
+    let i: u64 = if args.get_cloned(1) == .Some("--socket") { 3 } else { 1 }
+    let .Some((verb,params)) = spectacle_params(if i < args.len() { args.slice(i,args.len()) } else { [] }) else {
+        std.sys.Stdio.eprintln("usage: bleed spectacle [--socket PATH] off|subtle|crimson|visceral | pulse [ID_OR_HANDLE] | demo [ID_OR_HANDLE] [PRESET] | status")
+        return 2
+    }
+    let result = semantic_tool(resolve_mcp_socket(args), "bleed_spectacle_$verb", params) catch {
         e => { std.sys.Stdio.eprintln(control_error_message(e)); return 1 }
     }
     if result.structured is .Some(data) { std.sys.Stdio.write_out(data.as_str())?; std.sys.Stdio.write_out("\n")? }

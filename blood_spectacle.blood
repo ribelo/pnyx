@@ -1,6 +1,8 @@
+/// Frozen windows, pulses and the Overview veil of the Human's screens. Only what is Presented
+/// draws them. At rest the state is empty and costs neither a frame nor a pinned image.
 namespace bleed
 
-@derive(Copy, std.Eq, std.Show)
+@derive(Copy, std.Eq, std.Show, std.Json)
 pub enum BloodPreset { Off, Subtle, Crimson, Visceral }
 @derive(Copy, std.Eq, std.Show)
 pub enum BloodEffectKind { CloseDissolve, MapSurge, CrimsonPulse, OverviewVeil }
@@ -13,9 +15,23 @@ priv fn blood_duration_ns(preset: BloodPreset) -> u64 {
     match preset { .Off => 0, .Subtle => 550_000_000, .Crimson => 1_500_000_000, .Visceral => 2_400_000_000 }
 }
 
+priv fn blood_preset_name(preset: BloodPreset) -> str {
+    match preset { .Off => "off", .Subtle => "subtle", .Crimson => "crimson", .Visceral => "visceral" }
+}
+
+/// The preset of this name in TOML, on the control socket and on the command line.
+priv fn blood_preset_named(name: str) -> Option<BloodPreset> {
+    for preset in [BloodPreset.Off,.Subtle,.Crimson,.Visceral] {
+        if std.text.eq_ignore_ascii_case(blood_preset_name(preset),name) { return .Some(preset) }
+    }
+    .None
+}
+
 /// Frozen RGBA8 LayerTex. No live surface or buffer key crosses this boundary.
 pub struct BloodGhost {
     pub image: ResId
+    pub output: OutputId = OutputId { raw: 1 }
+    /// Local to its output.
     pub rect: PixelRect
     pub z: u32
     pub block_out: Vec<BlockOut> = []
@@ -27,14 +43,22 @@ pub struct BloodGhost {
 }
 @derive(Copy)
 pub struct BloodPulse {
+    pub output: OutputId = OutputId { raw: 1 }
     pub rect: PixelRect
     pub z: u32 = 0xfffffffe
     pub kind: BloodEffectKind = .CrimsonPulse
     pub t0_ns: u64
     pub seed: u32
 }
+/// The veil comes down when the Overview opens, then hangs still until it closes. Hanging is no motion.
+@derive(Copy, std.Eq, std.Show)
+pub enum BloodVeil { Clear, Falling { t0_ns: u64 }, Hanging, Lifting { t0_ns: u64, from: f32 } }
+priv const VEIL_REST: f32 = 0.3
+priv const VEIL_LIFT_NS: u64 = 300_000_000
+
 pub struct BloodSpectacleState {
     priv ghosts: Vec<BloodGhost> = []
+    priv veil: BloodVeil = .Clear
     priv pulse: Option<BloodPulse> = .None
     priv preset: BloodPreset = .Crimson
 }
@@ -50,7 +74,44 @@ pub struct SpectacleDraw {
     pub seed: u32
 }
 
-priv fn spectacle_active(s: BloodSpectacleState) -> bool { !s.ghosts.is_empty() || s.pulse.is_some() }
+/// Whether something moves, so that another frame is due.
+priv fn spectacle_active(s: BloodSpectacleState) -> bool {
+    !s.ghosts.is_empty() || s.pulse.is_some() || s.veil is .Falling { .. } || s.veil is .Lifting { .. }
+}
+
+/// The same for one output. The Overview is open on all of them.
+priv fn spectacle_on(s: BloodSpectacleState, output: OutputId) -> bool {
+    s.ghosts.any({ g => g.output == output }) || (s.pulse is .Some(p) && p.output == output) ||
+        s.veil is .Falling { .. } || s.veil is .Lifting { .. }
+}
+
+priv fn veil_t(veil: BloodVeil, now: u64) -> f32 {
+    match veil {
+        .Clear => 1.0,
+        .Hanging => VEIL_REST,
+        .Falling { t0_ns } => blood_progress(now,t0_ns,blood_duration_ns(.Visceral)).min(VEIL_REST),
+        .Lifting { t0_ns,from } => from+(1.0-from)*blood_progress(now,t0_ns,VEIL_LIFT_NS),
+    }
+}
+
+/// Follow the Overview. The optics have a veil for Visceral alone.
+priv fn blood_veil(mut s: BloodSpectacleState, open: bool, now: u64) {
+    if s.preset != .Visceral { s.veil = .Clear; return }
+    let t = veil_t(s.veil,now)
+    s.veil = match s.veil {
+        .Clear => if open { .Falling { t0_ns: now } } else { .Clear },
+        .Falling { .. } | .Hanging if !open => .Lifting { t0_ns: now,from: t },
+        .Falling { .. } if t >= VEIL_REST => .Hanging,
+        .Lifting { .. } if open => .Hanging,
+        .Lifting { .. } if t >= 1.0 => .Clear,
+        _ => s.veil,
+    }
+}
+
+priv fn blood_veil_draw(s: BloodSpectacleState, now: u64, rect: PixelRect) -> Option<SpectacleDraw> {
+    if s.veil == .Clear { return .None }
+    .Some(SpectacleDraw { rect,z: VEIL_Z,kind: .OverviewVeil,preset: s.preset,t: veil_t(s.veil,now),seed: 9281 })
+}
 
 priv fn blood_progress(now: u64, start: u64, duration: u64) -> f32 {
     let period = std.num.min(duration,BLOOD_TTL_NS)
@@ -86,6 +147,7 @@ priv fn blood_expire(mut s: BloodSpectacleState, now: u64, preset: BloodPreset) 
         if preset == .Off || blood_progress(now,g.t0_ns,g.duration_ns) >= 1.0 { dropped.push(g.image) }
     }
     s.ghosts.retain { g => !dropped.contains(g.image) }
+    if preset == .Off { s.veil = .Clear }
     if s.pulse is .Some(pulse) && (blood_progress(now,pulse.t0_ns,blood_duration_ns(preset)) >= 1.0 ||
         (pulse.kind == .OverviewVeil && preset != .Visceral)) { s.pulse = .None }
     move dropped
@@ -94,14 +156,15 @@ priv fn blood_pulse(mut s: BloodSpectacleState, move pulse: BloodPulse) {
     if s.preset == .Off || !(pulse.kind == .CrimsonPulse || (pulse.kind == .OverviewVeil && s.preset == .Visceral)) { return }
     s.pulse = .Some(move pulse)
 }
-priv fn blood_draws(s: BloodSpectacleState, now: u64) -> Vec<SpectacleDraw> {
+priv fn blood_draws(s: BloodSpectacleState, now: u64, output: OutputId = OutputId { raw: 1 }) -> Vec<SpectacleDraw> {
     let items: Vec<SpectacleDraw> = []
     for g in s.ghosts {
+        if g.output != output { continue }
         let t = blood_progress(now,g.t0_ns,g.duration_ns)
         if t < 1.0 { items.push(SpectacleDraw { image: .Some(g.image),rect: g.rect,z: g.z,block_out: g.block_out.clone(),
             kind: g.kind,preset: g.preset,t,seed: g.seed }) }
     }
-    if s.pulse is .Some(pulse) {
+    if s.pulse is .Some(pulse) && pulse.output == output {
         let t = blood_progress(now,pulse.t0_ns,blood_duration_ns(s.preset))
         if t < 1.0 { items.push(SpectacleDraw { rect: pulse.rect,z: pulse.z,kind: pulse.kind,preset: s.preset,t,seed: pulse.seed }) }
     }
@@ -121,4 +184,269 @@ priv fn blood_params(item: SpectacleDraw, linear: bool) -> [f32;20] {
     params[6] = if linear { 1.0 } else { 0.0 }
     params[7] = blood_duration_ns(item.preset).to_f32()/1_000_000_000.0
     params
+}
+
+// The desktop side. Bands below the software cursor and the filmstrip, above every window.
+priv const CLOSE_Z: u32 = 0xfffffff4
+priv const VEIL_Z: u32 = 0xfffffff3
+
+/// A window that bleeds into view. Its ghost stands in for the live quad and follows its damage.
+@derive(Copy)
+priv struct BloodSurge { priv win: WinId, priv image: ResId, priv damage_seq: u64 }
+
+/// Where the window was drawn in the last frame, local to that output.
+priv fn on_screen(r: BleedRuntime, id: WinId) -> Option<(OutputId,PixelRect)> {
+    let .Some((_,rect,output)) = r.hits.find({ h => h.0 == id }) else { return .None }
+    .Some((output,PixelRect { x: rect.x.saturating_sub(output_origin(r.layout,output)), ..rect }))
+}
+
+priv fn output_rect(r: BleedRuntime, id: OutputId) -> Option<PixelRect> {
+    let .Some(o) = r.layout.outputs.find({ o => o.connected && o.id == id }) else { return .None }
+    .Some(vk_full(o.width,o.height))
+}
+
+/// What the ghost may not be shown to: the rules of the window, of its tile and of whoever shares its buffer.
+priv fn ghost_policy(r: BleedRuntime, w: LiveWindow) -> Vec<BlockOut> {
+    let blocked: Vec<BlockOut> = []
+    for kind in [BlockOut.Agent,.Screencast] {
+        if r.windows.any({ v => (v.id == w.id || v.buffer == w.buffer) && hidden_for(r.layout,v.id,v.blocked,[kind]) }) { blocked.push(kind) }
+    }
+    blocked
+}
+
+/// The window as it stands, at its size on the screen. "views" stay valid for the frame they are in.
+priv fn window_snapshot(r: BleedRuntime, w: LiveWindow, rect: PixelRect, views: [LayerView]) -> ResId
+    needs { BleedVk } fails { RendererError } {
+    let draws = build_window_offscreen_scene(OutputId { raw: READBACK_OUTPUT },w.id,rect.w,rect.h,w.buffer,false) ?? fail .InvalidDescriptor
+    let plan = FramePlanInput { layer: .Some(LayerTexKey { source: .Window(w.id.raw),width: rect.w,height: rect.h }),decor_z: 0 }
+    if (w.color != ColorDesc {}) { plan.surface_colors.push((0,w.color.clone())) }
+    let d: view DecorationConfig = r.config.decoration
+    if d.corner_radius_px > 0.0 {
+        plan.decor = .Some(SdfDecorStyle { corner_radius_px: d.corner_radius_px,squircle_power: d.squircle_power,clip_to_geometry: d.clip_to_geometry })
+    }
+    let graph = plan_frame(plan)
+    graph.pins = [v.image for v in views]
+    execute_gpu(r.gpu_raw,graph,draws)?.levels.get_cloned(0) ?? fail .SubmitFailed
+}
+
+/// Freeze and pin a window. An effect that finds no room or no device is left out, never an error.
+priv fn pin_window(mut r: BleedRuntime, w: LiveWindow, kind: BloodEffectKind, preset: BloodPreset, output: OutputId, rect: PixelRect, z: u32, views: [LayerView] = [])
+    -> Option<ResId> needs { BleedVk } {
+    if r.gpu_raw == 0 || w.buffer == 0 || !blood_can_snapshot(preset,rect) { return .None }
+    let handle = RendererHandle.from_raw(r.gpu_raw)
+    defer RendererHandle.close_noop(move handle)
+    let block_out = ghost_policy(r,w)
+    let seed = ((r.now/1_000_000) & 0xffff_ffff).to_u32() ^ (w.id.raw & 0xffff_ffff).to_u32()
+    let taken: Option<ResId> = try window_snapshot(r,w,rect,views)
+    let .Some(image) = taken else { return .None }
+    let ghost = BloodGhost { image,output,rect,z,block_out,kind,preset,t0_ns: r.now,duration_ns: blood_duration_ns(preset),seed }
+    let pinned: Option<()> = try blood_pin(handle,mut r.spectacle,move ghost)
+    if pinned.is_none() { return .None }
+    r.dirty = true
+    .Some(image)
+}
+
+/// Before the surface and the buffer of a closed window go: what the Human last saw of it bursts.
+priv fn bleed_out(mut r: BleedRuntime, w: LiveWindow) needs { BleedVk } {
+    end_surge(mut r,w.id)
+    let cfg = r.config.spectacle
+    if r.keys.locked || !cfg.close_explosion || w.world != 1 { return }
+    let .Some((output,rect)) = on_screen(r,w.id) else { return }
+    let _ = pin_window(mut r,w,.CloseDissolve,cfg.preset,output,rect,CLOSE_Z)
+}
+
+/// Give the window its live quad back.
+priv fn end_surge(mut r: BleedRuntime, id: WinId) needs { BleedVk } {
+    let .Some(s) = r.surges.find({ s => s.win == id }) else { return }
+    r.surges.retain { v => v.win != id }
+    if !(r.spectacle.ghosts.any { g => g.image == s.image }) { return }
+    r.spectacle.ghosts.retain { g => g.image != s.image }
+    let handle = RendererHandle.from_raw(r.gpu_raw)
+    defer RendererHandle.close_noop(move handle)
+    unpin_target(handle,s.image) ?? ()
+    r.dirty = true
+}
+
+/// Settle what is over, before a frame is planned and also when none is. A lock, a change to Off
+/// and a change of the window rules end everything at once.
+priv fn tick_spectacle(mut r: BleedRuntime) needs { BleedVk } {
+    let cfg = r.config.spectacle
+    if r.keys.locked { r.demos.clear() }
+    if r.keys.locked || r.spectacle_reset {
+        r.spectacle_demo = .None
+        set_spectacle(mut r,.Off)
+        r.spectacle_reset = false
+    }
+    if !spectacle_active(r.spectacle) { r.spectacle_demo = .None }
+    set_spectacle(mut r,if r.keys.locked { .Off } else if cfg.preset != .Off { cfg.preset } else { r.spectacle_demo ?? .Off })
+    let veil = r.spectacle.veil
+    blood_veil(mut r.spectacle,r.overview && cfg.overview_veil && cfg.preset != .Off,r.now)
+    if r.spectacle.veil != veil { r.dirty = true }
+    let asks = r.agents.queue.next
+    if asks > r.asks_seen && cfg.permission_pulse && !r.agents.queue.pending.is_empty() {
+        let ask = r.agents.queue.pending[r.agents.queue.pending.len()-1].request.win_id
+        start_pulse(mut r,ask)
+    }
+    r.asks_seen = asks
+    for (id,preset) in std.mem.take(mut r.demos) {
+        let .Some(w) = r.windows.find({ w => w.id == id }) else { continue }
+        let .Some((output,rect)) = on_screen(r,id) else { continue }
+        if pin_window(mut r,w,.CloseDissolve,preset,output,rect,CLOSE_Z).is_some() && cfg.preset == .Off { r.spectacle_demo = .Some(preset) }
+    }
+    let ghosts: view Vec<BloodGhost> = r.spectacle.ghosts
+    r.surges.retain { s => ghosts.any({ g => g.image == s.image }) }
+}
+
+priv fn set_spectacle(mut r: BleedRuntime, preset: BloodPreset) needs { BleedVk } {
+    let ghosts = r.spectacle.ghosts.len()
+    let pulse = r.spectacle.pulse.is_some()
+    let handle = RendererHandle.from_raw(r.gpu_raw)
+    defer RendererHandle.close_noop(move handle)
+    // The images of a lost device are gone with it.
+    let ticked: Option<()> = try blood_tick(handle,mut r.spectacle,r.now,preset)
+    if ticked.is_none() { r.spectacle = BloodSpectacleState { preset } }
+    if r.spectacle.ghosts.len() != ghosts || r.spectacle.pulse.is_some() != pulse { r.dirty = true }
+}
+
+/// The renderer can outlive the desktop, so nothing may stay pinned in it.
+priv fn close_spectacle(mut r: BleedRuntime) needs { BleedVk } {
+    set_spectacle(mut r,.Off)
+    r.surges.clear()
+}
+
+/// Around the window as the Human sees it, or around the whole output when it is not in view.
+priv fn pulse_area(r: BleedRuntime, win: Option<WinId>) -> Option<(OutputId,PixelRect)> {
+    if win is .Some(id) && r.windows.find({ w => w.id == id }) is .Some(w) {
+        if w.world != 1 {
+            if agent_projection(r,w) is .Some(rect) { return .Some((r.agents.output ?? home_output(r.layout),rect)) }
+        } else if on_screen(r,id) is .Some(place) { return .Some(place) }
+    }
+    let output = home_output(r.layout)
+    let .Some(rect) = output_rect(r,output) else { return .None }
+    .Some((output,rect))
+}
+
+priv fn start_pulse(mut r: BleedRuntime, win: Option<WinId>) {
+    let preset = r.config.spectacle.preset
+    if preset == .Off || r.keys.locked { return }
+    let .Some((output,rect)) = pulse_area(r,win) else { return }
+    r.spectacle.preset = preset
+    blood_pulse(mut r.spectacle,BloodPulse { output,rect,t0_ns: r.now,seed: (r.now & 0xffff_ffff).to_u32() })
+    r.dirty = true
+}
+
+/// Add the spectacle to a frame of the Human's screen. New windows start to surge here, before they were
+/// ever shown, and those that surge take a new picture when the client drew or the size changed.
+priv fn spectacle_frame(mut r: BleedRuntime, mut scene: BuiltScene, output: OutputId) needs { BleedVk } {
+    let cfg = r.config.spectacle
+    if r.keys.locked { return }
+    if cfg.preset != .Off && cfg.map_surge {
+        for band in scene.windows {
+            if band.redacted { continue }
+            let .Some(i) = r.windows.find_index({ w => w.id == band.win_id && w.world == 1 && w.buffer != 0 && !w.presented && !w.surged }) else { continue }
+            r.windows[i].surged = true
+            let w = r.windows[i].clone()
+            if pin_window(mut r,w,.MapSurge,cfg.preset,output,band.rect,band.z,scene.film_views) is .Some(image) {
+                r.surges.push(BloodSurge { win: w.id,image,damage_seq: w.damage_seq })
+            }
+        }
+    }
+    for s in r.surges.clone() {
+        if !(r.spectacle.ghosts.any { g => g.image == s.image && g.output == output }) { continue }
+        if !follow_surge(mut r,s,scene) { end_surge(mut r,s.win) }
+    }
+    place_spectacle(r,mut scene,output)
+}
+
+/// Keep the ghost where its window is and as it looks. False when it no longer can.
+priv fn follow_surge(mut r: BleedRuntime, s: BloodSurge, scene: BuiltScene) -> bool needs { BleedVk } {
+    let .Some(band) = scene.windows.find({ b => b.win_id == s.win && !b.redacted }) else { return false }
+    let .Some(w) = r.windows.find({ w => w.id == s.win && w.buffer != 0 }) else { return false }
+    let .Some(i) = r.spectacle.ghosts.find_index({ g => g.image == s.image }) else { return false }
+    let old = r.spectacle.ghosts[i].rect
+    let block_out = ghost_policy(r,w)
+    if s.damage_seq != w.damage_seq || old.w != band.rect.w || old.h != band.rect.h {
+        let bytes: u64 = band.rect.w.to_u64()*band.rect.h.to_u64()*4
+        for g in r.spectacle.ghosts { if g.image != s.image { bytes += ghost_bytes(g) } }
+        if bytes > BLOOD_MAX_BYTES || !blood_can_snapshot(r.spectacle.ghosts[i].preset,band.rect) { return false }
+        let taken: Option<ResId> = try window_snapshot(r,w,band.rect,scene.film_views)
+        let .Some(image) = taken else { return false }
+        let handle = RendererHandle.from_raw(r.gpu_raw)
+        defer RendererHandle.close_noop(move handle)
+        let pinned: Option<()> = try pin_target(handle,image,.Some(band.rect))
+        if pinned.is_none() { return false }
+        unpin_target(handle,s.image) ?? ()
+        r.spectacle.ghosts[i].image = image
+        for v in mut r.surges { if v.win == s.win { v.image = image; v.damage_seq = w.damage_seq } }
+    }
+    r.spectacle.ghosts[i].rect = band.rect
+    r.spectacle.ghosts[i].z = band.z
+    r.spectacle.ghosts[i].block_out = block_out
+    true
+}
+
+/// The draws for one output. A surging window is seen through its ghost alone.
+priv fn place_spectacle(r: BleedRuntime, mut scene: BuiltScene, output: OutputId) {
+    if r.keys.locked { return }
+    scene.spectacle = blood_draws(r.spectacle,r.now,output)
+    if output_rect(r,output) is .Some(rect) && blood_veil_draw(r.spectacle,r.now,rect) is .Some(veil) { scene.spectacle.push(veil) }
+    for s in r.surges {
+        let .Some(item) = scene.spectacle.find({ d => d.image == .Some(s.image) }) else { continue }
+        if !(scene.windows.any { b => b.win_id == s.win && b.z == item.z && !b.redacted }) { continue }
+        scene.draws.quads.retain { q => q.z != item.z }
+        scene.film_views.retain { v => v.z != item.z }
+    }
+    scene.draws.header.quad_count = scene.draws.quads.len().to_u32()
+}
+
+/// The window whose picture a demo bursts, or why there is none.
+priv fn demo_target(r: BleedRuntime, win_id: Option<u64>, preset: BloodPreset) -> WinId fails { ControlError } {
+    if r.keys.locked { fail .BackendFailed { detail: "session locked" } }
+    if preset == .Off { fail .InvalidParams { detail: "a demo needs subtle, crimson or visceral" } }
+    let id = if win_id is .Some(raw) { WinId { raw } } else { r.focus ?? fail .InvalidParams { detail: "no focused window" } }
+    let .Some(w) = r.windows.find({ w => w.id == id }) else { fail .UnknownWindow { win_id: id.raw } }
+    if w.world != 1 { fail .InvalidParams { detail: "expected a Human window" } }
+    let .Some((_,rect)) = on_screen(r,id) else { fail .InvalidParams { detail: "window is not on screen" } }
+    if w.buffer == 0 || !blood_can_snapshot(preset,rect) { fail .InvalidParams { detail: "window cannot be captured" } }
+    id
+}
+
+priv fn spectacle_status(r: BleedRuntime) -> SpectacleStatus {
+    let cfg = r.config.spectacle
+    SpectacleStatus { preset: blood_preset_name(cfg.preset),close_explosion: cfg.close_explosion,map_surge: cfg.map_surge,
+        overview_veil: cfg.overview_veil,permission_pulse: cfg.permission_pulse,ghosts: r.spectacle.ghosts.len(),
+        active: spectacle_active(r.spectacle) || !r.demos.is_empty() }
+}
+
+/// What a spectacle method does, as the action that every other path runs too. None only reads.
+priv fn spectacle_action(r: BleedRuntime, req: jsonrpc.Request) -> Option<BleedAction> fails { ControlError } {
+    if r.agents.caller != 1 { fail .InvalidParams { detail: "human control required" } }
+    match req.method {
+        "spectacle_set" => {
+            let p: SpectacleSet = control_params(req)?
+            .Some(.SetSpectaclePreset { preset: wire_preset(p.preset)? })
+        }
+        "spectacle_pulse" => {
+            let p: SpectacleTarget = decode_control_json(req.params ?? "{}")?
+            .Some(.TriggerBloodPulse { win_id: spectacle_window(r,p.win_id,p.handle)? })
+        }
+        "spectacle_demo" => {
+            let p: SpectacleDemo = decode_control_json(req.params ?? "{}")?
+            let preset: Option<BloodPreset> = if p.preset is .Some(name) { .Some(wire_preset(name)?) } else { .None }
+            .Some(.DemoBloodExplosion { win_id: spectacle_window(r,p.win_id,p.handle)?,preset })
+        }
+        _ => {
+            let _: McpNoArgs = decode_control_json(req.params ?? "{}")?
+            .None
+        }
+    }
+}
+
+priv fn wire_preset(name: str) -> BloodPreset fails { ControlError } {
+    blood_preset_named(name) ?? fail .InvalidParams { detail: "expected off, subtle, crimson or visceral" }
+}
+
+priv fn spectacle_window(r: BleedRuntime, id: Option<u64>, handle: Option<str>) -> Option<u64> fails { ControlError } {
+    if id.is_none() && handle.is_none() { return .None }
+    .Some(resolve_address(r,id,handle)?.raw)
 }
