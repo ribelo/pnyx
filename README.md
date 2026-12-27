@@ -7,7 +7,10 @@ Pure-Blood, human-first scrollable tiling Wayland compositor ("better `niri`") w
 
 Part of the pure-Blood Wayland desktop stack: [**`bwl`**](https://github.com/ribelo/bwl) -> [**`argos`**](https://github.com/ribelo/argos) -> [**`skybleed`**](https://github.com/ribelo/skybleed) -> **`bleed`**.
 
-Status: **0.0.1-dev experimental**. Built and tested with Blood `0.0.23` on `x86_64` Linux (offline reproducible Nix package `packages.x86_64-linux.bleed` ~8.2 MB including embedded `bnaga` WGSL->SPIR-V compiler and `bgpu-vk` Vulkan 1.3 bindings, `0` `bleed` lint findings). Verified live with real Wayland clients (`foot`, Firefox, Google Chrome, `xwayland-satellite 0.8.3`), live RTX 5070 Ti Vulkan 1.3 + DMA-BUF + explicit sync (`linux-drm-syncobj-v1`) rendering, Lavapipe CPU fallback, and live [`skybleed`](https://github.com/ribelo/skybleed) `--backend bleed` end-to-end automation.
+Status: **0.0.1-dev experimental**. Built and tested with Blood `0.0.24` on `x86_64` Linux (offline reproducible Nix package `packages.x86_64-linux.bleed` including embedded `bnaga` WGSL->SPIR-V compiler and `bgpu-vk` Vulkan 1.3 bindings, `0` `bleed` lint findings). Verified live with real Wayland clients (`foot`, Firefox, Google Chrome, `xwayland-satellite 0.8.3`), live RTX 5070 Ti Vulkan 1.3 + DMA-BUF + explicit sync (`linux-drm-syncobj-v1`) rendering, Lavapipe CPU fallback, and live [`skybleed`](https://github.com/ribelo/skybleed) `--backend bleed` end-to-end automation.
+
+- **Open Agent-WM & Voice-Era Protocol Spec (v1):** [docs/agent-wm-protocol.md](docs/agent-wm-protocol.md) (`bleed conformance --socket <path>` verifies both `bleed` and headless `argos`).
+- **Turnkey Showcase:** `bleed demo` runs an out-of-the-box multi-World AI agent, Live-View PiP, Layout Undo Ring, 2-Tier Agent DVR filmstrip, and Literal Blood Vulkan 1.3 spectacle showcase.
 
 ## Why
 
