@@ -808,3 +808,31 @@ test "M12 missing cursor plane composites a PQ software cursor at paper white" {
         }
     }
 }
+
+test "M24 KMS heartbeat records exactly when due and film views reach the presented graph" {
+    provide { std.Unsafe } { provide { std.sys.Host,std.tasks.PoolTasks,bwl.ScmSys,bwl.SocketIo.Live,bgpu_vk.Driver,BleedHw,std.sys.Threads.Live,BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        provide { Renderer.Vulkan(handle),DmabufBackend.Vulkan(handle),LiveDesktop,Session.Mock,Display.KmsTest(true),KmsIo.Scripted } {
+            let dir = service_dir()?
+            defer { std.sys.Fs.remove_tree(dir) ?? () }
+            let rig = open_rig(handle,dir,"[agents]\nenabled=true\nworlds=['a']\n[dvr]\nram_mib=32\nheartbeat_ms=500\n",true)?
+            defer close_rig(move rig)
+            reconcile_dvr(mut rig.r,handle)
+            defer close_dvr(mut rig.r,handle)
+            rig.r.now += 499_999_999
+            tick_dvr(mut rig.r,handle)
+            assert rig.r.dvrs[0].capture.pending.is_empty()
+            for i in 0..3 {
+                rig.r.now += if i == 0 { 1 } else { 500_000_000 }
+                drain_dvr(mut rig.r,handle)
+                assert dvr_list(rig.r.dvrs[0].capture.ring,0,[.Heartbeat],10).len() == i+1
+            }
+            let _ = runtime_action(mut rig.r,.DvrScrub { world_id: 2,delta: -1 },false,false)?
+            let scene = kms_build(mut rig.r,rig.k.heads[0])?
+            assert scene.graph.views.len() == 3
+            let _ = runtime_action(mut rig.r,.DvrClose,false,false)?
+            assert kms_build(mut rig.r,rig.k.heads[0])?.graph.views.is_empty()
+        }
+    } }
+}

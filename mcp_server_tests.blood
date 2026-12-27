@@ -6,7 +6,7 @@ priv fn check_mcp_json(result: mcp.Tool.Result) -> str {
 }
 
 /// The text of an error result, or `""` for a success.
-priv fn mcp_failure(name: str, args: str, mut state: ControlSimState) -> str needs { ControlBackend } {
+priv fn mcp_failure(name: str, args: str, mut state: ControlSimState) -> str needs { ControlBackend,std.sys.Net,std.sys.Unix,bwl.ScmSys,ControlFd,std.sys.Fs } {
     let result = handle_bleed_mcp_call(name, args, mut state)
     if result.is_error() && result.content[0] is .Text(text) { text.clone() } else { "" }
 }
@@ -26,7 +26,7 @@ test "the MCP catalog names every tool once and announces the server" {
 
 test "MCP status, windows and events return structured snapshots" {
     let state = control_fixture()
-    provide { ControlBackend.Sim } {
+    provide { ControlBackend.Sim,std.sys.Net.Live,std.sys.Unix.Live,bwl.ScmSys,ControlFd,std.sys.SystemFs } {
         let status = std.json.decode<ControlStatus>(check_mcp_json(handle_bleed_mcp_call("bleed_status", "{}", mut state)))?
         assert status.worlds == state.status.worlds
         assert status.device_name == "sim"
@@ -45,7 +45,7 @@ test "MCP shots show encoded images as image blocks and keep raw pixels in the r
     let raw = ControlShotOutput { format: "rgba8", ..png.clone() }
     state.replies.push((target, png.clone()))
     state.replies.push((target, raw.clone()))
-    provide { ControlBackend.Sim } {
+    provide { ControlBackend.Sim,std.sys.Net.Live,std.sys.Unix.Live,bwl.ScmSys,ControlFd,std.sys.SystemFs } {
         let shown = handle_bleed_mcp_call("bleed_shot", r#"{"target":{"Window":{"win_id":17,"redaction":"Agent"}},"format":"png"}"#, mut state)
         assert shown.content.len() == 2
         assert shown.content[1] == .Image { data_base64: "iVBO", mime_type: "image/png" }
@@ -62,7 +62,7 @@ test "MCP shots show encoded images as image blocks and keep raw pixels in the r
 
 test "MCP input and action reach the backend" {
     let state = control_fixture()
-    provide { ControlBackend.Sim } {
+    provide { ControlBackend.Sim,std.sys.Net.Live,std.sys.Unix.Live,bwl.ScmSys,ControlFd,std.sys.SystemFs } {
         for args in [
             r#"{"Key":{"world_id":8,"keycode":38,"pressed":true}}"#
             r#"{"PointerMotion":{"world_id":8,"x":1.5,"y":-2.0}}"#
@@ -82,7 +82,7 @@ test "MCP input and action reach the backend" {
 
 test "MCP reports unknown tools, bad arguments and every ControlError as error results" {
     let state = control_fixture()
-    provide { ControlBackend.Sim } {
+    provide { ControlBackend.Sim,std.sys.Net.Live,std.sys.Unix.Live,bwl.ScmSys,ControlFd,std.sys.SystemFs } {
         assert mcp_failure("bleed_reboot", "{}", mut state) == "invalid params: unknown tool 'bleed_reboot'"
         for name in ["bleed_status", "bleed_windows", "bleed_events", "bleed_shot", "bleed_input", "bleed_action"] {
             for args in [r#"{"nope":1}"#, "[", "7"] {
@@ -208,7 +208,7 @@ test "MCP stdio uses socket principal for clipboard and forwards shot content" {
 test "MCP gated tools report pending permission as structured errors" {
     let state = control_fixture()
     state.failure = .Some(.PendingPermission { req_id: 52 })
-    provide { ControlBackend.Sim } {
+    provide { ControlBackend.Sim,std.sys.Net.Live,std.sys.Unix.Live,bwl.ScmSys,ControlFd,std.sys.SystemFs } {
         for (verb, raw) in gated_examples() {
             let args = if verb.starts_with("clipboard") { raw.replace(r#""world_id":8,"#, "") } else { raw.clone() }
             let result = handle_bleed_mcp_call("bleed_$verb", args, mut state)
@@ -218,7 +218,7 @@ test "MCP gated tools report pending permission as structured errors" {
 }
 
 test "MCP exposes the action catalog and previews chains without dispatch" {
-    provide { ControlBackend.Sim } {
+    provide { ControlBackend.Sim,std.sys.Net.Live,std.sys.Unix.Live,bwl.ScmSys,ControlFd,std.sys.SystemFs } {
         let state = control_fixture()
         let result = handle_bleed_mcp_call("bleed_actions", "{}", mut state)
         let catalog = std.json.decode<McpActions>(check_mcp_json(result))?.actions
@@ -230,5 +230,73 @@ test "MCP exposes the action catalog and previews chains without dispatch" {
         let args = r#"{"action":{"Chain":{"actions":["ToggleOverview","ZoomIn"]}},"dry_run":true}"#
         let preview = handle_bleed_mcp_call("bleed_action", args, mut state)
         assert std.json.decode<ControlActionResult>(check_mcp_json(preview))?.overview && state.actions.is_empty()
+    }
+}
+
+@timeout(secs: 30)
+test "M24 bleed_dvr tools replace and close sealed leases and bleed dvr CLI streams binary" {
+    provide { std.sys.Unix.Live,std.sys.Net.Live,std.sys.SystemFs,std.sys.SystemEnv,std.tasks.PoolTasks,bwl.ScmSys,ControlFd,std.sys.Stdio.Capture } {
+        let dir = std.r#test.TempDir.with_prefix("mcp-dvr")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("ctl")?
+        let listener = std.sys.Unix.listen(path,8)?
+        defer std.sys.Net.close_quiet(move listener)
+        provide { ControlBackend.Socket(path) } {
+            scope {
+                let worker = fork {
+                    let mark = wire_bookmark(dvr_mark(1))
+                    let reply = std.bytes.Bytes.new()
+                    jsonrpc.encode_result_into(.Int { value: 1 },DvrReport { world_id: 2,bytes: 32,budget_bytes: 33554432,entries: 1,gops: 1,span_ms: 0,evicted_before_seq: 1,hot_thumbnails: 1 },mut reply)
+                    reply.push_byte('\n')
+                    serve_raw(listener,reply.view_of())?
+                    reply.clear()
+                    jsonrpc.encode_result_into(.Int { value: 1 },DvrPage { items: [mark.clone()],evicted_before_seq: 1,next: .None },mut reply)
+                    reply.push_byte('\n')
+                    serve_raw(listener,reply.view_of())?
+                    reply.clear()
+                    jsonrpc.encode_result_into(.Int { value: 1 },DvrStepResult { item: .Some(mark) },mut reply)
+                    reply.push_byte('\n')
+                    serve_raw(listener,reply.view_of())?
+                    let pixels = Vec.filled<u8>(4096000,17)
+                    let meta = DvrFrameInfo { world_id: 2,seq: 1,width: 1280,height: 800,bytes: pixels.len(),format: "rgba8",blake3: std.enc.hex_str(std.hash.blake3(pixels)),memfd_attached: true }
+                    reply.clear()
+                    jsonrpc.encode_result_into(.Int { value: 1 },meta,mut reply)
+                    reply.push_byte('\n')
+                    for _ in 0..3 {
+                        let peer = std.sys.Unix.accept(listener)?
+                        defer std.sys.Net.close_quiet(move peer)
+                        let got = std.bytes.Bytes.new()
+                        let _ = std.sys.Net.recv(peer,mut got)?
+                        let fd = bwl.memfd_from_bytes(c"dvr",pixels,true) catch { e => fail std.sys.io_of(e.code,"memfd") }
+                        defer std.sys.Net.close_quiet(move fd)
+                        let _ = bwl.scm_send_raw(peer.borrow().raw_fd(),reply.view_of(),[fd.borrow().raw_fd()]) catch { e => fail std.sys.io_of(e.code,"sendmsg") }
+                    }
+                }
+                let result = try {
+                    let state = control_fixture()
+                    state.dvr_socket = .Some(path.clone())
+                    let params = r#"{"world_id":2}"#
+                    let frame = r#"{"world_id":2,"seq":1}"#
+                    let step = r#"{"world_id":2,"from_seq":0,"direction":"next"}"#
+                    assert check_mcp_json(handle_bleed_mcp_call("bleed_dvr_stats",params,mut state)).contains("hot_thumbnails")
+                    assert check_mcp_json(handle_bleed_mcp_call("bleed_dvr_list",params,mut state)).contains("click")
+                    assert check_mcp_json(handle_bleed_mcp_call("bleed_dvr_step",step,mut state)).contains("click")
+                    let first = std.json.decode<DvrLease>(check_mcp_json(handle_bleed_mcp_call("bleed_dvr_frame",frame,mut state))) catch { _ => fail std.sys.io(.Other { code: std.os.EIO },"DVR lease decode") }
+                    assert std.sys.Fs.read(first.path)?.len() == 4096000
+                    assert handle_bleed_mcp_call("bleed_dvr_frame",r#"{"world_id":2,"seq":1,"format":"bad"}"#,mut state).is_error()
+                    assert std.sys.Fs.exists(first.path)?
+                    let next = std.json.decode<DvrLease>(check_mcp_json(handle_bleed_mcp_call("bleed_dvr_frame",frame,mut state))) catch { _ => fail std.sys.io(.Other { code: std.os.EIO },"DVR lease decode") }
+                    assert !std.sys.Fs.exists(first.path)? && std.sys.Fs.exists(next.path)?
+                    close_dvr_lease(mut state)
+                    assert !std.sys.Fs.exists(next.path)?
+                    assert dvr_cli(["dvr","--socket",path.clone(),"bad",params.clone()])? == 2
+                    assert dvr_cli(["dvr","--socket",path.clone(),"frame",frame.clone()])? == 0
+                    let bytes = std.sys.Stdio.Capture.stdout_bytes()
+                    assert bytes.len() == next.frame.bytes && std.enc.hex_str(std.hash.blake3(bytes)) == next.frame.blake3
+                }
+                worker.join()?
+                (move result)?
+            }
+        }
     }
 }

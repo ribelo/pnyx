@@ -118,8 +118,15 @@ priv struct McpPending { priv pending: Vec<ControlPermission> }
 
 /// Runs one tool. Every failure is an error result that the model can read.
 pub fn handle_bleed_mcp_call(name: str, args_json: str, mut state: ControlSimState) -> mcp.Tool.Result
-    needs { ControlBackend }
+    needs { ControlBackend,std.sys.Net,std.sys.Unix,bwl.ScmSys,ControlFd,std.sys.Fs }
 {
+    match name {
+        "bleed_dvr_list" | "bleed_dvr_step" | "bleed_dvr_stats" | "bleed_dvr_frame" => {
+            let .Some(path) = state.dvr_socket else { return mcp.Tool.Result.error("DVR requires a compositor socket") }
+            return dvr_tool(path,name,args_json,mut state.dvr_lease) catch { e => mcp.Tool.Result.error(control_error_message(e)) }
+        }
+        _ => (),
+    }
     try { call_bleed_tool(name, args_json, mut state)? } catch { e => {
         let result = mcp.Tool.Result.error(control_error_message(e))
         if e is .PendingPermission { req_id } {
@@ -221,10 +228,9 @@ pub fn run_bleed_mcp_stdio(socket_path: str)
         server: bleed_mcp_server_info(),
         instructions: .Some("bleed is a Wayland compositor. Take world and output IDs from bleed_status and window IDs from bleed_windows."),
     }
-    let lease: i32 = -1
-    defer { if lease >= 0 { std.sys.Net.close_quiet(std.os.from_raw(lease)) } }
     // The client keeps its event cursor across requests.
-    let state = ControlSimState { status: unreachable_control_status("remote") }
+    let state = ControlSimState { status: unreachable_control_status("remote"),dvr_socket: .Some(socket_path.clone()) }
+    defer close_dvr_lease(mut state)
     provide { ControlBackend.Socket(socket_path) } {
         try {
             let session = mcp.Session.new(move config, mcp.Catalog.new(tools: bleed_mcp_tools()?)?)?
@@ -233,8 +239,6 @@ pub fn run_bleed_mcp_stdio(socket_path: str)
                 if move event is .CallTool(call) {
                     let result = if call.name == "bleed_hello" || call.name == "bleed_scene_graph" || call.name == "bleed_batch" || call.name == "bleed_set_window_status" {
                         semantic_tool(socket_path,call.name,call.arguments_raw) catch { e => mcp.Tool.Result.error(control_error_message(e)) }
-                    } else if call.name.starts_with("bleed_dvr_") {
-                        dvr_tool(socket_path,call.name,call.arguments_raw,mut lease) catch { e => mcp.Tool.Result.error(control_error_message(e)) }
                     } else { handle_bleed_mcp_call(call.name, call.arguments_raw, mut state) }
                     // A cancelled call is owed no reply.
                     let _ = session.reply_tool(call.id, move result)
@@ -248,10 +252,17 @@ pub fn run_bleed_mcp_stdio(socket_path: str)
 }
 
 
+priv fn close_dvr_lease(mut state: ControlSimState) needs { std.sys.Net } {
+    let fd = std.mem.replace(mut state.dvr_lease,-1)
+    if fd >= 0 { std.sys.Net.close_quiet(std.os.from_raw(fd)) }
+}
+
 // A descriptor is transferred only once, on the first recvmsg. Reject plain
 // JSON, extra descriptors and base64 fallbacks, even on a fragmented reply.
 priv fn socket_dvr_frame(path: str, params: str, mut bytes: Vec<u8>, mut lease: i32) -> DvrFrameInfo
     needs { std.sys.Net, std.sys.Unix, bwl.ScmSys, ControlFd } fails { ControlError } {
+    let query: DvrFrameQuery = decode_control_json(params)?
+    if query.format != "png" && query.format != "rgba8" { fail .InvalidParams { detail: "expected png or rgba8" } }
     let fd = std.sys.Unix.connect(path) catch { e => fail .BackendFailed { detail: "control socket '$path': ${e.kind.message()}" } }
     defer std.sys.Net.close_quiet(move fd)
     let req = jsonrpc.Request { id: .Int { value: CONTROL_REQUEST_ID }, method: "dvr_frame", params: .Some(params.clone()) }
@@ -281,7 +292,6 @@ priv fn socket_dvr_frame(path: str, params: str, mut bytes: Vec<u8>, mut lease: 
     if req.id != response.id { fail .CaptureFailed { detail: "incorrect DVR response id" } }
     if response.error() is .Some(e) { fail control_error_from_rpc(e) }
     let info = response.decode_result<DvrFrameInfo>() catch { e => fail .CaptureFailed { detail: e.message.clone() } }
-    let query: DvrFrameQuery = decode_control_json(params)?
     if !info.memfd_attached || attachment < 0 || info.seq != query.seq || info.world_id != query.world_id ||
         info.format != query.format || info.width != AGENT_WIDTH || info.height != AGENT_HEIGHT || info.bytes == 0 ||
         info.bytes > MAX_CONTROL_RESPONSE || (info.format == "rgba8" && info.bytes != info.width.to_u64()*info.height.to_u64()*4) ||

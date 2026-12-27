@@ -1698,7 +1698,7 @@ priv fn drain_dvr(mut r: BleedRuntime,handle: RendererHandle) needs { std.sys.Cl
     let until = std.sys.Clock.now()+5_000_000_000
     loop {
         tick_dvr(mut r,handle)
-        if !(r.dvrs.any { d => !d.capture.pending.is_empty() || d.latest.is_some() }) { break }
+        if !(r.dvrs.any { d => !d.capture.pending.is_empty() || !d.deferred.is_empty() }) { break }
         assert std.sys.Clock.now() < until
     }
 }
@@ -1749,6 +1749,23 @@ test "M24 live Agent client, action, damage, union policy, filmstrip and sealed 
                 drain_dvr(mut r,handle)
                 let mapped = dvr_list(r.dvrs[0].capture.ring,0,[.Map],10)
                 assert mapped.len() == 1
+                let phonetic = r.windows[0].handle.clone()
+                assert !phonetic.is_empty() && mapped[0].handle == .Some("win:$phonetic")
+                // A later unfocused surface must not obscure the focused one.
+                let other = r.windows[0].clone()
+                other.id = WinId { raw: 998 }
+                other.buffer = 999
+                r.windows.push(move other)
+                let focused = dvr_canonical(r,2)
+                assert focused.quads.len() == 1 && focused.quads[0].buffer_id == r.windows[0].buffer
+                r.windows[1].blocked = [.Agent]
+                let visible = dvr_canonical(r,2)
+                assert visible.rects.len() == 1 && visible.quads == focused.quads
+                let focus = agent_focus(r,2)
+                set_agent_focus(mut r,2,.None)
+                assert dvr_canonical(r,2).quads.is_empty() && dvr_canonical(r,2).rects.len() == 1
+                set_agent_focus(mut r,2,focus)
+                let _ = r.windows.pop()?
                 let original = prove_dvr_fd(mut r,"$dir/export",mapped[0].seq,"rgba8")?
                 assert proof_pixel(original,40,40) == [35,106,181,255]
                 let png = prove_dvr_fd(mut r,"$dir/export",mapped[0].seq,"png")?
@@ -1761,6 +1778,45 @@ test "M24 live Agent client, action, damage, union policy, filmstrip and sealed 
                 drain_dvr(mut r,handle)
                 let marks = dvr_list(r.dvrs[0].capture.ring,0,[.PreAction,.PostAction],10)
                 assert marks.len() == 2 && marks[0].journal_ordinal == marks[1].journal_ordinal && marks[1].cursor == .Some((40,60))
+                assert marks[0].handle == mapped[0].handle && marks[1].handle == mapped[0].handle
+                let clipboard = dvr_request("clipboard",r#"{"human":true}"#)
+                assert (try runtime_rpc(mut r,mut k,clipboard,mut out)) is .Err(.PendingPermission { .. })
+                let .Some(ask) = front_ask(r.agents.queue) else { assert false; return }
+                drain_dvr(mut r,handle)
+                r.agents.caller = 1
+                let _ = runtime_action(mut r,.ResolvePermission { decision: .Deny },false,false)?
+                drain_dvr(mut r,handle)
+                let asks = dvr_list(r.dvrs[0].capture.ring,marks[1].seq,[.PreAction,.PostAction],10)
+                assert asks.len() == 2 && asks[0].kind == .PreAction && asks[1].kind == .PostAction
+                assert asks[0].handle == .Some("ask:$ask") && asks[1].handle == asks[0].handle
+                assert asks[0].action_name == .Some("ask") && asks[1].action_name == .Some("ask:Deny")
+                r.agents.caller = 2
+                // A failed second operation still ends the recorded batch. A
+                // disconnected peer with a paused job must do the same.
+                let target_id = r.windows[0].id.raw
+                let ops: Vec<ControlInputRequest> = [.PointerMotion { world_id: 2,x: 40.0,y: 60.0 },.Pause { world_id: 2,ns: 100000000 }]
+                let batch = dvr_request("batch",std.json.encode(AgentBatchParams { win_id: target_id,ops: ops.clone() }))
+                runtime_rpc(mut r,mut k,batch,mut out)?
+                assert r.agents.controller.batches.len() == 1 && r.agents.controller.batches[0].mark.is_some()
+                agent_batches(mut r)
+                assert r.agents.controller.batches.is_empty()
+                let paused = dvr_request("input_batch",std.json.encode(ControlBatchRequest { world_id: 2,target_win_id: .Some(target_id),steps: ops }))
+                let listener = std.sys.Unix.listen("$dir/paused",1)?
+                defer std.sys.Net.close_quiet(move listener)
+                let peer = ControlPeer { fd: std.sys.Unix.connect("$dir/paused")?,world: 2,pending: start_job(mut r,paused)? }
+                assert advance_job(mut peer,mut r) && advance_job(mut peer,mut r) && peer.pending.is_some()
+                close_peer(move peer,mut r)
+                drain_dvr(mut r,handle)
+                let aborted = dvr_list(r.dvrs[0].capture.ring,asks[1].seq,[.PreAction,.PostAction],10)
+                assert aborted.len() == 4 && aborted[0].action_name == .Some("batch") && aborted[2].action_name == .Some("input_batch")
+                for i in [0u64,2] {
+                    assert aborted[i].kind == .PreAction && aborted[i+1].kind == .PostAction
+                    assert aborted[i].journal_ordinal == aborted[i+1].journal_ordinal
+                }
+                runtime_rpc(mut r,mut k,input,mut out)?
+                runtime_rpc(mut r,mut k,input,mut out)?
+                drain_dvr(mut r,handle)
+                assert dvr_list(r.dvrs[0].capture.ring,aborted[3].seq,[.PreAction,.PostAction],10).is_empty()
                 for world_id in [1u64,3] {
                     assert (try dvr_rpc(mut r,dvr_request("dvr_list",std.json.encode(DvrWorldQuery { world_id })),mut out)).is_err()
                     assert (try export_dvr(mut r,dvr_request("dvr_frame",std.json.encode(DvrFrameQuery { world_id,seq: 1 })),mut out)).is_err()
@@ -1789,6 +1845,10 @@ test "M24 live Agent client, action, damage, union policy, filmstrip and sealed 
                 let tile = scene.film_views[0].rect
                 assert proof_pixel(film,tile.x+5,tile.y+5) == [35,106,181,255]
                 assert runtime_shot(mut r,target,"rgba8")?.blake3_hex == before
+                r.dirty = true
+                let nested = desktop_render(mut r,mut poller,handle.raw(),true)?
+                assert nested.len() == 1 && proof_pixel(nested[0].1.rgba,tile.x+5,tile.y+5) == [35,106,181,255]
+                r.blocked_hosts.clear()
                 if !software && std.sys.Env.var("MR_ROBOT_SCRATCH") is .Some(scratch) {
                     let folder = "$scratch/bleed-m24-live"
                     std.sys.Fs.make_dir_all(folder)?
@@ -1806,7 +1866,21 @@ test "M24 live Agent client, action, damage, union policy, filmstrip and sealed 
                 assert pre_action(mut r,2,"type",.None).is_none()
                 drain_dvr(mut r,handle)
                 assert r.dvrs[0].capture.ring.stats.count == count
-                r.keys.locked = false
+                for locked in [true,false] {
+                    r.keys.locked = locked
+                    for principal in [1u64,2] {
+                        r.agents.caller = principal
+                        for method in ["dvr_list","dvr_step","dvr_stats"] {
+                            let params = if method == "dvr_step" { r#"{"world_id":2,"from_seq":0,"direction":"next"}"# } else { r#"{"world_id":2}"# }
+                            out.clear()
+                            assert (try runtime_rpc(mut r,mut k,dvr_request(method,params),mut out)).is_err() == locked
+                        }
+                        let req = dvr_request("dvr_frame",std.json.encode(DvrFrameQuery { world_id: 2,seq: mapped[0].seq }))
+                        if locked { assert (try export_dvr(mut r,req,mut out)).is_err() }
+                        else { std.sys.Net.close_quiet(std.os.from_raw(export_dvr(mut r,req,mut out)?)) }
+                    }
+                }
+                r.agents.caller = 1
                 for audience in ["agents","screencast"] {
                     let _ = pre_action(mut r,2,"move",.None)
                     drain_dvr(mut r,handle)
@@ -1820,11 +1894,29 @@ test "M24 live Agent client, action, damage, union policy, filmstrip and sealed 
                     drain_dvr(mut r,handle)
                     let black = prove_dvr_fd(mut r,"$dir/export",r.dvrs[0].capture.ring.stats.next_seq-1,"rgba8")?
                     assert proof_pixel(black,40,40) == [0,0,0,255]
+                    let hot = handle.capture_layer(r.dvrs[0].capture.hot[0].1,640,400)?
+                    defer hot.close_fds()
+                    assert BleedVk.poll(hot.fence_fd,5000) && hot.read_rgba8()?.slice(0,4) == [0,0,0,255]
+                    assert dvr_list(r.dvrs[0].capture.ring,0,[],1)[0].handle != mapped[0].handle
                 }
+                // Make an unredacted capture, close the client, only then change policy.
+                std.sys.write_text(path,settings)?
+                let deadline = std.sys.Clock.now()+5_000_000_000
+                while !desktop_pump(mut r,mut poller,handle.raw())? { assert std.sys.Clock.now() < deadline }
+                let _ = pre_action(mut r,2,"move",.None)
+                drain_dvr(mut r,handle)
+                let old = r.dvrs[0].capture.ring.stats.next_seq-1
+                assert proof_pixel(prove_dvr_fd(mut r,"$dir/export",old,"rgba8")?,40,40) == [84,146,124,255]
                 std.sys.write_text("$dir/damaged.ok","")?
                 wire_stage(mut r,mut poller,handle.raw(),"$dir/unmapped")?
                 drain_dvr(mut r,handle)
                 assert dvr_step(r.dvrs[0].capture.ring,0,true,[.Unmap]).is_some()
+                assert r.windows.is_empty() && !r.dvrs[0].capture.hot.is_empty()
+                std.sys.write_text(path,"$settings\n[[window_rule]]\nblock_out=['agents']\n")?
+                let until = std.sys.Clock.now()+5_000_000_000
+                while !desktop_pump(mut r,mut poller,handle.raw())? { assert std.sys.Clock.now() < until }
+                assert r.dvrs[0].capture.hot.is_empty() && r.dvrs[0].capture.ring.stats.count == 0
+                assert (try export_dvr(mut r,dvr_request("dvr_frame",std.json.encode(DvrFrameQuery { world_id: 2,seq: old })),mut out)).is_err()
                 r.config.dvr.enabled = false
                 reconcile_dvr(mut r,handle)
                 assert r.dvrs.is_empty() && vk_counts(handle).dvr_thumbnails == 0

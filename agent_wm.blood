@@ -123,6 +123,7 @@ priv struct AgentTakeoverController {
     priv state: TakeoverState = TakeoverState {}
     priv held: Vec<HeldInput> = []
     priv batches: Vec<AgentBatch> = []
+    priv aborted: Vec<DvrBookmark> = []
 }
 
 priv fn peek_pointer_allowed(controller: AgentTakeoverController, client_id: ClientId) -> bool {
@@ -146,7 +147,11 @@ priv struct SeatTransition {
 
 priv fn reset_ownership(mut t: AgentTakeoverController, client: ClientId, keys: Vec<u32>, buttons: Vec<u32>, human: bool) -> SeatTransition {
     let applied: u64 = 0
-    for batch in t.batches { if batch.client == client { applied = batch.applied } }
+    for batch in t.batches {
+        if batch.client != client { continue }
+        applied = batch.applied
+        if batch.mark is .Some(m) { t.aborted.push(m.clone()) }
+    }
     t.batches.retain { b => b.client != client }
     t.held.retain { h => h.client != client }
     SeatTransition { released_keys: keys.clone(), released_buttons: buttons.clone(), applied,
@@ -195,6 +200,7 @@ priv struct PendingRequest {
 }
 
 priv struct PermissionHudQueue {
+    priv dvr_events: Vec<DvrBookmark> = []
     priv store: str = ""
     priv changed: bool = false
     priv handoffs: Vec<PermissionRequest> = []
@@ -247,11 +253,21 @@ priv fn front_ask(q: PermissionHudQueue) -> Option<u64> {
     .None
 }
 
+// Capture decisions at the common HUD/key/RPC queue boundary. Never copy
+// the operation, title, payload or app ID into a bookmark.
+priv fn ask_event(mut q: PermissionHudQueue, world_id: u64, req_id: u64, decision: Option<PermissionReply>) {
+    if q.dvr_events.len() >= 64 { let _ = q.dvr_events.try_remove(0) }
+    let name = match decision { .None => "ask", .Some(.Deny) => "ask:Deny", .Some(.AllowOnce) => "ask:AllowOnce", .Some(.AllowSession) => "ask:AllowSession", .Some(.AllowAlways) => "ask:AllowAlways" }
+    q.dvr_events.push(DvrBookmark { kind: if decision.is_some() { .PostAction } else { .PreAction },
+        world_id,t_ns: 0,action_name: .Some(name),handle: .Some("ask:$req_id") })
+}
+
 priv fn resolve_front(mut q: PermissionHudQueue, decision: PermissionReply) -> Option<u64> {
     let .Some(front) = q.pending.get_cloned(0) else { return .None }
     q.pending = q.pending.slice(1, q.pending.len())
     let req_id = front.request.req_id
     let world_id = front.request.world_id.raw
+    ask_event(mut q,world_id,req_id,.Some(decision))
     audit_agent(mut q, .PermissionResolved { req_id, world_id, decision: "$decision" })
     if front.operation.starts_with("handoff:") {
         if !(decision is .Deny) { q.handoffs.push(front.request.clone()) }
@@ -351,6 +367,7 @@ priv fn finish_gate(mut q: PermissionHudQueue, ctx: AgentWorldCtx, operation: st
                 }
             }
             q.next = ctx.next_req_id
+            ask_event(mut q,ctx.caller_world.raw,req_id,.None)
             q.pending.push(PendingRequest { request: req.to_owned(), operation: operation.clone() })
             audit_agent(mut q, .PermissionRequested { req_id, world_id: ctx.caller_world.raw, action: "${req.action}", app_id: req.app_id.clone() })
             fail .PendingPermission { req_id }
@@ -589,8 +606,8 @@ priv fn guarded_input(mut ctx: AgentWorldCtx, id: WinId, payload: str) -> Option
     .None
 }
 
-priv fn agent_input(mut r: BleedRuntime, world: u64, target: Option<WinId>, req: ControlInputRequest, guard: Option<PixelRect> = .None)
-    needs { bwl.SocketIo } fails { ControlError } {
+priv fn agent_input(mut r: BleedRuntime, world: u64, target: Option<WinId>, req: ControlInputRequest, guard: Option<PixelRect> = .None, record: bool = false, batch: bool = false)
+    needs { BleedVk, bwl.SocketIo } fails { ControlError } {
     if !r.config.agents.enabled || world == 1 { fail .UnknownWorld { world_id: world } }
     let .Some(i) = r.agents.visuals.find_index({ v => v.world == world }) else { fail .UnknownWorld { world_id: world } }
     if req is .Pause { .. } { fail .InvalidParams { detail: "pause requires input_batch" } }
@@ -622,6 +639,14 @@ priv fn agent_input(mut r: BleedRuntime, world: u64, target: Option<WinId>, req:
         if r.keys.locked { fail .BackendFailed { detail: "session locked" } }
         if r.focus is .Some(human) && human != id && same_client_conflict_warning(agent_client(r, human), client) {
             fail .BackendFailed { detail: "another window of this connection has human focus; rehome it first" }
+        }
+    }
+    let mark: Option<DvrBookmark> = if record { pre_action(mut r,world,if batch { "batch" } else { input_name(req) },.Some(id.raw)) } else { .None }
+    defer {
+        if mark is .Some(m) {
+            if batch && r.agents.controller.batches.find_index({ b => b.client == client }) is .Some(index) {
+                r.agents.controller.batches[index].mark = .Some(m)
+            } else { post_action(mut r,m) }
         }
     }
     try {
@@ -787,7 +812,7 @@ priv fn world_text(c: bwl.Compositor, world: u64) -> str {
     ""
 }
 
-priv fn world_clipboard(mut r: BleedRuntime, caller: u64, human: bool, write: Option<str>) -> str needs { bwl.SocketIo } fails { ControlError } {
+priv fn world_clipboard(mut r: BleedRuntime, caller: u64, human: bool, write: Option<str>) -> str needs { BleedVk, bwl.SocketIo } fails { ControlError } {
     if !r.config.agents.enabled || !(r.agents.visuals.any { v => v.world == caller }) { fail .UnknownWorld { world_id: caller } }
     let world = if human { 1u64 } else { caller }
     if human {
@@ -801,6 +826,8 @@ priv fn world_clipboard(mut r: BleedRuntime, caller: u64, human: bool, write: Op
         if !ctx.pending.is_empty() { r.dirty = true }
         finish_gate(mut r.agents.queue, ctx, operation, error)?
     }
+    let mark = pre_action(mut r,caller,"clipboard",.None)
+    defer { if mark is .Some(m) { post_action(mut r,m) } }
     if write is .Some(text) {
         r.c.set_world_clipboard(bwl.WorldId { raw: world }, CLIP_TEXT, std.bytes.of_str(text))
         return ""
@@ -901,7 +928,7 @@ priv struct AgentBatchParams { priv win_id: u64, priv ops: Vec<ControlInputReque
 priv struct AgentResolveParams { priv req_id: u64, priv decision: str }
 
 priv fn agent_call(mut r: BleedRuntime, req: jsonrpc.Request, mut out: std.bytes.Bytes) -> bool
-    needs { bwl.SocketIo, bwl.ScmSys } fails { ControlError } {
+    needs { BleedVk, bwl.SocketIo, bwl.ScmSys } fails { ControlError } {
     let caller = r.agents.caller
     if caller != 1 && (!r.config.agents.enabled || !(r.agents.visuals.any { v => v.world == caller })) { fail .UnknownWorld { world_id: caller } }
     if !r.config.agents.enabled { return false }
@@ -913,7 +940,7 @@ priv fn agent_call(mut r: BleedRuntime, req: jsonrpc.Request, mut out: std.bytes
             }
             "input" => {
                 let input: ControlInputRequest = control_params(req)?
-                agent_input(mut r, caller, .None, input)?
+                agent_input(mut r, caller, .None, input,.None,true)?
                 jsonrpc.encode_result_null_into(req.id, mut out)
             }
             "batch" => {
@@ -923,8 +950,10 @@ priv fn agent_call(mut r: BleedRuntime, req: jsonrpc.Request, mut out: std.bytes
                 if r.agents.controller.state.is_client_locked(client) { fail .BlockedByTakeover { client_id: client.raw } }
                 if r.agents.controller.batches.any({ b => b.client == client }) { fail .InvalidParams { detail: "batch already active" } }
                 if p.ops.is_empty() { fail .InvalidParams { detail: "empty batch" } }
-                agent_input(mut r, caller, .Some(target), p.ops[0])?
-                if p.ops.len() > 1 { r.agents.controller.batches.push(AgentBatch { client, target, world: caller, ops: p.ops, applied: 1 }) }
+                for op in p.ops { check_principal(caller,input_world(op))? }
+                if p.ops.len() > 1 { r.agents.controller.batches.push(AgentBatch { client, target, world: caller, ops: p.ops.clone(), applied: 1 }) }
+                errdefer { r.agents.controller.batches.retain { b => b.client != client } }
+                agent_input(mut r, caller, .Some(target), p.ops[0],.None,true,true)?
                 jsonrpc.encode_result_into(req.id, client.raw, mut out)
             }
             "action" => {
@@ -949,6 +978,8 @@ priv fn agent_call(mut r: BleedRuntime, req: jsonrpc.Request, mut out: std.bytes
                 let world = p.world_id ?? caller
                 if world != 1 && world != caller { fail .UnknownWorld { world_id: world } }
                 gate_action(mut r, .RehomeClient, .Some(id), "rehome:${id.raw}:$world")?
+                let mark = pre_action(mut r,caller,"rehome",.Some(id.raw))
+                defer { if mark is .Some(m) { post_action(mut r,m) } }
                 let count = rehome_transition(mut r, id, .Some(world), world == 1)?
                 jsonrpc.encode_result_into(req.id, count, mut out)
             }
@@ -995,15 +1026,18 @@ priv fn agent_call(mut r: BleedRuntime, req: jsonrpc.Request, mut out: std.bytes
 /// Yield between operations. The next poll can interrupt a drag without losing
 /// the exact number of already-delivered operations.
 priv fn agent_batches(mut r: BleedRuntime) needs { bwl.SocketIo, BleedVk } {
+    for mark in move std.mem.take(mut r.agents.controller.aborted) { post_action(mut r,mark) }
     let running = std.mem.take(mut r.agents.controller.batches)
     for batch in move running {
-        let .Some(op) = batch.ops.get_cloned(batch.applied) else { continue }
-        if agent_client(r, batch.target) != .Some(batch.client) { continue }
-        let delivered = try agent_input(mut r, batch.world, .Some(batch.target), op)
-        if delivered.is_ok() { batch.applied += 1 }
-        else if !(r.agents.queue.pending.any { p => p.request.win_id == .Some(batch.target) }) { continue }
-        if batch.applied < batch.ops.len() { r.agents.controller.batches.push(move batch) }
-        else if batch.mark is .Some(m) { post_action(mut r,m) }
+        if agent_client(r,batch.target) == .Some(batch.client) && batch.ops.get_cloned(batch.applied) is .Some(op) {
+            let delivered = try agent_input(mut r,batch.world,.Some(batch.target),op)
+            if delivered.is_ok() { batch.applied += 1 }
+            if batch.applied < batch.ops.len() && (delivered.is_ok() || delivered is .Err(.PendingPermission { .. })) {
+                r.agents.controller.batches.push(move batch)
+                continue
+            }
+        }
+        if batch.mark is .Some(m) { post_action(mut r,m) }
     }
 }
 
@@ -1060,6 +1094,16 @@ priv fn close_agent_world(mut r: BleedRuntime, world: u64, mut poller: std.sys.P
     for x in move std.mem.replace(mut r.satellites, Vec.new_linear<XwaylandSupervisor>()) {
         if x.world != world { r.satellites.push_linear(move x) } else { close_x11(move x, mut poller) }
     }
+    if r.dvrs.find_index({ d => d.capture.ring.world_id == world }) is .Some(i) {
+        let handle = RendererHandle.from_raw(r.gpu_raw)
+        defer RendererHandle.close_noop(move handle)
+        purge_recorder(mut r,handle,i)
+        let _ = r.dvrs.try_remove(i)
+    }
+    if r.film is .Some((id,_)) && id == world { r.film = .None }
+    r.agents.controller.batches.retain { b => b.world != world }
+    r.agents.controller.aborted.retain { m => m.world_id != world }
+    r.agents.queue.dvr_events.retain { e => e.world_id != world }
     r.synth_mods.retain { m => m.world != world }
     r.c.remove_world(mut poller, bwl.WorldId { raw: world })
     r.worlds.retain { w => w.world_id != world }
@@ -1286,11 +1330,12 @@ priv fn agent_projection(r: BleedRuntime, w: LiveWindow) -> Option<PixelRect> {
 
 priv fn recorder_index(mut r: BleedRuntime, world: u64) -> u64 needs { BleedVk } fails { ControlError } {
     let caller = r.agents.caller
+    if r.keys.locked { fail .InvalidParams { detail: "session locked" } }
     if world < 2 || (caller != 1 && caller != world) { fail .InvalidParams { detail: "permission denied for DVR World" } }
     if !r.config.agents.enabled || !r.config.dvr.enabled || !(r.agents.visuals.any { v => v.world == world }) {
         fail .UnknownWorld { world_id: world }
     }
-    let .Some(i) = r.dvrs.find_index({ d => d.capture.ring.world_id == world && !d.purge }) else { fail .UnknownWorld { world_id: world } }
+    let .Some(i) = r.dvrs.find_index({ d => d.capture.ring.world_id == world && !d.purge && recorder_live(r.worlds,d) }) else { fail .UnknownWorld { world_id: world } }
     let handle = RendererHandle.from_raw(r.gpu_raw)
     defer RendererHandle.close_noop(move handle)
     poll_dvr(mut r,handle)

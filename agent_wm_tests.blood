@@ -916,7 +916,9 @@ test "live agent actions preflight human verbs before grants and never ask on pr
             defer { std.sys.Fs.remove_tree(dir) ?? () }
             let rig = open_rig(handle, dir, "[agents]\nenabled = true\nworlds = ['a']\ndefault_policy = 'allow'\n[submaps.resize]\nH = 'focus-next'\n", false)?
             defer close_rig(move rig)
-            let forbidden: Vec<BleedAction> = [.SetOutputHdr { output_id: 1, enabled: true }, .SetNightLight { kelvin: 3500 }, .RunScript { source: "unused" }, .ResolvePermission { decision: .AllowAlways },
+            reconcile_dvr(mut rig.r,handle)
+            defer close_dvr(mut rig.r,handle)
+            let forbidden: Vec<BleedAction> = [.DvrScrub { world_id: 2,delta: -1 },.DvrClose,.SetOutputHdr { output_id: 1, enabled: true }, .SetNightLight { kelvin: 3500 }, .RunScript { source: "unused" }, .ResolvePermission { decision: .AllowAlways },
                 .PinPortal { world_id: 2 }, .UnpinPortal { world_id: 2 }, .Takeover, .Release, .SwitchVt { vt: 2 }, .EnterSubmap { name: "resize" }, .ExitSubmap]
             let verbs: Vec<BleedAction> = [
                 .SetWorkspaceLayout { layout: .Dwindle }, .CycleWorkspaceLayout, .FocusDirection { dir: .Left }, .MoveDirection { dir: .Right },
@@ -939,6 +941,7 @@ test "live agent actions preflight human verbs before grants and never ask on pr
                 }
             }
             assert rig.r.agents.queue.pending.is_empty() && !rig.r.overview && rig.r.pending_vt.is_none()
+            assert rig.r.dvrs[0].capture.pending.is_empty() && rig.r.dvrs[0].deferred.is_empty() && rig.r.dvrs[0].capture.ring.stats.count == 0
             rig.r.config.agents.policy_table.human_mutation = .Ask
             let start = rig.r.agents.queue.next
             for dry_run in [true, false] {
@@ -1010,6 +1013,39 @@ test "M14 live Agent control reports peek and pinned portal slots" {
             rig.r.agents.portals.clear()
             let _ = frame_scene(mut rig.r, output)?
             assert control_windows(rig.r)[0].occluded
+        }
+    } }
+}
+
+test "M24 live TOML recycled World ID cannot inherit frames, thumbnails or film selection" {
+    provide { std.Unsafe } { provide { std.sys.Host,std.tasks.PoolTasks,bwl.ScmSys,bwl.SocketIo.Live,bgpu_vk.Driver,BleedHw,std.sys.Threads.Live,BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        provide { Renderer.Vulkan(handle),DmabufBackend.Vulkan(handle),LiveDesktop,Session.Mock,Display.KmsTest(true),KmsIo.Scripted } {
+            let dir = service_dir()?
+            defer { std.sys.Fs.remove_tree(dir) ?? () }
+            let cfg = "[dvr]\nram_mib=32\nheartbeat_ms=0\n[agents]\nenabled=true\nworlds="
+            let rig = open_rig(handle,dir,"$cfg['a','b']\n",false)?
+            defer close_rig(move rig)
+            reconcile_dvr(mut rig.r,handle)
+            defer close_dvr(mut rig.r,handle)
+            for id in 1..5 { lifecycle_mark(mut rig.r,2,.Map,WinId { raw: id }) }
+            assert [m.win_id for m in rig.r.dvrs[0].events] == [.Some(2u64),.Some(3),.Some(4)]
+            drain_dvr(mut rig.r,handle)
+            assert rig.r.dvrs[0].capture.hot.len() == 3 && rig.r.dvrs[0].capture.ring.stats.count == 3
+            let _ = runtime_action(mut rig.r,.DvrScrub { world_id: 2,delta: -1 },false,false)?
+            assert rig.r.film.is_some()
+            std.sys.write_text("$dir/config","$cfg['b','c']\n")?
+            rig.until_file("$dir/c.ctl")?
+            assert rig.r.film.is_none() && rig.r.dvrs.len() == 1 && rig.r.dvrs[0].socket_path == "$dir/b"
+            reconcile_dvr(mut rig.r,handle)
+            let stats = control_send("$dir/c.ctl","dvr_stats",r#"{"world_id":2}"#)?
+            defer std.sys.Net.close_quiet(move stats)
+            let report = rig.listen(stats,2000)?
+            assert report.contains(r#""entries":0"#) && report.contains(r#""hot_thumbnails":0"#)
+            let frame = control_send("$dir/c.ctl","dvr_frame",r#"{"world_id":2,"seq":1}"#)?
+            defer std.sys.Net.close_quiet(move frame)
+            assert rig.listen(frame,2000)?.contains("Missing")
         }
     } }
 }

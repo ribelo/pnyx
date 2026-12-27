@@ -80,7 +80,7 @@ pub struct DvrRing {
 /// Reserve previous pixels, XOR/decode output, packed frame, the decoder's
 /// sliding history and codec tables separately from the compressed byte arena.
 priv fn dvr_new(world_id: u64, mib: u64 = 96, max_bytes: u64 = 4096000) -> DvrRing fails { DvrError } {
-    if mib < 32 || mib > 256 || max_bytes == 0 || max_bytes > 64*DVR_MIB { fail .Invalid }
+    if mib < 32 || mib > 256 || max_bytes < 4 || max_bytes > 64*DVR_MIB { fail .Invalid }
     let budget = mib*DVR_MIB
     let reserved = 3*max_bytes + 2*std.num.min(max_bytes,4*DVR_MIB) + 4*DVR_MIB + DVR_INDEX*DVR_ENTRY_BYTES
     if reserved + max_bytes + max_bytes/64 + 256 > budget { fail .Full }
@@ -191,7 +191,7 @@ priv fn dvr_record_frame(mut r: DvrRing, s: DvrFormat, pixels: [u8], move mark: 
         s.width.to_u64()*s.height.to_u64() != pixels.len()/4 || mark.world_id != r.world_id { fail .Invalid }
     if mark.action_name is .Some(name) { if name.len() > 64 { fail .Invalid } }
     if mark.handle is .Some(handle) { if handle.len() > 96 { fail .Invalid } }
-    let key = r.gop_len == 0 || r.gop_len >= 64 || r.gop_bytes > r.store.len()/4 || s != r.last
+    let key = r.gop_len == 0 || r.gop_len >= 64 || r.gop_bytes > r.stats.budget/4 || s != r.last
     let bitmap_bytes = (dvr_tile_count(s)+7)/8
     if !key { key = dvr_diff(s,r.prev,pixels,mut r.bitmap,mut r.xor)*2 > dvr_tile_count(s) }
     // If even the current GOP would be displaced, re-encode as a standalone key
@@ -272,6 +272,7 @@ priv fn dvr_decode_frame(mut r: DvrRing, seq: u64, mut frame: Vec<u8>) -> DvrFor
         let offset = r.entries[slot].start
         let size = r.entries[slot].mark.bytes
         let bits = if n == first { 0u64 } else { (dvr_tile_count(s)+7)/8 }
+        if size < bits || size > r.store.len() || offset >= r.store.len() { fail .Corrupt }
         r.packed.clear()
         for j in 0..size { r.packed.push(r.store[(offset+j)%r.store.len()]) }
         r.decoder.reset()

@@ -496,3 +496,33 @@ priv fn prove_dvr_fd(mut r: BleedRuntime,path: str,seq: u64,format: str) -> Vec<
         worker.join()?
     }
 }
+
+test "M24 SCM_RIGHTS rejects unknown DVR formats and missing descriptors" {
+    provide { std.sys.Host,std.tasks.PoolTasks,bwl.ScmSys,ControlFd } {
+        let dir = std.r#test.TempDir.with_prefix("dvr")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("capture.sock")?
+        let lease: i32 = -1
+        let bytes: Vec<u8> = []
+        let bad = r#"{"world_id":2,"seq":1,"format":"jpeg"}"#
+        assert (try socket_dvr_frame(path,bad,mut bytes,mut lease)) is .Err(.InvalidParams { .. })
+        let listener = std.sys.Unix.listen(path,4)?
+        defer std.sys.Net.close_quiet(move listener)
+        scope {
+            let worker = fork {
+                let peer = std.sys.Unix.accept(listener)?
+                defer std.sys.Net.close_quiet(move peer)
+                let got = std.bytes.Bytes.new()
+                let _ = std.sys.Net.recv(peer,mut got)?
+                let reply = std.bytes.Bytes.new()
+                let meta = DvrFrameInfo { world_id: 2,seq: 1,width: 1280,height: 800,bytes: 4096000,format: "rgba8",blake3: "",memfd_attached: true }
+                jsonrpc.encode_result_into(.Int { value: 1 },meta,mut reply)
+                reply.push_byte('\n')
+                std.sys.Net.send(peer,reply.view_of())?
+            }
+            let result = try socket_dvr_frame(path,r#"{"world_id":2,"seq":1}"#,mut bytes,mut lease)
+            worker.join()?
+            assert result is .Err(.CaptureFailed { detail: "invalid DVR metadata" }) && lease == -1 && bytes.is_empty()
+        }
+    }
+}

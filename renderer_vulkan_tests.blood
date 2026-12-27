@@ -672,7 +672,10 @@ priv fn run_dvr_endurance(software: bool) needs { std.sys.Host, bgpu_vk.Driver, 
     let draws = a.clone()
     draws.rects.push(DrawRect { x: 1278,y: 798,width: 2,height: 2,rgba8: 0xff0000ff,z: 1 })
     draws.header.rect_count = 2
-    let c = dvr_enable(handle,dvr_new(7,32)?)?
+    // A small explicit compressed arena forces whole-GOP eviction even for flat UI.
+    let ring = dvr_new(7,32)?
+    ring.store = Vec.filled(16384,0)
+    let c = dvr_enable(handle,move ring)?
     let warm = vk_counts(handle)
     assert warm.live_staging == 2 && warm.dvr_thumbnails == 48
     assert warm.pool_targets == 0 && warm.live_images == base.live_images + 50
@@ -702,11 +705,17 @@ priv fn run_dvr_endurance(software: bool) needs { std.sys.Host, bgpu_vk.Driver, 
     std.sys.Stdio.eprintln("$name 1128 captures ns=${std.sys.Clock.now()-t0}"); let after = dvr_rss()?
     let delta = after.to_i64()-rss.to_i64()
     std.sys.Stdio.eprintln("DVR $name captures=1000 rss_before=$rss rss_after=$after delta=$delta counters=$warm")
-    assert c.hot.len() == 48 && c.ring.stats.count == 1128
+    assert delta < 4*1024*1024
+    assert c.hot.len() == 48 && c.hot[0].0 == 1081 && c.hot[47].0 == 1128
+    let first = c.ring.stats.evicted_before_seq
+    assert first > 1 && c.ring.stats.count == 1129-first && c.ring.stats.bytes <= c.ring.store.len()
+    assert (try dvr_decode_frame(mut c.ring,first-1,mut decoded)) is .Err(.Missing)
+    assert dvr_decode_frame(mut c.ring,first,mut decoded)? == spec
     let (_,thumb) = c.hot[47]
     let cap = handle.capture_layer(thumb,640,400)?
     assert BleedVk.poll(cap.fence_fd,5000)
-    assert cap.read_rgba8()?[0] == 17
+    let mip = cap.read_rgba8()?
+    assert mip.slice(0,4) == [17,34,51,255] && mip.slice(1023996,1024000) == [255,0,0,255]
     cap.close_fds()
     assert dvr_submit(handle,mut c,a,dvr_mark(1128))?
     handle.inject_device_lost()
@@ -715,6 +724,14 @@ priv fn run_dvr_endurance(software: bool) needs { std.sys.Host, bgpu_vk.Driver, 
     assert dvr_decode_frame(mut c.ring,1128,mut decoded)? == spec && decoded[4095996] == 255
     assert dvr_submit(handle,mut c,draws,dvr_mark(1129))?
     assert c.pending.len() == 1 && c.hot.is_empty() && vk_counts(handle).dvr_thumbnails == 48
+    let start = std.sys.Clock.now()
+    let recovered = loop {
+        if dvr_collect(handle,mut c)? is .Some(n) { break n }
+        assert std.sys.Clock.now()-start < 5_000_000_000
+    }
+    assert recovered == 1129 && c.hot.len() == 1 && c.pending.is_empty()
+    assert dvr_decode_frame(mut c.ring,recovered,mut decoded)? == spec && decoded == c.pixels
+    assert decoded[0] == 17 && decoded[4095996] == 255
     dvr_purge_capture(handle,mut c)?
     assert c.ring.stats.count == 0 && c.pending.is_empty() && vk_counts(handle).dvr_thumbnails == 0
 }
@@ -779,6 +796,27 @@ test "M12 Linear BGRA scanout and nested capture stay neutral through Legacy Tie
                 if scanout { assert (try read_frame(mut state,green)).is_err() }
                 else { assert read_frame(mut state,green)?.slice(0,4) == [0,255,0,255] }
             }
+        }
+    } }
+}
+
+test "M24 DeviceLost keeps every unretired graveyard ID for retry" {
+    provide { std.Unsafe } { provide { std.sys.Host,bgpu_vk.Driver,BleedHw,std.sys.Threads.Live,BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        provide { Renderer.Vulkan(handle),DmabufBackend.Vulkan(handle) } {
+            let state = RendererState.new([])?
+            let baseline = vk_counts(handle).live_images
+            begin_frame_graveyard(handle)?
+            for id in 77..80 {
+                vk_status(BleedVk.import_shm(handle.raw(),id,64,64,Vec.filled<u8>(16384,255)))?
+                bwl.DmabufBackend.release_buffer(bwl.DmabufId { raw: id })
+            }
+            handle.inject_device_lost()
+            assert (try flush_graveyard(handle)) is .Err(.DeviceLost)
+            Renderer.reset_device(mut state)?
+            flush_graveyard(handle)?
+            assert vk_counts(handle).live_images == baseline
         }
     } }
 }

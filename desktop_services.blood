@@ -359,10 +359,19 @@ priv fn service_tick(mut r: BleedRuntime, events: Vec<bwl.CompositorEvent>, mut 
     let readable = events.any { e => e is .External { event } && event.token == INOTIFY_TOKEN }
     let watches = std.mem.replace(mut r.watchers, Vec.new_linear<ConfigReloader>())
     for cfg in move watches {
+        // Snapshot only when the debounce expires, not on every dispatch.
+        let rules: Vec<WindowRule> = if cfg.due_ms is .Some(due) && now >= due { r.config.window_rules.clone() } else { [] }
         match reload_tick(mut cfg, now, readable, r.connectors, mut r.config, mut r.config_error) {
             .Idle => (),
             .Rejected => r.dirty = true,
-            .Applied => { r.dirty = true; applied = true }
+            .Applied => {
+                if rules != r.config.window_rules {
+                    // Closed clients cannot participate in refresh_rules.
+                    for d in mut r.dvrs { d.purge = true }
+                }
+                r.dirty = true
+                applied = true
+            }
         }
         r.watchers.push_linear(move cfg)
     }
@@ -741,4 +750,26 @@ priv fn shell_pointer(mut r: BleedRuntime, event: bwl.ClientEvent, window_hit: b
         _ => r.c.inject_pointer_move(surface, time, x, y)?,
     }
     true
+}
+
+// Reload compares the full policy, including predicates that match no live window.
+impl std.Eq for WindowPredicate {
+    fn eq(a: Self,b: Self) -> bool {
+        match a {
+            .AppId { exact } => b is .AppId { exact: x } && x == exact,
+            .AppIdPrefix { prefix } => b is .AppIdPrefix { prefix: x } && x == prefix,
+            .TitleContains { needle } => b is .TitleContains { needle: x } && x == needle,
+            .Output { name } => b is .Output { name: x } && x == name,
+            .SpawnToken { token } => b is .SpawnToken { token: x } && x == token,
+            .AllOf { items } => b is .AllOf { items: xs } && xs == items,
+            .AnyOf { items } => b is .AnyOf { items: xs } && xs == items,
+        }
+    }
+}
+
+impl std.Eq for WindowRule {
+    fn eq(a: Self,b: Self) -> bool {
+        a.matcher == b.matcher && a.default_width == b.default_width && a.target_workspace == b.target_workspace &&
+            a.target_output == b.target_output && a.floating == b.floating && a.pinned == b.pinned && a.block_out == b.block_out
+    }
 }

@@ -258,8 +258,16 @@ priv layer BleedVk.Driver: BleedVk needs { VkDisk, bgpu_vk.Driver, BleedHw, std.
         vk_use(table,raw) { mut s =>
             try {
                 s.r.deferring = false
-                let ids = std.mem.replace(mut s.r.graveyard,[])
-                for id in ids { vk_retire(mut s.r,id)? }
+                if s.r.lost { return VK_LOST }
+                // Keep deferred clients until their DVR fences signal. A failed
+                // retire must leave this ID and all unvisited IDs retryable.
+                let i = s.r.graveyard.len()
+                while i > 0 {
+                    i -= 1
+                    let id = s.r.graveyard[i]
+                    retire_sampled_client(mut s.r,id)?
+                    if vk_lookup(s.r,id).is_none() { let _ = s.r.graveyard.try_remove(i) }
+                }
                 0i32
             } catch {
                 VkFault { code } => code,
@@ -272,7 +280,7 @@ priv layer BleedVk.Driver: BleedVk needs { VkDisk, bgpu_vk.Driver, BleedHw, std.
             try {
                 if s.r.deferring {
                     if vk_lookup(s.r,id).is_some() && !s.r.graveyard.contains(id) { s.r.graveyard.push(id) }
-                } else { vk_retire(mut s.r,id)? }
+                } else { retire_sampled_client(mut s.r,id)? }
                 0i32
             } catch {
                 VkFault { code } => code,
@@ -320,7 +328,7 @@ priv layer BleedVk.Driver: BleedVk needs { VkDisk, bgpu_vk.Driver, BleedHw, std.
     }
     fn retire(raw: u64, id: u64) -> i32 {
         vk_use(table, raw) { mut s =>
-            try { vk_retire(mut s.r, id)?; 0i32 } catch {
+            try { retire_sampled_client(mut s.r, id)?; 0i32 } catch {
                 VkFault { code } => code,
                 bgpu_vk.Error { result } => vk_code(result),
             }
@@ -730,4 +738,11 @@ priv fn dvr_purge_capture(handle: RendererHandle, mut c: DvrCapture) needs { Ble
     c.generation = 0
     for b in mut c.pixels { b = 0 }
     vk_status(BleedVk.dvr_configure(handle.raw(),c.ring.world_id,0))?
+}
+
+// A layer-only graph (including a late-resize crop) may not submit a final
+// output frame. Its descriptor use is not covered by the output fences.
+priv fn retire_sampled_client(mut r: VkGpu,id: u64) needs { bgpu_vk.Driver,BleedHw } fails { bgpu_vk.Error,VkFault } {
+    vk_wait(r.device.d,mut r.graph_batch)?
+    vk_retire(mut r,id)?
 }
