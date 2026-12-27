@@ -1,0 +1,410 @@
+namespace bleed
+
+// This ID lives in bwl's Human namespace only. It never enters LayoutState.
+priv const STAGE_OUTPUT: u32 = 0x7fff_fffe
+
+@derive(std.Eq)
+priv enum StageTarget {
+    Empty
+    Windows { win_ids: Vec<WinId> }
+    Workspace { workspace_id: u64 }
+    World { world_id: u64 }
+}
+
+@derive(std.Json)
+priv struct StageParams {
+    priv mode: str
+    priv win_ids: Vec<u64> = []
+    priv handles: Vec<str> = []
+    priv workspace_id: Option<u64> = .None
+    priv world_id: Option<u64> = .None
+}
+
+@derive(std.Json)
+priv struct StageWindow { priv win_id: Option<u64> = .None, priv handle: Option<str> = .None }
+
+@derive(std.Json)
+priv struct StageStatus {
+    priv config: StageConfig
+    priv mode: str = "empty"
+    priv win_ids: Vec<u64> = []
+    priv workspace_id: Option<u64> = .None
+    priv world_id: Option<u64> = .None
+}
+
+priv fn stage_descriptor(cfg: StageConfig) -> bwl.OutputDescriptor {
+    bwl.OutputDescriptor { id: STAGE_OUTPUT, name: cfg.name.clone(), width: cfg.width, height: cfg.height,
+        refresh_mhz: cfg.refresh_mhz, synthetic: true, capture_only: true }
+}
+
+priv fn stage_ids(r: BleedRuntime, target: StageTarget) -> Vec<WinId> {
+    match target {
+        .Empty => [],
+        .Windows { win_ids } => win_ids.clone(),
+        .World { world_id } => if agent_focus(r,world_id) is .Some(id) { [id] } else { [] },
+        .Workspace { workspace_id } => {
+            let ids: Vec<WinId> = []
+            for w in r.windows {
+                if w.world != 1 { continue }
+                if find_window(r.layout,w.id) is .Some(p) {
+                    if r.layout.outputs[p.output].workspaces[p.workspace].id.raw == workspace_id { ids.push(w.id) }
+                } else if r.floats.windows.any({ f => f.win_id == w.id && f.workspace_id == .Some(WorkspaceId { raw: workspace_id }) }) { ids.push(w.id) }
+            }
+            ids
+        }
+    }
+}
+
+priv fn stage_status(r: BleedRuntime) -> StageStatus {
+    let status = StageStatus { config: r.config.stage.clone() }
+    match r.stage {
+        .Empty => (),
+        .Windows { .. } => status.mode = "windows",
+        .Workspace { workspace_id } => { status.mode = "workspace"; if r.agents.caller == 1 { status.workspace_id = .Some(workspace_id) } }
+        .World { world_id } => { status.mode = "world"; if r.agents.caller == 1 || r.agents.caller == world_id { status.world_id = .Some(world_id) } }
+    }
+    for id in stage_ids(r,r.stage) {
+        if r.agents.caller == 1 || r.windows.any({ w => w.id == id && w.world == r.agents.caller && !agent_hidden(r,w) }) { status.win_ids.push(id.raw) }
+    }
+    status
+}
+
+priv fn stage_windows(ids: Vec<WinId>) -> StageTarget {
+    if ids.is_empty() { .Empty } else { .Windows { win_ids: ids.clone() } }
+}
+
+priv fn stage_selection(r: BleedRuntime,p: StageParams) -> StageTarget fails { ControlError } {
+    let windows = !p.win_ids.is_empty() || !p.handles.is_empty()
+    if p.mode == "windows" && windows && p.workspace_id.is_none() && p.world_id.is_none() {
+        let ids: Vec<WinId> = []
+        for raw in p.win_ids {
+            let id = resolve_address(r,.Some(raw),.None)?
+            if !ids.contains(id) { ids.push(id) }
+        }
+        for name in p.handles {
+            let id = resolve_address(r,.None,.Some(name.clone()))?
+            if !ids.contains(id) { ids.push(id) }
+        }
+        return stage_windows(ids)
+    }
+    if !windows && p.world_id.is_none() {
+        if p.mode == "empty" && p.workspace_id.is_none() { return .Empty }
+        if p.mode == "workspace" && p.workspace_id is .Some(workspace_id) && workspace_home(r.layout,WorkspaceId { raw: workspace_id }).is_some() {
+            return .Workspace { workspace_id }
+        }
+    }
+    if p.mode == "world" && !windows && p.workspace_id.is_none() && p.world_id is .Some(world_id) {
+        if !(r.worlds.any { w => w.world_id == world_id }) { fail .UnknownWorld { world_id } }
+        return .World { world_id }
+    }
+    fail .InvalidParams { detail: "invalid Stage target" }
+}
+
+priv fn stage_edit(r: BleedRuntime, target: StageTarget, win_id: u64, add: bool) -> StageTarget fails { ControlError } {
+    let id = resolve_address(r,.Some(win_id),.None)?
+    let ids = stage_ids(r,target)
+    if add { if !ids.contains(id) { ids.push(id) } }
+    else { ids.retain { v => v != id } }
+    stage_windows(ids)
+}
+
+priv fn set_stage(mut r: BleedRuntime, move target: StageTarget) {
+    if r.stage == target { return }
+    r.stage = move target
+    cast_touch(mut r.casts,STAGE_OUTPUT.to_u64())
+    r.dirty = true
+}
+
+priv fn forget_stage_window(mut r: BleedRuntime, id: WinId) {
+    if r.stage is .Windows { win_ids } && win_ids.contains(id) {
+        let ids = win_ids.clone()
+        ids.retain { v => v != id }
+        set_stage(mut r,stage_windows(ids))
+    }
+}
+
+// Grid edges are fractions of the full mode so odd sizes have no drift.
+priv fn stage_box(cfg: StageConfig,count: u64,index: u64,width: u32,height: u32) -> PixelRect {
+    let cols = 1u64
+    while cols*cols < count { cols += 1 }
+    let rows = (count+cols-1)/cols
+    let (col,row) = (index%cols,index/cols)
+    let x = cfg.width.to_u64()*col/cols
+    let y = cfg.height.to_u64()*row/rows
+    let cw = cfg.width.to_u64()*(col+1)/cols-x
+    let ch = cfg.height.to_u64()*(row+1)/rows-y
+    let w = std.num.min(cw,std.num.max(1,ch*width.to_u64()/height.to_u64()))
+    let h = std.num.min(ch,std.num.max(1,cw*height.to_u64()/width.to_u64()))
+    PixelRect { x: (x+(cw-w)/2).to_i32(), y: (y+(ch-h)/2).to_i32(), w: w.to_u32(), h: h.to_u32() }
+}
+
+priv fn stage_draws(r: BleedRuntime) -> OutputDrawList fails { ControlError } {
+    let cfg: view StageConfig = r.config.stage
+    let d = new_draws(OutputId { raw: STAGE_OUTPUT.to_u64() },cfg.width,cfg.height) ?? fail .InvalidParams { detail: "invalid Stage mode" }
+    d.solid(PixelRect { x: 0,y: 0,w: cfg.width,h: cfg.height },if r.keys.locked { 0x000000ff } else { 0x11151cff })
+    if r.keys.locked { d.header.rect_count = 1; return d }
+    let ids = stage_ids(r,r.stage)
+    for i in 0..ids.len() {
+        let .Some(w) = r.windows.find({ w => w.id == ids[i] }) else { continue }
+        if w.width == 0 || w.height == 0 || w.buffer == 0 { continue }
+        let slot = stage_box(cfg,ids.len(),i,w.width,w.height)
+        if slot.w == 0 || slot.h == 0 { continue }
+        if hidden_for(r.layout,w.id,w.blocked,[.Screencast]) { d.solid(slot,0x000000ff); continue }
+        let z = d.next_z()
+        d.quads.push(DrawQuad { x: slot.x,y: slot.y,width: slot.w,height: slot.h,buffer_id: w.buffer,opacity: 255,z })
+    }
+    d.header.rect_count = d.rects.len().to_u32()
+    d.header.quad_count = d.quads.len().to_u32()
+    move d
+}
+
+priv fn stage_pixels(mut r: BleedRuntime,area: bwl.Rect) -> Vec<u8> needs { Renderer,BleedVk } fails { ControlError,RendererError } {
+    let draws = stage_draws(r)?
+    let (width,height) = (draws.header.width,draws.header.height)
+    let key = LayerTexKey { source: .Output(STAGE_OUTPUT.to_u64()),width,height,redaction: .Some(.Screencast) }
+    let plan = FramePlanInput { tap: .Canonical, layer: .Some(key),redaction: .Some(.Screencast) }
+    for quad in draws.quads {
+        if r.windows.find({ w => w.buffer == quad.buffer_id }) is .Some(w) { plan_surface_color(r.c,surface_of(w.id),quad.z,mut plan) }
+    }
+    let graph = plan_frame(plan)
+    let cap = color_shot(r.gpu_raw,graph,draws) catch {
+        RendererError.DeviceLost => { reset_graph(mut r)?; color_shot(r.gpu_raw,graph,draws)? }
+        e => fail e,
+    }
+    defer cap.close_fds()
+    if !BleedVk.poll(cap.fence_fd,5000) { fail .CaptureFailed { detail: "Stage capture timeout" } }
+    let pixels = cap.read_rgba8() ?? fail .CaptureFailed { detail: "Stage readback failed" }
+    crop_rgba(move pixels,width,height,area) ?? fail .InvalidDescriptor
+}
+
+@derive(Copy,std.Json)
+priv struct FreezeOutcome { priv world_id: u64, priv frozen: bool, priv partial: bool = false }
+@derive(Copy,std.Json)
+priv struct FreezeRequest { priv world_id: u64 }
+
+// A linear pipe stays owned by the runtime, never by a layer closure. The
+// guard receives the path before the kernel write, including on the first use.
+priv service CgroupFreezer {
+    fn probe_available() -> bool;
+    fn wrap_spawn(world_id: u64, argv: Vec<str>) -> Vec<str>;
+    fn freeze_world(mut guard: Vec<std.sys.IoChild>, world_id: u64, client_pids: Vec<i32>) -> FreezeOutcome;
+    fn thaw_world(world_id: u64) -> bool;
+    fn kill_world(world_id: u64);
+    fn sweep_stale_slices();
+}
+
+priv fn user_app_slice() -> str needs { std.sys.Fs } {
+    let status = std.sys.Fs.read_text("/proc/self/status") ?? return ""
+    for line in status.lines() {
+        if line.starts_with("Uid:") {
+            let uid = std.num.parse_u64(line.split("\t").get_cloned(1) ?? "") ?? return ""
+            return "/sys/fs/cgroup/user.slice/user-$uid.slice/user@$uid.service/app.slice"
+        }
+    }
+    ""
+}
+
+priv fn slice_name(pid: u32,world: u64) -> str { "app-bleed-$pid-w$world.slice" }
+priv fn slice_path(root: str,pid: u32,world: u64) -> str {
+    let name = slice_name(pid,world)
+    "$root/app-bleed.slice/app-bleed-$pid.slice/$name"
+}
+
+priv fn scope_argv(world: u64,argv: Vec<str>) -> Vec<str> {
+    if world < 2 { return argv.clone() }
+    let name = slice_name(std.os.current_pid(),world)
+    let args: Vec<str> = ["systemd-run","--user","--scope","--collect","--slice=$name","--"]
+    for arg in argv { args.push(arg.clone()) }
+    args
+}
+
+priv fn cgroup_write(path: str, value: str) -> bool needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path,.WriteOnlyNoFollow) ?? return false
+    defer std.sys.Fs.close_quiet(move fd)
+    (try std.sys.Fs.write_all(fd,value)).is_ok()
+}
+
+priv fn thaw_guard() needs { std.sys.Stdio,std.sys.Fs } {
+    let paths: Set<str> = Set.new()
+    let bytes = std.bytes.Bytes.new()
+    let pending = ""
+    loop {
+        bytes.clear()
+        let n = std.sys.Stdio.read_in(mut bytes) ?? 0
+        pending.push(bytes.to_str() ?? "")
+        let parts = pending.split("\n")
+        pending = parts.pop() ?? ""
+        for path in parts { if !path.is_empty() { let _ = paths.insert(path.clone()) } }
+        if n == 0 { break }
+    }
+    for path in paths.items_view() { let _ = cgroup_write(path,"0") }
+}
+
+priv fn guard_register(mut guard: Vec<std.sys.IoChild>,path: str) -> bool needs { std.sys.Process } {
+    let child = guard.pop_linear() ?? (std.sys.spawn_io(std.sys.argv_command(["/proc/self/exe","thaw-guard"]),
+        std.sys.SpawnOptions { stdin: .Pipe,stdout: .Null,stderr: .Null,own_group: true,reset_sigpipe: true }) ?? return false)
+    if (try child.write_all("$path\n")).is_err() { std.sys.IoChild.abort(move child); return false }
+    guard.push_linear(move child)
+    true
+}
+
+priv fn slice_member(data: str, path: str) -> bool {
+    for line in data.lines() {
+        if line.starts_with("0::/") {
+            let actual = "/sys/fs/cgroup"
+            actual.push(line[3..])
+            return actual == path || actual.starts_with("$path/")
+        }
+    }
+    false
+}
+
+priv fn foreign_peer(path: str,pids: Vec<i32>) -> bool needs { std.sys.Fs } {
+    for pid in pids {
+        if pid <= 0 || !slice_member(std.sys.Fs.read_text("/proc/$pid/cgroup") ?? "",path) { return true }
+    }
+    false
+}
+
+// systemd expands a dashed slice name to a hierarchy, not a flat directory.
+priv fn sweep_slices(root: str) needs { std.sys.Fs } {
+    if root.is_empty() { return }
+    let base = "$root/app-bleed.slice"
+    for entry in (std.sys.Fs.list(base) ?? []) {
+        let name = entry.name
+        if !name.starts_with("app-bleed-") || !name.ends_with(".slice") || name.len() <= 16 { continue }
+        let pid = std.num.parse_u64(name[10..name.len()-6]) ?? continue
+        if pid == 0 || pid > std.u32.MAX.to_u64() || name != "app-bleed-$pid.slice" || (std.sys.Fs.exists("/proc/$pid") ?? true) { continue }
+        for child in (std.sys.Fs.list("$base/$name") ?? []) {
+            let prefix = "app-bleed-$pid-w"
+            let leaf = child.name
+            if !leaf.starts_with(prefix) || !leaf.ends_with(".slice") || leaf.len() <= prefix.len()+6 { continue }
+            let world = std.num.parse_u64(leaf[prefix.len()..leaf.len()-6]) ?? continue
+            if world >= 2 && leaf == slice_name(pid.to_u32(),world) { let _ = cgroup_write("$base/$name/$leaf/cgroup.freeze","0") }
+        }
+    }
+}
+
+priv fn slice_kill(path: str) needs { std.sys.Fs } {
+    let _ = cgroup_write("$path/cgroup.kill","1")
+    let _ = cgroup_write("$path/cgroup.freeze","0")
+}
+
+pub layer CgroupFreezer.Live: CgroupFreezer needs { std.sys.Fs,std.sys.Process } {
+    let root: str = user_app_slice()
+    fn probe_available() -> bool {
+        if root.is_empty() || !(std.sys.Fs.exists("/sys/fs/cgroup/cgroup.controllers") ?? false) { return false }
+        let fd = std.sys.Fs.open("$root/cgroup.freeze",.WriteOnlyNoFollow) ?? return false
+        std.sys.Fs.close_quiet(move fd)
+        let _ = std.sys.Process.run(std.sys.argv_command(["systemd-run","--version"])) ?? return false
+        let _ = std.sys.Process.run(std.sys.argv_command(["systemctl","--user","show","--property=Version"])) ?? return false
+        true
+    }
+    fn wrap_spawn(world_id: u64,argv: Vec<str>) -> Vec<str> { scope_argv(world_id,argv) }
+    fn freeze_world(mut guard: Vec<std.sys.IoChild>,world_id: u64,client_pids: Vec<i32>) -> FreezeOutcome {
+        let path = slice_path(root,std.os.current_pid(),world_id)
+        let file = "$path/cgroup.freeze"
+        let partial = foreign_peer(path,client_pids)
+        let frozen = world_id >= 2 && !root.is_empty() && guard_register(mut guard,file) && cgroup_write(file,"1")
+        FreezeOutcome { world_id,frozen,partial }
+    }
+    fn thaw_world(world_id: u64) -> bool {
+        let path = slice_path(root,std.os.current_pid(),world_id)
+        world_id >= 2 && !root.is_empty() && (cgroup_write("$path/cgroup.freeze","0") || !(std.sys.Fs.exists(path) ?? true))
+    }
+    fn kill_world(world_id: u64) { if world_id >= 2 && !root.is_empty() { slice_kill(slice_path(root,std.os.current_pid(),world_id)) } }
+    fn sweep_stale_slices() { sweep_slices(root) }
+}
+
+pub layer CgroupFreezer.Test(root: str): CgroupFreezer needs { std.sys.Fs } {
+    fn probe_available() -> bool { !root.is_empty() }
+    fn wrap_spawn(world_id: u64,argv: Vec<str>) -> Vec<str> { scope_argv(world_id,argv) }
+    fn freeze_world(mut guard: Vec<std.sys.IoChild>,world_id: u64,client_pids: Vec<i32>) -> FreezeOutcome {
+        let _ = guard.len()
+        let path = slice_path(root,std.os.current_pid(),world_id)
+        let members = std.sys.Fs.read_text("$path/cgroup.procs") ?? ""
+        let partial = client_pids.any { pid => pid <= 0 || !members.lines().contains("$pid") }
+        let frozen = world_id >= 2 && !root.is_empty() && cgroup_write("$path/cgroup.freeze","1")
+        FreezeOutcome { world_id,frozen,partial }
+    }
+    fn thaw_world(world_id: u64) -> bool {
+        let path = slice_path(root,std.os.current_pid(),world_id)
+        world_id >= 2 && !root.is_empty() && cgroup_write("$path/cgroup.freeze","0")
+    }
+    fn kill_world(world_id: u64) { if world_id >= 2 && !root.is_empty() { slice_kill(slice_path(root,std.os.current_pid(),world_id)) } }
+    fn sweep_stale_slices() { sweep_slices(root) }
+}
+
+priv fn scoped_spawn(available: bool,world: u64,argv: Vec<str>) -> Vec<str> {
+    if !available || world == 1 { return argv.clone() }
+    scope_argv(world,argv)
+}
+
+priv fn check_stage(r: BleedRuntime) fails { ControlError } {
+    if r.agents.caller != 1 { fail .InvalidParams { detail: "human control required" } }
+    if !r.config.stage.enabled { fail .InvalidParams { detail: "Stage disabled" } }
+}
+
+priv fn stage_rpc(mut r: BleedRuntime,req: jsonrpc.Request) fails { ControlError } {
+    if req.method == "stage_status" { return }
+    check_stage(r)?
+    let target: StageTarget = match req.method {
+        "stage_set" => stage_selection(r,control_params(req)?)?,
+        "stage_clear" => .Empty,
+        _ => {
+            let p: StageWindow = control_params(req)?
+            let id = resolve_address(r,p.win_id,p.handle)?
+            stage_edit(r,r.stage,id.raw,req.method == "stage_add")?
+        }
+    }
+    set_stage(mut r,move target)
+}
+
+priv fn require_awake(r: BleedRuntime,world: u64) fails { ControlError } {
+    if r.c.world_suspended(bwl.WorldId { raw: world }) { fail .BackendFailed { detail: "World $world is frozen" } }
+}
+
+priv fn check_freeze(r: BleedRuntime,world_id: u64) fails { ControlError } {
+    if r.agents.caller != 1 { fail .InvalidParams { detail: "human control required" } }
+    if world_id < 2 || !(r.worlds.any { w => w.world_id == world_id }) { fail .UnknownWorld { world_id } }
+    if !r.freezer_available { fail .BackendFailed { detail: "World freezer unavailable" } }
+}
+
+priv fn change_freeze(mut r: BleedRuntime,world_id: u64,freeze: bool) -> FreezeOutcome
+    needs { BleedVk,bwl.SocketIo,CgroupFreezer } fails { ControlError } {
+    check_freeze(r,world_id)?
+    transition_world(mut r,world_id,freeze)?
+}
+
+priv fn transition_world(mut r: BleedRuntime,world_id: u64,freeze: bool) -> FreezeOutcome
+    needs { BleedVk,bwl.SocketIo,CgroupFreezer } fails { ControlError } {
+    let world = bwl.WorldId { raw: world_id }
+    if r.c.world_suspended(world) == freeze {
+        return FreezeOutcome { world_id,frozen: freeze,partial: r.frozen_partial.lookup(world_id) ?? false }
+    }
+    if freeze {
+        if r.dvrs.any({ d => d.capture.ring.world_id == world_id && !d.purge }) {
+            let handle = RendererHandle.from_raw(r.gpu_raw)
+            defer RendererHandle.close_noop(move handle)
+            poll_dvr(mut r,handle)
+            submit_mark(mut r,handle,DvrBookmark { kind: .Freeze,world_id,t_ns: r.now })
+        }
+        if !r.c.set_world_suspended(world,true) { fail .UnknownWorld { world_id } }
+        let result = CgroupFreezer.freeze_world(mut r.guard,world_id,r.c.world_client_pids(world))
+        if !result.frozen {
+            let _ = r.c.set_world_suspended(world,false)
+            fail .BackendFailed { detail: "cannot freeze World slice" }
+        }
+        r.frozen_partial.insert(world_id,result.partial)
+        return result
+    }
+    if !CgroupFreezer.thaw_world(world_id) { fail .BackendFailed { detail: "cannot thaw World slice" } }
+    let _ = r.c.set_world_suspended(world,false)
+    let _ = r.frozen_partial.remove(world_id)
+    r.dirty = true
+    FreezeOutcome { world_id,frozen: false }
+}
+
+priv fn flush_freeze_actions(mut r: BleedRuntime) needs { BleedVk,bwl.SocketIo,CgroupFreezer } fails { ControlError } {
+    for (world,freeze) in move std.mem.take(mut r.freeze_jobs) { let _ = change_freeze(mut r,world,freeze)? }
+}

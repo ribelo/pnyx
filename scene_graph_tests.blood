@@ -57,23 +57,41 @@ priv fn base_caps() -> Vec<str> {
     ["actions.v1", "scene_graph.v1", "batch.commit_gate.v1", "handles.phonetic.v1", "undo.v1", "dry_run.v1"]
 }
 
+/// The base set, what the state adds, and Stage, which is on by default.
+priv fn stage_caps(extra: [str] = []) -> Vec<str> {
+    let caps = base_caps()
+    for cap in extra { caps.push(cap.clone()) }
+    caps.push("stage.v1")
+    caps
+}
+
 test "M22 capabilities follow principal and active DVR and reject unsupported wants" {
     let cfg = BleedConfig {}
     let human = negotiate(cfg,1,true,[])?
-    assert human.capabilities == base_caps() && human.principal == "human" && human.world_id == 1
+    assert human.capabilities == stage_caps() && human.principal == "human" && human.world_id == 1
     assert (try negotiate(cfg,1,false,["world.freeze.v1"])).is_err()
     assert (try negotiate(cfg,1,true,["dvr.v1"])).is_err()
     cfg.agents.enabled = true
-    assert negotiate(cfg,2,false,[])?.capabilities == base_caps()
-    let expected = base_caps()
-    expected.push("dvr.v1")
+    assert negotiate(cfg,2,false,[])?.capabilities == stage_caps()
     let agent = negotiate(cfg,2,true,["dvr.v1"])?
-    assert agent.capabilities == expected && agent.principal == "agent" && agent.world_id == 2
+    assert agent.capabilities == stage_caps(["dvr.v1"]) && agent.principal == "agent" && agent.world_id == 2
     assert (try negotiate(cfg,2,true,["agents.v1"])).is_err()
-    expected.push("agents.v1")
-    assert negotiate(cfg,1,true,["dvr.v1","agents.v1"])?.capabilities == expected
+    assert negotiate(cfg,1,true,["dvr.v1","agents.v1"])?.capabilities == stage_caps(["dvr.v1","agents.v1"])
     cfg.dvr.enabled = false
-    assert negotiate(cfg,2,true,[])?.capabilities == base_caps()
+    assert negotiate(cfg,2,true,[])?.capabilities == stage_caps()
+}
+
+test "M23 stage.v1 follows its switch and world.freeze.v1 needs both the Human and a working freezer" {
+    for enabled in [true,false] {
+        let cfg = BleedConfig { stage: StageConfig { enabled } }
+        for (caller,probe) in [(1u64,true),(1,false),(2,true),(2,false)] {
+            let caps = negotiate(cfg,caller,false,[],probe)?.capabilities
+            assert caps.contains("stage.v1") == enabled
+            assert caps.contains("world.freeze.v1") == (caller == 1 && probe)
+            assert (try negotiate(cfg,caller,false,["world.freeze.v1"],probe)).is_ok() == (caller == 1 && probe)
+            assert (try negotiate(cfg,caller,false,["stage.v1"],probe)).is_ok() == enabled
+        }
+    }
 }
 
 test "M22 transaction deadline caps at 250 ms and cannot slip on supersede" {

@@ -1,0 +1,163 @@
+namespace bleed
+
+test "M23 Stage grid keeps aspect, stays in its cell and covers every count of windows" {
+    let cfg = StageConfig { width: 1921,height: 1079 }
+    for count in 1..=17u64 {
+        let boxes: Vec<PixelRect> = []
+        for i in 0..count {
+            for (w,h) in [(1920u32,1080u32),(300,900),(7,7),(4000,1)] {
+                let b = stage_box(cfg,count,i,w,h)
+                assert b.w > 0 && b.h > 0 && b.x >= 0 && b.y >= 0
+                assert b.x.to_u32()+b.w <= cfg.width && b.y.to_u32()+b.h <= cfg.height
+                // The scaled side differs from the exact ratio by less than one pixel.
+                let (bw,bh) = (b.w.to_u64(),b.h.to_u64())
+                let exact = bw*h.to_u64()/w.to_u64() <= bh && bh <= (bw+1)*h.to_u64()/w.to_u64()+1
+                assert exact || bh*w.to_u64()/h.to_u64() <= bw && bw <= (bh+1)*w.to_u64()/h.to_u64()+1
+            }
+            let b = stage_box(cfg,count,i,640,480)
+            for other in boxes {
+                assert b.x >= other.x+other.w.to_i32() || other.x >= b.x+b.w.to_i32() || b.y >= other.y+other.h.to_i32() || other.y >= b.y+b.h.to_i32()
+            }
+            boxes.push(b)
+        }
+    }
+    assert stage_box(StageConfig {},1,0,1920,1080) == PixelRect { x: 0,y: 0,w: 1920,h: 1080 }
+    assert stage_box(StageConfig {},1,0,1080,1080) == PixelRect { x: 420,y: 0,w: 1080,h: 1080 }
+}
+
+priv fn command_words(c: std.sys.Command) -> Vec<str> {
+    let words = [c.program.clone()]
+    for arg in c.args { words.push(arg.clone()) }
+    words
+}
+
+test "M23 slices follow systemd's dash hierarchy and only Agent Worlds are scoped" {
+    assert slice_path("/r",41,3) == "/r/app-bleed.slice/app-bleed-41.slice/app-bleed-41-w3.slice"
+    let pid = std.os.current_pid()
+    assert scope_argv(1,["foot"]) == ["foot"]
+    assert scope_argv(2,["foot","-e","a b"]) == ["systemd-run","--user","--scope","--collect","--slice=app-bleed-$pid-w2.slice","--","foot","-e","a b"]
+    let own = "/sys/fs/cgroup/user.slice/x/app-bleed-1-w2.slice"
+    assert slice_member("0::/user.slice/x/app-bleed-1-w2.slice/run-9.scope\n",own) && slice_member("0::/user.slice/x/app-bleed-1-w2.slice\n",own)
+    assert !slice_member("0::/user.slice/x/app-bleed-1-w20.slice\n",own) && !slice_member("0::/user.slice/x\n",own) && !slice_member("",own)
+    provide { std.sys.Host } {
+        // systemd-run must still find the user manager. Only the satellite moves its runtime directory.
+        let plain = satellite_command(1,"/tmp/w/x11.sock",":7",5,true)
+        assert command_words(plain) == ["env","XDG_RUNTIME_DIR=/tmp/w","xwayland-satellite",":7","-listenfd","5"]
+        let scoped = satellite_command(2,"/tmp/w/x11.sock",":7",5,true)
+        let words = command_words(scoped)
+        assert words.slice(0,6) == scope_argv(2,[]) && words.slice(6,words.len()) == command_words(plain)
+        assert command_words(satellite_command(2,"/tmp/w/x11.sock",":7",5,false)) == command_words(plain)
+        // This process is in no slice of its own, and neither is an unknown or vanished one.
+        for peer in [pid.to_i32(),0,-1,std.i32.MAX] { assert foreign_peer(own,[peer]) }
+        assert !foreign_peer(own,[])
+    }
+}
+
+test "M23 the startup sweep thaws slices of dead compositors and leaves every other one" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("sweep")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("app.slice")?
+        // PIDs end at 2^22 on Linux, so this one is dead for certain.
+        let dead = 4194305u32
+        let live = std.os.current_pid()
+        let stale = [fake_slice(root,dead,2,"")?,fake_slice(root,dead,11,"")?]
+        let kept: Vec<str> = [fake_slice(root,live,2,"")?,fake_slice(root,dead,1,"")?]
+        let odd = "$root/app-bleed.slice/app-bleed-$dead.slice/app-bleed-$dead-w2x.slice"
+        let foreign = "$root/app-bleed.slice/app-bleed-abc.slice/app-bleed-abc-w2.slice"
+        for path in [odd.clone(),foreign.clone()] { std.sys.Fs.make_dir_all(path)?; std.sys.write_text("$path/cgroup.freeze","1")? }
+        for path in stale { std.sys.write_text("$path/cgroup.freeze","1")? }
+        for path in kept { std.sys.write_text("$path/cgroup.freeze","1")? }
+        provide { CgroupFreezer.Test(root) } { CgroupFreezer.sweep_stale_slices() }
+        for path in stale { assert std.sys.Fs.read_text("$path/cgroup.freeze")? == "0" }
+        kept.push(odd.clone())
+        kept.push(foreign.clone())
+        for path in kept { assert std.sys.Fs.read_text("$path/cgroup.freeze")? == "1" }
+        provide { CgroupFreezer.Test("$root/absent") } { CgroupFreezer.sweep_stale_slices() }
+    }
+}
+
+priv fn await_text(path: str, want: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let until = std.sys.Clock.now()+5_000_000_000
+    while std.sys.Fs.read_text(path)? != want {
+        if std.sys.Clock.now() > until { return false }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    true
+}
+
+@timeout(secs: 120)
+test "M23 the real thaw-guard thaws on pipe close and after SIGKILL of its compositor, and the CLI drives a live desktop" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let exe = "$dir/bleed"
+        let _ = std.sys.Process.run(std.sys.argv_command(["blood","build","--read-only-store","--dev","bleed.main","-o",exe.clone()]))?
+
+        let (first,second) = ("$dir/a.freeze","$dir/b.freeze")
+        for path in [first.clone(),second.clone()] { std.sys.write_text(path,"1")? }
+        let guard = std.sys.spawn_io(std.sys.argv_command([exe.clone(),"thaw-guard"]),std.sys.SpawnOptions { stdin: .Pipe,stdout: .Null,stderr: .Inherit,own_group: true,reset_sigpipe: true })?
+        let told = try guard.write_all("$first\n$second\n$first\n")
+        let left = std.sys.IoChild.close_exit(move guard)?
+        assert told.is_ok() && left is .Code { code: 0 }
+        assert std.sys.Fs.read_text(first)? == "0" && std.sys.Fs.read_text(second)? == "0"
+
+        // The crash itself: the owner of the pipe dies of SIGKILL, with no handler and no cleanup.
+        std.sys.write_text(first,"1")?
+        let crash = """
+            import os,pathlib,signal,subprocess,sys,time
+            p=subprocess.Popen([sys.argv[1],'thaw-guard'],stdin=subprocess.PIPE,start_new_session=True)
+            p.stdin.write(sys.argv[2].encode()+bytes([10]))
+            p.stdin.flush()
+            time.sleep(.2)
+            assert pathlib.Path(sys.argv[2]).read_text()=='1', 'thawed while its compositor lives'
+            os.kill(os.getpid(),signal.SIGKILL)
+            """
+        let killed = std.sys.spawn_io(std.sys.argv_command(["python3","-c",crash,exe.clone(),first.clone()]),std.sys.SpawnOptions { stdin: .Null,stdout: .Null,stderr: .Inherit,own_group: true,reset_sigpipe: true })?
+        assert std.sys.IoChild.wait(move killed)? is .Signal { .. }
+        assert await_text(first,"0")?
+
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let root = "$dir/cg"
+        provide { CgroupFreezer.Test(root), Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+            let rig = open_rig(handle,dir,"[agents]\nenabled=true\nworlds=['robot']\n",false)?
+            defer close_rig(move rig)
+            rig.r.freezer_available = CgroupFreezer.probe_available()
+            let slice = fake_slice(root,std.os.current_pid(),2,"")?
+            let app = solid_client(dir,"alpha","0xffd32535",320,200)?
+            defer std.sys.IoChild.abort(move app)
+            rig.until_file("$dir/alpha")?
+            let win = rig.r.windows[0].clone()
+            let calls: Vec<(str,str,str)> = [
+                ("stage --socket $dir/ctl status","0",r#""mode":"empty""#)
+                ("stage --socket $dir/ctl add ${win.handle}","0","\"win_ids\":[${win.id.raw}]")
+                ("stage --socket $dir/ctl remove ${win.id.raw}","0",r#""mode":"empty""#)
+                ("stage --socket $dir/ctl set '{\"mode\":\"world\",\"world_id\":2}'","0",r#""world_id":2"#)
+                ("stage --socket $dir/ctl clear","0",r#""mode":"empty""#)
+                ("stage --socket $dir/ctl add nobody","1","unknown window")
+                ("stage --socket $dir/ctl juggle","2","")
+                ("stage --socket $dir/ctl set","2","")
+                ("stage --socket $dir/ctl clear now","2","")
+                ("stage --socket $dir/ctl add 1 2","2","")
+                ("stage","2","")
+                ("world --socket $dir/ctl freeze 2","0",r#""frozen":true"#)
+                ("world --socket $dir/ctl thaw 2","0",r#""frozen":false"#)
+                ("world --socket $dir/ctl freeze 1","1","unknown world 1")
+                ("world --socket $dir/ctl freeze two","2","")
+                ("world --socket $dir/ctl freeze","2","")
+            ]
+            for i in 0..calls.len() {
+                let (line,code,want) = (calls[i].0.clone(),calls[i].1.clone(),calls[i].2.clone())
+                let script = "$exe $line > $dir/$i.out 2>&1; echo $? > $dir/$i.tmp; mv $dir/$i.tmp $dir/$i.rc"
+                let cli = std.sys.spawn_io(std.sys.argv_command(["sh","-c",script]),std.sys.SpawnOptions { stdin: .Null,stdout: .Null,stderr: .Inherit,own_group: true,reset_sigpipe: true })?
+                defer std.sys.IoChild.abort(move cli)
+                rig.until_file("$dir/$i.rc")?
+                let said = std.sys.Fs.read_text("$dir/$i.out")?
+                if std.sys.Fs.read_text("$dir/$i.rc")?.trim() != code || !said.contains(want) { std.sys.Stdio.eprintln("$line: $said"); assert false }
+                if line.contains("freeze 2") { assert suspended(rig.r,2) && std.sys.Fs.read_text("$slice/cgroup.freeze")? == "1" }
+            }
+            assert !suspended(rig.r,2) && rig.r.stage is .Empty && std.sys.Fs.read_text("$slice/cgroup.freeze")? == "0"
+        }
+    } }
+}

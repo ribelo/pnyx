@@ -74,6 +74,11 @@ priv struct DesktopHudHit {
 }
 
 pub linear struct BleedRuntime {
+    priv freeze_jobs: Vec<(u64,bool)> = []
+    priv stage: StageTarget = .Empty
+    priv freezer_available: bool = false
+    priv frozen_partial: Map<u64,bool> = Map.new()
+    priv guard: Vec<std.sys.IoChild>
     priv hooks: Vec<PendingHook> = []
     priv c: bwl.Compositor
     priv control_path: str = ""
@@ -474,6 +479,7 @@ priv fn BleedRuntime.unmap_surface(mut r: BleedRuntime, surface: bwl.SurfaceId, 
     let buffer = r.windows[i].buffer
     if buffer != 0 && buffer < GPU_BASE { retire_texture(mut r.renderer, buffer) ?? () }
     if r.resize.members.any({ m => m.id == id }) { release_resize(mut r) }
+    forget_stage_window(mut r,id)
     retire_handle(mut r.handles, id)
     if !(r.windows.any { w => w.client == client && w.id != id }) { let _ = r.last_ping.remove(client.raw); r.c.reset_client_ping(client) }
     lifecycle_mark(mut r,world,.Unmap,id)
@@ -494,6 +500,7 @@ priv fn upload_damage(mut r: BleedRuntime, surface: bwl.SurfaceId, rects: [Pixel
     needs { Renderer, bwl.ScmSys, bwl.DmabufBackend } fails { RendererError } {
     let .Some(i) = r.windows.find_index({ w => w.id.raw == surface.raw }) else { return }
     if r.windows[i].world == 1 || r.agents.peek == .Some(r.windows[i].world) || r.overview { r.dirty = true }
+    if !(r.stage is .Empty) { cast_touch(mut r.casts,STAGE_OUTPUT.to_u64()) }
     if r.windows[i].world != 1 { cast_touch(mut r.casts, agent_cast_key(r.windows[i].world)) }
     let old = r.windows[i].buffer
     let snapshot = r.c.window_snapshot(surface)
@@ -538,7 +545,7 @@ priv fn BleedRuntime.spawn(mut r: BleedRuntime, world: u64, argv: Vec<str>)
     let token = r.c.mint_activation_token(bwl.WorldId { raw: world })
     env.retain { v => !v.starts_with("XDG_ACTIVATION_TOKEN=") }
     env.push("XDG_ACTIVATION_TOKEN=$token")
-    let cmd = std.sys.argv_command(args)
+    let cmd = std.sys.argv_command(scoped_spawn(r.freezer_available,world,args))
     cmd.env = .Some(move env)
     if r.kms_mode && BleedHw.child_restore_nofile() != 0 { fail .BackendFailed { detail: "restore child NOFILE" } }
     defer { if r.kms_mode && BleedHw.raise_nofile() != 0 { r.done = true } }
@@ -602,12 +609,22 @@ priv fn runtime_action(mut r: BleedRuntime, action: BleedAction, dry_run: bool, 
     let steps: Vec<BleedAction> = []
     flatten_bind(action, mut steps)
     check_action_principal(r.agents.caller, steps)?
+    let stage = r.stage.clone()
     let portals = r.agents.portals.clone()
     let film = r.film
     let hidden = r.film_hidden
     let changed = false
     for step in steps {
         match step {
+            .StageAdd { win_id } | .StageRemove { win_id } => {
+                check_stage(r)?
+                stage = stage_edit(r,stage,win_id,step is .StageAdd { .. })?
+            }
+            .StageClear => { check_stage(r)?; stage = .Empty }
+            .FreezeWorld { world_id } | .ThawWorld { world_id } => {
+                check_freeze(r,world_id)?
+                changed = changed || r.c.world_suspended(bwl.WorldId { raw: world_id }) != (step is .FreezeWorld { .. })
+            }
             .DvrScrub { world_id,delta } => {
                 if r.keys.locked || !r.config.dvr.enabled { fail .InvalidParams { detail: "DVR unavailable" } }
                 let .Some(i) = r.dvrs.find_index({ d => d.capture.ring.world_id == world_id }) else { fail .UnknownWorld { world_id } }
@@ -651,7 +668,7 @@ priv fn runtime_action(mut r: BleedRuntime, action: BleedAction, dry_run: bool, 
     }
     let outcome = runtime_desk(mut r, action, dry_run)
     if outcome.error is .Some(e) { fail .BackendFailed { detail: "$e" } }
-    result.changed = result.changed || changed || outcome.changed || result.overview != r.overview || result.zoom != r.factor
+    result.changed = result.changed || stage != r.stage || changed || outcome.changed || result.overview != r.overview || result.zoom != r.factor
     preview_tiles(mut result, outcome.desk)
     let mode = r.keys.active_submap.clone()
     let takeover: Option<bool> = .None
@@ -669,6 +686,7 @@ priv fn runtime_action(mut r: BleedRuntime, action: BleedAction, dry_run: bool, 
     }
     if mode != r.keys.active_submap { result.changed = true }
     if dry_run { return result }
+    set_stage(mut r,move stage)
     r.film = film
     r.film_hidden = hidden
     if changed {
@@ -681,6 +699,7 @@ priv fn runtime_action(mut r: BleedRuntime, action: BleedAction, dry_run: bool, 
     if result.overview != r.overview { set_overview(mut r, result.overview) }
     for step in steps {
         match step {
+            .FreezeWorld { world_id } | .ThawWorld { world_id } => { r.freeze_jobs.push((world_id,step is .FreezeWorld { .. })) }
             .Spawn { world_id, argv } => r.spawn(world_id, argv)?,
             .RunScript { source } => run_bound_script(mut r, source),
             .SetOutputHdr { output_id, enabled } => {
@@ -924,6 +943,7 @@ priv fn human_target_input(mut r: BleedRuntime, id: WinId, rect: PixelRect, req:
 priv fn dispatch_input(mut r: BleedRuntime, req: ControlInputRequest) needs { BleedVk, bwl.SocketIo, bwl.ScmSys } fails { ControlError } {
     let world = input_world(req)
     if !(r.worlds.any { w => w.world_id == world }) { fail .UnknownWorld { world_id: world } }
+    require_awake(r,world)?
     if world != 1 { return agent_input(mut r, world, .None, req,.None,true)? }
     let time_ms = runtime_ms(r)
     let event: bwl.ClientEvent = match req {
@@ -1434,14 +1454,22 @@ priv fn runtime_shot(mut r: BleedRuntime, target: ControlShotTarget, format: str
 // The simulation backend has no access to the poller or live linear handles.
 // Share its wire schema and errors; execute batches in order on the owner thread.
 priv fn runtime_rpc(mut r: BleedRuntime, mut k: KmsRuntime, req: jsonrpc.Request, mut out: std.bytes.Bytes)
-    needs { Display, Renderer, BleedVk, bwl.SocketIo, bwl.ScmSys, std.sys.Env, std.sys.Process, BleedHw } fails { ControlError } {
+    needs { CgroupFreezer, Display, Renderer, BleedVk, bwl.SocketIo, bwl.ScmSys, std.sys.Env, std.sys.Process, BleedHw } fails { ControlError } {
     let caller = r.agents.caller
     if caller != 1 && (!r.config.agents.enabled || !(r.agents.visuals.any { v => v.world == caller })) { fail .UnknownWorld { world_id: caller } }
     match req.method {
         "hello" => {
             let p: HelloParams = decode_control_json(req.params ?? "{}")?
             let active = r.dvrs.any { d => !d.purge && (caller == 1 || d.capture.ring.world_id == caller) }
-            return jsonrpc.encode_result_into(req.id, negotiate(r.config, caller, active, p.wants)?, mut out)
+            return jsonrpc.encode_result_into(req.id, negotiate(r.config, caller, active, p.wants,r.freezer_available)?, mut out)
+        }
+        "stage_set" | "stage_add" | "stage_remove" | "stage_clear" | "stage_status" => {
+            stage_rpc(mut r,req)?
+            return jsonrpc.encode_result_into(req.id,stage_status(r),mut out)
+        }
+        "world_freeze" | "world_thaw" => {
+            let p: FreezeRequest = control_params(req)?
+            return jsonrpc.encode_result_into(req.id,change_freeze(mut r,p.world_id,req.method == "world_freeze")?,mut out)
         }
         "scene_graph" => {
             let p: SceneQuery = decode_control_json(req.params ?? "{}")?
@@ -1474,7 +1502,9 @@ priv fn runtime_rpc(mut r: BleedRuntime, mut k: KmsRuntime, req: jsonrpc.Request
             let world = if p.action is .Spawn { world_id,.. } && caller == 1 { world_id } else { caller }
             let mark: Option<DvrBookmark> = if p.dry_run { .None } else { pre_action(mut r,world,action_spec(p.action).name,.None) }
             defer { if mark is .Some(m) { post_action(mut r,m) } }
-            jsonrpc.encode_result_into(req.id, runtime_action(mut r, p.action, p.dry_run, false)?, mut out)
+            let result = runtime_action(mut r, p.action, p.dry_run, false)?
+            flush_freeze_actions(mut r)?
+            jsonrpc.encode_result_into(req.id,result,mut out)
         }
         "dpms" => {
             kms_power(mut k, mut r.layout, control_params(req)?, r.now / 1_000_000)?
@@ -1492,7 +1522,7 @@ priv fn runtime_rpc(mut r: BleedRuntime, mut k: KmsRuntime, req: jsonrpc.Request
 }
 
 priv fn BleedRuntime.reply(mut r: BleedRuntime, mut k: KmsRuntime, line: str, mut out: std.bytes.Bytes)
-    needs { Display, Renderer, BleedVk, bwl.SocketIo, bwl.ScmSys, std.sys.Env, std.sys.Process, BleedHw } {
+    needs { CgroupFreezer, Display, Renderer, BleedVk, bwl.SocketIo, bwl.ScmSys, std.sys.Env, std.sys.Process, BleedHw } {
     let incoming = jsonrpc.parse_incoming(line) catch {
         jsonrpc.Error { code, message, .. } => return jsonrpc.encode_error_into(.Null, jsonrpc.RpcError.new(code, message), mut out)
     }
@@ -1531,7 +1561,7 @@ priv linear struct ControlPeer {
 }
 
 priv fn advance_control_peer(mut peer: ControlPeer, mut r: BleedRuntime, mut k: KmsRuntime) -> bool
-    needs { Display, std.sys.Net, Renderer, BleedVk, bwl.SocketIo, bwl.ScmSys, std.sys.Env, std.sys.Process, BleedHw } {
+    needs { CgroupFreezer, Display, std.sys.Net, Renderer, BleedVk, bwl.SocketIo, bwl.ScmSys, std.sys.Env, std.sys.Process, BleedHw } {
     if peer.pending.is_some() && !peer_connected(mut peer) { return false }
     if peer.pending.is_some() { return advance_job(mut peer, mut r) }
     if peer.tx.len() == 0 {
@@ -1571,7 +1601,8 @@ priv fn close_peer(move peer: ControlPeer, mut r: BleedRuntime) needs { std.sys.
 }
 
 priv fn desktop_controls(mut r: BleedRuntime, mut k: KmsRuntime, listener: std.os.Fd, mut peers: Vec<ControlPeer>)
-    needs { Display, std.sys.Net, Renderer, BleedVk, bwl.SocketIo, bwl.ScmSys, std.sys.Env, std.sys.Process, BleedHw } {
+    needs { CgroupFreezer, Display, std.sys.Net, Renderer, BleedVk, bwl.SocketIo, bwl.ScmSys, std.sys.Env, std.sys.Process, BleedHw } {
+    if (try flush_freeze_actions(mut r)) is .Err(err) { r.config_error = .Some(config_banner(control_error_message(err))); r.dirty = true }
     for _ in 0..32 {
         let fd = std.sys.Net.accept_nonblocking(listener) catch { std.sys.IoError { .. } => break }
         peers.push_linear(ControlPeer { fd })
@@ -1603,7 +1634,8 @@ priv fn close_runtime(move r: BleedRuntime, mut poller: std.sys.Poller)
         if w.buffer != 0 && w.buffer < GPU_BASE { retire_texture(mut r.renderer, w.buffer) ?? () }
     }
     for tex in r.shell_textures { retire_texture(mut r.renderer, tex.surface.raw) ?? () }
-    let BleedRuntime { c, children, watchers, satellites, .. } = move r
+    let BleedRuntime { c, children, watchers, satellites, guard, .. } = move r
+    Vec.drain_with(move guard) { move child => let _ = std.sys.IoChild.close_exit(move child) catch { std.sys.IoError { .. } => .Unknown } }
     DesktopServices.close(move watchers, mut poller)
     Vec.drain_with(move satellites) { move x => close_x11(move x, mut poller) }
     bwl.Compositor.close(move c, mut poller)
@@ -1636,9 +1668,11 @@ priv fn start_runtime(cfg: RuntimeConfig, handle: RendererHandle, mut poller: st
         explicit_sync: BleedVk.render_node_rdev(handle.raw()) != 0 })?
     errdefer bwl.Compositor.close(move c, mut poller)
     let human = socket_path(dir, cfg.human_socket)
+    let outputs = desktop_outputs(layout)
+    if config.stage.enabled { outputs.push(stage_descriptor(config.stage)) }
     c.add_world(mut poller, bwl.WorldConfig { id: HUMAN, kind: .Human, socket_name: human.clone(), seat_name: "seat0",
         focus_policy: .SingleActive, hidden_pacing: .HiddenHuman {}, globals: bwl.GlobalScopePolicy.human(),
-        initial_outputs: desktop_outputs(layout) })?
+        initial_outputs: move outputs })?
     let worlds: Vec<ControlWorldInfo> = [ControlWorldInfo { world_id: 1, kind: "Human", socket_path: human, window_count: 0 }]
     let agents = AgentWmState {}
     if config.agents.enabled {
@@ -1649,7 +1683,7 @@ priv fn start_runtime(cfg: RuntimeConfig, handle: RendererHandle, mut poller: st
     let satellites = Vec.new_linear<XwaylandSupervisor>()
     errdefer Vec.drain_with(move satellites) { move x => close_x11(move x, mut poller) }
     DesktopServices.listen(worlds, mut satellites, mut poller)?
-    let r = BleedRuntime { gpu_raw: handle.raw(), c, watchers, agents, agent_base: cfg.outputs.to_u64() + 1, satellites, children: Vec.new_linear<std.sys.IoChild>(), worlds, config, renderer, layout, device_name,
+    let r = BleedRuntime { guard: Vec.new_linear<std.sys.IoChild>(),gpu_raw: handle.raw(), c, watchers, agents, agent_base: cfg.outputs.to_u64() + 1, satellites, children: Vec.new_linear<std.sys.IoChild>(), worlds, config, renderer, layout, device_name,
         zoom: CameraZoomTrack.at_rest(spring, 1.0) }
     reload_colors(mut r)
     move r
@@ -1729,7 +1763,7 @@ priv fn finish_present(mut r: BleedRuntime, generation: u64) needs { Renderer, B
 }
 
 priv fn drive_desktop(cfg: RuntimeConfig, handle: RendererHandle, signals: std.sys.SignalWatcher, stop: std.sync.Atomic<bool>)
-    needs { DisplayDriver, Display, BleedHw, DesktopServices, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Signals, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process,
+    needs { CgroupFreezer, DisplayDriver, Display, BleedHw, DesktopServices, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Signals, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process,
         bwl.ScmSys, bwl.SocketIo, bwl.DmabufBackend, Renderer, BleedVk }
     fails { ConfigError, RendererError, std.sys.IoError, std.Malformed, bwl.CompositorError, bwl.ClientError, LayoutError, InputError, SessionError, DisplayError } {
     let dir = if cfg.socket_dir.is_empty() { std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/tmp" } else { cfg.socket_dir.clone() }
@@ -1737,6 +1771,8 @@ priv fn drive_desktop(cfg: RuntimeConfig, handle: RendererHandle, signals: std.s
     let poller = std.sys.Poll.open()?
     defer { std.sys.Poll.close(mut poller) ?? () }
     let r = start_runtime(cfg, handle, mut poller, dir)?
+    CgroupFreezer.sweep_stale_slices()
+    r.freezer_available = CgroupFreezer.probe_available()
     defer close_runtime(move r, mut poller)
     defer close_dvr(mut r,handle)
     reconcile_dvr(mut r,handle)
@@ -1804,7 +1840,7 @@ priv fn drive_desktop(cfg: RuntimeConfig, handle: RendererHandle, signals: std.s
 }
 
 priv fn run_until(cfg: RuntimeConfig, stop: std.sync.Atomic<bool>)
-    needs { BleedHw, BleedVk, bwl.ScmSys, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Signals, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process }
+    needs { CgroupFreezer, BleedHw, BleedVk, bwl.ScmSys, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Signals, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process }
     fails { ConfigError, RendererError, std.sys.IoError, std.Malformed, bwl.CompositorError, bwl.ClientError, LayoutError, InputError, SessionError, DisplayError } {
     // Linux signal masks are inherited by the threads created by the ICD.
     let signals = std.sys.Signals.open([.Int, .Term])?
@@ -1820,7 +1856,7 @@ priv fn run_until(cfg: RuntimeConfig, stop: std.sync.Atomic<bool>)
 
 /// Run until the nested host closes, SIGINT/SIGTERM arrives or max_frames is reached.
 pub fn run_bleed_compositor(cfg: RuntimeConfig)
-    needs { BleedHw, BleedVk, bwl.ScmSys, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Signals, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process }
+    needs { CgroupFreezer, BleedHw, BleedVk, bwl.ScmSys, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Signals, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process }
     fails { ConfigError, RendererError, std.sys.IoError, std.Malformed, bwl.CompositorError, bwl.ClientError, LayoutError, InputError, SessionError, DisplayError } {
     let stop = std.sync.Atomic.new(false)
     run_until(cfg, stop)?
@@ -1949,6 +1985,7 @@ priv fn live_control(mut r: BleedRuntime, req: jsonrpc.Request, mut out: std.byt
             }
             check_principal(caller, world)?
             if !(r.worlds.any { w => w.world_id == world }) { fail .UnknownWorld { world_id: world } }
+            require_awake(r,world)?
             clipboard_gate(mut r.agents, r.config.agents, r.keys.locked, caller, human, mime, text) catch {
                 e => { if e is .PendingPermission { .. } { r.dirty = true }; fail e }
             }

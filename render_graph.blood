@@ -90,6 +90,14 @@ priv fn plan_surface_color(c: bwl.Compositor, surface: bwl.SurfaceId, z: u32, mu
         if (color != ColorDesc {}) { plan.surface_colors.push((z,move color)) }
     }
 }
+priv fn telemetry(r: BleedRuntime,id: WinId,targets: Vec<WinId>) -> Option<SdfDecorStyle> {
+    let color: u32 = if r.agents.queue.pending.any({ a => a.request.win_id == .Some(id) }) { 0xc8964bff }
+        else if targets.contains(id) { 0xa83846ff }
+        else if r.windows.any({ w => w.id == id && w.status is .Some(text) && !text.is_empty() }) { 0x4c8a96ff }
+        else { return .None }
+    .Some(SdfDecorStyle { border_width_px: 2.0,border_color_a: color,border_color_b: color })
+}
+
 priv fn build_frame_plan(r: BleedRuntime, scene: BuiltScene, tap: CaptureTap, redaction: Option<BlockOut>, move views: Vec<LayerView>) -> FramePlanInput {
     let d: view DecorationConfig = r.config.decoration
     let plan = FramePlanInput { tap, redaction, surfaces: scene.draws.header.quad_count, hud: scene.hud || !scene.portals.is_empty(), views, blur: d.blur }
@@ -102,12 +110,20 @@ priv fn build_frame_plan(r: BleedRuntime, scene: BuiltScene, tap: CaptureTap, re
             else if output_name(r.layout, id) is .Some(name) { plan.blend = output_config(r.config.outputs, name).blend_space }
         }
     }
+    let ambient = tap == .Presented && redaction.is_none() && !r.keys.locked
+    let targets: Vec<WinId> = if ambient { stage_ids(r,r.stage) } else { [] }
+    if ambient {
+        for (id,z) in scene.agent_bands {
+            if telemetry(r,id,targets) is .Some(style) { plan.decor_items.push((z,style)) }
+        }
+    }
     plan.blur.enabled = false
     for w in scene.windows {
         if w.redacted { plan.block_out.push(w.z); continue }
         plan_surface_color(r.c,surface_of(w.win_id),w.z,mut plan)
         if tap == .Canonical { continue }
         if w.fullscreen && w.opacity == 255 { plan.opaque_fullscreen = true }
+        else if ambient && telemetry(r,w.win_id,targets) is .Some(style) { plan.decor_items.push((w.z,style)) }
         else if has_sdf(d) || (r.shader_gen.is_some() && r.config.shader.slot == .Decoration) {
             plan.decor_items.push((w.z,window_style(d,w.focused)))
         }

@@ -297,7 +297,7 @@ test "KMS DPMS sleep suppresses commits and survives topology probes through the
 }
 
 test "KMS adoption preserves unchanged hits and unsupported reload keeps config and raises a HUD banner" {
-    provide { std.Unsafe } { provide { std.sys.Host, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
         let dir = service_dir()?
         defer { std.sys.Fs.remove_tree(dir) ?? () }
         let path = "$dir/config.toml"
@@ -315,7 +315,9 @@ test "KMS adoption preserves unchanged hits and unsupported reload keeps config 
             let k = KmsRuntime { seat: SessionState { poll_descriptor: 4, events: [.Enable] } }
             assert kms_dispatch(mut k, node, mut r.layout, mut r.floats, r.config.outputs, mut r.renderer, 0)?
             kms_adopt(mut r, k.heads)?
-            assert r.connectors.len() == 2 && r.c.world_outputs(HUMAN).len() == 2
+            assert r.connectors.len() == 2 && r.c.world_outputs(HUMAN).len() == 3
+            let stage = stage_descriptor(r.config.stage)
+            assert r.c.world_outputs(HUMAN).contains(stage)
             let first = k.heads[0].id
             let second = k.heads[1].id
             let rect = PixelRect { x: 10, y: 10, w: 40, h: 40 }
@@ -326,6 +328,8 @@ test "KMS adoption preserves unchanged hits and unsupported reload keeps config 
             // Losing the other head must not break same-tick pointer input.
             kms_adopt(mut r, [k.heads[0].clone()])?
             assert r.hits.len() == 1 && r.hits[0].2 == first
+            // Stage belongs to no connector, so hotplug neither drops nor changes it.
+            assert r.c.world_outputs(HUMAN).contains(stage)
             assert r.hud.len() == 1 && r.hud[0].output == first
             kms_adopt(mut r, k.heads)?
 
@@ -352,7 +356,7 @@ test "KMS adoption preserves unchanged hits and unsupported reload keeps config 
 
 @timeout(secs: 60)
 test "Live wait_handoff over the KMS control socket wakes on release, timeout, last window, client death and hangup" {
-    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
         let handle = RendererHandle.open_vulkan(false)?
         defer RendererHandle.close_vulkan(move handle)
         provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
@@ -363,7 +367,7 @@ test "Live wait_handoff over the KMS control socket wakes on release, timeout, l
 
 @timeout(secs: 60)
 test "Live KMS rehome round-trips keep floating, pinned, rectangle and the previous floating focus" {
-    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
         let handle = RendererHandle.open_vulkan(false)?
         defer RendererHandle.close_vulkan(move handle)
         provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
@@ -387,7 +391,7 @@ priv fn kms_wire_stage(mut rig: LoopRig, path: str)
 }
 
 priv fn kms_wire_request(mut rig: LoopRig, method: str, params: str) -> str
-    needs { Display, std.sys.Net, Renderer, BleedVk, bwl.SocketIo, bwl.ScmSys, std.sys.Env, std.sys.Process, BleedHw, std.sys.Unix }
+    needs { CgroupFreezer, Display, std.sys.Net, Renderer, BleedVk, bwl.SocketIo, bwl.ScmSys, std.sys.Env, std.sys.Process, BleedHw, std.sys.Unix }
     fails { std.sys.IoError, std.Malformed } {
     let fd = control_send("${rig.dir}/ctl", method, params)?
     defer std.sys.Net.close_quiet(move fd)
@@ -401,7 +405,7 @@ priv fn kms_wire_request(mut rig: LoopRig, method: str, params: str) -> str
 }
 
 test "Live KMS output two delivers local and global motion and centers scroll-first and button-first batches" {
-    provide { std.Unsafe } { provide { std.sys.Host, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
         let dir = service_dir()?
         defer { std.sys.Fs.remove_tree(dir) ?? () }
         let handle = RendererHandle.open_vulkan(false)?
@@ -511,7 +515,7 @@ priv layer Renderer.RecordSubmissions: Renderer needs { Renderer } {
     ..
 }
 
-priv layer DesktopServices.CaptureTick(dir: str, fd: i32, until: u64): DesktopServices needs { DesktopServices, std.sys.Process, std.sys.Fs } {
+priv layer DesktopServices.CaptureTick(dir: str, fd: i32, until: u64): DesktopServices needs { CgroupFreezer, DesktopServices, std.sys.Process, std.sys.Fs } {
     fn tick(mut r: BleedRuntime, events: Vec<bwl.CompositorEvent>, mut poller: std.sys.Poller) -> bool {
         assert r.now < until && r.kms_mode && r.connectors.len() == 1
         let log: view Vec<OutputDrawList> = r.renderer.sim.submitted
@@ -552,7 +556,7 @@ priv layer DesktopServices.CaptureTick(dir: str, fd: i32, until: u64): DesktopSe
 }
 
 test "SeatDriver through drive_desktop submits KMS redraw and live screencopy before the release barrier" {
-    provide { std.Unsafe } { provide { std.sys.Host, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
         let dir = service_dir()?
         defer { std.sys.Fs.remove_tree(dir) ?? () }
         let cfg = RuntimeConfig { nested: false, socket_dir: dir.clone(), human_socket: "human", config_path: .Some("$dir/config") }
@@ -601,7 +605,7 @@ test "KMS hotplug preserves non scrolling geometry and grouped focus" {
 
 @timeout(secs: 60)
 test "M14 KMS suspended and discarded feedback for a minimized Human client" {
-    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
         let handle = RendererHandle.open_vulkan(false)?
         defer RendererHandle.close_vulkan(move handle)
         provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
@@ -703,7 +707,7 @@ priv layer KmsColorIo.MixedRig: KmsColorIo {
 
 @timeout(secs: 60)
 test "M12 dual KMS TEST_ONLY, AB30 and AB4H, PQ cursor and validated XR24 recovery" {
-    provide { std.Unsafe } { provide { std.sys.Host, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Cached } {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Cached } {
         let handle = RendererHandle.open_vulkan(false)?
         defer RendererHandle.close_vulkan(move handle)
         provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
@@ -810,7 +814,7 @@ test "M12 missing cursor plane composites a PQ software cursor at paper white" {
 }
 
 test "M24 KMS heartbeat records exactly when due and film views reach the presented graph" {
-    provide { std.Unsafe } { provide { std.sys.Host,std.tasks.PoolTasks,bwl.ScmSys,bwl.SocketIo.Live,bgpu_vk.Driver,BleedHw,std.sys.Threads.Live,BleedVk.Pure } {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""),std.tasks.PoolTasks,bwl.ScmSys,bwl.SocketIo.Live,bgpu_vk.Driver,BleedHw,std.sys.Threads.Live,BleedVk.Pure } {
         let handle = RendererHandle.open_vulkan(false)?
         defer RendererHandle.close_vulkan(move handle)
         provide { Renderer.Vulkan(handle),DmabufBackend.Vulkan(handle),LiveDesktop,Session.Mock,Display.KmsTest(true),KmsIo.Scripted } {
@@ -839,7 +843,7 @@ test "M24 KMS heartbeat records exactly when due and film views reach the presen
 
 @timeout(secs: 60)
 test "M22 KMS scales late crops, preserves the frame on layer OOM and releases gates on pause" {
-    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
         let handle = RendererHandle.open_vulkan(false)?
         defer RendererHandle.close_vulkan(move handle)
         provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {

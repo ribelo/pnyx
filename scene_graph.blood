@@ -55,12 +55,14 @@ priv struct HelloParams { priv client: Option<str> = .None, priv wants: Vec<str>
 @derive(std.Json)
 priv struct HelloReply { priv principal: str, priv world_id: u64, priv capabilities: Vec<str> }
 
-priv fn negotiate(config: BleedConfig, caller: u64, recorder_active: bool, wants: [str]) -> HelloReply fails { ControlError } {
+priv fn negotiate(config: BleedConfig, caller: u64, recorder_active: bool, wants: [str],freezer_available: bool = false) -> HelloReply fails { ControlError } {
     let caps: Vec<str> = ["actions.v1", "scene_graph.v1", "batch.commit_gate.v1", "handles.phonetic.v1", "undo.v1", "dry_run.v1"]
     let human = caller == 1
     let active = recorder_active || (human && !config.agents.sockets.is_empty())
     if config.dvr.enabled && config.agents.enabled && active { caps.push("dvr.v1") }
     if human && config.agents.enabled { caps.push("agents.v1") }
+    if config.stage.enabled { caps.push("stage.v1") }
+    if human && freezer_available { caps.push("world.freeze.v1") }
     for cap in wants {
         if !caps.contains(cap) { fail .InvalidParams { detail: "unsupported capability: $cap" } }
     }
@@ -143,7 +145,7 @@ priv fn painting_fps(stamps: [u64], now: u64) -> u64 {
 priv fn probe_clients(mut r: BleedRuntime) needs { bwl.SocketIo } {
     for w in r.windows {
         let client = w.client
-        if client.raw == 0 { continue }
+        if client.raw == 0 || r.c.world_suspended(bwl.WorldId { raw: w.world }) { continue }
         if r.last_ping.lookup(client.raw) is .Some(t) && r.now.saturating_sub(t) < r.anr_ping_interval_ns { continue }
         if r.c.ping_client(client, r.now).is_some() { r.last_ping.insert(client.raw, r.now) }
     }
@@ -162,7 +164,7 @@ priv fn declare_status(mut r: BleedRuntime, p: WindowStatus) fails { ControlErro
     if p.status is .Some(text) && text.len() > 128 { fail .InvalidParams { detail: "status exceeds 128 bytes" } }
     let id = resolve_address(r, p.win_id, p.handle)?
     for w in mut r.windows {
-        if w.id == id && (r.agents.caller == 1 || r.agents.caller == w.world) { w.status = p.status.clone(); return }
+        if w.id == id && (r.agents.caller == 1 || r.agents.caller == w.world) { w.status = p.status.clone(); r.dirty = true; return }
     }
     fail .UnknownWindow { win_id: p.win_id ?? 0 }
 }

@@ -118,7 +118,19 @@ pub struct DvrConfig {
     pub heartbeat_ms: u32 = 5000
 }
 
+/// [stage] is a private fixed-mode screencast output. Changes to its mode
+/// take effect on restart so a running stream never changes format.
+@derive(std.Eq,std.Json)
+pub struct StageConfig {
+    pub enabled: bool = true
+    pub width: u32 = 1920
+    pub height: u32 = 1080
+    pub refresh_mhz: u32 = 60000
+    pub name: str = "BLEED-STAGE"
+}
+
 pub struct BleedConfig {
+    pub stage: StageConfig = StageConfig {}
     pub dvr: DvrConfig = DvrConfig {}
     pub layout: LayoutConfig = LayoutConfig {}
     pub decoration: DecorationConfig = DecorationConfig {}
@@ -611,6 +623,8 @@ priv fn config_command(tag: str, value: toml.Value, path: str) -> BleedAction fa
             return .Spawn { world_id, argv }
         }
         let field = match command {
+            "stage-add" | "stage-remove" => "win_id",
+            "freeze-world" | "thaw-world" => "world_id",
             "move-column-to-output" => "output_id",
             "switch-vt" => "vt",
             "set-night-light" => "kelvin",
@@ -625,6 +639,13 @@ priv fn config_command(tag: str, value: toml.Value, path: str) -> BleedAction fa
         return config_command(command, entries[0].value, path)?
     }
     match command {
+        "stage-add" => .StageAdd { win_id: action_id(value,path)? },
+        "stage-remove" => .StageRemove { win_id: action_id(value,path)? },
+        "freeze-world" | "thaw-world" => {
+            let world_id = action_id(value,path)?
+            if world_id < 2 { fail config_problem(path,"expected an Agent World") }
+            if command == "freeze-world" { .FreezeWorld { world_id } } else { .ThawWorld { world_id } }
+        }
         "emit" => .Emit { name: config_name(value, path)? },
         "save-scene" => .SaveScene { name: config_name(value, path)? },
         "restore-scene" => .RestoreScene { name: config_name(value, path)? },
@@ -845,6 +866,19 @@ pub fn parse_bleed_config(toml_text: str) -> BleedConfig fails { ConfigError } {
                     match hook.key {
                         "on_window_map" => cfg.hooks.on_window_map = .Some(config_name(hook.value, path)?),
                         "on_focus_change" => cfg.hooks.on_focus_change = .Some(config_name(hook.value, path)?),
+                        _ => fail unknown_field(path),
+                    }
+                }
+            }
+            "stage" => {
+                for item in config_table(e.value,"stage")? {
+                    let path = "stage.${item.key}"
+                    match item.key {
+                        "enabled" => cfg.stage.enabled = config_bool(item.value,path)?,
+                        "width" => cfg.stage.width = config_uint(item.value,path,320,7680)?,
+                        "height" => cfg.stage.height = config_uint(item.value,path,240,4320)?,
+                        "refresh_mhz" => cfg.stage.refresh_mhz = config_uint(item.value,path,1000,240000)?,
+                        "name" => cfg.stage.name = config_name(item.value,path)?,
                         _ => fail unknown_field(path),
                     }
                 }

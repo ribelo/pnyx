@@ -132,6 +132,7 @@ priv fn cast_draws(r: BleedRuntime, q: bwl.ScreencopyRequest) -> OutputDrawList 
 
 priv fn cast_pixels(mut r: BleedRuntime, q: bwl.ScreencopyRequest) -> Vec<u8>
     needs { Renderer, BleedVk } fails { ControlError, RendererError } {
+    if q.world == HUMAN && q.output == STAGE_OUTPUT && r.config.stage.enabled { return stage_pixels(mut r,q.r#region)? }
     let draws = cast_draws(r, q)?
     let scene = if q.world == HUMAN {
         virtual_scene(r,OutputId { raw: q.output.to_u64() },.Some(.Screencast)) ?? fail .InvalidDescriptor
@@ -228,6 +229,7 @@ priv fn reload_tick(mut cfg: ConfigReloader, now_ms: u64, readable: bool, connec
         banner = .Some(config_banner("Config agents.worlds: reserved socket '$name'"))
         return .Rejected
     }
+    next.stage = active.stage.clone()
     active = move next
     banner = .None
     .Applied
@@ -292,21 +294,24 @@ priv fn desktop_env(path: str, display: str) -> Vec<str> needs { std.sys.Env } {
     env
 }
 
-priv fn start_satellite(x: XwaylandSupervisor) -> std.sys.IoChild
+// systemd-run finds the user manager through the session's XDG_RUNTIME_DIR, so
+// only the satellite itself may see the directory of the World's sockets.
+priv fn satellite_command(world: u64, socket: str, display: str, fd: i32, scoped: bool) -> std.sys.Command {
+    let dir = std.path.parent(socket) ?? "/tmp"
+    std.sys.argv_command(scoped_spawn(scoped,world,["env", "XDG_RUNTIME_DIR=$dir", "xwayland-satellite", display.clone(), "-listenfd", "$fd"]))
+}
+
+priv fn start_satellite(x: XwaylandSupervisor, scoped: bool) -> std.sys.IoChild
     needs { BleedHw, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
     let fd = BleedHw.listener_dup(x.listener.borrow().raw_fd())
     if fd < 0 { fail std.sys.io_of(std.os.EIO, x.socket) }
     defer BleedHw.listener_close(fd)
-    let command = std.sys.argv_command(["xwayland-satellite", x.display.clone(), "-listenfd", "$fd"])
-    let env = desktop_env(x.wayland, "")
-    let dir = std.path.parent(x.socket) ?? "/tmp"
-    env.retain { v => !v.starts_with("XDG_RUNTIME_DIR=") }
-    env.push("XDG_RUNTIME_DIR=$dir")
-    command.env = .Some(move env)
+    let command = satellite_command(x.world, x.socket, x.display, fd, scoped)
+    command.env = .Some(desktop_env(x.wayland, ""))
     std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Inherit, own_group: true, reset_sigpipe: true })?
 }
 
-priv fn satellite_tick(mut x: XwaylandSupervisor, now_ms: u64, demand: bool, mut poller: std.sys.Poller)
+priv fn satellite_tick(mut x: XwaylandSupervisor, now_ms: u64, demand: bool, mut poller: std.sys.Poller,scoped: bool = false)
     needs { BleedHw, std.sys.Process, std.sys.Env, std.sys.Poll } {
     if (try x.child.pop_linear()) is .Ok(child) {
         if (child.try_wait() ?? .None).is_none() { x.child.push_linear(move child); return }
@@ -319,7 +324,7 @@ priv fn satellite_tick(mut x: XwaylandSupervisor, now_ms: u64, demand: bool, mut
         if !demand { return }
         std.sys.Poll.deregister(mut poller, x.listener.borrow().raw_fd()) ?? ()
     }
-    let child = start_satellite(x) catch {
+    let child = start_satellite(x,scoped) catch {
         std.sys.IoError { .. } => { satellite_failed(mut x.state, now_ms); return }
     }
     x.state.pid = .Some(child.pid())
@@ -353,7 +358,7 @@ priv fn service_tick(mut r: BleedRuntime, events: Vec<bwl.CompositorEvent>, mut 
     for x in move sockets {
         let token = X11_TOKEN + x.world
         let demand = events.any { e => e is .External { event } && event.token.raw == token }
-        satellite_tick(mut x, now, demand, mut poller)
+        if !r.c.world_suspended(bwl.WorldId { raw: x.world }) { satellite_tick(mut x, now, demand, mut poller,r.freezer_available) }
         r.satellites.push_linear(move x)
     }
     let readable = events.any { e => e is .External { event } && event.token == INOTIFY_TOKEN }

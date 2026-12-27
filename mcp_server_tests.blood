@@ -13,11 +13,11 @@ priv fn mcp_failure(name: str, args: str, mut state: ControlSimState) -> str nee
 
 test "the MCP catalog names every tool once and announces the server" {
     let tools = bleed_mcp_tools()?
-    assert [t.name.clone() for t in tools] == ["bleed_hello", "bleed_scene_graph", "bleed_batch", "bleed_set_window_status", "bleed_status", "bleed_windows", "bleed_shot", "bleed_input", "bleed_action", "bleed_actions", "bleed_input_batch", "bleed_wait", "bleed_clipboard_get", "bleed_clipboard_set", "bleed_takeover", "bleed_permissions", "bleed_dvr_list", "bleed_dvr_step", "bleed_dvr_stats", "bleed_dvr_frame", "bleed_events"]
+    assert [t.name.clone() for t in tools] == ["bleed_stage_set", "bleed_stage_add", "bleed_stage_remove", "bleed_stage_clear", "bleed_stage_status", "bleed_world_freeze", "bleed_world_thaw", "bleed_hello", "bleed_scene_graph", "bleed_batch", "bleed_set_window_status", "bleed_status", "bleed_windows", "bleed_shot", "bleed_input", "bleed_action", "bleed_actions", "bleed_input_batch", "bleed_wait", "bleed_clipboard_get", "bleed_clipboard_set", "bleed_takeover", "bleed_permissions", "bleed_dvr_list", "bleed_dvr_step", "bleed_dvr_stats", "bleed_dvr_frame", "bleed_events"]
     for t in tools {
         assert t.description is .Some(_)
         assert t.input_schema.as_str().contains(r#""additionalProperties":false"#)
-        let read_only = t.name == "bleed_hello" || t.name == "bleed_scene_graph" || t.name.starts_with("bleed_dvr_") || t.name == "bleed_actions" || t.name == "bleed_status" || t.name == "bleed_windows" || t.name == "bleed_shot" || t.name == "bleed_wait"
+        let read_only = t.name == "bleed_stage_status" || t.name == "bleed_hello" || t.name == "bleed_scene_graph" || t.name.starts_with("bleed_dvr_") || t.name == "bleed_actions" || t.name == "bleed_status" || t.name == "bleed_windows" || t.name == "bleed_shot" || t.name == "bleed_wait"
         assert t.annotations is .Some(a) && a.read_only_hint == .Some(read_only)
     }
     let _ = mcp.Catalog.new(tools: move tools)?
@@ -342,6 +342,56 @@ test "M22 common MCP dispatch forwards hello, scene_graph, batch and set_window_
                 assert check_mcp_json(handle_bleed_mcp_call("bleed_set_window_status",status,mut state)) == r#"{"changed":true}"#
                 let ask = handle_bleed_mcp_call("bleed_batch",r#"{"ops":[{"action":"ToggleFloating"}]}"#,mut state)
                 assert ask.is_error() && ask.structured.is_some()
+                worker.join()?
+            }
+        }
+    }
+}
+
+@timeout(secs: 30)
+test "M23 common MCP dispatch forwards every Stage and freeze tool and keeps an Agent's refusal" {
+    provide { std.sys.Unix.Live,std.sys.Net.Live,std.sys.SystemFs,std.sys.SystemEnv,std.tasks.PoolTasks,bwl.ScmSys,ControlFd } {
+        let dir = std.r#test.TempDir.with_prefix("mcp-stage")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("ctl")?
+        let listener = std.sys.Unix.listen(path,8)?
+        defer std.sys.Net.close_quiet(move listener)
+        // Tool, its arguments, and what they must look like on the socket.
+        let calls: Vec<(str,str)> = [
+            ("stage_set",r#"{"mode":"windows","win_ids":[7]}"#),("stage_add",r#"{"handle":"amber"}"#),("stage_remove",r#"{"win_id":7}"#),
+            ("stage_clear","{}"),("stage_status","{}"),("world_freeze",r#"{"world_id":2}"#),("world_thaw",r#"{"world_id":2}"#),
+        ]
+        let sent = calls.clone()
+        provide { ControlBackend.Socket(path) } {
+            scope {
+                let worker = fork {
+                    for i in 0..sent.len()+1 {
+                        let (method,params) = if i < sent.len() { sent[i].clone() } else { sent[5].clone() }
+                        let fd = std.sys.Unix.accept(listener)?
+                        defer std.sys.Net.close_quiet(move fd)
+                        let got = std.bytes.Bytes.new()
+                        let _ = std.sys.Net.recv(fd,mut got)?
+                        let line = got.to_str() ?? ""
+                        assert line.contains("\"method\":\"$method\"") && line.contains("\"params\":$params")
+                        let reply = std.bytes.Bytes.new()
+                        let id: jsonrpc.Id = .Int { value: 1 }
+                        if i == sent.len() { jsonrpc.encode_error_into(id,control_error_to_rpc(.InvalidParams { detail: "human control required" }),mut reply) }
+                        else if method.starts_with("stage") { jsonrpc.encode_result_into(id,StageStatus { config: StageConfig {},mode: "windows",win_ids: [7] },mut reply) }
+                        else { jsonrpc.encode_result_into(id,FreezeOutcome { world_id: 2,frozen: method == "world_freeze",partial: true },mut reply) }
+                        reply.push_byte('\n')
+                        std.sys.Net.send(fd,reply.to_str() ?? "")?
+                    }
+                }
+                let state = control_fixture()
+                // Without a compositor there is no simulation of these verbs.
+                for (method,params) in calls { assert mcp_failure("bleed_$method",params,mut state).contains("require a compositor socket") }
+                state.dvr_socket = .Some(path.clone())
+                for (method,params) in calls {
+                    let json = check_mcp_json(handle_bleed_mcp_call("bleed_$method",params,mut state))
+                    if method.starts_with("stage") { assert json.contains(r#""win_ids":[7]"#) && json.contains("BLEED-STAGE") }
+                    else { assert json.contains("\"frozen\":${method == "world_freeze"}") && json.contains(r#""partial":true"#) }
+                }
+                assert mcp_failure("bleed_world_freeze",r#"{"world_id":2}"#,mut state).contains("human control required")
                 worker.join()?
             }
         }

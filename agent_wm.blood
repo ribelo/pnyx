@@ -482,6 +482,7 @@ priv fn agent_scene(r: BleedRuntime, move input: SceneBuildInput) -> BuiltScene 
             if blocked {
                 scene.draws.rects.push(DrawRect { x: slot.x, y: slot.y, width: slot.w, height: slot.h, rgba8: BLOCKED_RGBA, z: z })
             } else {
+                scene.agent_bands.push((w.id,z))
                 scene.draws.quads.push(DrawQuad { x: slot.x, y: slot.y, width: slot.w, height: slot.h, buffer_id: w.buffer, opacity: 255, z: z })
             }
         }
@@ -500,6 +501,15 @@ priv fn agent_scene(r: BleedRuntime, move input: SceneBuildInput) -> BuiltScene 
             let rect = portal_rect(o,i,r.agents.portals.len())
             if rect.w == 0 || rect.h == 0 { continue }
             portal_frame(mut scene,portal.world_id,rect,r.agents.portal_target == .Some(win.id))
+            // Layer views are composited after SDF panels. Leave two pixels
+            // of the backing panel outside the view for its Presented border.
+            if input.redaction.is_none() && !r.keys.locked {
+                let z = scene.draws.next_z()
+                scene.draws.solid(padded(rect,2),BLOCKED_RGBA)
+                scene.agent_bands.push((win.id,z))
+                let _ = scene.portals.pop() ?? continue
+                scene.portals.push((portal.world_id,rect,scene.draws.next_z()))
+            }
         }
     }
     draw_hud(mut scene, banners)
@@ -612,6 +622,7 @@ priv fn guarded_input(mut ctx: AgentWorldCtx, id: WinId, payload: str) -> Option
 
 priv fn agent_input(mut r: BleedRuntime, world: u64, target: Option<WinId>, req: ControlInputRequest, guard: Option<PixelRect> = .None, record: bool = false, batch: bool = false)
     needs { BleedVk, bwl.SocketIo } fails { ControlError } {
+    require_awake(r,world)?
     if !r.config.agents.enabled || world == 1 { fail .UnknownWorld { world_id: world } }
     let .Some(i) = r.agents.visuals.find_index({ v => v.world == world }) else { fail .UnknownWorld { world_id: world } }
     if req is .Pause { .. } { fail .InvalidParams { detail: "pause requires input_batch" } }
@@ -866,6 +877,7 @@ priv fn check_action_principal(caller: u64, steps: [BleedAction]) fails { Contro
             .MoveDirection { .. } | .ToggleSplit | .SwapMaster |
             .IncMasterCount { .. } | .SetMasterFactor { .. } | .ToggleMinimize |
             .TogglePseudotile | .GroupCycle { .. } | .SwallowWindow { .. } |
+            .StageAdd { .. } | .StageRemove { .. } | .StageClear | .FreezeWorld { .. } | .ThawWorld { .. } |
             .DvrScrub { .. } | .DvrClose | .ResolvePermission { .. } | .SwitchVt { .. } | .PinPortal { .. } | .UnpinPortal { .. } | .Takeover | .Release | .EnterSubmap { .. } |
             .SetOutputHdr { .. } | .SetNightLight { .. } | .ExitSubmap | .RunScript { .. } => fail .InvalidParams { detail: "human control required" },
             .Spawn { world_id, .. } if world_id != caller => fail .UnknownWorld { world_id },
@@ -1094,7 +1106,14 @@ priv fn attach_agent_world(mut r: BleedRuntime, path: str, world: u64, mut polle
 /// Drop accepted peers as well as listeners, and whatever was asked for or
 /// granted: none of it may survive the World ID being reused.
 priv fn close_agent_world(mut r: BleedRuntime, world: u64, mut poller: std.sys.Poller, mut listeners: Vec<AgentListener>, mut peers: Vec<ControlPeer>)
-    needs { BleedVk, std.sys.Poll, std.sys.Fs, std.sys.Net, std.sys.Process, bwl.SocketIo, bwl.DmabufBackend } {
+    needs { CgroupFreezer, BleedVk, std.sys.Poll, std.sys.Fs, std.sys.Net, std.sys.Process, bwl.SocketIo, bwl.DmabufBackend } {
+    if r.stage is .World { world_id } && world_id == world { set_stage(mut r,.Empty) }
+    for w in r.windows.filter({ w => w.world == world }) { forget_stage_window(mut r,w.id) }
+    if r.c.world_suspended(bwl.WorldId { raw: world }) {
+        CgroupFreezer.kill_world(world)
+        let _ = r.c.set_world_suspended(bwl.WorldId { raw: world },false)
+        let _ = r.frozen_partial.remove(world)
+    }
     for socket in move std.mem.replace(mut listeners, Vec.new_linear<AgentListener>()) {
         if socket.world != world { listeners.push_linear(move socket) } else { close_agent_listener(move socket) }
     }
@@ -1136,7 +1155,7 @@ priv fn close_agent_world(mut r: BleedRuntime, world: u64, mut poller: std.sys.P
 /// lowest free ID. One that cannot open raises a banner, never ends the session.
 priv fn sync_agent_worlds(mut r: BleedRuntime, cfg: RuntimeConfig, dir: str, mut poller: std.sys.Poller,
     mut listeners: Vec<AgentListener>, mut peers: Vec<ControlPeer>)
-    needs { BleedVk, std.sys.Env, DesktopServices, std.sys.Poll, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process, bwl.SocketIo, bwl.DmabufBackend } {
+    needs { CgroupFreezer, BleedVk, std.sys.Env, DesktopServices, std.sys.Poll, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process, bwl.SocketIo, bwl.DmabufBackend } {
     if r.agents.queue.changed {
         save_agent_grants(mut r.agents.queue, r.worlds) catch {
             std.sys.IoError { .. } => {
