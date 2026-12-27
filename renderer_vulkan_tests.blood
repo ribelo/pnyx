@@ -587,3 +587,113 @@ test "M12 RTX wide DMA-BUF modifier roundtrips and PQ scanout pixels" {
         }
     } }
 }
+
+test "M24 graveyard keeps released client through snapshot, pinned pool targets never recycle" {
+    provide { std.Unsafe } { provide { std.sys.Host,bgpu_vk.Driver,BleedHw,std.sys.Threads.Live,BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle) } {
+            let state = RendererState.new([])?
+            let base = vk_counts(handle)
+            let pixels = Vec.filled<u8>(16384,255)
+            vk_status(BleedVk.import_shm(handle.raw(),77,64,64,pixels))?
+            begin_frame_graveyard(handle)?
+            bwl.DmabufBackend.release_buffer(bwl.DmabufId { raw: 77 })
+            assert vk_counts(handle).live_images == base.live_images+1
+            assert bwl.DmabufBackend.readback_rgba(bwl.DmabufId { raw: 77 },64,64)? == pixels
+            let before = vk_counts(handle)
+            flush_graveyard(handle)?
+            assert vk_counts(handle).live_images+1 == before.live_images
+            assert (try bwl.DmabufBackend.readback_rgba(bwl.DmabufId { raw: 77 },64,64)).is_err()
+            let key = LayerTexKey { source: .Window(1),width: 64,height: 64,max_fps: 0,redaction: .None }
+            let layer = plan_frame(FramePlanInput { layer: .Some(key),tap: .Canonical })
+            let pinned = handle.execute_graph(layer,graph_solid(64,64,0xff0000ff))?.levels[0]
+            pin_target(handle,pinned)?
+            vk_status(BleedVk.dvr_configure(handle.raw(),7,16384))?
+            for _ in 0..110 {
+                let other = handle.execute_graph(layer,graph_solid(64,64,0x0000ffff))?.levels[0]
+                assert other != pinned
+            }
+            assert vk_counts(handle).dvr_thumbnails == 48 && vk_counts(handle).layer_targets == 2
+            let cap = handle.capture_layer(pinned,64,64)?
+            assert BleedVk.poll(cap.fence_fd,5000)
+            assert cap.read_rgba8()?[0] == 255
+            cap.close_fds()
+            unpin_target(handle,pinned)?
+            handle.inject_device_lost()
+            Renderer.reset_device(mut state)?
+            assert vk_counts(handle) == RendererCounters { device_gen: 2,last_shm_upload_bytes: 16384,..base }
+        }
+    } }
+}
+
+priv fn dvr_rss() -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let parts = std.sys.Fs.read_text("/proc/self/statm")?.split(" ")
+    std.num.parse_u64(parts[1])?*4096
+}
+
+test "M24 1000 continuous dual slot DVR captures per GPU, flat live allocations and exact scrubbing" {
+    provide { std.Unsafe } { provide { std.sys.Host,bgpu_vk.Driver,BleedHw,std.sys.Threads.Live,BleedVk.Pure } {
+        for software in [false,true] {
+            let handle = RendererHandle.open_vulkan(software)?
+            defer RendererHandle.close_vulkan(move handle)
+            let name = handle.device_name()?
+            let base = vk_counts(handle)
+            let spec = DvrFormat { width: 1280,height: 800 }
+            let key = LayerTexKey { source: .Window(7),width: spec.width,height: spec.height,max_fps: 0,redaction: .None }
+            let plan = plan_frame(FramePlanInput { layer: .Some(key),tap: .Canonical,mip_levels: 1 })
+            let draws = graph_solid(1280,800,0x112233ff)
+            let a = handle.execute_graph(plan,draws)?
+            pin_target(handle,a.levels[0])?
+            pin_target(handle,a.levels[1])?
+            draws.rects.push(DrawRect { x: 1278,y: 798,width: 2,height: 2,rgba8: 0xff0000ff,z: 1 })
+            draws.header.rect_count = 2
+            let b = handle.execute_graph(plan,draws)?
+            let c = dvr_enable(handle,dvr_new(7,32)?)?
+            let warm = vk_counts(handle)
+            assert warm.live_staging == 2 && warm.dvr_thumbnails == 48
+            let rss: u64 = 0
+            let decoded = Vec.with_capacity<u8>(4096000)
+let t0 = std.sys.Clock.now()
+            for pair in 0..564 {
+                if pair == 64 { rss = dvr_rss()? }
+                assert dvr_submit(handle,mut c,a,spec,dvr_mark(pair*2))?
+                assert dvr_submit(handle,mut c,b,spec,dvr_mark(pair*2+1))?
+                assert !dvr_submit(handle,mut c,b,spec,dvr_mark(0))?
+                for j in 0..2 {
+                    let start = std.sys.Clock.now()
+                    let seq = loop {
+                        if dvr_collect(handle,mut c)? is .Some(n) { break n }
+                        assert std.sys.Clock.now()-start < 5_000_000_000
+                    }
+                    assert seq == pair*2+j+1
+                    assert c.pixels[4095996] == (if j == 0 { 17 } else { 255 })
+                    if pair%64 == 0 {
+                        assert dvr_decode_frame(mut c.ring,seq,mut decoded)? == spec
+                        assert decoded == c.pixels
+                    }
+                    assert vk_counts(handle) == warm
+                }
+            }
+            std.sys.Stdio.eprintln("$name 1128 captures ns=${std.sys.Clock.now()-t0}"); let after = dvr_rss()?
+            let delta = after.to_i64()-rss.to_i64()
+            std.sys.Stdio.eprintln("DVR $name captures=1000 rss_before=$rss rss_after=$after delta=$delta counters=$warm")
+            assert c.hot.len() == 48 && c.ring.stats.count == 1128
+            let (_,thumb) = c.hot[47]
+            let cap = handle.capture_layer(thumb,640,400)?
+            assert BleedVk.poll(cap.fence_fd,5000)
+            assert cap.read_rgba8()?[0] == 17
+            cap.close_fds()
+            assert dvr_submit(handle,mut c,a,spec,dvr_mark(1128))?
+            handle.inject_device_lost()
+            vk_status(vk_reset(handle))?
+            assert vk_counts(handle) == RendererCounters { device_gen: 2,..base }
+            assert dvr_decode_frame(mut c.ring,1128,mut decoded)? == spec && decoded[4095996] == 255
+            let rebuilt = handle.execute_graph(plan,draws)?
+            assert dvr_submit(handle,mut c,rebuilt,spec,dvr_mark(1129))?
+            assert c.pending.len() == 1 && c.hot.is_empty() && vk_counts(handle).dvr_thumbnails == 48
+            dvr_purge_capture(handle,mut c)?
+            assert c.ring.stats.count == 0 && c.pending.is_empty() && vk_counts(handle).dvr_thumbnails == 0
+        }
+    } }
+}

@@ -110,6 +110,10 @@ priv struct VkGpu {
     priv device: VkDevice = VkDevice {}
     priv frames: Vec<VkBatch> = []
     priv resources: ResourcePool = ResourcePool {}
+    priv dvrs: Vec<VkDvr> = []
+    priv hot_serial: u64 = 0x8000000000000000
+    priv graveyard: Vec<u64> = []
+    priv deferring: bool = false
     priv graph_batch: VkBatch = VkBatch {}
     priv shader_slot: EffectSlot = .Post
     priv shader_path: str = ""
@@ -715,7 +719,7 @@ priv fn vk_record(v: VkDevice, cmd: bgpu_vk.CommandBuffer, out: VkOutput, items:
     let prev = bgpu_vk.DescriptorSet {}
     let sx = 2.0f32 / vp.width
     let sy = 2.0f32 / vp.height
-    let push = Vec.filled<f32>(32, 0.0)
+    let push: [f32;32] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
     defer bgpu_vk.keep(push)
     let bound = standard
     for item in items {
@@ -910,6 +914,8 @@ priv fn vk_shutdown(mut s: VkSession) needs { bgpu_vk.Driver } {
     if s.r.device.d.handle.is_null() { return }
     let v = std.mem.replace(mut s.r.device, VkDevice {})
     if !was_lost { v.d.device_wait_idle() catch { e => bgpu_vk.print_error("wait idle: ${e.result.name()}\n") } }
+    for dvr in s.r.dvrs { vk_drop_dvr(v,dvr) }
+    s.r.dvrs.clear()
     vk_drop_batch(v.d, s.r.graph_batch)
     s.r.graph_batch = VkBatch {}
     for target in s.r.resources.targets { vk_drop_image(v,target.out.gpu) }
@@ -1089,6 +1095,9 @@ priv struct PoolTarget {
     priv tap: CaptureTap
     priv age: u64
     priv scratch: bool = false
+    priv pinned: bool = false
+    priv produced: u64 = 0
+    priv mip: u64 = 0
     priv source: Option<(OutputDrawList,u32)> = .None
 }
 priv struct ResourcePool {
@@ -1107,6 +1116,7 @@ priv fn vk_trim(mut r: VkGpu, budget: u64) needs { bgpu_vk.Driver } fails { bgpu
         let oldest = r.resources.age
         let index = r.resources.targets.len()
         for i in 0..r.resources.targets.len() {
+            if r.resources.targets[i].pinned { continue }
             let age = r.resources.targets[i].age
             if age < oldest { oldest = age; index = i }
         }
@@ -1124,7 +1134,7 @@ priv fn vk_acquire(mut r: VkGpu, kind: TargetClass, w: u32, h: u32, tap: Capture
     // not the object: age still fences destruction until the next graph.
     for t in mut r.resources.targets {
         let free = t.age != r.resources.age || (t.scratch && t.out.id != source)
-        if free && t.out.spec.format == format && t.kind == kind && t.key == key && t.tap == tap && t.out.spec.w == w && t.out.spec.h == h {
+        if !t.pinned && free && t.out.spec.format == format && t.kind == kind && t.key == key && t.tap == tap && t.out.spec.w == w && t.out.spec.h == h {
             t.age = r.resources.age
             t.scratch = kind == .Blur
             return t.out.clone()
@@ -1147,6 +1157,10 @@ priv fn vk_acquire(mut r: VkGpu, kind: TargetClass, w: u32, h: u32, tap: Capture
 }
 priv fn vk_resolve(mut r: VkGpu, id: ResId) -> VkOutput fails { VkFault } {
     if id.device_gen != r.generation { fail VkFault { code: 4 } }
+    if id.serial >= 0x8000000000000000 {
+        for dvr in r.dvrs { for out in dvr.hot { if out.ready && out.id == id.serial { return out.clone() } } }
+        fail VkFault { code: 4 }
+    }
     for t in mut r.resources.targets {
         if t.out.id == id.serial && t.out.ready {
             t.age = r.resources.age
@@ -1535,6 +1549,8 @@ priv fn vk_execute(mut r: VkGpu, graph: FrameGraph, draws: OutputDrawList, mut r
     for target in mut r.resources.targets {
         let .Some(level) = result.levels.find_index({ id => id.serial == target.out.id }) else { continue }
         target.out.ready = true
+        target.produced = r.resources.age
+        target.mip = level
         if graph.layer.is_some() { target.source = .Some((draws.clone(),level.to_u32())) }
     }
     if graph.tap == .Presented && graph.layer.is_none() {
@@ -1580,4 +1596,133 @@ priv fn vk_replay(mut s: VkSession, output: u64) needs { bgpu_vk.Driver,BleedHw,
     let sent = GraphResult {}
     vk_execute(mut s.r,graph,draws,mut sent)?
     BleedHw.fd_close(sent.sync_fd)
+}
+
+// A world owns two independent command buffers in one resettable pool. Neither
+// submission nor polling waits for a fence. The graphics queue orders the mip
+// draw and readback with later graph writes, including pooled image reuse.
+priv struct VkDvrSlot {
+    priv batch: VkBatch = VkBatch {}
+    priv staging: VkStaging = VkStaging {}
+    priv bytes: u64 = 0
+    priv hot: u64 = 0
+}
+priv struct VkDvr {
+    priv world: u64
+    priv capacity: u64
+    priv pool: bgpu_vk.CommandPool = bgpu_vk.CommandPool {}
+    priv slots: Vec<VkDvrSlot> = []
+    priv hot: Vec<VkOutput> = []
+    priv cursor: u64 = 0
+    priv head: u64 = 0
+    priv pending: u64 = 0
+}
+priv fn vk_drop_dvr(v: VkDevice, dvr: VkDvr) needs { bgpu_vk.Driver } {
+    if !dvr.pool.is_null() { v.d.destroy_command_pool(dvr.pool) }
+    for slot in dvr.slots {
+        vk_drop_staging(v.d,slot.staging)
+        vk_drop_batch(v.d,slot.batch)
+    }
+    for out in dvr.hot { vk_drop_image(v,out.gpu) }
+}
+priv fn vk_dvr_configure(mut r: VkGpu, world: u64, capacity: u64) needs { bgpu_vk.Driver, BleedHw } fails { bgpu_vk.Error, VkFault } {
+    if r.lost { fail VkFault { code: VK_LOST } }
+    if capacity > 64*DVR_MIB { fail VkFault { code: 4 } }
+    if r.dvrs.find_index({ d => d.world == world }) is .Some(i) {
+        if r.dvrs[i].capacity == capacity { return }
+        r.device.d.queue_wait_idle(r.device.queue)?
+        let old = r.dvrs.swap_remove(i) ?? fail VkFault { code: 4 }
+        vk_drop_dvr(r.device,old)
+    }
+    if capacity == 0 { return }
+    let dvr = VkDvr { world,capacity }
+    errdefer vk_drop_dvr(r.device,dvr)
+    let d = r.device.d
+    dvr.pool = d.create_command_pool(bgpu_vk.CommandPoolCreateInfo { queue_family_index: r.device.family,
+        flags: bgpu_vk.CommandPoolCreateFlags.RESET_COMMAND_BUFFER })?
+    let cmds = [bgpu_vk.CommandBuffer {},bgpu_vk.CommandBuffer {}]
+    d.allocate_command_buffers(bgpu_vk.CommandBufferAllocateInfo { command_pool: dvr.pool, command_buffer_count: 2 },mut cmds)?
+    for i in 0..2 {
+        dvr.slots.push(VkDvrSlot { staging: vk_staging(r.device,capacity,true)? })
+        dvr.slots[i].batch.cmd = cmds[i]
+        dvr.slots[i].batch.fence = d.create_fence(bgpu_vk.FenceCreateInfo {})?
+    }
+    let spec = VkSpec { w: 640,h: 400,offscreen: true }
+    for _ in 0..48 {
+        let gpu = vk_image(r.device,spec,r.device.bilinear)?
+        dvr.hot.push(VkOutput { id: 0,spec,gpu })
+    }
+    r.dvrs.push(move dvr)
+}
+
+priv fn vk_dvr_submit(v: VkDevice, mut slot: VkDvrSlot, dst: VkOutput, src: VkOutput, mip: VkOutput)
+    needs { bgpu_vk.Driver } fails { bgpu_vk.Error } {
+    let cmd = slot.batch.cmd
+    v.d.reset_command_buffer(cmd,bgpu_vk.CommandBufferResetFlags {})?
+    v.d.reset_fences([slot.batch.fence])?
+    v.d.begin_command_buffer(cmd,bgpu_vk.CommandBufferBeginInfo { flags: bgpu_vk.CommandBufferUsageFlags.ONE_TIME_SUBMIT })?
+    vk_pass(v,cmd,dst,[vk_texture(mip,vk_full(640,400),0)])
+    let sampled = bgpu_vk.ImageLayout.SHADER_READ_ONLY_OPTIMAL
+    let transfer = bgpu_vk.ImageLayout.TRANSFER_SRC_OPTIMAL
+    vk_transition(v.d,cmd,src.gpu.image,sampled,transfer)
+    v.d.cmd_copy_image_to_buffer(cmd,src.gpu.image,transfer,slot.staging.buffer,[vk_copy(0,0,src.spec.w,src.spec.h)])
+    vk_transition(v.d,cmd,src.gpu.image,transfer,sampled)
+    let bars = [bgpu_vk.MemoryBarrier2 { src_stage_mask: bgpu_vk.PipelineStageFlags2.TRANSFER, src_access_mask: bgpu_vk.AccessFlags2.TRANSFER_WRITE,
+        dst_stage_mask: bgpu_vk.PipelineStageFlags2.HOST, dst_access_mask: bgpu_vk.AccessFlags2.HOST_READ }]
+    defer bgpu_vk.keep(bars)
+    let dep = bgpu_vk.DependencyInfo {}
+    dep.set_memory_barriers(bars)
+    v.d.cmd_pipeline_barrier2(cmd,dep)
+    let _ = vk_queue(v,mut slot.batch,false)?
+}
+
+// Accept only a level 0/1 pair produced together by the Canonical layer graph.
+priv fn vk_dvr_enqueue(mut r: VkGpu, world: u64, base: ResId, level: ResId, spec: DvrFormat) -> bool
+    needs { bgpu_vk.Driver } fails { bgpu_vk.Error, VkFault } {
+    if r.lost { fail VkFault { code: VK_LOST } }
+    let .Some(i) = r.dvrs.find_index({ d => d.world == world }) else { fail VkFault { code: 4 } }
+    if r.dvrs[i].pending == 2 { return false }
+    let .Some(a) = r.resources.targets.find_index({ t => t.out.id == base.serial && t.tap == .Canonical && t.kind == .Layer }) else { fail VkFault { code: 4 } }
+    let .Some(b) = r.resources.targets.find_index({ t => t.out.id == level.serial && t.tap == .Canonical && t.kind == .Layer }) else { fail VkFault { code: 4 } }
+    if r.resources.targets[a].key != r.resources.targets[b].key || r.resources.targets[a].produced != r.resources.targets[b].produced ||
+        r.resources.targets[a].mip != 0 || r.resources.targets[b].mip != 1 { fail VkFault { code: 4 } }
+    let src = vk_resolve(mut r,base)?
+    let mip = vk_resolve(mut r,level)?
+    let bytes = src.spec.w.to_u64()*src.spec.h.to_u64()*4
+    if bytes > r.dvrs[i].capacity || src.spec.w != spec.width || src.spec.h != spec.height ||
+        src.spec.format != bgpu_vk.Format.R8G8B8A8_UNORM { fail VkFault { code: 4 } }
+    let j = (r.dvrs[i].head+r.dvrs[i].pending)%2
+    let k = r.dvrs[i].cursor
+    let dst = r.dvrs[i].hot[k].clone()
+    vk_dvr_submit(r.device,mut r.dvrs[i].slots[j],dst,src,mip)?
+    r.dvrs[i].slots[j].hot = k
+    r.dvrs[i].slots[j].bytes = bytes
+    r.dvrs[i].hot[k].ready = false
+    r.dvrs[i].cursor = (k+1)%48
+    r.dvrs[i].pending += 1
+    true
+}
+
+priv fn vk_dvr_poll(mut r: VkGpu, world: u64, mut pixels: [u8], mut thumb: ResId) -> bool
+    needs { bgpu_vk.Driver } fails { bgpu_vk.Error, VkFault } {
+    if r.lost { fail VkFault { code: VK_LOST } }
+    let .Some(i) = r.dvrs.find_index({ d => d.world == world }) else { fail VkFault { code: 4 } }
+    if r.dvrs[i].pending == 0 { return false }
+    let j = r.dvrs[i].head
+    let bytes = r.dvrs[i].slots[j].bytes
+    if pixels.len() != bytes { fail VkFault { code: 4 } }
+    let fence = r.dvrs[i].slots[j].batch.fence
+    if r.device.d.get_fence_status(fence)? != bgpu_vk.VkResult.SUCCESS { return false }
+    let staging = r.dvrs[i].slots[j].staging
+    r.device.d.invalidate_mapped_memory_ranges([bgpu_vk.MappedMemoryRange { memory: staging.memory, size: bgpu_vk.WHOLE_SIZE }])?
+    staging.mapped.download_u8(mut pixels)
+    let k = r.dvrs[i].slots[j].hot
+    r.hot_serial += 1
+    r.dvrs[i].hot[k].id = r.hot_serial
+    r.dvrs[i].hot[k].ready = true
+    thumb = ResId { serial: r.hot_serial,device_gen: r.generation }
+    r.dvrs[i].slots[j].batch.pending = false
+    r.dvrs[i].head = (j+1)%2
+    r.dvrs[i].pending -= 1
+    true
 }

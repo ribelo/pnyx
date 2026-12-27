@@ -20,6 +20,13 @@ pub service BleedVk {
     priv fn import_shm(raw: u64, id: u64, width: u32, height: u32, pixels: [u8]) -> i32
     fn import_dmabuf(raw: u64, id: u64, width: u32, height: u32, fourcc: u32, modifier: u64,
         usage: u32, fd: i32, stride: u32, offset: u32, allocation_bytes: u64) -> i32
+    fn pin_target(raw: u64, id: ResId, pinned: bool) -> i32
+    fn begin_frame_graveyard(raw: u64) -> i32
+    fn flush_graveyard(raw: u64) -> i32
+    fn release_client(raw: u64, id: u64) -> i32
+    fn dvr_configure(raw: u64, world: u64, capacity: u64) -> i32
+    fn dvr_submit(raw: u64, world: u64, base: ResId, mip: ResId, spec: DvrFormat, mut accepted: bool) -> i32
+    fn dvr_poll(raw: u64, world: u64, mut pixels: [u8], mut thumb: ResId, mut ready: bool) -> i32
     fn retire(raw: u64, id: u64) -> i32
     priv fn submit(raw: u64, header: OutputDrawHeader, rects: [DrawRect], quads: [DrawQuad],
         glyphs: [HudGlyphQuad], mut fd: i32) -> i32
@@ -229,6 +236,85 @@ priv layer BleedVk.Driver: BleedVk needs { VkDisk, bgpu_vk.Driver, BleedHw, std.
             }
         }
     }
+    fn pin_target(raw: u64, id: ResId, pinned: bool) -> i32 {
+        vk_use(table,raw) { mut s =>
+            if s.r.lost { return VK_LOST }
+            if s.r.generation != id.device_gen { return 4 }
+            for t in mut s.r.resources.targets {
+                if t.out.id == id.serial && t.out.ready { t.pinned = pinned; return 0 }
+            }
+            4i32
+        }
+    }
+    fn begin_frame_graveyard(raw: u64) -> i32 {
+        vk_use(table,raw) { mut s =>
+            if s.r.deferring { return 4 }
+            s.r.deferring = true
+            0i32
+        }
+    }
+    fn flush_graveyard(raw: u64) -> i32 {
+        vk_use(table,raw) { mut s =>
+            try {
+                s.r.deferring = false
+                while !s.r.graveyard.is_empty() {
+                    let id = s.r.graveyard[s.r.graveyard.len()-1]
+                    vk_retire(mut s.r,id)?
+                    let _ = s.r.graveyard.pop() ?? break
+                }
+                0i32
+            } catch {
+                VkFault { code } => code,
+                bgpu_vk.Error { result } => vk_code(result),
+            }
+        }
+    }
+    fn release_client(raw: u64, id: u64) -> i32 {
+        vk_use(table,raw) { mut s =>
+            try {
+                if s.r.deferring {
+                    if vk_lookup(s.r,id).is_some() && !s.r.graveyard.contains(id) { s.r.graveyard.push(id) }
+                } else { vk_retire(mut s.r,id)? }
+                0i32
+            } catch {
+                VkFault { code } => code,
+                bgpu_vk.Error { result } => vk_code(result),
+            }
+        }
+    }
+    fn dvr_configure(raw: u64, world: u64, capacity: u64) -> i32 {
+        vk_use(table,raw) { mut s =>
+            try {
+                vk_dvr_configure(mut s.r,world,capacity)?
+                0i32
+            } catch {
+                VkFault { code } => code,
+                bgpu_vk.Error { result } => vk_code(result),
+            }
+        }
+    }
+    fn dvr_submit(raw: u64, world: u64, base: ResId, mip: ResId, spec: DvrFormat, mut accepted: bool) -> i32 {
+        vk_use(table,raw) { mut s =>
+            try {
+                accepted = vk_dvr_enqueue(mut s.r,world,base,mip,spec)?
+                0i32
+            } catch {
+                VkFault { code } => code,
+                bgpu_vk.Error { result } => vk_code(result),
+            }
+        }
+    }
+    fn dvr_poll(raw: u64, world: u64, mut pixels: [u8], mut thumb: ResId, mut ready: bool) -> i32 {
+        vk_use(table,raw) { mut s =>
+            try {
+                ready = vk_dvr_poll(mut s.r,world,mut pixels,mut thumb)?
+                0i32
+            } catch {
+                VkFault { code } => code,
+                bgpu_vk.Error { result } => vk_code(result),
+            }
+        }
+    }
     fn retire(raw: u64, id: u64) -> i32 {
         vk_use(table, raw) { mut s =>
             try { vk_retire(mut s.r, id)?; 0i32 } catch {
@@ -348,6 +434,14 @@ priv layer BleedVk.Driver: BleedVk needs { VkDisk, bgpu_vk.Driver, BleedHw, std.
             c.last_shm_upload_bytes = s.r.last_shm_upload
             c.live_staging = s.pending
             c.live_bytes = s.staging_bytes
+            for dvr in s.r.dvrs {
+                for slot in dvr.slots { c.live_staging += 1; c.live_bytes += slot.staging.allocation }
+                for out in dvr.hot {
+                    c.add_image(out.gpu)
+                    c.dvr_thumbnails += 1
+                    c.dvr_bytes += out.gpu.allocation
+                }
+            }
             c.live_fds = s.pending * 2
             c.live_syncobjs = s.pending
             count_exports(mut c, s.exports)
@@ -552,4 +646,70 @@ pub fn RendererHandle.admit_shader(handle: RendererHandle, def: EffectDef, budge
     trial_accept(q) ?? fail .InvalidDescriptor
     vk_status(status)?
     ns
+}
+
+priv fn pin_target(handle: RendererHandle, id: ResId) needs { BleedVk } fails { RendererError } {
+    vk_status(BleedVk.pin_target(handle.raw(),id,true))?
+}
+priv fn unpin_target(handle: RendererHandle, id: ResId) needs { BleedVk } fails { RendererError } {
+    vk_status(BleedVk.pin_target(handle.raw(),id,false))?
+}
+priv fn begin_frame_graveyard(handle: RendererHandle) needs { BleedVk } fails { RendererError } {
+    vk_status(BleedVk.begin_frame_graveyard(handle.raw()))?
+}
+priv fn flush_graveyard(handle: RendererHandle) needs { BleedVk } fails { RendererError } {
+    vk_status(BleedVk.flush_graveyard(handle.raw()))?
+}
+
+/// The two pending bookmarks stay in submission order, even when both fences
+/// signal together. Compression runs outside the Vulkan session mutex.
+priv struct DvrCapture {
+    priv ring: DvrRing
+    priv pixels: Vec<u8>
+    priv pending: Vec<(DvrFormat,DvrBookmark)> = []
+    priv hot: Vec<(u64,ResId)> = []
+    priv generation: u64 = 0
+}
+priv fn dvr_enable(handle: RendererHandle, move ring: DvrRing) -> DvrCapture needs { BleedVk } fails { RendererError } {
+    let capacity = ring.prev.len()
+    vk_status(BleedVk.dvr_configure(handle.raw(),ring.world_id,capacity))?
+    DvrCapture { ring: move ring, pixels: Vec.filled(capacity,0), generation: vk_counts(handle).device_gen,
+        pending: Vec.with_capacity(2),hot: Vec.with_capacity(48) }
+}
+priv fn dvr_submit(handle: RendererHandle, mut c: DvrCapture, graph: GraphResult, spec: DvrFormat, move mark: DvrBookmark) -> bool
+    needs { BleedVk } fails { RendererError } {
+    if graph.levels.len() < 2 || mark.world_id != c.ring.world_id { fail .InvalidDescriptor }
+    if graph.device_gen != c.generation {
+        c.pending.clear()
+        c.hot.clear()
+        vk_status(BleedVk.dvr_configure(handle.raw(),c.ring.world_id,c.pixels.len()))?
+        c.generation = graph.device_gen
+    }
+    let accepted = false
+    vk_status(BleedVk.dvr_submit(handle.raw(),mark.world_id,graph.levels[0],graph.levels[1],spec,mut accepted))?
+    if accepted { c.pending.push((spec,move mark)) }
+    accepted
+}
+priv fn dvr_collect(handle: RendererHandle, mut c: DvrCapture) -> Option<u64> needs { BleedVk } fails { RendererError, DvrError } {
+    if c.pending.is_empty() { return .None }
+    let (spec,_) = c.pending[0]
+    let size = spec.width.to_u64()*spec.height.to_u64()*4
+    let thumb = ResId { device_gen: 0,serial: 0 }
+    let ready = false
+    let dst = c.pixels.items.slice_mut(0,size)
+    vk_status(BleedVk.dvr_poll(handle.raw(),c.ring.world_id,mut dst,mut thumb,mut ready))?
+    if !ready { return .None }
+    let (_,mark) = c.pending.swap_remove(0) ?? fail DvrError.Missing
+    let seq = dvr_record_frame(mut c.ring,spec,c.pixels[0..size],move mark)?
+    if c.hot.len() == 48 { let _ = c.hot.remove(0) ?? fail DvrError.Missing }
+    c.hot.push((seq,thumb))
+    .Some(seq)
+}
+priv fn dvr_purge_capture(handle: RendererHandle, mut c: DvrCapture) needs { BleedVk } fails { RendererError } {
+    dvr_purge_world(mut c.ring)
+    c.pending.clear()
+    c.hot.clear()
+    c.generation = 0
+    for b in mut c.pixels { b = 0 }
+    vk_status(BleedVk.dvr_configure(handle.raw(),c.ring.world_id,0))?
 }

@@ -1,0 +1,142 @@
+namespace bleed
+
+priv fn dvr_mark(t: u64, kind: DvrKind = .Damage) -> DvrBookmark {
+    DvrBookmark { world_id: 7, t_ns: t, kind, journal_ordinal: .Some(t), action_name: .Some("click"),
+        win_id: .Some(42), handle: .Some("win42"), cursor: .Some((17,18)), damage: .Some(vk_full(64,64)) }
+}
+
+// A dark editor, gutter, alternating lines and dense anti-aliased glyph strokes.
+priv fn dvr_ui() -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(4096000)
+    for y in 0..800 {
+        for x in 0..1280 {
+            let line = y/19
+            let cell = x/9
+            let ink = ((cell*251+line*113)%743+3)*(x%9+1)*(y%19+3)%37
+            let c: u32 = if y < 36 || x < 187 { 0x383845ff } else if x%9 < 7 && y%19 > 4 && y%19 < 17 && cell < 48+line*29%84 && ink < 17 {
+                if ink < 5 { 0x858597ff } else if cell%13 < 5 { 0xdbab91ff } else { 0xc3c3d0ff }
+            } else if line%2 == 0 { 0x282834ff } else { 0x262631ff }
+            b.push_u32_be(c)
+        }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "DVR zstd reused scratch UI key and 5 percent XOR delta" {
+    provide { std.sys.Host } {
+        let pixels = dvr_ui()
+        let edited = pixels.clone()
+        for y in 0..64 { for x in 192..1024 {
+            let i = (y*1280+x)*4
+            if x%9 < 7 && y%19 < 13 { edited[i] = pixels[i+1280*4] }
+if y == 43 { edited[i+2] ^= 32 }
+        } }
+        let bits = Vec.filled<u8>(33,0)
+        let diff: Vec<u8> = []
+        assert dvr_diff(DvrFormat { width: 1280, height: 800 },pixels,edited,mut bits,mut diff) == 13
+        let scratch = std.compress.zstd.CompressScratch.new()
+        let out = Vec.with_capacity<u8>(4200000)
+        for input in [pixels.view_of(),diff.view_of()] {
+            out.clear()
+            let _ = std.compress.zstd.compress_with_scratch_into(input,mut scratch,mut out)
+            let start = std.sys.Clock.now()
+            for _ in 0..10 {
+                out.clear()
+                let _ = std.compress.zstd.compress_with_scratch_into(input,mut scratch,mut out)
+            }
+            let ns = (std.sys.Clock.now()-start)/10
+            std.sys.Stdio.eprintln("DVR zstd raw=${input.len()} packed=${out.len()} mean_ns=$ns")
+        }
+    }
+}
+
+test "DVR 20x13 partial bottom row, dirty majority, format and resolution boundaries" {
+    let r = dvr_new(7,32)?
+    let s = DvrFormat { width: 1280, height: 800 }
+    assert dvr_tile_count(s) == 260 && dvr_tile(s,259) == (3937024,256,32)
+    let pixels = dvr_ui()
+    let out: Vec<u8> = []
+    for i in 0..5 {
+        pixels[4095999-i] = i.to_u8()
+        let seq = dvr_record_frame(mut r,s,pixels,dvr_mark(i))?
+        assert dvr_decode_frame(mut r,seq,mut out)? == s && out == pixels
+        assert r.stats.gops == 1
+    }
+    let zero = Vec.filled<u8>(4096000,0)
+    let _ = dvr_record_frame(mut r,s,zero,dvr_mark(5))?
+    let small = DvrFormat { width: 1024, height: 768 }
+    let _ = dvr_record_frame(mut r,small,zero[0..3145728],dvr_mark(6))?
+    let _ = dvr_record_frame(mut r,s,zero,dvr_mark(7))?
+    let _ = dvr_record_frame(mut r,DvrFormat { scale: 150,..s },zero,dvr_mark(8))?
+    let _ = dvr_record_frame(mut r,DvrFormat { scale: 150,format: 1,..s },zero,dvr_mark(9))?
+    assert r.stats.gops == 6
+    assert dvr_decode_frame(mut r,7,mut out)? == small && out.len() == 3145728
+    r.entries[1].digest[0] ^= 1
+    assert (try dvr_decode_frame(mut r,5,mut out)).is_err()
+}
+
+test "DVR 64 entry cap, index wrap, class clocks, bookmarks and purge" {
+    let r = dvr_new(7,32,4)?
+    let s = DvrFormat { width: 1, height: 1 }
+    for i in 0..=DVR_INDEX {
+        let _ = dvr_record_frame(mut r,s,[0,0,0,255],dvr_mark(i,if i%3 == 0 { .PreAction } else { .Damage }))?
+        if i == 63 { assert r.gop_len == 64 }
+        if i == 64 { assert r.gop_len == 1 }
+    }
+    let stats = dvr_stats(r)
+    assert stats.evicted_before_seq == 65 && stats.count == DVR_INDEX-63
+    let list = dvr_list(r,65,[.PreAction],2)
+    assert list.len() == 2 && list[0].seq == 67 && list[1].seq == 70
+    assert list[0].journal_ordinal == .Some(66) && list[0].cursor == .Some((17,18))
+    assert dvr_step(r,67,true,[.PreAction]) == .Some(list[1].clone())
+    assert dvr_step(r,70,false,[.PreAction]) == .Some(list[0].clone())
+    assert dvr_trigger(mut r,.Damage,1,100) && !dvr_trigger(mut r,.Damage,2,100)
+    assert dvr_trigger(mut r,.Heartbeat,2,100) && dvr_trigger(mut r,.Damage,101,100)
+    dvr_purge_world(mut r)
+    assert r.stats.count == 0 && r.stats.bytes == 0 && r.stats.evicted_before_seq == stats.next_seq
+    assert dvr_list(r,0,[],1).is_empty() && dvr_trigger(mut r,.Damage,102,100)
+    let next = dvr_record_frame(mut r,s,[1,2,3,4],dvr_mark(103))?
+    let out: Vec<u8> = []
+    assert next == stats.next_seq && dvr_decode_frame(mut r,next,mut out)? == s && out == [1,2,3,4]
+}
+
+test "DVR byte pressure forces keys before append and evicts whole GOPs" {
+    let r = dvr_storage(7,512,0,512)
+    let s = DvrFormat { width: 128, height: 1 }
+    let pixels = Vec.filled<u8>(512,0)
+    let out: Vec<u8> = []
+    for i in 1..=99 {
+        pixels[0] = i.to_u8()
+        let forced = r.gop_bytes > 128
+        let seq = dvr_record_frame(mut r,s,pixels,dvr_mark(i))?
+        assert (r.gop_len == 1) == (forced || i == 1)
+        let list = dvr_list(r,0,[],99)
+        assert list[0].is_key && list[0].seq == r.stats.evicted_before_seq && list.len() == seq+1-list[0].seq
+        assert r.stats.bytes <= r.stats.budget
+    }
+    assert r.stats.evicted_before_seq > 1
+    for mark in dvr_list(r,0,[],99) {
+        let _ = dvr_decode_frame(mut r,mark.seq,mut out)?
+        assert out[0].to_u64() == mark.seq
+    }
+    assert (try dvr_decode_frame(mut r,r.stats.evicted_before_seq-1,mut out)).is_err()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dvr_warm_append(mut r: DvrRing, s: DvrFormat, pixels: [u8], move mark: DvrBookmark) -> u64 fails { DvrError } {
+    dvr_record_frame(mut r,s,pixels,move mark)?
+}
+
+test "DVR warm key and delta append allocate nothing and match independent BLAKE3" {
+    let r = dvr_new(7,32)?
+    let s = DvrFormat { width: 1280,height: 800 }
+    let pixels = dvr_ui()
+    let _ = dvr_record_frame(mut r,s,pixels,dvr_mark(0))?
+    pixels[0] ^= 1
+    let _ = dvr_record_frame(mut r,s,pixels,dvr_mark(1))?
+    pixels[65536] ^= 1
+    let _ = dvr_warm_append(mut r,s,pixels,dvr_mark(2))?
+    assert r.entries[2].digest == std.hash.blake3(pixels)
+    let _ = dvr_warm_append(mut r,DvrFormat { scale: 150,..s },pixels,dvr_mark(3))?
+    assert r.entries[3].mark.is_key && r.entries[3].digest == std.hash.blake3(pixels)
+}

@@ -1,0 +1,299 @@
+/// Per-world canonical RGBA8 history. Two circular arrays form one GOP deque:
+/// the index holds bookmarks, the byte arena holds bitmap + zstd frames. Neither
+/// grows on append. Only complete GOPs are removed, including at index wrap.
+namespace bleed
+
+@derive(Copy, std.Eq, std.Show)
+pub enum DvrKind { PreAction, PostAction, Map, Unmap, Damage, Heartbeat, Freeze }
+
+@derive(Copy, std.Eq, std.Show)
+pub struct DvrFormat {
+    pub width: u32
+    pub height: u32
+    pub scale: u32 = 120
+    pub format: u32 = 0
+}
+
+/// The producer supplies only a verb and an opaque handle, never an action
+/// payload, clipboard, or title. Sequence, byte count and key flag are assigned here.
+@derive(std.Eq, std.Show)
+pub struct DvrBookmark {
+    pub seq: u64 = 0
+    pub t_ns: u64
+    pub world_id: u64
+    pub kind: DvrKind
+    pub journal_ordinal: Option<u64> = .None
+    pub action_name: Option<str> = .None
+    pub win_id: Option<u64> = .None
+    pub handle: Option<str> = .None
+    pub cursor: Option<(i32,i32)> = .None
+    pub damage: Option<PixelRect> = .None
+    pub is_key: bool = false
+    pub bytes: u64 = 0
+}
+
+priv struct DvrEntry {
+    priv mark: DvrBookmark
+    priv spec: DvrFormat
+    priv start: u64
+    priv digest: [u8;32]
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct DvrStats {
+    pub budget: u64
+    pub reserved: u64
+    pub bytes: u64
+    pub count: u64
+    pub gops: u64
+    pub evicted_before_seq: u64
+    pub next_seq: u64
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum DvrError { Invalid, Missing, Corrupt, Full }
+
+priv const DVR_MIB: u64 = 1048576
+priv const DVR_INDEX: u64 = 8192
+priv const DVR_ENTRY_BYTES: u64 = 512
+
+pub struct DvrRing {
+    pub world_id: u64
+    priv stats: DvrStats
+    priv entries: Vec<DvrEntry>
+    priv store: Vec<u8>
+    priv origin: u64 = 1
+    priv tail: u64 = 0
+    priv gop_len: u64 = 0
+    priv gop_bytes: u64 = 0
+    priv last: DvrFormat = DvrFormat { width: 0, height: 0 }
+    priv subtrees: Vec<[u32;8]>
+    priv prev: Vec<u8>
+    priv xor: Vec<u8>
+    priv bitmap: Vec<u8>
+    priv packed: Vec<u8>
+    priv scratch: std.compress.zstd.CompressScratch
+    priv decoder: std.compress.zstd.Decoder
+    priv triggers: [Option<u64>;7] = [.None,.None,.None,.None,.None,.None,.None]
+}
+
+/// Reserve previous pixels, XOR/decode output, packed frame, the decoder's
+/// sliding history and codec tables separately from the compressed byte arena.
+priv fn dvr_new(world_id: u64, mib: u64 = 96, max_bytes: u64 = 4096000) -> DvrRing fails { DvrError } {
+    if mib < 32 || mib > 256 || max_bytes == 0 || max_bytes > 64*DVR_MIB { fail .Invalid }
+    let budget = mib*DVR_MIB
+    let reserved = 3*max_bytes + 2*std.num.min(max_bytes,4*DVR_MIB) + 4*DVR_MIB + DVR_INDEX*DVR_ENTRY_BYTES
+    if reserved + max_bytes + max_bytes/64 + 256 > budget { fail .Full }
+    dvr_storage(world_id,budget,reserved,max_bytes)
+}
+
+priv fn dvr_storage(world_id: u64, budget: u64, reserved: u64, cap: u64) -> DvrRing {
+    DvrRing { world_id, stats: DvrStats { budget, reserved, bytes: 0, count: 0, gops: 0, evicted_before_seq: 1, next_seq: 1 },
+        subtrees: Vec.with_capacity(cap/65536),
+        entries: Vec.with_capacity(DVR_INDEX), store: Vec.filled(budget-reserved,0), prev: Vec.filled(cap,0),
+        xor: Vec.with_capacity(cap), bitmap: Vec.filled(cap/2048+2,0), packed: Vec.with_capacity(cap+cap/64+256),
+        scratch: std.compress.zstd.CompressScratch.new(),
+        decoder: std.compress.zstd.Decoder.with_options(std.compress.zstd.DecodeOptions { max_out: cap }) }
+}
+
+priv fn dvr_stats(r: DvrRing) -> DvrStats { r.stats }
+
+/// Call before GPU submission. Each semantic class owns an independent clock.
+priv fn dvr_trigger(mut r: DvrRing, kind: DvrKind, now_ns: u64, interval_ns: u64) -> bool {
+    let i: u64 = match kind { .PreAction => 0, .PostAction => 1, .Map => 2, .Unmap => 3, .Damage => 4, .Heartbeat => 5, .Freeze => 6 }
+    if r.triggers[i] is .Some(last) { if now_ns < last || now_ns-last < interval_ns { return false } }
+    r.triggers[i] = .Some(now_ns)
+    true
+}
+
+priv fn dvr_tile_count(s: DvrFormat) -> u64 { ((s.width.to_u64()+63)/64)*((s.height.to_u64()+63)/64) }
+priv fn dvr_tile(s: DvrFormat, i: u64) -> (u64,u64,u64) {
+    let w = s.width.to_u64()
+    let x = i%((w+63)/64)*64
+    let y = i/((w+63)/64)*64
+    ((y*w+x)*4,std.num.min(w-x,64)*4,std.num.min(s.height.to_u64()-y,64))
+}
+
+// Damage is only a bookmark: detect real pixel differences, including changes
+// missed by the client, so an incomplete damage hint cannot break a chain.
+priv fn dvr_diff(s: DvrFormat, prev: [u8], pixels: [u8], mut bits: [u8], mut diff: Vec<u8>) -> u64 {
+    let stride = s.width.to_u64()*4
+    let dirty: u64 = 0
+    diff.clear()
+    for i in 0..dvr_tile_count(s) {
+        if i%8 == 0 { bits[i/8] = 0 }
+        let (start,width,height) = dvr_tile(s,i)
+
+        let changed = for y in 0..height {
+            let row = start+y*stride
+            if std.bytes.common_prefix_len(prev[row..row+width],pixels[row..row+width]) != width { break true }
+        } else { false }
+        if !changed { continue }
+        dirty += 1
+        if dirty*2 > dvr_tile_count(s) { break }
+        bits[i/8] |= 1u8 << (i%8).to_u8()
+        for y in 0..height {
+            let row = start+y*stride
+            for j in row..row+width { diff.push(prev[j] ^ pixels[j]) }
+        }
+    }
+    dirty
+}
+
+priv fn dvr_apply(s: DvrFormat, bits: [u8], diff: [u8], mut frame: [u8]) fails { DvrError } {
+    let k: u64 = 0
+    for i in 0..dvr_tile_count(s) {
+        if (bits[i/8] & (1u8 << (i%8).to_u8())) == 0 { continue }
+        let (start,width,height) = dvr_tile(s,i)
+        if k+width*height > diff.len() { fail .Corrupt }
+        for y in 0..height {
+            let row = start+y*s.width.to_u64()*4
+            for j in row..row+width { frame[j] ^= diff[k]; k += 1 }
+        }
+    }
+    if k != diff.len() { fail .Corrupt }
+}
+
+priv fn dvr_evict(mut r: DvrRing) {
+    r.stats.gops -= 1
+    loop {
+        let slot = (r.stats.evicted_before_seq-r.origin)%DVR_INDEX
+        r.stats.bytes -= r.entries[slot].mark.bytes
+        r.stats.evicted_before_seq += 1
+        r.stats.count -= 1
+        if r.stats.count == 0 || r.entries[(slot+1)%DVR_INDEX].mark.is_key { break }
+    }
+}
+
+// Cache only complete 64 KiB subtrees that still compare byte-for-byte equal.
+// Keep a nonempty suffix for finish(), including on aligned frame sizes. The
+// independent decoder checks these incremental digests with one-shot BLAKE3.
+priv fn dvr_digest(mut cache: Vec<[u32;8]>, prev: [u8], pixels: [u8], reset: bool) -> [u8;32] {
+    if reset { cache.clear() }
+    let h = std.hash.Blake3.new()
+    let n = (pixels.len()-1)/65536
+    for i in 0..n {
+        let at = i*65536
+        let block = pixels[at..at+65536]
+        if i == cache.len() {
+            cache.push(std.hash.blake3_subtree_cv(block,64*i))
+        } else if std.bytes.common_prefix_len(block,prev[at..at+65536]) != 65536 {
+            cache[i] = std.hash.blake3_subtree_cv(block,64*i)
+        }
+        h.push_subtree_cv(cache[i],6)
+    }
+    h.update(pixels[n*65536..pixels.len()])
+    h.finish()
+}
+
+priv fn dvr_record_frame(mut r: DvrRing, s: DvrFormat, pixels: [u8], move mark: DvrBookmark) -> u64 fails { DvrError } {
+    if s.width == 0 || s.height == 0 || s.scale == 0 || pixels.len() > r.prev.len() || pixels.len()%4 != 0 ||
+        s.width.to_u64()*s.height.to_u64() != pixels.len()/4 || mark.world_id != r.world_id { fail .Invalid }
+    if mark.action_name is .Some(name) { if name.len() > 64 { fail .Invalid } }
+    if mark.handle is .Some(handle) { if handle.len() > 96 { fail .Invalid } }
+    let key = r.gop_len == 0 || r.gop_len >= 64 || r.gop_bytes > r.store.len()/4 || s != r.last
+    let bitmap_bytes = (dvr_tile_count(s)+7)/8
+    if !key { key = dvr_diff(s,r.prev,pixels,mut r.bitmap,mut r.xor)*2 > dvr_tile_count(s) }
+    // If even the current GOP would be displaced, re-encode as a standalone key
+    // before evicting anything. A failed append leaves all old history intact.
+    loop {
+        r.packed.clear()
+        if key {
+            let _ = std.compress.zstd.compress_with_scratch_into(pixels,mut r.scratch,mut r.packed)
+        } else {
+            for i in 0..bitmap_bytes { r.packed.push(r.bitmap[i]) }
+            let _ = std.compress.zstd.compress_with_scratch_into(r.xor,mut r.scratch,mut r.packed)
+        }
+        if key || r.gop_bytes+r.packed.len() <= r.store.len() { break }
+        key = true
+    }
+    let size = r.packed.len()
+    if size > r.store.len() { fail .Full }
+    while r.stats.count == DVR_INDEX || r.stats.bytes+size > r.store.len() { dvr_evict(mut r) }
+    if key { r.gop_len = 0; r.gop_bytes = 0; r.stats.gops += 1 }
+    let seq = r.stats.next_seq
+    mark.seq = seq
+    mark.is_key = key
+    mark.bytes = size
+    let first = std.num.min(size,r.store.len()-r.tail)
+    r.store.copy_from_slice(r.tail,r.packed,0,first)
+    r.store.copy_from_slice(0,r.packed,first,size-first)
+    let entry = DvrEntry { mark: move mark, spec: s, start: r.tail, digest: dvr_digest(mut r.subtrees,r.prev,pixels,s != r.last) }
+    let slot = (seq-r.origin)%DVR_INDEX
+    if slot == r.entries.len() { r.entries.push(move entry) } else { r.entries[slot] = move entry }
+    r.tail = (r.tail+size)%r.store.len()
+    r.stats.count += 1
+    r.stats.next_seq += 1
+    r.stats.bytes += size
+    r.gop_bytes += size
+    r.gop_len += 1
+    r.prev.copy_from_slice(0,pixels,0,pixels.len())
+    r.last = s
+    seq
+}
+
+priv fn dvr_matches(kind: DvrKind, kinds: [DvrKind]) -> bool {
+    for k in kinds { if k == kind { return true } }
+    kinds.len() == 0
+}
+
+priv fn dvr_list(r: DvrRing, since_seq: u64, kinds: [DvrKind], limit: u64) -> Vec<DvrBookmark> {
+    let out: Vec<DvrBookmark> = []
+    for seq in r.stats.evicted_before_seq..r.stats.next_seq {
+        if out.len() == limit { break }
+        let slot = (seq-r.origin)%DVR_INDEX
+        if seq > since_seq && dvr_matches(r.entries[slot].mark.kind,kinds) { out.push(r.entries[slot].mark.clone()) }
+    }
+    move out
+}
+
+priv fn dvr_step(r: DvrRing, seq: u64, forward: bool, kinds: [DvrKind]) -> Option<DvrBookmark> {
+    for i in 0..r.stats.count {
+        let n = if forward { r.stats.evicted_before_seq+i } else { r.stats.next_seq-1-i }
+        if (forward && n <= seq) || (!forward && n >= seq) { continue }
+        let slot = (n-r.origin)%DVR_INDEX
+        if dvr_matches(r.entries[slot].mark.kind,kinds) { return .Some(r.entries[slot].mark.clone()) }
+    }
+    .None
+}
+
+/// Decode into a caller-owned reusable frame, checking every link, not just
+/// the requested endpoint. This never disturbs the encoder's previous frame.
+priv fn dvr_decode_frame(mut r: DvrRing, seq: u64, mut frame: Vec<u8>) -> DvrFormat fails { DvrError } {
+    if seq < r.stats.evicted_before_seq || seq >= r.stats.next_seq { fail .Missing }
+    let first = seq
+    while !r.entries[(first-r.origin)%DVR_INDEX].mark.is_key {
+        if first == r.stats.evicted_before_seq { fail .Corrupt }
+        first -= 1
+    }
+    let s = r.entries[(first-r.origin)%DVR_INDEX].spec
+    for n in first..=seq {
+        let slot = (n-r.origin)%DVR_INDEX
+        let offset = r.entries[slot].start
+        let size = r.entries[slot].mark.bytes
+        let bits = if n == first { 0u64 } else { (dvr_tile_count(s)+7)/8 }
+        r.packed.clear()
+        for j in 0..size { r.packed.push(r.store[(offset+j)%r.store.len()]) }
+        r.decoder.reset()
+        r.xor.clear()
+        r.decoder.push(r.packed[bits..size],mut r.xor) catch { _ => fail .Corrupt }
+        let _ = r.decoder.finish_reuse(mut r.xor) catch { _ => fail .Corrupt }
+        if n == first {
+            if r.xor.len() != s.width.to_u64()*s.height.to_u64()*4 { fail .Corrupt }
+            frame.clear()
+            for b in r.xor { frame.push(b) }
+        } else { dvr_apply(s,r.packed[0..bits],r.xor,mut frame)? }
+        if std.hash.blake3(frame) != r.entries[slot].digest { fail .Corrupt }
+    }
+    s
+}
+
+/// Replace all storage (including codec history) on policy changes. Do not
+/// recycle sequence numbers: outstanding bookmark references must stay stale.
+priv fn dvr_purge_world(mut r: DvrRing) {
+    let next = r.stats.next_seq
+    r = dvr_storage(r.world_id,r.stats.budget,r.stats.reserved,r.prev.len())
+    r.origin = next
+    r.stats.next_seq = next
+    r.stats.evicted_before_seq = next
+}
