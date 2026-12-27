@@ -108,7 +108,18 @@ pub struct LayoutConfig {
     pub default_pseudotile_height: u32 = 600
 }
 
+/// [dvr] sets a per-Agent-World RAM budget and independent capture clocks.
+/// heartbeat_ms = 0 disables idle snapshots. Disabling drops both rings.
+@derive(Copy, std.Eq)
+pub struct DvrConfig {
+    pub enabled: bool = true
+    pub ram_mib: u64 = 96
+    pub min_damage_interval_ms: u32 = 250
+    pub heartbeat_ms: u32 = 5000
+}
+
 pub struct BleedConfig {
+    pub dvr: DvrConfig = DvrConfig {}
     pub layout: LayoutConfig = LayoutConfig {}
     pub decoration: DecorationConfig = DecorationConfig {}
     pub shader: ShaderConfig = ShaderConfig {}
@@ -471,7 +482,7 @@ priv fn config_window(value: toml.Value, path: str) -> WindowRule fails { Config
             "block_out" => {
                 for item in config_array(e.value, p)? {
                     let target: BlockOut = match config_name(item, p)? {
-                        "agent" => .Agent,
+                        "agent" | "agents" => .Agent,
                         "screencast" => .Screencast,
                         _ => fail config_problem(p, "expected agent or screencast"),
                     }
@@ -547,6 +558,14 @@ priv fn parse_layout(value: toml.Value, mut layout: LayoutConfig) fails { Config
 
 priv fn config_command(tag: str, value: toml.Value, path: str) -> BleedAction fails { ConfigError } {
     let command = tag.replace("_", "-")
+    if command == "dvr-scrub" {
+        let .Some(id) = value.get("world_id") else { fail config_problem(path,"expected world_id") }
+        let .Some(.Int(n)) = value.get("delta") else { fail config_problem(path,"expected signed delta") }
+        let world_id = action_id(id,path)?
+        if world_id < 2 || n < std.i32.MIN.to_i64() || n > std.i32.MAX.to_i64() { fail config_problem(path,"invalid DVR cursor") }
+        if config_table(value,path)?.len() != 2 { fail unknown_field(path) }
+        return .DvrScrub { world_id, delta: n.to_i32() }
+    }
     if command == "pin-portal" || command == "unpin-portal" {
         let world_id: u64 = 0
         let win_id: Option<u64> = .None
@@ -830,6 +849,18 @@ pub fn parse_bleed_config(toml_text: str) -> BleedConfig fails { ConfigError } {
                     }
                 }
             }
+            "dvr" => {
+                for item in config_table(e.value,"dvr")? {
+                    let path = "dvr.${item.key}"
+                    match item.key {
+                        "enabled" => cfg.dvr.enabled = config_bool(item.value,path)?,
+                        "ram_mib" => cfg.dvr.ram_mib = config_uint(item.value,path,32,256)?.to_u64(),
+                        "min_damage_interval_ms" => cfg.dvr.min_damage_interval_ms = config_uint(item.value,path,50,5000)?,
+                        "heartbeat_ms" => cfg.dvr.heartbeat_ms = config_uint(item.value,path,0,60000)?,
+                        _ => fail unknown_field(path),
+                    }
+                }
+            }
             "agents" => cfg.agents = config_agents(e.value)?,
             "input" => cfg.input = config_input(e.value)?,
             "output" if e.value is .Table(_) => config_output(e.value, e.key, .None, mut cfg.outputs)?,
@@ -842,7 +873,7 @@ pub fn parse_bleed_config(toml_text: str) -> BleedConfig fails { ConfigError } {
                     config_output(out.value, "outputs.${out.key}", .Some(out.key.clone()), mut cfg.outputs)?
                 }
             },
-            "window-rule" => {
+            "window-rule" | "window_rule" => {
                 for item in config_array(e.value, e.key)? {
                     let path = "window-rule[${cfg.window_rules.len()}]"
                     cfg.window_rules.push(config_window(item, path)?)

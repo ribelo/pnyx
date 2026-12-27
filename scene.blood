@@ -48,6 +48,7 @@ pub struct SceneBuildInput {
     pub hud_banners: Vec<HudBannerSpec> = []
     pub ghost_cursors: Vec<GhostCursorSpec> = []
     pub redaction: Option<BlockOut> = .None
+    pub redactions: Vec<BlockOut> = []
     pub bg_rgba8: u32 = 0x11151cff
 }
 
@@ -70,6 +71,7 @@ pub struct WindowBand {
 }
 
 pub struct BuiltScene {
+    priv film_views: Vec<LayerView> = []
     pub windows: Vec<WindowBand> = []
     pub shells: Vec<(u32,bwl.SurfaceId,PixelRect)> = []
     pub evidence_slot: Option<(EvidenceRect,PixelRect,u32)> = .None
@@ -232,12 +234,21 @@ priv struct SceneBuffers {
     priv blocked: Set<u64> = Set.new()
 }
 
+priv fn hidden_for(layout: LayoutState, id: WinId, blocked: [BlockOut], audience: [BlockOut]) -> bool {
+    for kind in audience {
+        for policy in blocked { if policy == kind { return true } }
+        if layout.is_blocked_from(id,kind) ?? false { return true }
+    }
+    false
+}
+
 priv fn scene_buffers(layout: LayoutState, input: SceneBuildInput) -> SceneBuffers fails { LayoutError } {
     let buffers = SceneBuffers {}
     for i in 0..input.windows.len() {
         let meta: view WindowRenderMeta = input.windows[i]
         if buffers.indices.contains(meta.win_id) { fail .DuplicateWindow { win_id: meta.win_id } }
         buffers.indices.insert(meta.win_id, i)
+        if hidden_for(layout,meta.win_id,meta.block_out,input.redactions) { let _ = buffers.blocked.insert(meta.buffer_id) }
         if input.redaction is .Some(kind) {
             // Floating windows do not have a tiled record. Their rules live in metadata.
             if meta.block_out.contains(kind) || (layout.is_blocked_from(meta.win_id, kind) ?? false) {
@@ -418,4 +429,49 @@ priv fn portal_frame(mut scene: BuiltScene, world: u64, rect: PixelRect, active:
     push_hud_text(mut scene.draws.glyphs,"PORTAL W$world / $mode",strip.x+6,strip.y+6,1,color,z)
     scene.draws.solid(rect,BLOCKED_RGBA)
     scene.portals.push((world,rect,scene.draws.next_z()))
+}
+
+
+priv fn film_index(c: DvrCapture, cursor: Option<(u64,u64)>) -> u64 {
+    if cursor is .Some((world,seq)) && world == c.ring.world_id {
+        return c.hot.find_index({ item => item.0 >= seq }) ?? c.hot.len().saturating_sub(1)
+    }
+    c.hot.len().saturating_sub(1)
+}
+
+/// The Human presentation path alone calls this, after constructing the
+/// shared desktop scene. Neither shot nor screencopy sees even the label.
+priv fn filmstrip(r: BleedRuntime, mut scene: BuiltScene) fails { LayoutError } {
+    if r.keys.locked || r.film_hidden || (!r.overview && r.film.is_none()) { return }
+    let h = scene.draws.header
+    if h.width < 96 || h.height < 96 { return }
+    for d in r.dvrs {
+        let c: view DvrCapture = d.capture
+        let world = c.ring.world_id
+        if c.hot.is_empty() || d.purge || (r.film is .Some((id,_)) && id != world) { continue }
+        let pos = film_index(c,r.film)
+        let count = std.num.min(c.hot.len(),6)
+        let start = std.num.min(pos.saturating_sub(2),c.hot.len()-count)
+        let cell = std.num.min(648,std.num.min(h.width/count.to_u32(),(h.height-36)/3*8/5))
+        if cell < 16 { return }
+        let w = cell-8
+        let height = w*5/8
+        let y = (h.height-height-8).to_i32()
+        let left = (h.width-cell*count.to_u32())/2
+        let z = std.u32.MAX-8
+        scene.hud = true
+        scene.draws.rects.push(DrawRect { x: 0,y: y-28,width: h.width,height: height+36,rgba8: 0x141721ff,z })
+        for i in start..start+count {
+            let x = (left+cell*(i-start).to_u32()+4).to_i32()
+            let (seq,image) = c.hot[i]
+            if i == pos {
+                scene.draws.rects.push(DrawRect { x: x-3,y: y-3,width: w+6,height: height+6,rgba8: 0xe9a4acff,z: z+1 })
+                let kind = c.ring.entries[(seq-c.ring.origin)%DVR_INDEX].mark.kind
+                push_hud_text(mut scene.draws.glyphs,"DVR $world #$seq $kind",left.to_i32()+4,y-24,2,0xf1e9eaff,z+2)
+            }
+            scene.film_views.push(LayerView { image,rect: PixelRect { x,y,w,h: height },z: z+2 })
+        }
+        scene.draws.finish()?
+        break
+    }
 }

@@ -325,12 +325,12 @@ priv fn lost_device_clients(human: str, agent: str, control: str, fault: std.syn
     let desk_hash = ControlBackend.shot(mut local, desk_shot, "rgba8")?.blake3_hex
     let robot_hash = ControlBackend.shot(mut local, robot_shot, "rgba8")?.blake3_hex
 
-    // The next desktop frame finds the loss. No capture is involved.
+    // Arm flat submission, not Overview (which now uses a composed graph).
     fault.store(FaultAt.Submit.code(), std.sync.Ordering.Release)
-    ControlBackend.run_action(mut local, .ToggleOverview)?
+    ControlBackend.run_action(mut local, .ZoomIn)?
     while ControlBackend.status(local)?.device_gen == 1 { assert std.sys.Clock.now() < until; std.sys.Clock.sleep(std.time.millis(2)) }
     let _ = ControlBackend.drain_events(mut local)?
-    ControlBackend.run_action(mut local, .ToggleOverview)?
+    ControlBackend.run_action(mut local, .ZoomReset)?
     while !(ControlBackend.drain_events(mut local)?.any { e => e is .FrameRendered { .. } }) { assert std.sys.Clock.now() < until }
     assert ControlBackend.status(local)?.device_gen == 2
     assert ControlBackend.shot(mut local, desk_shot, "rgba8")?.blake3_hex == desk_hash
@@ -1647,6 +1647,147 @@ test "M12 live HDR feedback, mixed encode, ICC reload and invariant Agent shots"
             std.sys.write_text("$dir/missing.icc", "not ICC")?
             reload_colors(mut r)
             assert r.color_error.is_some() && b == runtime_shot(mut r, desktop, "rgba8")?.blake3_hex
+        }
+    } }
+}
+
+
+priv fn drain_dvr(mut r: BleedRuntime,handle: RendererHandle) needs { std.sys.Clock,BleedVk } {
+    let until = std.sys.Clock.now()+5_000_000_000
+    loop {
+        tick_dvr(mut r,handle)
+        if !(r.dvrs.any { d => !d.capture.pending.is_empty() || d.latest.is_some() }) { break }
+        assert std.sys.Clock.now() < until
+    }
+}
+
+@timeout(secs: 90)
+test "M24 live Agent client, action, damage, union policy, filmstrip and sealed DVR transport on both GPUs" {
+    provide { std.Unsafe } { provide { std.sys.Host, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live,
+        BleedVk.Pure, Display.Headless, ControlFd, std.tasks.PoolTasks } {
+        for software in [false,true] {
+            let dir = service_dir()?
+            defer { std.sys.Fs.remove_tree(dir) ?? () }
+            let handle = RendererHandle.open_vulkan(software)?
+            defer RendererHandle.close_vulkan(move handle)
+            let poller = std.sys.Poll.open()?
+            defer { std.sys.Poll.close(mut poller) ?? () }
+            provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop } {
+                let path = "$dir/config"
+                let settings = """
+                    [agents]
+                    enabled=true
+                    worlds=['robot','other']
+                    [dvr]
+                    ram_mib=32
+                    heartbeat_ms=0
+                    min_damage_interval_ms=50
+                    """
+                std.sys.write_text(path,settings)?
+                let cfg = RuntimeConfig { nested: false,outputs: 1,width: 1280,height: 800,human_socket: "human",config_path: .Some(path.clone()) }
+                let r = start_runtime(cfg,handle,mut poller,dir)?
+                defer close_runtime(move r,mut poller)
+                defer close_dvr(mut r,handle)
+                reconcile_dvr(mut r,handle)
+                assert r.dvrs.len() == 2
+                let agent = wire_peer(dir,"""
+                    window()
+                    send(12,3,text('DVR Fixture'))
+                    f=shm(20,21,0xff236ab5)
+                    attach(10,21)
+                    stage('mapped')
+                    g=shm(22,23,0xff54927c)
+                    attach(10,23)
+                    stage('damaged')
+                    attach(10,0)
+                    stage('unmapped')
+                    ""","robot")?
+                defer std.sys.IoChild.abort(move agent)
+                wire_stage(mut r,mut poller,handle.raw(),"$dir/mapped")?
+                drain_dvr(mut r,handle)
+                let mapped = dvr_list(r.dvrs[0].capture.ring,0,[.Map],10)
+                assert mapped.len() == 1
+                let original = prove_dvr_fd(mut r,"$dir/export",mapped[0].seq,"rgba8")?
+                assert proof_pixel(original,40,40) == [35,106,181,255]
+                let png = prove_dvr_fd(mut r,"$dir/export",mapped[0].seq,"png")?
+                assert png.slice(0,8) == [137,80,78,71,13,10,26,10]
+                let k = KmsRuntime {}
+                let out = std.bytes.Bytes.new()
+                r.agents.caller = 2
+                let input = dvr_request("input",std.json.encode(ControlInputRequest.PointerMotion { world_id: 2,x: 40.0,y: 60.0 }))
+                runtime_rpc(mut r,mut k,input,mut out)?
+                drain_dvr(mut r,handle)
+                let marks = dvr_list(r.dvrs[0].capture.ring,0,[.PreAction,.PostAction],10)
+                assert marks.len() == 2 && marks[0].journal_ordinal == marks[1].journal_ordinal && marks[1].cursor == .Some((40,60))
+                for world_id in [1u64,3] {
+                    assert (try dvr_rpc(mut r,dvr_request("dvr_list",std.json.encode(DvrWorldQuery { world_id })),mut out)).is_err()
+                    assert (try export_dvr(mut r,dvr_request("dvr_frame",std.json.encode(DvrFrameQuery { world_id,seq: 1 })),mut out)).is_err()
+                }
+                assert (try runtime_action(mut r,.DvrScrub { world_id: 2,delta: -1 },false,false)).is_err()
+                r.agents.caller = 1
+                std.sys.write_text("$dir/mapped.ok","")?
+                wire_stage(mut r,mut poller,handle.raw(),"$dir/damaged")?
+                r.now += 60_000_000
+                drain_dvr(mut r,handle)
+                assert dvr_step(r.dvrs[0].capture.ring,marks[1].seq,true,[.Damage]).is_some()
+                for method in ["dvr_list","dvr_step","dvr_stats"] {
+                    out.clear()
+                    let params = if method == "dvr_step" { r#"{"world_id":2,"from_seq":0,"direction":"next","kinds":["Map"]}"# } else { r#"{"world_id":2}"# }
+                    runtime_rpc(mut r,mut k,dvr_request(method,params),mut out)?
+                    let json = out.to_str()?
+                    assert json.contains("result") && !json.contains("DVR Fixture")
+                    if method == "dvr_stats" { assert json.contains("hot_thumbnails") } else { assert json.contains("Map") }
+                }
+                let target = ControlShotTarget.Output { output_id: 1 }
+                let before = runtime_shot(mut r,target,"rgba8")?.blake3_hex
+                let _ = runtime_action(mut r,.DvrScrub { world_id: 2,delta: -1 },false,false)?
+                let scene = frame_scene(mut r,OutputId { raw: 1 })?
+                assert scene.film_views.len() >= 3 && scene.film_views.len() <= 6
+                let film = proof_render(mut r,scene)?
+                let tile = scene.film_views[0].rect
+                assert proof_pixel(film,tile.x+5,tile.y+5) == [35,106,181,255]
+                assert runtime_shot(mut r,target,"rgba8")?.blake3_hex == before
+                if !software && std.sys.Env.var("MR_ROBOT_SCRATCH") is .Some(scratch) {
+                    let folder = "$scratch/bleed-m24-live"
+                    std.sys.Fs.make_dir_all(folder)?
+                    std.sys.Fs.write("$folder/dvr-filmstrip.png",image.png_encode(image.Image { w: 1280,h: 800,pixels: film })?)?
+                }
+                let _ = runtime_action(mut r,.DvrClose,false,false)?
+                assert frame_scene(mut r,OutputId { raw: 1 })?.film_views.is_empty()
+                handle.inject_device_lost()
+                reset_graph(mut r)?
+                poll_dvr(mut r,handle)
+                assert r.dvrs[0].capture.hot.is_empty() && prove_dvr_fd(mut r,"$dir/export",mapped[0].seq,"rgba8")? == original
+                let count = r.dvrs[0].capture.ring.stats.count
+                r.keys.locked = true
+                r.dvrs[0].damage = .Some((r.windows[0].id.raw,r.windows[0].rect))
+                assert pre_action(mut r,2,"type",.None).is_none()
+                drain_dvr(mut r,handle)
+                assert r.dvrs[0].capture.ring.stats.count == count
+                r.keys.locked = false
+                for audience in ["agents","screencast"] {
+                    let _ = pre_action(mut r,2,"move",.None)
+                    drain_dvr(mut r,handle)
+                    assert !r.dvrs[0].capture.hot.is_empty()
+                    std.sys.write_text(path,"$settings\n[[window_rule]]\nblock_out=['$audience']\n")?
+                    let until = std.sys.Clock.now()+5_000_000_000
+                    while !desktop_pump(mut r,mut poller,handle.raw())? { assert std.sys.Clock.now() < until }
+                    reconcile_dvr(mut r,handle)
+                    assert r.dvrs[0].capture.ring.stats.count == 0 && r.dvrs[0].capture.hot.is_empty()
+                    let _ = pre_action(mut r,2,"move",.None)
+                    drain_dvr(mut r,handle)
+                    let black = prove_dvr_fd(mut r,"$dir/export",r.dvrs[0].capture.ring.stats.next_seq-1,"rgba8")?
+                    assert proof_pixel(black,40,40) == [0,0,0,255]
+                }
+                std.sys.write_text("$dir/damaged.ok","")?
+                wire_stage(mut r,mut poller,handle.raw(),"$dir/unmapped")?
+                drain_dvr(mut r,handle)
+                assert dvr_step(r.dvrs[0].capture.ring,0,true,[.Unmap]).is_some()
+                r.config.dvr.enabled = false
+                reconcile_dvr(mut r,handle)
+                assert r.dvrs.is_empty() && vk_counts(handle).dvr_thumbnails == 0
+                std.sys.Stdio.eprintln("M24 live ${handle.device_name()?} verified")
+            }
         }
     } }
 }

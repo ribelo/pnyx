@@ -640,26 +640,22 @@ test "M24 1000 continuous dual slot DVR captures per GPU, flat live allocations 
             let name = handle.device_name()?
             let base = vk_counts(handle)
             let spec = DvrFormat { width: 1280,height: 800 }
-            let key = LayerTexKey { source: .Window(7),width: spec.width,height: spec.height,max_fps: 0,redaction: .None }
-            let plan = plan_frame(FramePlanInput { layer: .Some(key),tap: .Canonical,mip_levels: 1 })
-            let draws = graph_solid(1280,800,0x112233ff)
-            let a = handle.execute_graph(plan,draws)?
-            pin_target(handle,a.levels[0])?
-            pin_target(handle,a.levels[1])?
+            let a = graph_solid(1280,800,0x112233ff)
+            let draws = a.clone()
             draws.rects.push(DrawRect { x: 1278,y: 798,width: 2,height: 2,rgba8: 0xff0000ff,z: 1 })
             draws.header.rect_count = 2
-            let b = handle.execute_graph(plan,draws)?
             let c = dvr_enable(handle,dvr_new(7,32)?)?
             let warm = vk_counts(handle)
             assert warm.live_staging == 2 && warm.dvr_thumbnails == 48
+            assert warm.pool_targets == 0 && warm.live_images == base.live_images + 50
             let rss: u64 = 0
             let decoded = Vec.with_capacity<u8>(4096000)
-let t0 = std.sys.Clock.now()
+            let t0 = std.sys.Clock.now()
             for pair in 0..564 {
                 if pair == 64 { rss = dvr_rss()? }
-                assert dvr_submit(handle,mut c,a,spec,dvr_mark(pair*2))?
-                assert dvr_submit(handle,mut c,b,spec,dvr_mark(pair*2+1))?
-                assert !dvr_submit(handle,mut c,b,spec,dvr_mark(0))?
+                assert dvr_submit(handle,mut c,a,dvr_mark(pair*2))?
+                assert dvr_submit(handle,mut c,draws,dvr_mark(pair*2+1))?
+                assert !dvr_submit(handle,mut c,draws,dvr_mark(0))?
                 for j in 0..2 {
                     let start = std.sys.Clock.now()
                     let seq = loop {
@@ -684,13 +680,12 @@ let t0 = std.sys.Clock.now()
             assert BleedVk.poll(cap.fence_fd,5000)
             assert cap.read_rgba8()?[0] == 17
             cap.close_fds()
-            assert dvr_submit(handle,mut c,a,spec,dvr_mark(1128))?
+            assert dvr_submit(handle,mut c,a,dvr_mark(1128))?
             handle.inject_device_lost()
             vk_status(vk_reset(handle))?
             assert vk_counts(handle) == RendererCounters { device_gen: 2,..base }
             assert dvr_decode_frame(mut c.ring,1128,mut decoded)? == spec && decoded[4095996] == 255
-            let rebuilt = handle.execute_graph(plan,draws)?
-            assert dvr_submit(handle,mut c,rebuilt,spec,dvr_mark(1129))?
+            assert dvr_submit(handle,mut c,draws,dvr_mark(1129))?
             assert c.pending.len() == 1 && c.hot.is_empty() && vk_counts(handle).dvr_thumbnails == 48
             dvr_purge_capture(handle,mut c)?
             assert c.ring.stats.count == 0 && c.pending.is_empty() && vk_counts(handle).dvr_thumbnails == 0

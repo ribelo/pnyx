@@ -24,8 +24,9 @@ pub service BleedVk {
     fn begin_frame_graveyard(raw: u64) -> i32
     fn flush_graveyard(raw: u64) -> i32
     fn release_client(raw: u64, id: u64) -> i32
+    fn generation(raw: u64) -> u64
     fn dvr_configure(raw: u64, world: u64, capacity: u64) -> i32
-    fn dvr_submit(raw: u64, world: u64, base: ResId, mip: ResId, spec: DvrFormat, mut accepted: bool) -> i32
+    fn dvr_submit(raw: u64, world: u64, draws: OutputDrawList, mut accepted: bool) -> i32
     fn dvr_poll(raw: u64, world: u64, mut pixels: [u8], mut thumb: ResId, mut ready: bool) -> i32
     fn retire(raw: u64, id: u64) -> i32
     priv fn submit(raw: u64, header: OutputDrawHeader, rects: [DrawRect], quads: [DrawQuad],
@@ -257,11 +258,8 @@ priv layer BleedVk.Driver: BleedVk needs { VkDisk, bgpu_vk.Driver, BleedHw, std.
         vk_use(table,raw) { mut s =>
             try {
                 s.r.deferring = false
-                while !s.r.graveyard.is_empty() {
-                    let id = s.r.graveyard[s.r.graveyard.len()-1]
-                    vk_retire(mut s.r,id)?
-                    let _ = s.r.graveyard.pop() ?? break
-                }
+                let ids = std.mem.replace(mut s.r.graveyard,[])
+                for id in ids { vk_retire(mut s.r,id)? }
                 0i32
             } catch {
                 VkFault { code } => code,
@@ -282,6 +280,11 @@ priv layer BleedVk.Driver: BleedVk needs { VkDisk, bgpu_vk.Driver, BleedHw, std.
             }
         }
     }
+    fn generation(raw: u64) -> u64 {
+        let gen: u64 = 0
+        let _ = vk_use(table,raw) { mut s => gen = s.r.generation; 0i32 }
+        gen
+    }
     fn dvr_configure(raw: u64, world: u64, capacity: u64) -> i32 {
         vk_use(table,raw) { mut s =>
             try {
@@ -293,10 +296,10 @@ priv layer BleedVk.Driver: BleedVk needs { VkDisk, bgpu_vk.Driver, BleedHw, std.
             }
         }
     }
-    fn dvr_submit(raw: u64, world: u64, base: ResId, mip: ResId, spec: DvrFormat, mut accepted: bool) -> i32 {
+    fn dvr_submit(raw: u64, world: u64, draws: OutputDrawList, mut accepted: bool) -> i32 {
         vk_use(table,raw) { mut s =>
             try {
-                accepted = vk_dvr_enqueue(mut s.r,world,base,mip,spec)?
+                accepted = vk_dvr_enqueue(mut s.r,world,draws)?
                 0i32
             } catch {
                 VkFault { code } => code,
@@ -436,6 +439,7 @@ priv layer BleedVk.Driver: BleedVk needs { VkDisk, bgpu_vk.Driver, BleedHw, std.
             c.live_bytes = s.staging_bytes
             for dvr in s.r.dvrs {
                 for slot in dvr.slots { c.live_staging += 1; c.live_bytes += slot.staging.allocation }
+                for out in dvr.pair { c.add_image(out.gpu); c.dvr_bytes += out.gpu.allocation }
                 for out in dvr.hot {
                     c.add_image(out.gpu)
                     c.dvr_thumbnails += 1
@@ -575,7 +579,7 @@ pub layer Renderer.Vulkan(handle: RendererHandle): Renderer needs { BleedVk } {
     fn close_fd(mut state: RendererState, fd: i32) { BleedVk.close_fd(fd) }
 
     fn retire_buffer(mut state: RendererState, id: u64) fails { RendererError } {
-        vk_status(BleedVk.retire(handle.raw(), id))?
+        vk_status(BleedVk.release_client(handle.raw(), id))?
     }
 
     fn submit_output(mut state: RendererState, draws: OutputDrawList) -> RenderSubmission fails { RendererError } {
@@ -676,17 +680,27 @@ priv fn dvr_enable(handle: RendererHandle, move ring: DvrRing) -> DvrCapture nee
     DvrCapture { ring: move ring, pixels: Vec.filled(capacity,0), generation: vk_counts(handle).device_gen,
         pending: Vec.with_capacity(2),hot: Vec.with_capacity(48) }
 }
-priv fn dvr_submit(handle: RendererHandle, mut c: DvrCapture, graph: GraphResult, spec: DvrFormat, move mark: DvrBookmark) -> bool
-    needs { BleedVk } fails { RendererError } {
-    if graph.levels.len() < 2 || mark.world_id != c.ring.world_id { fail .InvalidDescriptor }
-    if graph.device_gen != c.generation {
+priv fn dvr_sync_generation(handle: RendererHandle, mut c: DvrCapture) needs { BleedVk } {
+    let current = BleedVk.generation(handle.raw())
+    if current != c.generation {
         c.pending.clear()
         c.hot.clear()
+        c.generation = 0
+    }
+}
+priv fn dvr_submit(handle: RendererHandle, mut c: DvrCapture, draws: OutputDrawList, move mark: DvrBookmark) -> bool
+    needs { BleedVk } fails { RendererError } {
+    if mark.world_id != c.ring.world_id { fail .InvalidDescriptor }
+    dvr_sync_generation(handle,mut c)
+    if c.generation == 0 {
         vk_status(BleedVk.dvr_configure(handle.raw(),c.ring.world_id,c.pixels.len()))?
-        c.generation = graph.device_gen
+        c.generation = vk_counts(handle).device_gen
     }
     let accepted = false
-    vk_status(BleedVk.dvr_submit(handle.raw(),mark.world_id,graph.levels[0],graph.levels[1],spec,mut accepted))?
+    let spec = DvrFormat { width: draws.header.width,height: draws.header.height }
+    vk_status(BleedVk.dvr_submit(handle.raw(),mark.world_id,draws,mut accepted))?
+    // Overwritten hot targets become invalid at submission, not collection.
+    if accepted && c.hot.len()+c.pending.len() == 48 { let _ = c.hot.remove(0) ?? fail .InvalidDescriptor }
     if accepted { c.pending.push((spec,move mark)) }
     accepted
 }
@@ -701,7 +715,8 @@ priv fn dvr_collect(handle: RendererHandle, mut c: DvrCapture) -> Option<u64> ne
     if !ready { return .None }
     let (_,mark) = c.pending.swap_remove(0) ?? fail DvrError.Missing
     let seq = dvr_record_frame(mut c.ring,spec,c.pixels[0..size],move mark)?
-    if c.hot.len() == 48 { let _ = c.hot.remove(0) ?? fail DvrError.Missing }
+    let first = c.ring.stats.evicted_before_seq
+    c.hot.retain { item => item.0 >= first }
     c.hot.push((seq,thumb))
     .Some(seq)
 }

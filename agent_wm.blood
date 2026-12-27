@@ -111,6 +111,7 @@ priv struct HeldInput {
 }
 
 priv struct AgentBatch {
+    priv mark: Option<DvrBookmark> = .None
     priv client: ClientId
     priv world: u64
     priv target: WinId
@@ -456,7 +457,7 @@ priv fn agent_scene(r: BleedRuntime, move input: SceneBuildInput) -> BuiltScene 
         for w in r.windows {
             if w.world != world || w.buffer == 0 || v.focus != .Some(w.id) { continue }
             if agent_client(r, w.id) is .Some(client) { locked = peek_pointer_allowed(r.agents.controller, client) }
-            let blocked = input.redaction is .Some(kind) && w.blocked.contains(kind)
+            let blocked = (input.redaction is .Some(kind) && w.blocked.contains(kind)) || hidden_for(r.layout,w.id,w.blocked,input.redactions)
             if blocked {
                 scene.draws.rects.push(DrawRect { x: slot.x, y: slot.y, width: slot.w, height: slot.h, rgba8: BLOCKED_RGBA, z: z })
             } else {
@@ -834,7 +835,7 @@ priv fn check_action_principal(caller: u64, steps: [BleedAction]) fails { Contro
             .MoveDirection { .. } | .ToggleSplit | .SwapMaster |
             .IncMasterCount { .. } | .SetMasterFactor { .. } | .ToggleMinimize |
             .TogglePseudotile | .GroupCycle { .. } | .SwallowWindow { .. } |
-            .ResolvePermission { .. } | .SwitchVt { .. } | .PinPortal { .. } | .UnpinPortal { .. } | .Takeover | .Release | .EnterSubmap { .. } |
+            .DvrScrub { .. } | .DvrClose | .ResolvePermission { .. } | .SwitchVt { .. } | .PinPortal { .. } | .UnpinPortal { .. } | .Takeover | .Release | .EnterSubmap { .. } |
             .SetOutputHdr { .. } | .SetNightLight { .. } | .ExitSubmap | .RunScript { .. } => fail .InvalidParams { detail: "human control required" },
             .Spawn { world_id, .. } if world_id != caller => fail .UnknownWorld { world_id },
             _ => (),
@@ -993,7 +994,7 @@ priv fn agent_call(mut r: BleedRuntime, req: jsonrpc.Request, mut out: std.bytes
 
 /// Yield between operations. The next poll can interrupt a drag without losing
 /// the exact number of already-delivered operations.
-priv fn agent_batches(mut r: BleedRuntime) needs { bwl.SocketIo } {
+priv fn agent_batches(mut r: BleedRuntime) needs { bwl.SocketIo, BleedVk } {
     let running = std.mem.take(mut r.agents.controller.batches)
     for batch in move running {
         let .Some(op) = batch.ops.get_cloned(batch.applied) else { continue }
@@ -1002,6 +1003,7 @@ priv fn agent_batches(mut r: BleedRuntime) needs { bwl.SocketIo } {
         if delivered.is_ok() { batch.applied += 1 }
         else if !(r.agents.queue.pending.any { p => p.request.win_id == .Some(batch.target) }) { continue }
         if batch.applied < batch.ops.len() { r.agents.controller.batches.push(move batch) }
+        else if batch.mark is .Some(m) { post_action(mut r,m) }
     }
 }
 
@@ -1279,4 +1281,72 @@ priv fn agent_projection(r: BleedRuntime, w: LiveWindow) -> Option<PixelRect> {
         }
     }
     .None
+}
+
+
+priv fn recorder_index(mut r: BleedRuntime, world: u64) -> u64 needs { BleedVk } fails { ControlError } {
+    let caller = r.agents.caller
+    if world < 2 || (caller != 1 && caller != world) { fail .InvalidParams { detail: "permission denied for DVR World" } }
+    if !r.config.agents.enabled || !r.config.dvr.enabled || !(r.agents.visuals.any { v => v.world == world }) {
+        fail .UnknownWorld { world_id: world }
+    }
+    let .Some(i) = r.dvrs.find_index({ d => d.capture.ring.world_id == world && !d.purge }) else { fail .UnknownWorld { world_id: world } }
+    let handle = RendererHandle.from_raw(r.gpu_raw)
+    defer RendererHandle.close_noop(move handle)
+    poll_dvr(mut r,handle)
+    i
+}
+
+priv fn dvr_rpc(mut r: BleedRuntime,req: jsonrpc.Request,mut out: std.bytes.Bytes) -> bool needs { BleedVk } fails { ControlError } {
+    match req.method {
+        "dvr_list" => {
+            let p: DvrListQuery = control_params(req)?
+            if p.limit == 0 || p.limit > 200 { fail .InvalidParams { detail: "limit must be 1..200" } }
+            let i = recorder_index(mut r,p.world_id)?
+            let ring: view DvrRing = r.dvrs[i].capture.ring
+            let marks = dvr_list(ring,p.since_seq,dvr_filter(p.kinds)?,p.limit+1)
+            let next: Option<u64> = if marks.len() > p.limit { .Some(marks[p.limit-1].seq) } else { .None }
+            if next.is_some() { let _ = marks.pop() ?? fail .BackendFailed { detail: "DVR pagination" } }
+            jsonrpc.encode_result_into(req.id,DvrPage { items: [wire_bookmark(m) for m in marks],next,evicted_before_seq: ring.stats.evicted_before_seq },mut out)
+        }
+        "dvr_step" => {
+            let p: DvrStepQuery = control_params(req)?
+            if p.direction != "prev" && p.direction != "next" { fail .InvalidParams { detail: "expected prev or next" } }
+            let i = recorder_index(mut r,p.world_id)?
+            let item = dvr_step(r.dvrs[i].capture.ring,p.from_seq,p.direction == "next",dvr_filter(p.kinds)?)
+            let result = DvrStepResult {}
+            if item is .Some(m) { result.item = .Some(wire_bookmark(m)) }
+            jsonrpc.encode_result_into(req.id,result,mut out)
+        }
+        "dvr_stats" => {
+            let p: DvrWorldQuery = control_params(req)?
+            let i = recorder_index(mut r,p.world_id)?
+            let c: view DvrCapture = r.dvrs[i].capture
+            let stats = dvr_stats(c.ring)
+            let span_ms = if dvr_step(c.ring,0,true,[]) is .Some(first) && dvr_step(c.ring,stats.next_seq,false,[]) is .Some(last) {
+                last.t_ns.saturating_sub(first.t_ns)/1_000_000
+            } else { 0u64 }
+            jsonrpc.encode_result_into(req.id,DvrReport { world_id: p.world_id,bytes: stats.bytes,budget_bytes: stats.budget,
+                entries: stats.count,gops: stats.gops,span_ms,evicted_before_seq: stats.evicted_before_seq,hot_thumbnails: c.hot.len() },mut out)
+        }
+        "dvr_frame" => fail .InvalidParams { detail: "send dvr_frame as a single request with SCM_RIGHTS" },
+        _ => return false,
+    }
+    true
+}
+
+priv fn export_dvr(mut r: BleedRuntime,req: jsonrpc.Request,mut out: std.bytes.Bytes) -> i32
+    needs { BleedVk,bwl.ScmSys } fails { ControlError } {
+    let p: DvrFrameQuery = control_params(req)?
+    let i = recorder_index(mut r,p.world_id)?
+    if p.format != "png" && p.format != "rgba8" { fail .InvalidParams { detail: "expected png or rgba8" } }
+    let pixels: Vec<u8> = []
+    let spec = dvr_decode_frame(mut r.dvrs[i].capture.ring,p.seq,mut pixels) catch { e => fail .CaptureFailed { detail: "DVR $e" } }
+    let bytes = if p.format == "png" {
+        image.png_encode(image.Image { w: spec.width,h: spec.height,pixels }) catch { _ => fail .CaptureFailed { detail: "PNG encoding failed" } }
+    } else { move pixels }
+    let fd = bwl.memfd_from_bytes(c"bleed-dvr",bytes,true) catch { _ => fail .CaptureFailed { detail: "DVR memfd" } }
+    jsonrpc.encode_result_into(req.id,DvrFrameInfo { world_id: p.world_id,seq: p.seq,width: spec.width,height: spec.height,
+        format: p.format,bytes: bytes.len(),blake3: std.enc.hex_str(std.hash.blake3(bytes)),memfd_attached: true },mut out)
+    std.os.into_raw(move fd)
 }

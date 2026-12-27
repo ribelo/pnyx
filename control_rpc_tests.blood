@@ -464,3 +464,35 @@ test "actions catalog and dry-run preview are structured on the RPC wire" {
         assert result.ok && result.dry_run && result.changed && result.overview && !state.status.overview_active && state.actions.is_empty()
     }
 }
+
+
+priv fn dvr_request(method: str,params: str) -> jsonrpc.Request {
+    jsonrpc.Request { id: .Int { value: 1 },method: method.clone(),params: .Some(params.clone()) }
+}
+
+// Exercise the exact ancillary-data path used by CLI and MCP, not an in-memory
+// substitute. The caller pumps a live peer while the client reads the fd.
+priv fn prove_dvr_fd(mut r: BleedRuntime,path: str,seq: u64,format: str) -> Vec<u8>
+    needs { std.sys.Net,std.sys.Unix,bwl.ScmSys,ControlFd,std.sys.Fs,std.sys.Clock,std.tasks.Tasks,Renderer,BleedVk,
+        Display,bwl.SocketIo,std.sys.Env,std.sys.Process,BleedHw } fails { std.sys.IoError, ControlError } {
+    let listener = std.sys.Unix.listen(path,4)?
+    defer { std.sys.Net.close_quiet(move listener); std.sys.Fs.remove(path) ?? () }
+    let params = std.json.encode(DvrFrameQuery { world_id: 2,seq,format: format.clone() })
+    scope {
+        let worker = fork {
+            let fd: i32 = -1
+            defer { if fd >= 0 { std.sys.Net.close_quiet(std.os.from_raw(fd)) } }
+            let bytes: Vec<u8> = []
+            let info = socket_dvr_frame(path,params,mut bytes,mut fd)?
+            assert info.memfd_attached && (ControlFd.seals(fd)&14) == 14
+            assert info.blake3 == std.enc.hex_str(std.hash.blake3(bytes)) && info.bytes == bytes.len()
+            move bytes
+        }
+        let peer = ControlPeer { fd: std.sys.Unix.accept(listener) catch { e => { let _ = worker.join(); fail e } } }
+        let k = KmsRuntime {}
+        let until = std.sys.Clock.now()+5_000_000_000
+        while advance_control_peer(mut peer,mut r,mut k) { assert std.sys.Clock.now() < until }
+        close_peer(move peer,mut r)
+        worker.join()?
+    }
+}

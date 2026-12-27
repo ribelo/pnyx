@@ -584,7 +584,10 @@ priv fn vk_retain(mut r: VkGpu, id: u64, desc: VkSpec, pixels: [u8]) needs { bgp
             (b.h - 1).to_u64() * b.stride.to_u64() + b.offset.to_u64() + row > b.bytes { fail VkFault { code: 4 } }
     } else if !r.extent(b.w, b.h) || pixels.len() != b.w.to_u64() * b.h.to_u64() * 4 { fail VkFault { code: 4 } }
     if r.lost { fail VkFault { code: 1 } }
-    if vk_lookup(r, id).is_some() { fail VkFault { code: 4 } }
+    // A replacement SHM upload reuses the surface id. It is already
+    // synchronous on this queue, so retire the old image after upload.
+    let replace = vk_lookup(r,id)
+    if replace is .Some(i) && (b.fd >= 0 || r.clients[i].spec.fd >= 0 || !r.graveyard.contains(id)) { fail VkFault { code: 4 } }
     if b.fd >= 0 {
         b.format = vk_format(b.fourcc)?
         b.fd = BleedHw.fd_dup_cloexec(b.fd)
@@ -592,6 +595,11 @@ priv fn vk_retain(mut r: VkGpu, id: u64, desc: VkSpec, pixels: [u8]) needs { bgp
     }
     errdefer BleedHw.fd_close(b.fd)
     let im = vk_rebuild(r, b, pixels)?
+    if replace is .Some(i) {
+        vk_drop_image(r.device,r.clients[i].gpu)
+        let _ = r.clients.swap_remove(i) ?? fail VkFault { code: 4 }
+        r.graveyard.retain { old => old != id }
+    }
     if b.fd < 0 { r.last_shm_upload = pixels.len() }
     r.clients.push(VkClient { id, spec: b, gpu: im, pixels: [x for x in pixels] })
 }
@@ -654,6 +662,16 @@ priv fn vk_update_shm(mut r: VkGpu, id: u64, w: u32, h: u32, pixels: [u8], damag
 
 priv fn vk_retire(mut r: VkGpu, id: u64) needs { bgpu_vk.Driver, BleedHw } fails { bgpu_vk.Error, VkFault } {
     let .Some(i) = vk_lookup(r, id) else { fail VkFault { code: 4 } }
+    // A client sampled by the recorder outlives dispatch, even if it is
+    // destroyed before the next Human flip. Reap it on a later flush.
+    for dvr in r.dvrs {
+        for slot in dvr.slots {
+            if slot.batch.pending && slot.clients.contains(id) && r.device.d.get_fence_status(slot.batch.fence)? != bgpu_vk.VkResult.SUCCESS {
+                if !r.graveyard.contains(id) { r.graveyard.push(id) }
+                return
+            }
+        }
+    }
     for b in mut r.frames { vk_wait(r.device.d, mut b)? }
     let client = r.clients.swap_remove(i) ?? fail VkFault { code: 4 }
     if !r.device.d.handle.is_null() { vk_drop_image(r.device, client.gpu) }
@@ -1252,6 +1270,8 @@ priv fn vk_graph_scene(mut r: VkGpu, graph: FrameGraph, draws: OutputDrawList, m
     if graph.view is .Some(layer) { views.push(layer) }
     for layer in views {
         if graph.redact.contains(layer.z) { continue }
+        // An in-progress Presented retry can outlive its lossy DVR views.
+        if layer.image.serial >= 0x8000000000000000 && layer.image.device_gen != r.generation { continue }
         let src = vk_resolve(mut r,layer.image)?
         let draw = vk_texture(src,layer.rect,layer.z)
         if layer.src_rect is .Some(rect) {
@@ -1600,8 +1620,9 @@ priv fn vk_replay(mut s: VkSession, output: u64) needs { bgpu_vk.Driver,BleedHw,
 
 // A world owns two independent command buffers in one resettable pool. Neither
 // submission nor polling waits for a fence. The graphics queue orders the mip
-// draw and readback with later graph writes, including pooled image reuse.
+// draw and readback before the next overwrite of this World’s private pair.
 priv struct VkDvrSlot {
+    priv clients: Vec<u64> = []
     priv batch: VkBatch = VkBatch {}
     priv staging: VkStaging = VkStaging {}
     priv bytes: u64 = 0
@@ -1612,6 +1633,7 @@ priv struct VkDvr {
     priv capacity: u64
     priv pool: bgpu_vk.CommandPool = bgpu_vk.CommandPool {}
     priv slots: Vec<VkDvrSlot> = []
+    priv pair: Vec<VkOutput> = []
     priv hot: Vec<VkOutput> = []
     priv cursor: u64 = 0
     priv head: u64 = 0
@@ -1623,6 +1645,7 @@ priv fn vk_drop_dvr(v: VkDevice, dvr: VkDvr) needs { bgpu_vk.Driver } {
         vk_drop_staging(v.d,slot.staging)
         vk_drop_batch(v.d,slot.batch)
     }
+    for out in dvr.pair { vk_drop_image(v,out.gpu) }
     for out in dvr.hot { vk_drop_image(v,out.gpu) }
 }
 priv fn vk_dvr_configure(mut r: VkGpu, world: u64, capacity: u64) needs { bgpu_vk.Driver, BleedHw } fails { bgpu_vk.Error, VkFault } {
@@ -1645,7 +1668,9 @@ priv fn vk_dvr_configure(mut r: VkGpu, world: u64, capacity: u64) needs { bgpu_v
     for i in 0..2 {
         dvr.slots.push(VkDvrSlot { staging: vk_staging(r.device,capacity,true)? })
         dvr.slots[i].batch.cmd = cmds[i]
-        dvr.slots[i].batch.fence = d.create_fence(bgpu_vk.FenceCreateInfo {})?
+        dvr.slots[i].batch.fence = d.create_fence(bgpu_vk.FenceCreateInfo { flags: bgpu_vk.FenceCreateFlags.SIGNALED })?
+        let level = VkSpec { w: AGENT_WIDTH>>i.to_u32(),h: AGENT_HEIGHT>>i.to_u32(),offscreen: true }
+        dvr.pair.push(VkOutput { id: 0,spec: level,gpu: vk_image(r.device,level,r.device.bilinear)? })
     }
     let spec = VkSpec { w: 640,h: 400,offscreen: true }
     for _ in 0..48 {
@@ -1655,14 +1680,20 @@ priv fn vk_dvr_configure(mut r: VkGpu, world: u64, capacity: u64) needs { bgpu_v
     r.dvrs.push(move dvr)
 }
 
-priv fn vk_dvr_submit(v: VkDevice, mut slot: VkDvrSlot, dst: VkOutput, src: VkOutput, mip: VkOutput)
+priv fn vk_dvr_submit(v: VkDevice, mut slot: VkDvrSlot, dst: VkOutput, src: VkOutput, mip: VkOutput,
+    items: [VkDraw], foreign: [bgpu_vk.Image])
     needs { bgpu_vk.Driver } fails { bgpu_vk.Error } {
     let cmd = slot.batch.cmd
     v.d.reset_command_buffer(cmd,bgpu_vk.CommandBufferResetFlags {})?
     v.d.reset_fences([slot.batch.fence])?
     v.d.begin_command_buffer(cmd,bgpu_vk.CommandBufferBeginInfo { flags: bgpu_vk.CommandBufferUsageFlags.ONE_TIME_SUBMIT })?
-    vk_pass(v,cmd,dst,[vk_texture(mip,vk_full(640,400),0)])
     let sampled = bgpu_vk.ImageLayout.SHADER_READ_ONLY_OPTIMAL
+    let general = bgpu_vk.ImageLayout.GENERAL
+    for image in foreign { vk_transition(v.d,cmd,image,general,sampled,bgpu_vk.QUEUE_FAMILY_FOREIGN_EXT,v.family) }
+    vk_pass(v,cmd,src,items)
+    for image in foreign { vk_transition(v.d,cmd,image,sampled,general,v.family,bgpu_vk.QUEUE_FAMILY_FOREIGN_EXT) }
+    vk_pass(v,cmd,mip,[vk_texture(src,vk_full(mip.spec.w,mip.spec.h),0)])
+    vk_pass(v,cmd,dst,[vk_texture(mip,vk_full(640,400),0)])
     let transfer = bgpu_vk.ImageLayout.TRANSFER_SRC_OPTIMAL
     vk_transition(v.d,cmd,src.gpu.image,sampled,transfer)
     v.d.cmd_copy_image_to_buffer(cmd,src.gpu.image,transfer,slot.staging.buffer,[vk_copy(0,0,src.spec.w,src.spec.h)])
@@ -1676,25 +1707,27 @@ priv fn vk_dvr_submit(v: VkDevice, mut slot: VkDvrSlot, dst: VkOutput, src: VkOu
     let _ = vk_queue(v,mut slot.batch,false)?
 }
 
-// Accept only a level 0/1 pair produced together by the Canonical layer graph.
-priv fn vk_dvr_enqueue(mut r: VkGpu, world: u64, base: ResId, level: ResId, spec: DvrFormat) -> bool
+// A fresh, already redacted Agent scene only. There is deliberately no LayerView,
+// Presented target, post shader or ResourcePool lookup on this path.
+priv fn vk_dvr_enqueue(mut r: VkGpu, world: u64, draws: OutputDrawList) -> bool
     needs { bgpu_vk.Driver } fails { bgpu_vk.Error, VkFault } {
     if r.lost { fail VkFault { code: VK_LOST } }
     let .Some(i) = r.dvrs.find_index({ d => d.world == world }) else { fail VkFault { code: 4 } }
     if r.dvrs[i].pending == 2 { return false }
-    let .Some(a) = r.resources.targets.find_index({ t => t.out.id == base.serial && t.tap == .Canonical && t.kind == .Layer }) else { fail VkFault { code: 4 } }
-    let .Some(b) = r.resources.targets.find_index({ t => t.out.id == level.serial && t.tap == .Canonical && t.kind == .Layer }) else { fail VkFault { code: 4 } }
-    if r.resources.targets[a].key != r.resources.targets[b].key || r.resources.targets[a].produced != r.resources.targets[b].produced ||
-        r.resources.targets[a].mip != 0 || r.resources.targets[b].mip != 1 { fail VkFault { code: 4 } }
-    let src = vk_resolve(mut r,base)?
-    let mip = vk_resolve(mut r,level)?
-    let bytes = src.spec.w.to_u64()*src.spec.h.to_u64()*4
-    if bytes > r.dvrs[i].capacity || src.spec.w != spec.width || src.spec.h != spec.height ||
-        src.spec.format != bgpu_vk.Format.R8G8B8A8_UNORM { fail VkFault { code: 4 } }
     let j = (r.dvrs[i].head+r.dvrs[i].pending)%2
+    if r.device.d.get_fence_status(r.dvrs[i].slots[j].batch.fence)? != bgpu_vk.VkResult.SUCCESS { return false }
+    let h = draws.header
+    let bytes = AGENT_WIDTH.to_u64()*AGENT_HEIGHT.to_u64()*4
+    if h.width != AGENT_WIDTH || h.height != AGENT_HEIGHT || bytes > r.dvrs[i].capacity || !draws.glyphs.is_empty() ||
+        h.rect_count.to_u64() != draws.rects.len() || h.quad_count.to_u64() != draws.quads.len() { fail VkFault { code: 4 } }
+    let foreign: Vec<bgpu_vk.Image> = []
+    let items = vk_draws(r,draws.rects,draws.quads,[],mut foreign)?
+    let src = r.dvrs[i].pair[0].clone()
+    let mip = r.dvrs[i].pair[1].clone()
     let k = r.dvrs[i].cursor
     let dst = r.dvrs[i].hot[k].clone()
-    vk_dvr_submit(r.device,mut r.dvrs[i].slots[j],dst,src,mip)?
+    vk_dvr_submit(r.device,mut r.dvrs[i].slots[j],dst,src,mip,items,foreign)?
+    r.dvrs[i].slots[j].clients = [q.buffer_id for q in draws.quads]
     r.dvrs[i].slots[j].hot = k
     r.dvrs[i].slots[j].bytes = bytes
     r.dvrs[i].hot[k].ready = false
