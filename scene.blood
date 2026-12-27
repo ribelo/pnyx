@@ -313,7 +313,7 @@ priv fn draw_workspace(
         }
     }
     for (id, rect) in tiles { draw_window(mut scene, input, buffers, id, t.apply(rect), focus == .Some(id), fullscreen is .Some(f) && f.win_id == id) }
-    for w in visible { draw_window(mut scene, input, buffers, w.win_id, t.apply(w.rect), focus == .Some(w.win_id), false) }
+    for w in visible { draw_window(mut scene, input, buffers, w.win_id, t.apply(input.tile_rects.lookup(w.win_id) ?? w.rect), focus == .Some(w.win_id), false) }
 }
 
 /// The atlas uses ASCII codes as cell indices. Each Unicode scalar outside
@@ -473,5 +473,25 @@ priv fn filmstrip(r: BleedRuntime, mut scene: BuiltScene) fails { LayoutError } 
         }
         scene.draws.finish()?
         break
+    }
+}
+
+// A flat quad always samples the full texture. Present a late client through
+// the existing LayerView source rectangle so a smaller slot clips, and a
+// larger slot exposes background instead of scaling up the old buffer.
+priv fn crop_laggards(mut r: BleedRuntime, mut scene: BuiltScene) needs { BleedVk } fails { RendererError } {
+    if r.keys.locked { return }
+    for w in r.windows {
+        if w.late_serial.is_none() || w.buffer == 0 || w.world != 1 { continue }
+        let .Some(band) = scene.windows.find({ b => b.win_id == w.id && !b.redacted }) else { continue }
+        let width = std.num.min(std.num.min(band.rect.w,w.rect.w),w.width)
+        let height = std.num.min(std.num.min(band.rect.h,w.rect.h),w.height)
+        if width == 0 || height == 0 { continue }
+        let layer = layer_source(mut r,w,.Window(w.id.raw),.None,0,0,scene.film_views)?
+        let .Some(image) = layer.levels.get_cloned(0) else { fail .SubmitFailed }
+        let src = PixelRect { x: 0,y: 0,w: width,h: height }
+        scene.film_views.push(LayerView { image,z: band.z,rect: PixelRect { x: band.rect.x,y: band.rect.y,..src },src_rect: .Some(src) })
+        scene.draws.quads.retain { q => q.z != band.z || q.buffer_id != w.buffer }
+        scene.draws.header.quad_count = scene.draws.quads.len().to_u32()
     }
 }

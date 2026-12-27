@@ -285,6 +285,20 @@ priv fn collision_server(mut r: BleedRuntime, mut poller: std.sys.Poller, handle
     }
     filter_agent_windows(mut r, mut list)?
     assert list.len() == 1 && list[0].world_id == 2
+    let graph = semantic_scene(mut r,SceneQuery {})?
+    assert graph.windows.len() == 1 && graph.windows[0].world_id == 2 && !graph.windows[0].handle.is_empty()
+    declare_status(mut r,WindowStatus { handle: .Some(graph.windows[0].handle.clone()),status: .Some("working") })?
+    assert semantic_scene(mut r,SceneQuery {})?.windows[0].status == .Some("working")
+    assert (try declare_status(mut r,WindowStatus { win_id: .Some(human.raw),status: .Some("forbidden") })).is_err()
+    let pending = r.agents.queue.pending.len()
+    let once = r.agents.queue.once.len()
+    for preview in [true,false] {
+        let invalid = DeskBatch { dry_run: preview, ops: [BatchOp { action: .SetWorkspaceLayout { layout: .Dwindle } }] }
+        assert (try desk_batch(mut r,invalid)).is_err()
+        let hidden = DeskBatch { dry_run: preview, ops: [BatchOp { target_win_id: .Some(human.raw),action: .ToggleFullscreen }] }
+        assert (try desk_batch(mut r,hidden)).is_err()
+        assert r.agents.queue.pending.len() == pending && r.agents.queue.once.len() == once
+    }
     let target = agent_capture(mut r, .Output { output_id: 1 })?
     let .Some(meta) = r.windows.find({ w => w.id == human }) else { assert false; return }
     let windows: Vec<WindowRenderMeta> = [WindowRenderMeta { win_id: human, world_id: WorldId { raw: 1 }, buffer_id: meta.buffer, block_out: meta.blocked.clone() }]
@@ -417,10 +431,14 @@ test "Live rehome reflows both Worlds, restores Human focus and refuses disabled
                 while r.windows.len() < 3 && std.sys.Clock.now() < until { let _ = desktop_pump(mut r, mut poller, handle.raw())? }
                 let .Some(human) = r.focus else { assert false; return }
                 let .Some(a) = agent_focus(r, 2) else { assert false; return }
+                let .Some(mapped) = r.windows.find({ w => w.id == a }) else { assert false; return }
+                let word = mapped.handle.clone()
                 let _ = rehome_transition(mut r, a, .Some(1), true)?
+                assert resolve_address(r,.None,.Some(word.clone()))? == a
                 assert r.focus == .Some(a) && (try window_path(r.layout, a)).is_ok()
                 assert r.windows.any { w => w.id == a && w.world == 1 && w.rect.w > 0 && w.rect.w < AGENT_WIDTH }
                 let _ = rehome_transition(mut r, a, .Some(2), false)?
+                assert resolve_address(r,.None,.Some(word))? == a
                 assert r.focus == .Some(human) && (try window_path(r.layout, a)).is_err()
                 assert r.windows.any { w => w.id == a && w.world == 2 && w.rect.w == AGENT_WIDTH && w.rect.h == AGENT_HEIGHT }
                 r.config.agents.enabled = false

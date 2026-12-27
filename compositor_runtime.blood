@@ -25,6 +25,11 @@ priv const HOST_TOKEN_LIMIT: u64 = 0x7600_0000_0000_1000
 priv const HUMAN: bwl.WorldId = bwl.WorldId { raw: 1 }
 
 priv struct LiveWindow {
+    priv handle: str = ""
+    priv status: Option<str> = .None
+    priv client: bwl.ClientId = bwl.ClientId { raw: 0 }
+    priv paints: Vec<u64> = []
+    priv late_serial: Option<u32> = .None
     priv presented: bool = false
     priv id: WinId
     priv world: u64
@@ -93,7 +98,12 @@ pub linear struct BleedRuntime {
     priv kms_mode: bool = false
     /// Fixed for the session, even as physical connectors disappear and reappear.
     priv agent_base: u64 = GPU_BASE
-    priv pending_tokens: Vec<(u64, str, u64, Option<WinId>)> = []
+    priv pending_tokens: Vec<SpawnSlot> = []
+    priv handles: HandlePool = HandlePool {}
+    priv last_ping: Map<u64,u64> = Map.new()
+    priv anr_ping_interval_ns: u64 = 5_000_000_000
+    priv anr_timeout_ns: u64 = 10_000_000_000
+    priv resize: ResizeTransaction = ResizeTransaction {}
     priv shell_textures: Vec<ShellTexture> = []
     priv lock_pending: bool = false
     /// The on-demand layer surface the human clicked last, if nothing since.
@@ -235,7 +245,7 @@ priv fn sync_tile_springs(mut r: BleedRuntime) {
                 .Some((output, prior)) if shown && output == o.id => move prior,
                 _ => RectSpringTrack.at_rest(spring, p.rect),
             }
-            track.retarget(r.now, p.rect)
+            if !(r.resize.members.any { m => m.id == p.win_id }) { track.retarget(r.now, p.rect) }
             tracks.insert(p.tile_id, (o.id, move track))
         }
     }
@@ -250,12 +260,15 @@ priv fn sample_tile_rects(r: BleedRuntime, output: OutputId) -> Map<WinId, Pixel
             if r.tile_springs.get_view(w.tile.id) is .Some(t) && t.0 == output { rects.insert(w.win_id, t.1.sample(r.now)) }
         }
     }
+    for m in r.resize.members { rects.insert(m.id, m.old_rect) }
     rects
 }
 
-priv fn reflow(mut r: BleedRuntime) needs { bwl.SocketIo } fails { LayoutError } {
+priv fn reflow(mut r: BleedRuntime, batch_ms: Option<u32> = .None) needs { bwl.SocketIo } fails { LayoutError } {
     r.dirty = true
     r.floats.sync_with_layout(r.layout)
+    let next = ResizeTransaction { deadline: resize_deadline(r.now, batch_ms ?? 250, r.resize) }
+    let staging = !r.keys.locked && (batch_ms.is_some() || !r.resize.members.is_empty())
     let focused = r.layout.focused_window()
     for i in 0..r.layout.outputs.len() {
         if !r.layout.outputs[i].connected { continue }
@@ -278,10 +291,24 @@ priv fn reflow(mut r: BleedRuntime) needs { bwl.SocketIo } fails { LayoutError }
         }
         for (id, rect) in geometry {
             let .Some(j) = r.windows.find_index({ w => w.id == id }) else { continue }
-            if rect.w != r.windows[j].rect.w || rect.h != r.windows[j].rect.h { let _ = r.c.resize_window(surface_of(id), rect.w, rect.h) ?? .None }
+            let old = shown_rect(r, r.windows[j])
+            let surface = surface_of(id)
+            let changed = rect.w != r.windows[j].rect.w || rect.h != r.windows[j].rect.h
+            let serial: Option<u32> = if changed { r.c.resize_window(surface, rect.w, rect.h) ?? .None } else { .None }
+            if staging && r.windows[j].world == 1 && in_view(rect,o) && (rect.w != old.w || rect.h != old.h) {
+                if serial is .Some(n) && r.c.arm_commit_gate(surface, n) {
+                    next.members.push(ResizeMember { id, surface, serial: n, old_rect: old, new_rect: rect })
+                } else if !changed && r.resize.members.find({ m => m.id == id }) is .Some(m) {
+                    next.members.push(ResizeMember { new_rect: rect, ..m })
+                }
+            }
             r.windows[j].rect = rect
         }
     }
+    for m in r.resize.members {
+        if !(next.members.any { n => n.id == m.id }) { let _ = r.c.release_commit_gate(m.surface) }
+    }
+    r.resize = move next
     sync_tile_springs(mut r)
     for w in r.windows {
         if w.world != 1 { continue }
@@ -319,16 +346,6 @@ priv fn BleedRuntime.select_window(mut r: BleedRuntime, id: WinId) needs { bwl.S
         r.floats.set_focus_layer(r.layout, active_ws(r.layout), .Tiled)?
     }
     reflow(mut r)?
-}
-
-// Match launches in order within a World, never across seats or beyond token expiry.
-priv fn pending_token(mut r: BleedRuntime, world: u64) -> (str, Option<WinId>) {
-    let now = r.now
-    r.pending_tokens.retain { t => t.2 > now }
-    let .Some(i) = r.pending_tokens.find_index({ t => t.0 == world }) else { return ("", .None) }
-    let token = (r.pending_tokens[i].1.clone(), r.pending_tokens[i].3)
-    r.pending_tokens.try_remove(i)
-    token
 }
 
 // Width and destination are map-time defaults. Reapply persistent properties
@@ -411,7 +428,9 @@ priv fn BleedRuntime.map_surface(mut r: BleedRuntime, surface: bwl.SurfaceId, cl
     let id = WinId { raw: surface.raw }
     if r.windows.any({ w => w.id == id }) { return }
     let oi = if home == HUMAN { holding_output(r.layout, home_output(r.layout))? } else { 0u64 }
-    let (token, opener) = pending_token(mut r, home.raw)
+    let reservation = take_spawn_slot(mut r, id, home.raw)
+    let token = if reservation is .Some(slot) { slot.token.clone() } else { "" }
+    let opener: Option<WinId> = if reservation is .Some(slot) { slot.opener } else { .None }
     let info = WindowMatchInfo { app_id: app_id.clone(), title: title.clone(), spawn_token: token, output_name: if home == HUMAN { r.layout.outputs[oi].name.clone() } else { "AGENT-${home.raw - 1}" } }
     let (floating, pinned, blocked) = rule_properties(r.config.window_rules, info)
     let rect = PixelRect { x: 0, y: 0, w: 0, h: 0 }
@@ -420,6 +439,7 @@ priv fn BleedRuntime.map_surface(mut r: BleedRuntime, surface: bwl.SurfaceId, cl
             r.floats.add_floating(r.layout, rule_float(r.layout.outputs[oi], id, pinned))?
         } else {
             let _ = r.layout.map_window_with_rules(home_output(r.layout), id, info, r.config.window_rules, .Proportion { ratio: 0.5 })?
+            if reservation is .Some(slot) { place_slot(mut r.layout, id, slot)? }
             if r.config.layout.window_swallow && opener is .Some(parent) && find_window(r.layout, parent).is_some() {
                 r.layout.swallow_window(parent, id) ?? ()
             }
@@ -430,7 +450,10 @@ priv fn BleedRuntime.map_surface(mut r: BleedRuntime, surface: bwl.SurfaceId, cl
         set_agent_focus(mut r, home.raw, .Some(id))
         r.c.focus_surface(surface) ?? ()
     }
-    r.windows.push(LiveWindow { id, world: home.raw, rect, blocked, info })
+    let pins: Vec<WinId> = []
+    for ask in r.agents.queue.pending { if ask.request.win_id is .Some(pin) { pins.push(pin) } }
+    let handle = allocate_handle(mut r.handles, id, pins)
+    r.windows.push(LiveWindow { id, world: home.raw, rect, blocked, info, handle, client, damage_at: r.now })
     lifecycle_mark(mut r,home.raw,.Map,id)
     record_event(mut r, .WindowMapped { win_id: id.raw, world_id: home.raw, app_id: app_id.clone() })
     if home == HUMAN { r.select_window(id)? }
@@ -442,6 +465,9 @@ priv fn BleedRuntime.unmap_surface(mut r: BleedRuntime, surface: bwl.SurfaceId, 
     let world = r.windows[i].world
     let buffer = r.windows[i].buffer
     if buffer != 0 && buffer < GPU_BASE { retire_texture(mut r.renderer, buffer) ?? () }
+    if r.resize.members.any({ m => m.id == id }) { release_resize(mut r) }
+    retire_handle(mut r.handles, id)
+    if !(r.windows.any { w => w.client == client && w.id != id }) { let _ = r.last_ping.remove(client.raw); r.c.reset_client_ping(client) }
     lifecycle_mark(mut r,world,.Unmap,id)
     r.windows.retain { w => w.id != id }
     agent_window_closed(mut r, ClientId { raw: client.raw }, id)
@@ -477,6 +503,7 @@ priv fn upload_damage(mut r: BleedRuntime, surface: bwl.SurfaceId, rects: [Pixel
     if old == surface.raw && r.windows[i].width == width && r.windows[i].height == height && !tree && !rects.is_empty() {
         Renderer.update_shm(mut r.renderer, old, width, height, shot.canvas.rgba, rects) catch {
             RendererError.DeviceLost => {
+                release_resize(mut r)
                 Renderer.reset_device(mut r.renderer)?
                 Renderer.update_shm(mut r.renderer, old, width, height, shot.canvas.rgba, rects)?
             }
@@ -511,8 +538,9 @@ priv fn BleedRuntime.spawn(mut r: BleedRuntime, world: u64, argv: Vec<str>)
         e => fail .BackendFailed { detail: "spawn: $e" }
     }
     let now = r.now
-    r.pending_tokens.retain { t => t.2 > now }
-    r.pending_tokens.push((world, token, now + 30_000_000_000, if r.config.layout.window_swallow { r.focus } else { .None }))
+    r.pending_tokens.retain { t => t.expires > now }
+    let slot = reserve_slot(r.layout, world, token, now, if r.config.layout.window_swallow { r.focus } else { .None })
+    r.pending_tokens.push(move slot)
     r.children.push_linear(move child)
 }
 
@@ -1027,7 +1055,7 @@ priv fn BleedRuntime.desktop_event(mut r: BleedRuntime, event: bwl.DesktopEvent,
         }
         .ScreencopyCopyRequested { request } => cast_queue(mut r.casts, request, r.now),
         .SyncReleaseDue { surface, timeline, fd, point } => r.releases.push((surface, timeline, fd, point)),
-        .ActivationRequested { surface, .. } => r.select_window(WinId { raw: surface.raw }) ?? (),
+        .ActivationRequested { surface, client, token } => activate_slot(mut r, surface, client, token),
         .FullscreenRequested { surface, enabled, .. } | .MaximizeRequested { surface, enabled } => {
             let id = WinId { raw: surface.raw }
             if (try r.select_window(id)).is_err() { return }
@@ -1068,7 +1096,11 @@ priv fn client_events(mut r: BleedRuntime, mut k: KmsRuntime, events: Vec<bwl.Co
                 k.repeat.unmapped(WinId { raw: surface.raw })
                 r.unmap_surface(surface, client)
             }
-            .ClientDisconnected { client } => abandon_client(mut r, ClientId { raw: client.raw }),
+            .ClientDisconnected { client } => {
+                if r.windows.any({ w => w.client == client && r.resize.members.any({ m => m.id == w.id }) }) { release_resize(mut r) }
+                let _ = r.last_ping.remove(client.raw)
+                abandon_client(mut r, ClientId { raw: client.raw })
+            }
             .External { event: poll } => {
                 if poll.token.raw >= HOST_TOKEN_BASE && poll.token.raw < HOST_TOKEN_LIMIT {
                     r.ready.push((poll.token.raw, bwl.ClientPollReady { readable: poll.readable, writable: poll.writable, hangup: poll.error || poll.hangup }))
@@ -1084,13 +1116,21 @@ priv fn pump_events(mut r: BleedRuntime, mut k: KmsRuntime, mut poller: std.sys.
     fails { std.sys.IoError, RendererError, LayoutError } {
     let events: Vec<bwl.CompositorEvent> = []
     r.ready.clear()
-    r.c.step(mut poller, .Some(wait_ns), runtime_ms(r), mut events)?
+    let sleep_ns = if r.resize.members.is_empty() { wait_ns } else { std.num.min(wait_ns, r.resize.deadline.saturating_sub(r.now)) }
+    r.c.step(mut poller, .Some(sleep_ns), runtime_ms(r), mut events)?
     r.now = std.sys.Clock.now()
     let damaged: Map<bwl.SurfaceId, Vec<PixelRect>> = Map.new()
     client_events(mut r, mut k, events, mut damaged)?
+    let now = r.now
+    r.pending_tokens.retain { t => t.expires > now }
+    probe_clients(mut r)
     let changed = DesktopServices.tick(mut r, events, mut poller)
     if changed { apply_layout_config(mut r.layout, r.config.layout)?; reload_colors(mut r); reflow(mut r)? }
     for event in r.c.take_desktop_events() { r.desktop_event(event, mut poller, raw) }
+    tick_resize(mut r)
+    let released: Vec<bwl.CompositorEvent> = []
+    r.c.drain_ready_commits(mut poller, mut released)
+    client_events(mut r, mut k, released, mut damaged)?
     for surface in damaged.keys_view() {
         if damaged.get_view(surface) is .Some(rects) { upload_damage(mut r, surface, rects.view_of())? }
     }
@@ -1200,6 +1240,7 @@ priv fn desktop_render(mut r: BleedRuntime, mut poller: std.sys.Poller, raw: u64
     for output in outputs {
         if r.blocked_hosts.contains(output) || !r.pending_hosts.contains(output) { continue }
         let scene = frame_scene(mut r, output)?
+        crop_laggards(mut r, mut scene)?
         let sub = execute_frame_graph(mut r,scene)?
         BleedVk.close_fd(sub.sync_fd)
         cast_touch(mut r.casts, output.raw)
@@ -1288,7 +1329,7 @@ priv fn control_windows(r: BleedRuntime) -> Vec<ControlWindowInfo> {
             occluded = false
             rect = slot
         }
-        windows.push(ControlWindowInfo { win_id: w.id.raw, client_id: snap.client_id.raw, damage_seq: w.damage_seq, world_id: w.world, output_id, workspace_id,
+        windows.push(ControlWindowInfo { handle: w.handle.clone(), win_id: w.id.raw, client_id: snap.client_id.raw, damage_seq: w.damage_seq, world_id: w.world, output_id, workspace_id,
             app_id: snap.app_id, title: snap.title, rect, focused: focus == .Some(w.id), floating: r.is_float(w.id), pinned, fullscreen, occluded })
     }
     windows
@@ -1354,6 +1395,26 @@ priv fn runtime_shot(mut r: BleedRuntime, target: ControlShotTarget, format: str
 // Share its wire schema and errors; execute batches in order on the owner thread.
 priv fn runtime_rpc(mut r: BleedRuntime, mut k: KmsRuntime, req: jsonrpc.Request, mut out: std.bytes.Bytes)
     needs { Display, Renderer, BleedVk, bwl.SocketIo, bwl.ScmSys, std.sys.Env, std.sys.Process, BleedHw } fails { ControlError } {
+    let caller = r.agents.caller
+    if caller != 1 && (!r.config.agents.enabled || !(r.agents.visuals.any { v => v.world == caller })) { fail .UnknownWorld { world_id: caller } }
+    match req.method {
+        "hello" => {
+            let p: HelloParams = decode_control_json(req.params ?? "{}")?
+            return jsonrpc.encode_result_into(req.id, negotiate(r.config, p.wants)?, mut out)
+        }
+        "scene_graph" => {
+            let p: SceneQuery = decode_control_json(req.params ?? "{}")?
+            return jsonrpc.encode_result_into(req.id, semantic_scene(mut r, p)?, mut out)
+        }
+        "set_window_status" => {
+            declare_status(mut r, control_params(req)?)?
+            return jsonrpc.encode_result_null_into(req.id, mut out)
+        }
+        "batch" => if caller == 1 || (try control_params<AgentBatchParams>(req)).is_err() {
+            return jsonrpc.encode_result_into(req.id, desk_batch(mut r, control_params(req)?)?, mut out)
+        }
+        _ => (),
+    }
     let mark = action_mark(mut r,req)?
     let depth = r.agents.controller.batches.len()
     defer {
@@ -1381,6 +1442,7 @@ priv fn runtime_rpc(mut r: BleedRuntime, mut k: KmsRuntime, req: jsonrpc.Request
         }
         "dpms" => {
             kms_power(mut k, mut r.layout, control_params(req)?, r.now / 1_000_000)?
+            release_resize(mut r)
             jsonrpc.encode_result_null_into(req.id, mut out)
         }
         "shot" => {
@@ -1613,7 +1675,7 @@ priv fn load_user_shader(mut r: BleedRuntime, handle: RendererHandle, exe: str =
     let def = EffectDef { id: path.clone(), slot: cfg.slot, wgsl_source: source }
     let _ = handle.admit_shader(def,(cfg.budget_ms*1000000.0).to_u64(),exe,cache) catch {
         e => {
-            if e is .DeviceLost { Renderer.reset_device(mut r.renderer) ?? () }
+            if e is .DeviceLost { release_resize(mut r); Renderer.reset_device(mut r.renderer) ?? () }
             handle.clear_user_shader() ?? ()
             r.shader_error = .Some(config_banner("Shader rejected: $e"))
             return
@@ -1667,6 +1729,7 @@ priv fn drive_desktop(cfg: RuntimeConfig, handle: RendererHandle, signals: std.s
         let wait_ns = DisplayDriver.prepare(mut k, mut r)?
         begin_frame_graveyard(handle)?
         defer { flush_graveyard(handle) ?? () }
+        let generation = Renderer.counters(r.renderer).device_gen
         if pump_events(mut r, mut k, mut poller, handle.raw(), wait_ns)? { DisplayDriver.reload(mut k, mut r)?; load_user_shader(mut r,handle) }
         for host in mut hosts {
             let ready = bwl.ClientPollReady {}
@@ -1687,6 +1750,7 @@ priv fn drive_desktop(cfg: RuntimeConfig, handle: RendererHandle, signals: std.s
         desktop_controls(mut r, mut k, listener, mut peers)
         if cfg.max_frames.is_some() { r.dirty = true }
         DisplayDriver.present(mut k, mut r, handle.raw(), mut poller, mut releases, mut hosts)?
+        if Renderer.counters(r.renderer).device_gen != generation { release_resize(mut r) }
         flush_screencopy(mut r)
         DisplayDriver.release(k, mut r, handle.raw(), mut poller, mut releases)?
     }
@@ -1740,6 +1804,10 @@ priv fn record_damage(mut r: BleedRuntime, surface: bwl.SurfaceId, seq: u64, rec
         }
         w.damage_seq = seq
         w.damage_at = r.now
+        let now = r.now
+        w.paints.retain { t => now.saturating_sub(t) < 1_000_000_000 }
+        w.paints.push(now)
+        if w.late_serial is .Some(serial) && r.c.window_snapshot(surface) is .Some(snap) && snap.acked_serial.wrapping_sub(serial) < 0x80000000 { w.late_serial = .None }
         if w.history.len() >= EVENT_CAP { w.history = w.history.slice(1, EVENT_CAP) }
         w.history.push(DamageRecord { seq, rects: changed })
         break
@@ -2310,4 +2378,24 @@ priv fn action_mark(mut r: BleedRuntime,req: jsonrpc.Request) -> Option<DvrBookm
     }
     let id: Option<u64> = if agent_focus(r,world) is .Some(win) { .Some(win.raw) } else { .None }
     pre_action(mut r,world,name,id)
+}
+// The activation may precede the initial map or follow it. A map by itself is
+// never evidence of a launch, even when only one reservation exists.
+priv fn activate_slot(mut r: BleedRuntime, surface: bwl.SurfaceId, client: bwl.ClientId, token: str) needs { bwl.SocketIo } {
+    let .Some(world) = r.c.client_world(client) else { return }
+    let id = WinId { raw: surface.raw }
+    let now = r.now
+    r.pending_tokens.retain { t => t.expires > now }
+    for t in mut r.pending_tokens {
+        if t.world == world.raw && t.token == token && t.claimed.is_none() { t.claimed = .Some(id); break }
+    }
+    let .Some(i) = r.windows.find_index({ w => w.id == id && w.client == client }) else { return }
+    if take_spawn_slot(mut r, id, world.raw) is .Some(slot) {
+        r.windows[i].info.spawn_token = slot.token.clone()
+        if world == HUMAN && !r.is_float(id) {
+            place_slot(mut r.layout, id, slot) ?? ()
+            if slot.opener is .Some(parent) { r.layout.swallow_window(parent, id) ?? () }
+        }
+    }
+    if world == HUMAN { r.select_window(id) ?? () }
 }

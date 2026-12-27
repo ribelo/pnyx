@@ -1,0 +1,60 @@
+namespace bleed
+
+test "M22 all 2352 phonetic slots are unique and digit free" {
+    let words: Set<str> = Set.new()
+    for i in 0..2352u64 {
+        let name = spoken(i)
+        assert !name.is_empty() && words.insert(name.clone())
+        assert name.contains("-") == (i >= 48)
+        for c in name.chars() { assert c == 45 || (c >= 97 && c <= 122) }
+    }
+    let pool = HandlePool {}
+    for i in 0..50u64 { assert allocate_handle(mut pool, WinId { raw: i+1 }, []) == spoken(i) }
+}
+
+test "M22 retirement counts eight allocations and respects Ask pins" {
+    for pin in [true, false] {
+        let pool = HandlePool {}
+        let id = WinId { raw: 1 }
+        assert allocate_handle(mut pool,id,[]) == "amber"
+        retire_handle(mut pool,id)
+        for i in 2..10u64 { assert allocate_handle(mut pool,WinId { raw: i },[]) != "amber" }
+        if pin { assert allocate_handle(mut pool,WinId { raw: 10 },[id]) != "amber" }
+        assert allocate_handle(mut pool,WinId { raw: 11 },[]) == "amber"
+    }
+}
+
+test "M22 spatial neighbors are local to the same workspace and World" {
+    let w = ControlWindowInfo { win_id: 1, world_id: 1, workspace_id: .Some(1), output_id: 1, app_id: "", title: "",
+        rect: PixelRect { x: 0,y: 0,w: 50,h: 50 }, focused: false, floating: false, pinned: false, fullscreen: false, occluded: false }
+    let right = ControlWindowInfo { win_id: 2, rect: PixelRect { x: 100,..w.rect }, ..w.clone() }
+    let other = ControlWindowInfo { win_id: 3, workspace_id: .Some(2), rect: PixelRect { x: -100,..w.rect }, ..w.clone() }
+    let agent = ControlWindowInfo { win_id: 4, world_id: 2, rect: PixelRect { y: 100,..w.rect }, ..w.clone() }
+    let items = [right,other,agent]
+    let n = neighbors(items,w)
+    assert n.right == .Some(2) && n.left.is_none() && n.up.is_none() && n.down.is_none()
+    let stamps: Vec<u64> = [0,1,1_000_000_000,1_000_000_001]
+    assert painting_fps(stamps,1_000_000_000) == 2
+}
+
+test "M22 capabilities follow config and reject unsupported wants" {
+    let cfg = BleedConfig {}
+    cfg.dvr.enabled = false
+    cfg.agents.enabled = false
+    assert negotiate(cfg,[] )?.capabilities.len() == 6
+    let unknown: Vec<str> = ["world.freeze.v1"]
+    assert (try negotiate(cfg,unknown)).is_err()
+    cfg.dvr.enabled = true
+    cfg.agents.enabled = true
+    let wanted: Vec<str> = ["dvr.v1", "agents.v1"]
+    assert negotiate(cfg,wanted)?.capabilities.len() == 8
+}
+
+test "M22 transaction deadline caps at 250 ms and cannot slip on supersede" {
+    let tx = ResizeTransaction {}
+    assert resize_deadline(10, std.u32.MAX, tx) == 250_000_010
+    let rect = PixelRect { x: 0, y: 0, w: 1, h: 1 }
+    tx.deadline = 150_000_010
+    tx.members.push(ResizeMember { id: WinId { raw: 1 }, surface: bwl.SurfaceId { raw: 1 }, serial: 1, old_rect: rect, new_rect: rect })
+    assert resize_deadline(90_000_010, 150, tx) == 150_000_010
+}

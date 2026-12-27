@@ -542,6 +542,7 @@ priv fn kms_cursor(mut h: KmsHead, raw: u64, fd: i32, mut renderer: RendererStat
 
 priv fn kms_build(mut r: BleedRuntime, h: KmsHead) -> KmsScene needs { Renderer,BleedVk } fails { LayoutError,RendererError } {
     let built = frame_scene(mut r, h.id)?
+    crop_laggards(mut r, mut built)?
     let origin = output_origin(r.layout, h.id)
     let edge = origin.saturating_add(h.mode.width.to_i32())
     let graph = desktop_graph(mut r,built,.None)?
@@ -741,6 +742,7 @@ priv layer SeatDriver(node: DrmNode): DisplayDriver needs { Display, Session, In
             if kms_probe(mut k, mut r.layout, mut r.floats, r.config.outputs, node.identity, now)? { changed = true }
         }
         if !k.paused && kms_hotplug(mut r.layout, mut r.floats, now) { changed = true }
+        if changed || k.paused { release_resize(mut r) }
         if changed && !k.paused { kms_adopt(mut r, k.heads)? }
         if !k.paused { kms_input_batch(mut k, mut r)? }
         if !k.paused && r.pending_vt is .Some(vt) {
@@ -770,13 +772,14 @@ priv layer SeatDriver(node: DrmNode): DisplayDriver needs { Display, Session, In
         k.repeat.focus_changed(r.focus)
         kms_redraw(mut k, mut r, raw) catch {
             RendererError.DeviceLost => {
+                release_resize(mut r)
                 k.lost = true
                 reset_graph(mut r)?
                 k.lost = false
                 for h in mut k.heads { h.dirty = true; h.modeset = true }
             }
             RendererError.SubmitFailed if r.shader_gen.is_some() => { shader_failed(mut r); kms_redraw(mut k,mut r,raw)? }
-            DisplayError.DeviceLost | DisplayError.ModesetFailed => k.next_probe_ms = 0,
+            DisplayError.DeviceLost | DisplayError.ModesetFailed => { release_resize(mut r); k.next_probe_ms = 0 },
             e => fail e,
         }
     }

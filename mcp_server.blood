@@ -75,6 +75,10 @@ priv fn bleed_tool(name: str, description: str, schema: str, read_only: bool) ->
 /// The tools that [[handle_bleed_mcp_call]] runs. Fails only if a schema of this file is malformed.
 pub fn bleed_mcp_tools() -> Vec<mcp.Tool> fails { mcp.Error } {
     [
+        bleed_tool("bleed_hello", "Negotiate runtime capabilities.", r#"{"type":"object","properties":{"client":{"type":"string"},"wants":{"type":"array","items":{"type":"string"}}},"additionalProperties":false}"#, true)?
+        bleed_tool("bleed_scene_graph", "Read filtered window geometry, handles and optional telemetry.", r#"{"type":"object","properties":{"world_id":{"type":"integer","minimum":1},"include":{"type":"array","items":{"enum":["neighbors","painting_fps"]}}},"additionalProperties":false}"#, true)?
+        bleed_tool("bleed_batch", "Preview or commit reversible desk actions in one undo step.", r#"{"type":"object","properties":{"dry_run":{"type":"boolean"},"timeout_ms":{"type":"integer","minimum":0},"ops":{"type":"array","minItems":1,"items":{"type":"object","properties":{"target_win_id":{"type":"integer"},"target_handle":{"type":"string"},"action":"ACTION"},"required":["action"],"additionalProperties":false}}},"required":["ops"],"additionalProperties":false}"#.replace(r#""ACTION""#, std.json.encode(action_items())), false)?
+        bleed_tool("bleed_set_window_status", "Declare or clear status by handle or ID.", r#"{"type":"object","properties":{"win_id":{"type":"integer"},"handle":{"type":"string"},"status":{"type":["string","null"],"maxLength":128}},"required":["status"],"additionalProperties":false}"#, false)?
         bleed_tool("bleed_status", "Show the worlds, the outputs, the overview, the zoom and the GPU of the compositor.", NO_ARGS_SCHEMA, true)?
         bleed_tool("bleed_windows", "List the windows of every world, with their IDs and rectangles.", NO_ARGS_SCHEMA, true)?
         bleed_tool("bleed_shot", "Capture an output or a window.", shot_schema(), true)?
@@ -227,7 +231,9 @@ pub fn run_bleed_mcp_stdio(socket_path: str)
             let runner = mcp.stdio.Runner.new()
             while runner.next(mut session)? is .Some(event) {
                 if move event is .CallTool(call) {
-                    let result = if call.name.starts_with("bleed_dvr_") {
+                    let result = if call.name == "bleed_hello" || call.name == "bleed_scene_graph" || call.name == "bleed_batch" || call.name == "bleed_set_window_status" {
+                        semantic_tool(socket_path,call.name,call.arguments_raw) catch { e => mcp.Tool.Result.error(control_error_message(e)) }
+                    } else if call.name.starts_with("bleed_dvr_") {
                         dvr_tool(socket_path,call.name,call.arguments_raw,mut lease) catch { e => mcp.Tool.Result.error(control_error_message(e)) }
                     } else { handle_bleed_mcp_call(call.name, call.arguments_raw, mut state) }
                     // A cancelled call is owed no reply.
@@ -312,3 +318,18 @@ priv fn dvr_tool(path: str,name: str,params: str,mut lease: i32) -> mcp.Tool.Res
         _ => fail .InvalidParams { detail: "unknown DVR tool" },
     }
 }
+
+priv fn semantic_tool(path: str, name: str, params: str) -> mcp.Tool.Result
+    needs { std.sys.Net, std.sys.Unix } fails { ControlError } {
+    match name {
+        "bleed_hello" => structured_result(ask_control_socket<HelloReply>(path, "hello", .Some(params.clone()))?)?,
+        "bleed_scene_graph" => structured_result(ask_control_socket<SceneReply>(path, "scene_graph", .Some(params.clone()))?)?,
+        "bleed_batch" => structured_result(ask_control_socket<DeskBatchReply>(path, "batch", .Some(params.clone()))?)?,
+        _ => {
+            let _ = call_control_socket(path, "set_window_status", .Some(params.clone()))?
+            structured_result(HelloStatus { changed: true })?
+        }
+    }
+}
+@derive(Copy, std.Json)
+priv struct HelloStatus { priv changed: bool }

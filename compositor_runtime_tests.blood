@@ -1463,10 +1463,13 @@ test "M14 live automatic swallow and minimize hide and restore Human surfaces" {
             let spawn = ControlActionParams { action: .Spawn { world_id: 1, argv: ["true"] } }
             let _ = kms_wire_request(mut rig, "action", std.json.encode(spawn))?
             assert rig.r.pending_tokens.len() == 1
+            let token = rig.r.pending_tokens[0].token.clone()
             let child = wire_peer(dir, """
                 window()
                 shm(20,21,0xff33d525)
                 attach(10,21)
+                bind('xdg_activation_v1',41)
+                send(41,2,text('$token'),10)
                 stage('child')
                 send(10,1,0,0,0)
                 send(10,6)
@@ -1827,6 +1830,212 @@ test "M24 live Agent client, action, damage, union policy, filmstrip and sealed 
                 assert r.dvrs.is_empty() && vk_counts(handle).dvr_thumbnails == 0
                 std.sys.Stdio.eprintln("M24 live ${handle.device_name()?} verified")
             }
+        }
+    } }
+}
+
+priv fn resize_peer(label: str) -> str {
+    """
+    import select
+    window()
+    shm(20,21,0xff448866,640,800)
+    attach(10,21,0,0,640,800)
+    stage('$label-map')
+    sync()
+    stage('$label-ready')
+    # A stage's wl_display.sync can leave delete_id behind. Drain it,
+    # then use a marker with no Wayland traffic for the dry-run test.
+    while select.select([sock],[],[],0)[0]:
+        who,ev,size=struct.unpack('<IHH',sock.recv(8,socket.MSG_WAITALL))
+        body=sock.recv(size-8,socket.MSG_WAITALL) if size>8 else b''
+        log.append((who,ev,body))
+    (root/'$label-empty').touch()
+    while not (root/'$label-empty.ok').exists(): time.sleep(.001)
+    assert not select.select([sock],[],[],0)[0], 'dry_run wrote bytes'
+    stage('$label-dry')
+    sync()
+    send(11,4,last(11,0))
+    w,h=struct.unpack_from('<II',last(12,0))
+    shm(22,23,0xff112244,w,h)
+    attach(10,23,0,0,w,h)
+    stage('$label-commit')
+    send(6,3,last(6,0))
+    stage('$label-pong')
+    """
+}
+
+@timeout(secs: 60)
+test "M22 two live clients commit atomically, dry-run writes nothing, late commits crop and ping recovers" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+            for late in [false,true] {
+                let dir = service_dir()?
+                defer { std.sys.Fs.remove_tree(dir) ?? () }
+                let rig = open_rig(handle,dir,"",false)?
+                defer close_rig(move rig)
+                let a = wire_peer(dir,resize_peer("a"))?
+                defer std.sys.IoChild.abort(move a)
+                wire_stage(mut rig.r,mut rig.poller,rig.raw,"$dir/a-map")?
+                let b = wire_peer(dir,resize_peer("b"))?
+                defer std.sys.IoChild.abort(move b)
+                wire_stage(mut rig.r,mut rig.poller,rig.raw,"$dir/b-map")?
+                for name in ["a","b"] {
+                    std.sys.write_text("$dir/$name-map.ok","")?
+                    wire_stage(mut rig.r,mut rig.poller,rig.raw,"$dir/$name-ready")?
+                    std.sys.write_text("$dir/$name-ready.ok","")?
+                    wire_stage(mut rig.r,mut rig.poller,rig.raw,"$dir/$name-empty")?
+                }
+                let first = rig.r.windows[0].id
+                let second = rig.r.windows[1].id
+                let sa = surface_of(first)
+                let sb = surface_of(second)
+                let old = [rig.r.windows[0].rect,rig.r.windows[1].rect]
+                let start = rig.r.layout.clone()
+                let depth = rig.r.undo.past.len()
+                let request = DeskBatch { ops: [BatchOp { action: .FocusPrev }, BatchOp { target_handle: .Some("amber"), action: .ConsumeIntoColumn }], dry_run: true }
+                let rejected = request.clone()
+                rejected.dry_run = false
+                rejected.ops.push(BatchOp { target_handle: .Some("missing"), action: .ToggleFullscreen })
+                assert kms_wire_request(mut rig,"batch",std.json.encode(rejected))?.contains("error")
+                assert rig.r.layout == start && rig.r.undo.past.len() == depth && rig.r.resize.members.is_empty()
+                let preview = kms_wire_request(mut rig,"batch",std.json.encode(request))?
+                assert preview.contains("gated_windows") && rig.r.layout == start && rig.r.resize.members.is_empty()
+                assert !rig.r.c.commit_gate_armed(sa) && !rig.r.c.commit_gate_armed(sb)
+                for name in ["a","b"] {
+                    std.sys.write_text("$dir/$name-empty.ok","")?
+                    wire_stage(mut rig.r,mut rig.poller,rig.raw,"$dir/$name-dry")?
+                }
+                let hello = kms_wire_request(mut rig,"hello","{}")?
+                assert hello.contains("handles.phonetic.v1")
+                assert kms_wire_request(mut rig,"hello",r#"{"wants":["stage.v1"]}"#)?.contains("stage.v1")
+                assert kms_wire_request(mut rig,"scene_graph",r#"{"include":["bogus"]}"#)?.contains("-32602")
+                let _ = kms_wire_request(mut rig,"set_window_status",r#"{"handle":"amber","status":"building"}"#)?
+                let basic = kms_wire_request(mut rig,"scene_graph","{}")?
+                assert basic.contains("building") && !basic.contains("neighbors") && !basic.contains("painting_fps")
+                let rich = kms_wire_request(mut rig,"scene_graph",r#"{"include":["neighbors","painting_fps"]}"#)?
+                assert rich.contains("neighbors") && rich.contains("painting_fps")
+                request.dry_run = false
+                let _ = kms_wire_request(mut rig,"batch",std.json.encode(request))?
+                assert rig.r.resize.members.len() == 2 && rig.r.undo.past.len() == depth+1
+                let deadline = rig.r.resize.deadline
+                assert deadline == rig.r.now + 150_000_000
+                assert rig.r.c.commit_gate_armed(sa) && rig.r.c.commit_gate_armed(sb)
+                std.sys.write_text("$dir/a-dry.ok","")?
+                wire_stage(mut rig.r,mut rig.poller,rig.raw,"$dir/a-commit")?
+                assert rig.r.c.commit_gate_ready(sa) && !rig.r.c.commit_gate_ready(sb)
+                assert rig.r.windows[0].height == 800 && rig.r.windows[1].height == 800
+                for i in 0..2u64 { assert shown_rect(rig.r,rig.r.windows[i]) == old[i] && rig.r.windows[i].rect != old[i] }
+                if late {
+                    rig.r.now = deadline
+                    tick_resize(mut rig.r)
+                    let _ = desktop_pump(mut rig.r,mut rig.poller,rig.raw)?
+                    assert rig.r.windows[0].height < 800 && rig.r.windows[1].height == 800
+                    assert rig.r.windows[1].late_serial.is_some()
+                    let frame = frame_scene(mut rig.r,DESKTOP)?
+                    crop_laggards(mut rig.r,mut frame)?
+                    assert frame.film_views.len() == 1
+                    let cropped = frame.film_views[0]
+                    assert cropped.src_rect == .Some(PixelRect { x: 0,y: 0,..cropped.rect })
+                    assert cropped.rect.h < 800 && !(frame.draws.quads.any { q => q.buffer_id == rig.r.windows[1].buffer })
+                }
+                std.sys.write_text("$dir/b-dry.ok","")?
+                wire_stage(mut rig.r,mut rig.poller,rig.raw,"$dir/b-commit")?
+                assert rig.r.resize.members.is_empty() && rig.r.windows[1].late_serial.is_none()
+                for w in rig.r.windows { assert w.height == w.rect.h && w.height < 800 && shown_rect(rig.r,w) == w.rect }
+                let _ = runtime_desk(mut rig.r,.LayoutUndo,false)
+                assert rig.r.undo.past.len() == depth && rig.r.layout.outputs[0].workspaces[0].columns.len() == 2
+                let addressed = DeskBatch { ops: [BatchOp { target_win_id: .Some(first.raw),action: .ConsumeIntoColumn }] }
+                let _ = desk_batch(mut rig.r,addressed)?
+                assert rig.r.focus == .Some(second) && rig.r.resize.members.len() == 2
+                let original = rig.r.resize.deadline
+                let serial = rig.r.resize.members[0].serial
+                rig.r.now += 50_000_000
+                let replacement = DeskBatch { timeout_ms: 250, ops: [BatchOp { action: .SetWorkspaceLayout { layout: .Master } }] }
+                let _ = desk_batch(mut rig.r,replacement)?
+                assert !rig.r.resize.members.is_empty() && rig.r.resize.deadline == original
+                assert rig.r.resize.members[0].serial != serial
+                let _ = runtime_desk(mut rig.r,.LayoutUndo,false)
+                assert rig.r.resize.deadline == original
+                rig.r.keys.set_locked(true)
+                tick_resize(mut rig.r)
+                assert rig.r.resize.members.is_empty() && !rig.r.c.commit_gate_armed(sa) && !rig.r.c.commit_gate_armed(sb)
+                rig.r.keys.set_locked(false)
+                assert !semantic_scene(mut rig.r,SceneQuery {})?.windows[0].anr
+                rig.r.now += 10_000_000_000
+                assert semantic_scene(mut rig.r,SceneQuery {})?.windows[0].anr
+                std.sys.write_text("$dir/a-commit.ok","")?
+                wire_stage(mut rig.r,mut rig.poller,rig.raw,"$dir/a-pong")?
+                rig.r.now += 10_000_000_000
+                assert !semantic_scene(mut rig.r,SceneQuery {})?.windows[0].anr
+            }
+        }
+    } }
+}
+
+@timeout(secs: 60)
+test "M22 spawn reservations follow exact activation in reverse order, ignore unrelated maps and expire" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+            let dir = service_dir()?
+            defer { std.sys.Fs.remove_tree(dir) ?? () }
+            let rig = open_rig(handle,dir,"",false)?
+            defer close_rig(move rig)
+            let _ = desktop_pump(mut rig.r,mut rig.poller,rig.raw)?
+            let spawn = ControlActionParams { action: .Spawn { world_id: 1, argv: ["true"] } }
+            let _ = kms_wire_request(mut rig,"action",std.json.encode(spawn))?
+            assert rig.r.pending_tokens.len() == 1
+            assert rig.r.pending_tokens[0].expires > std.sys.Clock.now()
+            let unknown = wire_peer(dir,"""
+                window()
+                shm(20,21,0xff444444)
+                attach(10,21)
+                stage('unrelated')
+                """)?
+            defer std.sys.IoChild.abort(move unknown)
+            wire_stage(mut rig.r,mut rig.poller,rig.raw,"$dir/unrelated")?
+            assert rig.r.windows[0].info.spawn_token == "" && rig.r.pending_tokens.len() == 1
+            let _ = kms_wire_request(mut rig,"action",std.json.encode(spawn))?
+            let first = rig.r.pending_tokens[0].token.clone()
+            let second = rig.r.pending_tokens[1].token.clone()
+            assert first != second && rig.r.pending_tokens[0].column == 0 && rig.r.pending_tokens[1].column == 1
+            let b = wire_peer(dir,"""
+                window()
+                bind('xdg_activation_v1',41)
+                send(41,2,text('$second'),10)
+                stage('claimed')
+                shm(20,21,0xff448866)
+                attach(10,21)
+                stage('second')
+                """)?
+            defer std.sys.IoChild.abort(move b)
+            wire_stage(mut rig.r,mut rig.poller,rig.raw,"$dir/claimed")?
+            assert rig.r.pending_tokens[1].claimed.is_some() && rig.r.pending_tokens[0].claimed.is_none()
+            std.sys.write_text("$dir/claimed.ok","")?
+            wire_stage(mut rig.r,mut rig.poller,rig.raw,"$dir/second")?
+            assert rig.r.windows[1].info.spawn_token == second && rig.r.pending_tokens.len() == 1
+            assert window_path(rig.r.layout,rig.r.windows[1].id)?.column == 1
+            let a = wire_peer(dir,"""
+                window()
+                shm(20,21,0xff224466)
+                attach(10,21)
+                sync()
+                bind('xdg_activation_v1',41)
+                send(41,2,text('$first'),10)
+                stage('first')
+                """)?
+            defer std.sys.IoChild.abort(move a)
+            wire_stage(mut rig.r,mut rig.poller,rig.raw,"$dir/first")?
+            assert rig.r.windows[2].info.spawn_token == first && rig.r.pending_tokens.is_empty()
+            assert window_path(rig.r.layout,rig.r.windows[2].id)?.column == 0
+            let _ = kms_wire_request(mut rig,"action",std.json.encode(spawn))?
+            let until = rig.r.pending_tokens[0].expires
+            assert until == rig.r.now + 30_000_000_000
+            rig.r.now = until
+            assert take_spawn_slot(mut rig.r,WinId { raw: 7 },1).is_none() && rig.r.pending_tokens.is_empty()
         }
     } }
 }
