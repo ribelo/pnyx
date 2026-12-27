@@ -1,0 +1,1006 @@
+/// "bleed demo": a real desktop on the preferred GPU, with Wayland clients of its own in the same process,
+/// plays five acts and keeps pictures of them. Each act proves what it shows or ends the demo.
+namespace bleed
+
+pub struct DemoConfig {
+    pub out: str = ""
+    pub preset: BloodPreset = .Visceral
+    pub width: u32 = 1280
+    pub height: u32 = 800
+    pub prefer_software: bool = false
+}
+
+@derive(std.Eq, std.Show)
+pub struct DemoError { pub what: str }
+
+@derive(std.Json, std.Show)
+pub struct DemoAct { pub act: u64, pub title: str, pub proof: Vec<str> }
+
+@derive(Copy, std.Json, std.Show)
+pub struct DemoDvr {
+    pub entries: u64 = 0
+    pub keyframes: u64 = 0
+    pub deltas: u64 = 0
+    pub gops: u64 = 0
+    pub raw_bytes: u64 = 0
+    pub stored_bytes: u64 = 0
+    pub compression_ratio: f64 = 0.0
+}
+
+/// Red pixels of blood: on the screen, over the window that lives on, and in what everyone else may see.
+@derive(Copy, std.Json, std.Show)
+pub struct DemoBlood { pub presented_px: u64 = 0, pub survivor_px: u64 = 0, pub canonical_px: u64 = 0 }
+
+@derive(std.Json, std.Show)
+pub struct DemoSummary {
+    pub gpu: str
+    pub backend: str = "Vulkan 1.3"
+    pub preset: str
+    pub width: u32
+    pub height: u32
+    pub acts_passed: u64 = 0
+    pub acts: Vec<DemoAct> = []
+    pub handles: Map<str, str> = Map.new()
+    pub focus_stolen: bool = false
+    pub layout_undo_verified: bool = false
+    pub dvr: DemoDvr = DemoDvr {}
+    pub utterance_received: str = ""
+    pub blood: DemoBlood = DemoBlood {}
+    pub canonical_byte_equal: bool = false
+    pub tier_at_rest: str = ""
+    pub ghosts_at_rest: u64 = 0
+    pub images: Vec<str> = []
+}
+
+priv fn demo_check(ok: bool, what: str) fails { DemoError } { if !ok { fail DemoError { what: what.clone() } } }
+
+priv const DEMO_WAIT_NS: u64 = 10_000_000_000
+priv const DEMO_SPEECH: str = "ship it after the tests pass"
+
+// Muted, and none of them red: the only red on the screen is blood.
+priv const INK_BG: u32 = 0x12161d
+priv const INK_BAR: u32 = 0x1b212b
+priv const INK_TEXT: u32 = 0xc9d1d9
+priv const INK_DIM: u32 = 0x5d6875
+priv const INK_BLUE: u32 = 0x7aa2c9
+priv const INK_GREEN: u32 = 0x93b57c
+priv const INK_AMBER: u32 = 0xcaa56a
+priv const INK_TEAL: u32 = 0x6fb0a6
+
+/// The HUD font, enlarged with its diagonals kept smooth.
+priv struct DemoFace { priv scale: u64, priv width: u64, priv ink: Vec<u8> }
+
+/// Scale2x, but only adding ink: a gap takes the colour of its two like neighbours, and corners stay sharp.
+priv fn DemoFace.doubled(f: DemoFace) -> DemoFace {
+    let (w, h) = (f.width, f.ink.len() / f.width)
+    let out = Vec.filled<u8>(w * h * 4, 0)
+    for y in 0..h {
+        for x in 0..w {
+            let p = f.ink[y * w + x]
+            let up = if y > 0 { f.ink[(y - 1) * w + x] } else { p }
+            let down = if y + 1 < h { f.ink[(y + 1) * w + x] } else { p }
+            let left = if x > 0 { f.ink[y * w + x - 1] } else { p }
+            let right = if x + 1 < w { f.ink[y * w + x + 1] } else { p }
+            let at = y * w * 4 + x * 2
+            let edge = p == 0 && up != down && left != right
+            out[at] = if edge && left == up { up } else { p }
+            out[at + 1] = if edge && up == right { right } else { p }
+            out[at + w * 2] = if edge && left == down { left } else { p }
+            out[at + w * 2 + 1] = if edge && down == right { right } else { p }
+        }
+    }
+    DemoFace { scale: f.scale * 2, width: w * 2, ink: out }
+}
+
+priv fn demo_faces() -> Vec<DemoFace> {
+    let faces: Vec<DemoFace> = [DemoFace { scale: 1, width: 128, ink: vk_atlas_pixels() }]
+    for i in 0..3u64 { faces.push(faces[i].doubled()) }
+    faces
+}
+
+priv fn fill(mut c: bwl.PixelCanvas, x: u64, y: u64, w: u64, h: u64, rgb: u32) {
+    let (cw, ch) = (c.width.to_u64(), c.height.to_u64())
+    for row in std.num.min(y, ch)..std.num.min(y + h, ch) {
+        for col in std.num.min(x, cw)..std.num.min(x + w, cw) {
+            let at = (row * cw + col) * 4
+            c.rgba[at] = (rgb >> 16).to_u8()
+            c.rgba[at + 1] = (rgb >> 8).to_u8()
+            c.rgba[at + 2] = rgb.to_u8()
+        }
+    }
+}
+
+/// Writes ASCII text and tells where it ended. "~" and a letter change the ink: Text, Dim, Blue, Green, Amber, tEal.
+priv fn write_text(mut c: bwl.PixelCanvas, f: DemoFace, x: u64, y: u64, text: str, rgb: u32) -> u64 {
+    let (cw, ch) = (c.width.to_u64(), c.height.to_u64())
+    let at = x
+    let ink = rgb
+    let i: u64 = 0
+    while i < text.len() {
+        let glyph = text.byte(i).to_u64()
+        i += 1
+        if glyph == 126 && i < text.len() {
+            ink = match text.byte(i) { 't' => INK_TEXT, 'd' => INK_DIM, 'b' => INK_BLUE, 'g' => INK_GREEN, 'a' => INK_AMBER, 'e' => INK_TEAL, _ => rgb }
+            i += 1
+            continue
+        }
+        if glyph > 32 && glyph < 127 {
+            let (gx, gy) = ((glyph % 16) * 8 * f.scale, (glyph / 16) * 8 * f.scale)
+            // The HUD font has no descenders. These four hang a little lower.
+            let drop = match glyph { 103 | 112 | 113 | 121 => f.scale, _ => 0 }
+            for row in 0..7 * f.scale {
+                for col in 0..6 * f.scale {
+                    if f.ink[(gy + row) * f.width + gx + col] == 0 || at + col >= cw || y + row + drop >= ch { continue }
+                    let to = ((y + row + drop) * cw + at + col) * 4
+                    c.rgba[to] = (ink >> 16).to_u8()
+                    c.rgba[to + 1] = (ink >> 8).to_u8()
+                    c.rgba[to + 2] = ink.to_u8()
+                }
+            }
+        }
+        at += 6 * f.scale
+    }
+    at
+}
+
+/// What an actor shows. The text of the prompt comes from the compositor alone.
+priv struct DemoPanel {
+    priv title: str
+    priv accent: u32
+    priv handle: str = ""
+    priv lines: Vec<str> = []
+    /// Half steps the Agent has done, of 16. No one else has any.
+    priv progress: Option<u64> = .None
+    priv prompt: bool = false
+    priv typed: str = ""
+    priv preedit: str = ""
+}
+
+priv fn paint_panel(p: DemoPanel, faces: [DemoFace], width: u32, height: u32) -> bwl.PixelCanvas {
+    let c = bwl.PixelCanvas.new_solid(width, height, (INK_BG >> 16).to_u8(), (INK_BG >> 8).to_u8(), INK_BG.to_u8(), 255)
+    let (w, h) = (width.to_u64(), height.to_u64())
+    if p.progress is .Some(done) { paint_agent(p, faces, mut c, done); return c }
+    let size: u64 = if h >= 1400 { 2 } else { 1 }
+    let f: view DemoFace = faces[size]
+    let unit = f.scale
+    fill(mut c, 0, 0, w, 20 * unit, INK_BAR)
+    fill(mut c, 0, 0, w, 2 * unit, p.accent)
+    let _ = write_text(mut c, f, 8 * unit, 7 * unit, p.title, p.accent)
+    let name = "say \"~a${p.handle}~d\""
+    let room = (name.len() - 4) * 6 * unit + 8 * unit
+    if !p.handle.is_empty() && room + p.title.len() * 6 * unit + 16 * unit < w { let _ = write_text(mut c, f, w - room, 7 * unit, name, INK_DIM) }
+    let y = 28 * unit
+    for i in 0..p.lines.len() {
+        if !p.prompt { let _ = write_text(mut c, f, 8 * unit, y, if i < 9 { " ${i + 1}" } else { "${i + 1}" }, INK_DIM) }
+        let _ = write_text(mut c, f, if p.prompt { 8 * unit } else { 26 * unit }, y, p.lines[i], INK_TEXT)
+        y += 11 * unit
+    }
+    if !p.prompt { return c }
+    y += 4 * unit
+    fill(mut c, 0, y - 5 * unit, w, 17 * unit, INK_BAR)
+    let end = write_text(mut c, f, 8 * unit, y, "~g> ~t${p.typed}", INK_TEXT)
+    if !p.preedit.is_empty() {
+        let from = end
+        end = write_text(mut c, f, end, y, p.preedit, INK_AMBER)
+        fill(mut c, from, y + 9 * unit, end - from, unit, INK_AMBER)
+    }
+    fill(mut c, end + unit, y - unit, 5 * unit, 9 * unit, p.accent)
+    c
+}
+
+/// Large, to be read in a portal and in the filmstrip.
+priv fn paint_agent(p: DemoPanel, faces: [DemoFace], mut c: bwl.PixelCanvas, done: u64) {
+    let w = c.width.to_u64()
+    fill(mut c, 0, 0, w, 120, INK_BAR)
+    fill(mut c, 0, 0, w, 10, p.accent)
+    let _ = write_text(mut c, faces[3], 40, 38, p.title, p.accent)
+    let _ = write_text(mut c, faces[3], w - 432, 38, "STEP ${(done + 1) / 2}/8", INK_TEXT)
+    fill(mut c, 40, 160, w - 80, 48, INK_BAR)
+    fill(mut c, 40, 160, (w - 80) * done / 16, 48, p.accent)
+    for i in 0..p.lines.len() {
+        let y = 252 + i * 64
+        let ended = done >= 2 * (i + 1)
+        fill(mut c, 40, y, 28, 28, if ended { INK_GREEN } else if done == 2 * i + 1 { INK_AMBER } else { INK_BAR })
+        let _ = write_text(mut c, faces[2], 96, y, p.lines[i], if ended { INK_TEXT } else { INK_DIM })
+    }
+}
+
+// Objects of an actor's connection, in the order it creates them. Later ones are pools and buffers.
+priv const OBJ_REGISTRY: u32 = 2
+priv const OBJ_SYNC: u32 = 3
+priv const OBJ_COMPOSITOR: u32 = 4
+priv const OBJ_SHM: u32 = 5
+priv const OBJ_WM: u32 = 6
+priv const OBJ_SEAT: u32 = 7
+priv const OBJ_TEXT_MANAGER: u32 = 8
+priv const OBJ_SURFACE: u32 = 9
+priv const OBJ_XDG: u32 = 10
+priv const OBJ_TOPLEVEL: u32 = 11
+priv const OBJ_KEYBOARD: u32 = 12
+priv const OBJ_TEXT: u32 = 13
+
+/// A Wayland client with one window that never waits, so it can live on the thread of its compositor.
+/// bwl.WaylandWindow waits for its handshake and has no text input.
+priv linear struct DemoActor {
+    priv app: str
+    priv world: u64
+    priv sock: std.os.Fd
+    priv conn: bwl.ConnBuf = bwl.ConnBuf.new()
+    priv globals: Map<str, (u32, u32)> = Map.new()
+    priv next_id: u32 = 14
+    priv size: (u32, u32)
+    priv asked: (u32, u32)
+    priv configured: bool = false
+    priv stale: bool = true
+    /// The keyboard was here and left.
+    priv leaves: u64 = 0
+    priv panel: DemoPanel
+}
+
+priv fn wire_error(e: bwl.WireError) -> DemoError { DemoError { what: "a client could not speak Wayland: $e" } }
+priv fn io_failure(what: str, e: std.sys.IoError) -> DemoError { DemoError { what: "$what: ${e.kind.message()}" } }
+
+priv fn open_actor(path: str, app: str, world: u64, move panel: DemoPanel) -> DemoActor
+    needs { std.sys.Unix, std.sys.Net } fails { DemoError } {
+    let sock = std.sys.Unix.connect(path) catch { e => fail io_failure("cannot reach World $world", e) }
+    errdefer std.sys.Net.close_quiet(move sock)
+    std.sys.Net.set_nonblocking(sock, true) catch { e => fail io_failure("cannot reach World $world", e) }
+    let m = bwl.WireWriter.new()
+    try {
+        bwl.proto.wayland.encode_wl_display_get_registry(mut m, 1, OBJ_REGISTRY)?
+        bwl.proto.wayland.encode_wl_display_sync(mut m, 1, OBJ_SYNC)?
+    } catch { e => fail wire_error(e) }
+    let a = DemoActor { app: app.clone(), world, sock, panel, size: (0, 0), asked: (0, 0) }
+    a.conn.queue_writer(mut m)
+    a
+}
+
+priv fn close_actor(move a: DemoActor) needs { std.sys.Net } {
+    for fd in a.conn.drain_unclaimed_fds() { std.sys.Net.close_quiet(std.os.from_raw(fd)) }
+    let DemoActor { sock, .. } = move a
+    std.sys.Net.close_quiet(move sock)
+}
+
+/// The registry is complete: bind what the actor uses and ask for a window.
+priv fn DemoActor.enter_stage(mut a: DemoActor) fails { bwl.WireError } {
+    let m = bwl.WireWriter.new()
+    let bound: Vec<(str, u32, u32)> = [("wl_compositor", OBJ_COMPOSITOR, 6), ("wl_shm", OBJ_SHM, 1), ("xdg_wm_base", OBJ_WM, 6), ("wl_seat", OBJ_SEAT, 7), ("zwp_text_input_manager_v3", OBJ_TEXT_MANAGER, 1)]
+    for (interface, id, newest) in bound {
+        let (name, version) = a.globals.lookup(interface) ?? (0u32, 1u32)
+        bwl.proto.wayland.encode_wl_registry_bind(mut m, OBJ_REGISTRY, name, bwl.UntypedNewId { interface: interface.clone(), version: std.num.min(version, newest), id })?
+    }
+    bwl.proto.wayland.encode_wl_compositor_create_surface(mut m, OBJ_COMPOSITOR, OBJ_SURFACE)?
+    bwl.proto.xdg_shell.encode_xdg_wm_base_get_xdg_surface(mut m, OBJ_WM, OBJ_XDG, OBJ_SURFACE)?
+    bwl.proto.xdg_shell.encode_xdg_surface_get_toplevel(mut m, OBJ_XDG, OBJ_TOPLEVEL)?
+    bwl.proto.xdg_shell.encode_xdg_toplevel_set_title(mut m, OBJ_TOPLEVEL, a.panel.title)?
+    bwl.proto.xdg_shell.encode_xdg_toplevel_set_app_id(mut m, OBJ_TOPLEVEL, a.app)?
+    bwl.proto.wayland.encode_wl_seat_get_keyboard(mut m, OBJ_SEAT, OBJ_KEYBOARD)?
+    bwl.proto.text_input_v3.encode_zwp_text_input_manager_v3_get_text_input(mut m, OBJ_TEXT_MANAGER, OBJ_TEXT, OBJ_SEAT)?
+    bwl.proto.wayland.encode_wl_surface_commit(mut m, OBJ_SURFACE)?
+    a.conn.queue_writer(mut m)
+}
+
+/// Takes the first whole message, if there is one.
+priv fn DemoActor.hear(mut a: DemoActor) -> bool needs { std.sys.Net } fails { DemoError, bwl.WireError } {
+    let .Some(head) = a.conn.peek_frame()? else { return false }
+    let data = a.conn.rx_bytes_view()
+    let fds = a.conn.rx_fds_view()
+    let r = bwl.WireReader.begin(data, 0, 0)?
+    let (id, op) = (head.object_id, head.opcode)
+    let m = bwl.WireWriter.new()
+    let bound = false
+    match id {
+        1 => if bwl.proto.wayland.decode_wl_display_event(op, mut r, data, fds)? is .Some(.Error { object_id, message, .. }) {
+            fail DemoError { what: "the compositor refused object $object_id of ${a.app}: $message" }
+        },
+        OBJ_REGISTRY => if bwl.proto.wayland.decode_wl_registry_event(op, mut r, data, fds)? is .Some(.Global { name, interface, version }) {
+            a.globals.insert(interface.clone(), (name, version))
+        },
+        OBJ_SYNC => bound = true,
+        OBJ_WM => if bwl.proto.xdg_shell.decode_xdg_wm_base_event(op, mut r, data, fds)? is .Some(.Ping { serial }) {
+            bwl.proto.xdg_shell.encode_xdg_wm_base_pong(mut m, OBJ_WM, serial)?
+        },
+        OBJ_TOPLEVEL => if bwl.proto.xdg_shell.decode_xdg_toplevel_event(op, mut r, data, fds)? is .Some(.Configure { width, height, .. }) {
+            a.asked = (std.num.max(width, 0).to_u32(), std.num.max(height, 0).to_u32())
+        },
+        OBJ_XDG => if bwl.proto.xdg_shell.decode_xdg_surface_event(op, mut r, data, fds)? is .Some(.Configure { serial }) {
+            bwl.proto.xdg_shell.encode_xdg_surface_ack_configure(mut m, OBJ_XDG, serial)?
+            let size = (if a.asked.0 == 0 { 1280u32 } else { a.asked.0 }, if a.asked.1 == 0 { 800u32 } else { a.asked.1 })
+            a.stale = a.stale || size != a.size
+            a.size = size
+            a.configured = true
+        },
+        OBJ_KEYBOARD => match bwl.proto.wayland.decode_wl_keyboard_event(op, mut r, data, fds)? {
+            .Some(.Keymap { fd, .. }) => std.sys.Net.close_quiet(std.os.from_raw(fd)),
+            .Some(.Leave { .. }) => a.leaves += 1,
+            _ => (),
+        },
+        OBJ_TEXT => match bwl.proto.text_input_v3.decode_zwp_text_input_v3_event(op, mut r, data, fds)? {
+            .Some(.Enter { .. }) => {
+                bwl.proto.text_input_v3.encode_zwp_text_input_v3_enable(mut m, OBJ_TEXT)?
+                bwl.proto.text_input_v3.encode_zwp_text_input_v3_commit(mut m, OBJ_TEXT)?
+            }
+            .Some(.Leave { .. }) => {
+                bwl.proto.text_input_v3.encode_zwp_text_input_v3_disable(mut m, OBJ_TEXT)?
+                bwl.proto.text_input_v3.encode_zwp_text_input_v3_commit(mut m, OBJ_TEXT)?
+            }
+            .Some(.PreeditString { text, .. }) => { a.panel.preedit = text ?? ""; a.stale = true }
+            .Some(.CommitString { text }) => { a.panel.typed.push(text ?? ""); a.stale = true }
+            _ => (),
+        },
+        // A buffer that the compositor has read is not used again.
+        _ if id > OBJ_TEXT => if bwl.proto.wayland.decode_wl_buffer_event(op, mut r, data, fds)? is .Some(.Release) {
+            bwl.proto.wayland.encode_wl_buffer_destroy(mut m, id)?
+        },
+        _ => (),
+    }
+    a.conn.consume_rx(head.size.to_u64(), r.fd_cursor())
+    if m.bytes.len() != 0 { a.conn.queue_writer(mut m) }
+    if bound { a.enter_stage()? }
+    true
+}
+
+priv fn DemoActor.draw(mut a: DemoActor, faces: [DemoFace]) needs { bwl.ScmSys } fails { DemoError, bwl.WireError } {
+    let (w, h) = a.size
+    let canvas = paint_panel(a.panel, faces, w, h)
+    // Red and blue change places on the way to wl_shm.
+    for i in 0..w.to_u64() * h.to_u64() {
+        let red = canvas.rgba[i * 4]
+        canvas.rgba[i * 4] = canvas.rgba[i * 4 + 2]
+        canvas.rgba[i * 4 + 2] = red
+    }
+    let file = bwl.memfd_from_bytes(c"bleed-demo", canvas.rgba, false) catch { e => fail DemoError { what: "no memory for a frame: errno ${e.code}" } }
+    let (pool, buffer) = (a.next_id, a.next_id + 1)
+    a.next_id += 2
+    let (width, height) = (w.to_i32(), h.to_i32())
+    let m = bwl.WireWriter.new()
+    bwl.proto.wayland.encode_wl_shm_create_pool(mut m, OBJ_SHM, pool, std.os.into_raw(move file), width * height * 4)?
+    bwl.proto.wayland.encode_wl_shm_pool_create_buffer(mut m, pool, buffer, 0, width, height, width * 4, bwl.proto.wayland.WL_SHM_FORMAT_XRGB8888)?
+    bwl.proto.wayland.encode_wl_shm_pool_destroy(mut m, pool)?
+    bwl.proto.wayland.encode_wl_surface_attach(mut m, OBJ_SURFACE, .Some(buffer), 0, 0)?
+    bwl.proto.wayland.encode_wl_surface_damage_buffer(mut m, OBJ_SURFACE, 0, 0, width, height)?
+    bwl.proto.wayland.encode_wl_surface_commit(mut m, OBJ_SURFACE)?
+    a.conn.queue_writer(mut m)
+    a.stale = false
+}
+
+/// Reads and answers all there is, and draws when something changed.
+priv fn DemoActor.step(mut a: DemoActor, faces: [DemoFace]) needs { std.sys.Net, bwl.ScmSys, bwl.SocketIo } fails { DemoError } {
+    let fd = a.sock.borrow().raw_fd()
+    let chunk = Vec.filled<u8>(16384, 0)
+    let rights = Vec.filled<i32>(bwl.SCM_MAX_FDS, -1)
+    try {
+        while bwl.SocketIo.recv_scm(fd, mut chunk, mut rights)? is .Data { bytes, fds } { a.conn.push_rx(chunk.view_of()[0..bytes], rights.view_of()[0..fds]) }
+        while a.hear()? {}
+        if a.configured && a.stale { a.draw(faces)? }
+        a.conn.flush(fd)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail DemoError { what: "${a.app} lost its compositor: ${kind.message()}" },
+        DemoError { what } => fail DemoError { what: what.clone() },
+        _ => fail DemoError { what: "${a.app} got a malformed Wayland message" },
+    }
+}
+
+/// All of the demo: one desktop, its control sockets and its actors, on one thread.
+priv linear struct DemoStage {
+    priv r: BleedRuntime
+    priv k: KmsRuntime = KmsRuntime {}
+    priv poller: std.sys.Poller
+    priv dir: str
+    priv listener: std.os.Fd
+    priv sockets: Vec<AgentListener>
+    priv peers: Vec<ControlPeer>
+    priv actors: Vec<DemoActor>
+    priv faces: Vec<DemoFace>
+    priv width: u32
+    priv height: u32
+    priv out: str
+    priv summary: DemoSummary
+}
+
+priv fn DemoStage.turn(mut s: DemoStage)
+    needs { CgroupFreezer, DesktopServices, Display, Renderer, BleedVk, BleedHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend,
+        std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Env, std.sys.Process } fails { DemoError } {
+    let gpu = s.r.gpu_raw
+    let pumped: Option<bool> = try pump_events(mut s.r, mut s.k, mut s.poller, gpu, 1_000_000)
+    demo_check(pumped.is_some(), "the desktop loop failed")?
+    let handle = RendererHandle.from_raw(gpu)
+    defer RendererHandle.close_noop(move handle)
+    reconcile_dvr(mut s.r, handle)
+    tick_dvr(mut s.r, handle)
+    accept_agents(s.sockets, mut s.peers)
+    agent_batches(mut s.r)
+    desktop_controls(mut s.r, mut s.k, s.listener, mut s.peers)
+    for i in 0..s.actors.len() { s.actors[i].step(s.faces)? }
+}
+
+priv fn DemoStage.window(s: DemoStage, app: str) -> Option<LiveWindow> { s.r.windows.find { w => w.info.app_id == app } }
+
+priv fn DemoStage.has_focus(s: DemoStage, app: str) -> bool { s.window(app) is .Some(w) && s.r.focus == .Some(w.id) }
+
+/// Every actor shows its newest picture at the size of its tile, and every recorder has seen it.
+priv fn DemoStage.settled(s: DemoStage) -> bool {
+    if !s.r.resize.members.is_empty() { return false }
+    for a in s.actors {
+        let .Some(w) = s.window(a.app) else { return false }
+        if a.stale || a.conn.has_pending_tx() || w.buffer == 0 || (w.width, w.height) != a.size { return false }
+        if a.world == 1 && (w.rect.w, w.rect.h) != a.size { return false }
+    }
+    !(s.r.dvrs.any { d => !d.capture.pending.is_empty() || !d.deferred.is_empty() || !d.events.is_empty() || d.damage.is_some() })
+}
+
+priv fn DemoStage.settle(mut s: DemoStage)
+    needs { CgroupFreezer, DesktopServices, Display, Renderer, BleedVk, BleedHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend,
+        std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Env, std.sys.Process } fails { DemoError } {
+    let until = std.sys.Clock.now() + DEMO_WAIT_NS
+    let calm: u64 = 0
+    while calm < 4 {
+        demo_check(std.sys.Clock.now() < until, "the desktop did not settle")?
+        s.turn()?
+        calm = if s.settled() { calm + 1 } else { 0 }
+    }
+}
+
+/// One call on the control socket of a World, as any program would make it.
+priv fn DemoStage.ask<T: std.Json>(mut s: DemoStage, world: u64, method: str, params: str) -> T
+    needs { CgroupFreezer, DesktopServices, Display, Renderer, BleedVk, BleedHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend,
+        std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process } fails { DemoError } {
+    let path = if world == 1 { "${s.dir}/ctl" } else { "${s.dir}/forge.ctl" }
+    let fd = std.sys.Unix.connect(path) catch { e => fail io_failure(method, e) }
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$method\",\"params\":$params}\n") catch { e => fail io_failure(method, e) }
+    std.sys.Net.set_nonblocking(fd, true) catch { e => fail io_failure(method, e) }
+    let got = std.bytes.Bytes.new()
+    let until = std.sys.Clock.now() + DEMO_WAIT_NS
+    while std.bytes.find_byte(got, 0, got.len(), '\n') == got.len() {
+        demo_check(std.sys.Clock.now() < until, "$method got no answer")?
+        s.turn()?
+        let _ = std.sys.Net.recv_upto(fd, mut got, CONTROL_READ_CHUNK) catch { e => if e.kind is .WouldBlock { 0u64 } else { fail io_failure(method, e) } }
+    }
+    try {
+        let reply = jsonrpc.parse_response(got.to_str()?.trim())?
+        if reply.error() is .Some(e) { fail DemoError { what: "$method: ${e.message}" } }
+        reply.decode_result<T>()?
+    } catch {
+        DemoError { what } => fail DemoError { what: what.clone() },
+        std.Malformed { .. } => fail DemoError { what: "$method: the answer is not UTF-8" },
+        jsonrpc.Error { message, .. } => fail DemoError { what: "$method: $message" },
+    }
+}
+
+priv fn DemoStage.act(mut s: DemoStage, action: BleedAction) -> ControlActionResult
+    needs { CgroupFreezer, DesktopServices, Display, Renderer, BleedVk, BleedHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend,
+        std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process } fails { DemoError } {
+    let done = s.ask<ControlActionResult>(1, "action", std.json.encode(ControlActionParams { action: action.clone() }))?
+    s.settle()?
+    done
+}
+
+/// Opens a window and waits until it is drawn with its spoken name in it.
+priv fn DemoStage.enter(mut s: DemoStage, world: u64, app: str, move panel: DemoPanel)
+    needs { CgroupFreezer, DesktopServices, Display, Renderer, BleedVk, BleedHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend,
+        std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process } fails { DemoError } {
+    s.actors.push_linear(open_actor(if world == 1 { "${s.dir}/human" } else { "${s.dir}/forge" }, app, world, move panel)?)
+    s.settle()?
+    let handle = s.handle_of(app)
+    for i in 0..s.actors.len() {
+        if s.actors[i].app == app { s.actors[i].panel.handle = handle.clone(); s.actors[i].stale = true }
+    }
+    s.summary.handles.insert(app.clone(), handle)
+    s.settle()?
+}
+
+priv fn DemoStage.handle_of(s: DemoStage, app: str) -> str { if s.window(app) is .Some(w) { w.handle } else { "" } }
+
+/// Ends the connection of an actor, as a crash would, until its window is gone.
+priv fn DemoStage.kill(mut s: DemoStage, app: str)
+    needs { CgroupFreezer, DesktopServices, Display, Renderer, BleedVk, BleedHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend,
+        std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Env, std.sys.Process } fails { DemoError } {
+    for a in move std.mem.replace(mut s.actors, Vec.new_linear<DemoActor>()) {
+        if a.app == app { close_actor(move a) } else { s.actors.push_linear(move a) }
+    }
+    let until = std.sys.Clock.now() + DEMO_WAIT_NS
+    while s.window(app).is_some() {
+        demo_check(std.sys.Clock.now() < until, "the window of $app did not close")?
+        s.turn()?
+    }
+}
+
+/// The Human's screen once nothing slides any more.
+priv fn DemoStage.look(mut s: DemoStage) -> Vec<u8>
+    needs { CgroupFreezer, DesktopServices, Display, Renderer, BleedVk, BleedHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend,
+        std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Env, std.sys.Process } fails { DemoError } {
+    let until = std.sys.Clock.now() + DEMO_WAIT_NS
+    while animating(s.r) {
+        demo_check(std.sys.Clock.now() < until, "the windows did not come to rest")?
+        s.turn()?
+    }
+    s.present(s.r.now)?
+}
+
+/// The Human's screen at this moment, which for the blood is not now.
+priv fn DemoStage.present(mut s: DemoStage, now: u64) -> Vec<u8>
+    needs { Renderer, BleedVk, bwl.SocketIo, std.sys.Poll } fails { DemoError } {
+    s.r.now = now
+    s.r.dirty = true
+    let gpu = s.r.gpu_raw
+    let header = OutputDrawHeader { output_id: DESKTOP.raw, width: s.width, height: s.height, rect_count: 0, quad_count: 0, glyph_count: 0 }
+    let shown: Option<Vec<u8>> = try {
+        let _ = desktop_render(mut s.r, mut s.poller, gpu, false)?
+        nested_pixels(mut s.r, DESKTOP, header)?
+    }
+    shown ?? fail DemoError { what: "the GPU did not draw the desktop" }
+}
+
+/// What everyone but the Human may see of the same moment.
+priv fn DemoStage.canonical(mut s: DemoStage) -> Vec<u8> needs { Renderer, BleedVk } fails { DemoError } {
+    let shot: Option<Vec<u8>> = try {
+        let cap = canonical_capture(mut s.r, capture_draws(s.r, .Output { output_id: DESKTOP.raw, redaction: .None })?)?
+        defer cap.close_fds()
+        if !BleedVk.poll(cap.fence_fd, 5000) { fail ControlError.CaptureFailed { detail: "timeout" } }
+        cap.read_rgba8()?
+    }
+    shot ?? fail DemoError { what: "the canonical capture failed" }
+}
+
+priv fn DemoStage.keep(mut s: DemoStage, name: str, w: u32, h: u32, pixels: Vec<u8>) needs { std.sys.Fs } fails { DemoError } {
+    let path = std.path.join(s.out, "$name.png")
+    let png = image.png_encode(image.Image { w, h, pixels: pixels.clone() }) catch { _ => fail DemoError { what: "$name could not be encoded" } }
+    std.sys.Fs.write(path, png) catch { e => fail io_failure(path, e) }
+    s.summary.images.push(path)
+}
+
+priv fn DemoStage.passed(mut s: DemoStage, title: str, move proof: Vec<str>) {
+    s.summary.acts_passed += 1
+    s.summary.acts.push(DemoAct { act: s.summary.acts_passed, title: title.clone(), proof })
+}
+
+/// How many pixels of the frame inside this area are "wanted".
+priv fn count_px(pixels: [u8], width: u32, area: PixelRect, wanted: (u32, u32, u32) -> bool) -> u64 {
+    let (w, h) = (width.to_u64(), pixels.len() / 4 / width.to_u64())
+    let (x, y) = (std.num.max(area.x, 0).to_u64(), std.num.max(area.y, 0).to_u64())
+    let n: u64 = 0
+    for row in std.num.min(y, h)..std.num.min(y + area.h.to_u64(), h) {
+        for col in std.num.min(x, w)..std.num.min(x + area.w.to_u64(), w) {
+            let at = (row * w + col) * 4
+            if wanted(pixels[at].to_u32(), pixels[at + 1].to_u32(), pixels[at + 2].to_u32()) { n += 1 }
+        }
+    }
+    n
+}
+
+priv fn bloody_px(pixels: [u8], width: u32, area: PixelRect) -> u64 { count_px(pixels, width, area) { r, g, b => r > 55 && r > 3 * g && r > 3 * b } }
+priv fn ink_px(pixels: [u8], width: u32, area: PixelRect, rgb: u32) -> u64 {
+    count_px(pixels, width, area) { r, g, b => (r << 16 | g << 8 | b) == rgb }
+}
+
+priv fn editor_panel() -> DemoPanel {
+    DemoPanel { title: "editor", accent: INK_BLUE, lines: [
+        "~d// One loop owns every World.",
+        "~bpub fn ~eturn~t(~bmut ~tr: Runtime) {",
+        "  ~blet ~tevents = pump(~bmut ~tr.poller)",
+        "  ~bfor ~tevent ~bin ~tevents {",
+        "    ~bmatch ~tevent {",
+        "      .Mapped { win } => {",
+        "        r.handles.~egive~t(win)",
+        "        r.layout.~eplace~t(win)",
+        "      }",
+        "      .Damaged { win, rects } =>",
+        "        r.recorder.~emark~t(win, rects),",
+        "      .Closed { win } =>",
+        "        r.spectacle.~eburst~t(win),",
+        "    }",
+        "  }",
+        "}",
+        "",
+        "~d// An Agent never takes the focus.",
+        "~bfn ~efocus_after_map~t(world: World)",
+        "  -> Option<Win> {",
+        "  ~bif ~tworld.kind == .Agent {",
+        "    ~breturn ~t.None",
+        "  }",
+        "  world.newest()",
+        "}",
+        "",
+        "~btest ~g\"the Human keeps the keys\" ~t{",
+        "  ~blet ~tdesk = Desk.~eopen~t(worlds: ~a2~t)",
+        "  desk.agent.~emap~t(~g\"scout\"~t)",
+        "  ~bassert ~tdesk.focus == ~g\"editor\"",
+        "}",
+    ] }
+}
+
+priv fn terminal_panel() -> DemoPanel {
+    DemoPanel { title: "notes", accent: INK_TEAL, prompt: true, lines: [
+        "~aToday",
+        "",
+        "  ~g[x] ~tgive every window a spoken name",
+        "  ~g[x] ~tkeep the Agent in its own World",
+        "  ~g[x] ~trecord each step it takes",
+        "  ~d[ ] ~tdictate without losing my place",
+        "",
+        "~aHow this works",
+        "",
+        "  Say the name in the corner, then",
+        "  speak. The words land here while",
+        "  the keyboard stays where it was.",
+        "",
+        "~d----------------------------------------",
+        "",
+    ] }
+}
+
+priv fn metrics_panel() -> DemoPanel {
+    DemoPanel { title: "keys", accent: INK_AMBER, lines: [
+        "~aMod+Z        ~tundo the last layout",
+        "~aMod+Shift+Z  ~tredo it",
+        "~aMod+Tab      ~toverview",
+        "~aMod+H  Mod+L ~tprevious, next column",
+        "~aMod+F        ~tfullscreen",
+    ] }
+}
+
+priv fn scout_panel() -> DemoPanel {
+    DemoPanel { title: "SCOUT", accent: INK_TEAL, progress: .Some(1), lines: ["read the issue", "find the failing test", "form a hypothesis", "change one line",
+        "run the test", "run the others", "write the note", "hand it back"] }
+}
+
+/// Act 1: an Agent works in a World of its own, and the Human looks on through a portal.
+priv fn DemoStage.act_worlds(mut s: DemoStage)
+    needs { CgroupFreezer, DesktopServices, Display, Renderer, BleedVk, BleedHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend,
+        std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process } fails { DemoError } {
+    s.enter(1, "editor", editor_panel())?
+    s.enter(1, "notes", terminal_panel())?
+    let _ = s.act(.FocusPrev)?
+    let focus = s.r.focus
+    demo_check(s.has_focus("editor"), "the editor does not have the focus")?
+    let leaves = s.leaves("editor")
+    s.enter(2, "scout", scout_panel())?
+    demo_check(s.r.focus == focus && s.leaves("editor") == leaves, "the Agent's window took the focus")?
+    let agent = s.ask<HelloReply>(2, "hello", "{}")?
+    demo_check(agent.principal == "agent" && agent.world_id == 2 && !agent.capabilities.contains("agents.v1"), "World 2 is not an Agent's")?
+
+    let screen = vk_full(s.width, s.height)
+    let desk = s.look()?
+    let _ = s.ask<Option<bool>>(1, "peek", r#"{"world_id":2}"#)?
+    let peeked = s.look()?
+    demo_check(ink_px(desk, s.width, screen, INK_BLUE) > 0 && ink_px(peeked, s.width, screen, INK_BLUE) == 0 && ink_px(peeked, s.width, screen, INK_TEAL) > 0, "a peek does not show World 2")?
+    let _ = s.ask<Option<bool>>(1, "peek", r#"{"world_id":1}"#)?
+    let _ = s.act(.PinPortal { world_id: 2, max_fps: 60 })?
+    let pinned = s.look()?
+    let .Some(o) = s.r.layout.outputs.find({ o => o.id == DESKTOP }) else { fail DemoError { what: "no output" } }
+    let slot = portal_rect(o, 0, 1)
+    demo_check(pinned != desk && differing(pinned, desk, s.width, slot) > 1000, "the portal is empty")?
+    // Live: the Agent goes on, and the portal follows.
+    s.agent_progress(5)?
+    let later = s.look()?
+    demo_check(differing(pinned, later, s.width, slot) > 100, "the portal stands still")?
+    demo_check(s.r.focus == focus && s.leaves("editor") == leaves, "the portal took the focus")?
+    s.keep("act1-pip", s.width, s.height, later)?
+    let _ = s.act(.UnpinPortal { world_id: 2 })?
+    s.passed("Worlds for Agents and a live portal", ["World 2 mapped a window and the Human's focus did not move", "the portal followed the Agent's next frame on the GPU"])
+}
+
+priv fn DemoStage.leaves(s: DemoStage, app: str) -> u64 {
+    let n: u64 = 0
+    for a in s.actors { if a.app == app { n = a.leaves } }
+    n
+}
+
+priv fn DemoStage.agent_progress(mut s: DemoStage, done: u64)
+    needs { CgroupFreezer, DesktopServices, Display, Renderer, BleedVk, BleedHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend,
+        std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Env, std.sys.Process } fails { DemoError } {
+    for i in 0..s.actors.len() {
+        if s.actors[i].app == "scout" { s.actors[i].panel.progress = .Some(done); s.actors[i].stale = true }
+    }
+    s.settle()?
+}
+
+priv fn differing(a: [u8], b: [u8], width: u32, area: PixelRect) -> u64 {
+    let n: u64 = 0
+    let w = width.to_u64()
+    for y in area.y.to_u64()..area.y.to_u64() + area.h.to_u64() {
+        for x in area.x.to_u64()..area.x.to_u64() + area.w.to_u64() {
+            let at = (y * w + x) * 4
+            if a[at..at + 3] != b[at..at + 3] { n += 1 }
+        }
+    }
+    n
+}
+
+/// Where every Human window belongs, as the control socket tells it.
+priv fn DemoStage.places(mut s: DemoStage) -> Vec<(u64, PixelRect)>
+    needs { CgroupFreezer, DesktopServices, Display, Renderer, BleedVk, BleedHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend,
+        std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process } fails { DemoError } {
+    let scene = s.ask<SceneReply>(1, "scene_graph", r#"{"world_id":1}"#)?
+    [(w.win_id, w.target_rect) for w in scene.windows]
+}
+
+/// Act 2: another layout, one more, and twice Mod+Z.
+priv fn DemoStage.act_undo(mut s: DemoStage)
+    needs { CgroupFreezer, DesktopServices, Display, Renderer, BleedVk, BleedHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend,
+        std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process } fails { DemoError } {
+    s.enter(1, "keys", metrics_panel())?
+    let first = s.places()?
+    let frames: Vec<(str, Vec<u8>)> = [("1  Scrolling", s.look()?)]
+    let batch = r#"{"ops":[{"action":{"SetWorkspaceLayout":{"layout":"Dwindle"}}},{"action":"ToggleSplit"}]"#
+    let planned = s.ask<DeskBatchReply>(1, "batch", "$batch,\"dry_run\":true}")?
+    demo_check(s.places()? == first, "the preview moved a window")?
+    let _ = s.ask<DeskBatchReply>(1, "batch", "$batch}")?
+    s.settle()?
+    let second = s.places()?
+    demo_check(second != first && [(w.win_id, w.target_rect) for w in planned.windows].all({ p => second.contains(p) }), "the batch did not do what its preview said")?
+    frames.push(("2  Dwindle, by one atomic batch", s.look()?))
+    let _ = s.act(.SetWorkspaceLayout { layout: .Master })?
+    demo_check(s.places()? != second, "Master looks like Dwindle")?
+    frames.push(("3  Master", s.look()?))
+    for expected in [second, first] {
+        s.r.mods = ModMask { bits: MOD_SUPER }
+        for phase in [KeyPhase.Press, .Release] { dispatch_key(mut s.r, 44, phase) }
+        s.r.mods = ModMask {}
+        s.settle()?
+        demo_check(s.places()? == expected, "Mod+Z did not bring the windows back")?
+    }
+    frames.push(("4  Scrolling again, after Mod+Z twice", s.look()?))
+    let (w, h, sheet) = contact_sheet(frames, s.faces[if s.width < 960 { 0u64 } else { 1u64 }], s.width, s.height)
+    s.keep("act2-layout-undo", w, h, sheet)?
+    demo_check(frames[3].1 == frames[0].1, "the desk after Mod+Z is not the desk before, pixel by pixel")?
+    s.summary.layout_undo_verified = true
+    s.kill("keys")?
+    s.settle()?
+    s.passed("Layouts and their undo", ["one batch of two actions was one step back", "every rectangle and every pixel returned after Mod+Z"])
+}
+
+/// Four frames at half their size, each under its caption.
+priv fn contact_sheet(frames: Vec<(str, Vec<u8>)>, face: DemoFace, width: u32, height: u32) -> (u32, u32, Vec<u8>) {
+    let (w, h) = (width.to_u64() / 2, height.to_u64() / 2)
+    let sheet = bwl.PixelCanvas.new_solid((w * 2 + 8).to_u32(), (h * 2 + 72).to_u32(), 9, 11, 15, 255)
+    let stride = w * 2 + 8
+    for i in 0..frames.len() {
+        let (left, top) = ((i % 2) * (w + 8), (i / 2) * (h + 36) + 36)
+        let _ = write_text(mut sheet, face, left + 8, top - 25, frames[i].0, INK_TEXT)
+        let from: view Vec<u8> = frames[i].1
+        for y in 0..h {
+            for x in 0..w {
+                let a = (y * 2 * width.to_u64() + x * 2) * 4
+                let b = a + width.to_u64() * 4
+                for channel in 0..3u64 {
+                    let sum = from[a + channel].to_u32() + from[a + 4 + channel].to_u32() + from[b + channel].to_u32() + from[b + 4 + channel].to_u32()
+                    sheet.rgba[((top + y) * stride + left + x) * 4 + channel] = (sum / 4).to_u8()
+                }
+            }
+        }
+    }
+    (sheet.width, sheet.height, sheet.rgba)
+}
+
+/// Act 3: every step of the Agent is on tape, and the tape is small.
+priv fn DemoStage.act_recorder(mut s: DemoStage)
+    needs { CgroupFreezer, DesktopServices, Display, Renderer, BleedVk, BleedHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend,
+        std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process } fails { DemoError } {
+    for step in 3..=8u64 {
+        let _ = s.ask<Option<bool>>(2, "input", std.json.encode(ControlInputRequest.PointerMotion { world_id: 2, x: 54.0, y: (202 + step * 64).to_f64() }))?
+        s.agent_progress(step * 2 - 1)?
+        s.agent_progress(step * 2)?
+    }
+    let stats = s.ask<DvrReport>(1, "dvr_stats", r#"{"world_id":2}"#)?
+    let page = s.ask<DvrPage>(1, "dvr_list", r#"{"world_id":2,"limit":200}"#)?
+    let keys = page.items.filter({ m => m.is_key }).len()
+    let raw = stats.entries * AGENT_WIDTH.to_u64() * AGENT_HEIGHT.to_u64() * 4
+    demo_check(keys >= 1 && page.items.len() == stats.entries && stats.entries > keys && stats.bytes > 0, "the tape has no deltas")?
+    for kind in ["Map", "PreAction", "PostAction", "Damage"] { demo_check(page.items.any({ m => m.kind.ends_with(kind) }), "the tape has no $kind")? }
+    let ratio = raw.to_f64() / stats.bytes.to_f64()
+    demo_check(ratio > 20.0, "the tape is not compressed")?
+    s.summary.dvr = DemoDvr { entries: stats.entries, keyframes: keys, deltas: stats.entries - keys, gops: stats.gops, raw_bytes: raw, stored_bytes: stats.bytes, compression_ratio: ratio }
+    let before = s.canonical()?
+    let _ = s.act(.DvrScrub { world_id: 2, delta: -3 })?
+    let film = s.look()?
+    demo_check(film != before && s.canonical()? == before, "the filmstrip is missing, or in a capture")?
+    s.keep("act3-dvr-filmstrip", s.width, s.height, film)?
+    let _ = s.act(.DvrClose)?
+    s.passed("The Agent's recorder and its filmstrip", ["${stats.entries} frames in ${stats.bytes / 1024} KiB, ${ratio.to_u64()} times smaller than raw", "the filmstrip is on the Human's screen alone"])
+}
+
+/// Act 4: speech lands in a window by its name, while the keyboard stays where it is.
+priv fn DemoStage.act_voice(mut s: DemoStage)
+    needs { CgroupFreezer, DesktopServices, Display, Renderer, BleedVk, BleedHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend,
+        std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process } fails { DemoError } {
+    let focus = s.r.focus
+    let leaves = s.leaves("editor")
+    let handle = s.handle_of("notes")
+    demo_check(!s.has_focus("notes") && s.has_focus("editor"), "the notes have the focus already")?
+    let lease = s.ask<LeaseAcquireReply>(1, "lease_acquire", std.json.encode(LeaseAcquireParams { handle: .Some(handle.clone()) }))?
+    s.settle()?
+    let _ = s.ask<Option<bool>>(1, "lease_update", std.json.encode(LeaseUpdateParams { lease_id: lease.lease_id, partial: DEMO_SPEECH[0..13].clone() }))?
+    s.settle()?
+    demo_check(s.heard().1 == DEMO_SPEECH[0..13], "the partial words are not in the window")?
+    let speaking = s.look()?
+    s.keep("act4-utterance", s.width, s.height, speaking)?
+    let done = s.ask<LeaseCommitReply>(1, "lease_commit", std.json.encode(LeaseCommitParams { lease_id: lease.lease_id, text: DEMO_SPEECH.clone() }))?
+    s.settle()?
+    let (typed, preedit) = s.heard()
+    demo_check(done.delivered && done.sink == "text_input" && typed == DEMO_SPEECH && preedit.is_empty(), "the words did not arrive")?
+    demo_check(s.r.focus == focus && s.leaves("editor") == leaves, "the words took the focus")?
+    s.summary.utterance_received = typed.clone()
+
+    let status = s.ask<StageStatus>(1, "stage_set", "{\"mode\":\"windows\",\"handles\":[${std.json.encode(handle)}]}")?
+    demo_check(status.mode == "windows" && status.win_ids.len() == 1, "Stage does not hold the one window")?
+    let (w, h) = (status.config.width, status.config.height)
+    let cast: Option<Vec<u8>> = try stage_pixels(mut s.r, bwl.Rect { x: 0, y: 0, width: w.to_i32(), height: h.to_i32() })
+    let .Some(pixels) = cast else { fail DemoError { what: "Stage was not drawn" } }
+    demo_check(ink_px(pixels, w, vk_full(w, h), INK_TEAL) > 0 && ink_px(pixels, w, vk_full(w, h), INK_BLUE) == 0, "Stage shows more than the notes")?
+    s.keep("act4-stage-cast", w, h, pixels)?
+    let _ = s.ask<StageStatus>(1, "stage_clear", "{}")?
+    s.passed("A leased utterance and a cast of one window", ["\"$typed\" arrived in $handle by text-input-v3 and the editor kept the keyboard", "Stage showed $handle and nothing else"])
+}
+
+/// What the compositor typed into the notes, and what it only previews there.
+priv fn DemoStage.heard(s: DemoStage) -> (str, str) {
+    let words = ("", "")
+    for a in s.actors { if a.app == "notes" { words = (a.panel.typed.clone(), a.panel.preedit.clone()) } }
+    words
+}
+
+/// Act 5: a window dies on the glass, and no one but the Human sees it.
+priv fn DemoStage.act_blood(mut s: DemoStage, preset: BloodPreset)
+    needs { CgroupFreezer, DesktopServices, Display, Renderer, BleedVk, BleedHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend,
+        std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process } fails { DemoError } {
+    let screen = vk_full(s.width, s.height)
+    let _ = s.ask<SpectacleStatus>(1, "spectacle_set", "{\"preset\":\"${blood_preset_name(preset)}\"}")?
+    let calm = s.look()?
+    demo_check(bloody_px(calm, s.width, screen) == 0, "there is blood before anyone died")?
+    s.kill("notes")?
+    s.settle()?
+    demo_check(s.r.spectacle.ghosts.len() == 1, "the window left no ghost")?
+    let (born, life) = (s.r.spectacle.ghosts[0].t0_ns, blood_duration_ns(preset))
+    let burst = s.present(born + life * 3 / 10)?
+    let canonical = s.canonical()?
+    let ghost = std.mem.replace(mut s.r.spectacle, BloodSpectacleState {})
+    let without = s.canonical()?
+    s.r.spectacle = move ghost
+    let beside = if s.window("editor") is .Some(w) && on_screen(s.r, w.id) is .Some((_, rect)) { rect } else { fail DemoError { what: "no window lives on" } }
+    let blood = DemoBlood { presented_px: bloody_px(burst, s.width, screen), survivor_px: bloody_px(burst, s.width, beside), canonical_px: bloody_px(canonical, s.width, screen) }
+    s.summary.blood = blood
+    demo_check(blood.presented_px > 1000, "nothing burst")?
+    demo_check(blood.canonical_px == 0 && canonical == without, "blood got into the canonical picture")?
+    s.keep("act5-blood-explosion", s.width, s.height, burst)?
+    s.keep("act5-canonical-clean", s.width, s.height, canonical)?
+    let rest = s.present(born + life)?
+    s.summary.canonical_byte_equal = rest == s.canonical()?
+    s.summary.ghosts_at_rest = s.r.spectacle.ghosts.len()
+    let tier: Option<RenderTier> = try {
+        let scene = frame_scene(mut s.r, DESKTOP)?
+        spectacle_frame(mut s.r, mut scene, DESKTOP)
+        desktop_graph(mut s.r, scene, .None)?.tier
+    }
+    demo_check(s.summary.canonical_byte_equal && s.summary.ghosts_at_rest == 0 && tier == .Some(.Tier1Flat) && !spectacle_active(s.r.spectacle), "the screen did not come to rest")?
+    s.summary.tier_at_rest = "Tier1Flat"
+    s.passed("A window dies in blood", ["${blood.survivor_px} px of blood over the window that lives on, 0 in the canonical picture", "at rest the screen is the canonical picture again, byte by byte"])
+}
+
+/// The first of these that can hold a new directory.
+priv fn demo_dir(name: str) -> str needs { std.sys.Env, std.sys.Fs } fails { DemoError } {
+    for base in [std.sys.Env.var("XDG_RUNTIME_DIR") ?? "", std.sys.Env.var("TMPDIR") ?? "", "/tmp"] {
+        if base.is_empty() { continue }
+        let path = std.path.join(base, name)
+        if (try std.sys.Fs.make_dir_all(path)).is_ok() { return path }
+    }
+    fail DemoError { what: "no place for $name" }
+}
+
+/// Plays all five acts and writes the pictures and demo-summary.json.
+pub fn run_demo(cfg: DemoConfig) -> DemoSummary
+    needs { CgroupFreezer, BleedHw, BleedVk, bwl.ScmSys, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process } fails { DemoError } {
+    let out = if cfg.out.is_empty() { demo_dir("bleed-demo")? } else { cfg.out.clone() }
+    std.sys.Fs.make_dir_all(out) catch { e => fail io_failure(out, e) }
+    let dir = demo_dir("bleed-stage-${std.os.current_pid()}-${std.sys.Clock.now() / 1000}")?
+    defer { std.sys.Fs.remove_tree(dir) ?? () }
+    provide { bwl.SocketIo.Live } {
+        let handle = RendererHandle.open_vulkan(cfg.prefer_software) catch { e => fail DemoError { what: "no Vulkan 1.3 device: $e" } }
+        defer RendererHandle.close_vulkan(move handle)
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Display.Headless } { play(cfg, handle, dir, out)? }
+    }
+}
+
+/// Starts the desktop and everything it listens on.
+priv fn open_demo(cfg: DemoConfig, handle: RendererHandle, dir: str, out: str) -> DemoStage
+    needs { DesktopServices, Renderer, BleedVk, BleedHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend, std.sys.Random,
+        std.sys.Fs, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process } fails { DemoError } {
+    let config = "$dir/config.toml"
+    std.sys.write_text(config, "[agents]\nenabled = true\nworlds = ['forge']\n[dvr]\nheartbeat_ms = 0\nmin_damage_interval_ms = 50\n[spectacle]\npreset = 'off'\nmap_surge = false\n") catch { e => fail io_failure(config, e) }
+    let desktop = RuntimeConfig { nested: false, width: cfg.width, height: cfg.height, human_socket: "human", config_path: .Some(config) }
+    let poller = std.sys.Poll.open() catch { e => fail io_failure("poller", e) }
+    errdefer { std.sys.Poll.close(mut poller) ?? () }
+    let r = start_runtime(desktop, handle, mut poller, dir) catch { _ => fail DemoError { what: "the desktop did not start" } }
+    errdefer close_runtime(move r, mut poller)
+    let listener = control_listener("$dir/ctl") catch { e => fail io_failure("control socket", e) }
+    errdefer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true) catch { e => fail io_failure("control socket", e) }
+    let sockets = Vec.new_linear<AgentListener>()
+    errdefer Vec.drain_with(move sockets) { move socket => close_agent_listener(move socket) }
+    agent_listeners(r, mut sockets) catch { e => fail io_failure("Agent socket", e) }
+    let summary = DemoSummary { gpu: handle.device_name() ?? "unknown", preset: blood_preset_name(cfg.preset), width: cfg.width, height: cfg.height }
+    DemoStage { r, poller, dir: dir.clone(), listener, sockets, peers: Vec.new_linear<ControlPeer>(), actors: Vec.new_linear<DemoActor>(),
+        faces: demo_faces(), width: cfg.width, height: cfg.height, out: out.clone(), summary }
+}
+
+priv fn play(cfg: DemoConfig, handle: RendererHandle, dir: str, out: str) -> DemoSummary
+    needs { CgroupFreezer, DesktopServices, Display, Renderer, BleedVk, BleedHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend, std.sys.Random,
+        std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process } fails { DemoError } {
+    let s = open_demo(cfg, handle, dir, out)?
+    let played = try {
+        s.act_worlds()?
+        s.act_undo()?
+        s.act_recorder()?
+        s.act_voice()?
+        s.act_blood(cfg.preset)?
+    }
+    let summary = s.summary.clone()
+    strike(move s, handle)
+    if played is .Err(e) { fail DemoError { what: "act ${summary.acts_passed + 1}: ${e.what}" } }
+    let path = std.path.join(out, "demo-summary.json")
+    let json = std.json.encode(summary)
+    std.sys.write_text(path, std.json.format_pretty(json) ?? json) catch { e => fail io_failure(path, e) }
+    summary
+}
+
+/// Takes the stage down.
+priv fn strike(move s: DemoStage, handle: RendererHandle)
+    needs { DesktopServices, Renderer, BleedVk, std.sys.Poll, std.sys.Fs, std.sys.Net, std.sys.Process, bwl.SocketIo, bwl.DmabufBackend } {
+    close_spectacle(mut s.r)
+    close_dvr(mut s.r, handle)
+    let DemoStage { r, poller, listener, sockets, peers, actors, .. } = move s
+    Vec.drain_with(move actors) { move a => close_actor(move a) }
+    Vec.drain_with(move peers) { move peer => close_peer(move peer, mut r) }
+    Vec.drain_with(move sockets) { move socket => close_agent_listener(move socket) }
+    std.sys.Net.close_quiet(move listener)
+    close_runtime(move r, mut poller)
+    std.sys.Poll.close(mut poller) ?? ()
+}
+
+pub fn demo_text(s: DemoSummary) -> str {
+    let out = "bleed demo on ${s.gpu} (${s.backend}), ${s.width}x${s.height}, ${s.preset}\n"
+    for a in s.acts {
+        out.push("\n  ${a.act}. ${a.title}\n")
+        for line in a.proof { out.push("     $line\n") }
+    }
+    out.push("\n${s.acts_passed} of 5 acts passed\n")
+    for path in s.images { out.push("$path\n") }
+    out
+}
+
+/// The options of "bleed demo", or none when one is unknown or out of range.
+priv fn demo_args(args: Vec<str>) -> Option<DemoConfig> {
+    let cfg = DemoConfig {}
+    let i: u64 = 1
+    while i < args.len() {
+        let value = args.get_cloned(i + 1)?
+        match args[i] {
+            "--out" if !value.is_empty() => cfg.out = value,
+            "--preset" => {
+                cfg.preset = blood_preset_named(value)?
+                if cfg.preset == .Off { return .None }
+            }
+            "--width" | "--height" => {
+                let size = std.num.parse_u64(value) ?? 0
+                if size < 480 || size > 7680 { return .None }
+                if args[i] == "--width" { cfg.width = size.to_u32() } else { cfg.height = size.to_u32() }
+            }
+            _ => return .None,
+        }
+        i += 2
+    }
+    .Some(cfg)
+}
+
+priv fn demo_cli(args: Vec<str>) -> u8
+    needs { CgroupFreezer, BleedHw, BleedVk, bwl.ScmSys, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError } {
+    let .Some(cfg) = demo_args(args) else {
+        std.sys.Stdio.eprintln("usage: bleed demo [--out DIR] [--preset subtle|crimson|visceral] [--width PX] [--height PX]")
+        return 2
+    }
+    let summary = run_demo(cfg) catch { e => { std.sys.Stdio.eprintln("bleed demo: ${e.what}"); return 1 } }
+    std.sys.Stdio.write_out(demo_text(summary))?
+    0
+}

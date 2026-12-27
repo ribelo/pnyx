@@ -1,0 +1,74 @@
+namespace bleed
+
+test "bleed demo takes its options and refuses what it cannot play" {
+    let .Some(plain) = demo_args(["demo"]) else { assert false; return }
+    assert plain.out.is_empty() && plain.preset == .Visceral && plain.width == 1280 && plain.height == 800
+    let .Some(full) = demo_args(["demo", "--out", "/tmp/x", "--preset", "subtle", "--width", "1920", "--height", "1080"]) else { assert false; return }
+    assert full.out == "/tmp/x" && full.preset == .Subtle && full.width == 1920 && full.height == 1080
+    let bad: Vec<Vec<str>> = [["demo", "--preset", "off"], ["demo", "--preset", "loud"], ["demo", "--width", "0"], ["demo", "--height", "99999"],
+        ["demo", "--out"], ["demo", "--out", ""], ["demo", "--loud", "1"], ["demo", "x"]]
+    for args in bad { assert demo_args(args).is_none() }
+}
+
+test "Demo text is drawn whole at every size, and clips at the edge" {
+    let faces = demo_faces()
+    assert faces.len() == 4 && faces[3].scale == 8 && faces[3].width == 1024
+    for f in faces {
+        let c = bwl.PixelCanvas.new_solid(200, 80, 0, 0, 0, 255)
+        assert write_text(mut c, f, 0, 0, "~aA~tb", INK_TEXT) == 12 * f.scale
+        let left = PixelRect { x: 0, y: 0, w: (6 * f.scale).to_u32(), h: 80 }
+        let right = PixelRect { x: left.w.to_i32(), y: 0, w: left.w, h: 80 }
+        assert ink_px(c.rgba, 200, left, INK_AMBER) > 0 && ink_px(c.rgba, 200, left, INK_TEXT) == 0
+        assert ink_px(c.rgba, 200, right, INK_TEXT) > 0 && ink_px(c.rgba, 200, right, INK_AMBER) == 0
+        let before = c.rgba.clone()
+        let _ = write_text(mut c, f, 400, 400, "outside", INK_TEXT)
+        assert c.rgba == before
+    }
+}
+
+/// Plays the demo and looks at what it left on disk.
+priv fn verify_demo(cfg: DemoConfig) needs { CgroupFreezer, BleedHw, BleedVk, bwl.ScmSys, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, DemoError, image.Error } {
+    let summary = run_demo(cfg) catch { e => { std.sys.Stdio.eprintln("demo: ${e.what}"); fail e } }
+    assert summary.acts_passed == 5 && summary.acts.len() == 5 && summary.preset == blood_preset_name(cfg.preset)
+    assert summary.handles.get_view("editor") == .Some("amber") && summary.handles.get_view("scout") == .Some("cedar")
+    assert summary.layout_undo_verified && summary.canonical_byte_equal && !summary.focus_stolen
+    assert summary.tier_at_rest == "Tier1Flat" && summary.ghosts_at_rest == 0 && summary.utterance_received == DEMO_SPEECH
+    assert summary.dvr.keyframes >= 1 && summary.dvr.deltas > 10 && summary.dvr.compression_ratio > 20.0
+    assert summary.blood.presented_px > 1000 && summary.blood.canonical_px == 0
+    let names: Vec<str> = []
+    for path in summary.images {
+        let picture = image.decode(std.sys.Fs.read(path)?, image.Caps {})?
+        assert picture.w >= cfg.width && picture.h >= cfg.height
+        // Something is drawn: text at least.
+        assert ink_px(picture.pixels, picture.w, vk_full(picture.w, picture.h), INK_TEXT) > 200
+        names.push(std.path.relative(cfg.out, path))
+    }
+    assert names == ["act1-pip.png", "act2-layout-undo.png", "act3-dvr-filmstrip.png", "act4-utterance.png", "act4-stage-cast.png", "act5-blood-explosion.png", "act5-canonical-clean.png"]
+    let told = std.sys.Fs.read_text(std.path.join(cfg.out, "demo-summary.json")) ?? ""
+    assert told.contains("\"acts_passed\": 5") && told.contains(summary.gpu) && demo_text(summary).contains("5 of 5 acts passed")
+}
+
+@timeout(secs: 120)
+test "bleed demo plays its five acts on the preferred GPU and on lavapipe" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), bwl.ScmSys, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        verify_demo(DemoConfig { out: "$dir/gpu", preset: .Visceral })?
+        verify_demo(DemoConfig { out: "$dir/software", preset: .Crimson, width: 960, height: 600, prefer_software: true })?
+        // A renderer that opens and closes costs the driver some descriptors. A whole demo costs no more.
+        let start = std.sys.Fs.list("/proc/self/fd")?.len()
+        let handle = RendererHandle.open_vulkan(false)?
+        RendererHandle.close_vulkan(move handle)
+        let driver = std.sys.Fs.list("/proc/self/fd")?.len() - start
+        verify_demo(DemoConfig { out: "$dir/again", preset: .Subtle, width: 800, height: 480 })?
+        assert std.sys.Fs.list("/proc/self/fd")?.len() == start + 2 * driver
+    } }
+}
+
+test "bleed demo ends with a reason when it has nowhere to write" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), bwl.ScmSys, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let .Err(e) = try run_demo(DemoConfig { out: "/proc/nowhere" }) else { assert false; return }
+        assert e.what.starts_with("/proc/nowhere: ")
+    } }
+}

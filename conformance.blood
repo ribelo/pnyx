@@ -1,0 +1,619 @@
+/// Checks any Unix control socket against docs/agent-wm-protocol.md. The runner knows a server by its
+/// socket alone and leaves it as it was: what it sets it clears, and it types into no window.
+namespace bleed
+
+/// Transcribed from the specification, not shared with the server under test.
+priv const SPOKEN_WORDS: str = "amber birch cedar delta ember flint grove heron ivory jasper kelp lark maple north opal pine quartz river slate thorn umber vale willow xenon yarrow zinc alder basil coral dune fern glint hazel indigo juniper kauri lotus moss nova olive prism quill reed sage topaz verge wren yew"
+priv const CORE_PROFILE: [str; 3] = ["scene_graph.v1", "handles.phonetic.v1", "utterance_lease.v1"]
+priv const NO_SUCH_HANDLE: str = "not-a-real-handle-999"
+priv const PROBE_STATUS: str = "bleed-conformance probe"
+/// A server that stays silent this long fails the check.
+priv const REPLY_WAIT_NS: u64 = 10_000_000_000
+
+priv const INVALID_PARAMS: i32 = -32602
+priv const NEEDS_APPROVAL: i32 = -32001
+priv const UNKNOWN_WINDOW: i32 = -32003
+priv const BACKEND_FAILED: i32 = -32006
+
+/// How one check ended: "pass", "fail", "skip" when the server had nothing to run it on, or "warn" for a
+/// departure from the specification that no client breaks on. Only "fail" fails the server.
+@derive(std.Json, std.Eq, std.Show)
+pub struct ConformanceCheck {
+    pub name: str
+    pub outcome: str
+    pub detail: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ConformanceReport {
+    pub protocol: str = "agent-wm.v1"
+    pub socket: str
+    pub ok: bool = false
+    pub principal: str = ""
+    pub world_id: u64 = 0
+    pub capabilities: Vec<str> = []
+    pub passed: u64 = 0
+    pub failed: u64 = 0
+    pub warned: u64 = 0
+    pub skipped: u64 = 0
+    pub checks: Vec<ConformanceCheck> = []
+}
+
+/// Why a check did not pass.
+@derive(std.Eq, std.Show)
+priv enum Finding {
+    Broken { why: str }
+    Lax { why: str }
+    Absent { why: str }
+}
+
+priv enum WireReply {
+    Result { value: std.json.Value }
+    Refused { code: i32, message: str }
+}
+
+priv fn require(ok: bool, why: str) fails { Finding } { if !ok { fail .Broken { why: why.clone() } } }
+
+priv fn ConformanceReport.record(mut r: ConformanceReport, name: str, result: Result<str, Finding>) {
+    let (outcome, detail): (str, str) = match result {
+        .Ok(detail) => ("pass", detail.clone()),
+        .Err(.Broken { why }) => ("fail", why.clone()),
+        .Err(.Lax { why }) => ("warn", why.clone()),
+        .Err(.Absent { why }) => ("skip", why.clone()),
+    }
+    match outcome { "pass" => r.passed += 1, "fail" => r.failed += 1, "warn" => r.warned += 1, _ => r.skipped += 1 }
+    r.checks.push(ConformanceCheck { name: name.clone(), outcome, detail })
+}
+
+priv fn ConformanceReport.has(r: ConformanceReport, capability: str) -> bool { r.capabilities.contains(capability) }
+
+/// One request on a connection of its own, and the line that answers it.
+priv fn exchange_probe(path: str, line: str) -> str
+    needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, std.Malformed, Finding } {
+    let fd = std.sys.Unix.connect(path)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, "$line\n")?
+    std.sys.Net.set_nonblocking(fd, true)?
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    std.sys.Poll.register(mut poller, fd.borrow().raw_fd(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let got = std.bytes.Bytes.new()
+    let events: Vec<std.sys.PollEvent> = []
+    let until = std.sys.Clock.now() + REPLY_WAIT_NS
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= until { fail Finding.Broken { why: "no reply within ${REPLY_WAIT_NS / 1_000_000_000} s" } }
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(until - now))?
+        let n = std.sys.Net.recv_upto(fd, mut got, CONTROL_READ_CHUNK) catch { e => if e.kind is .WouldBlock { continue } else { fail e } }
+        if n == 0 { fail Finding.Broken { why: "the server hung up before the end of its reply line" } }
+        if got.len() > MAX_CONTROL_RESPONSE { fail Finding.Broken { why: "the reply has no end" } }
+        let end = std.bytes.find_byte(got, 0, got.len(), '\n')
+        if end < got.len() { return std.text.from_utf8_slice(got.view_of()[0..end])? }
+    }
+}
+
+/// What the server answers, with its error code as sent.
+priv fn probe(path: str, method: str, params: str) -> WireReply
+    needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } fails { Finding } {
+    let request = jsonrpc.Request { id: .Int { value: CONTROL_REQUEST_ID }, method: method.clone(), params: .Some(params.clone()) }
+    try {
+        let raw = exchange_probe(path, jsonrpc.encode_request(request)?)?
+        let limits = jsonrpc.Options.default().with_max_payload_bytes(MAX_CONTROL_RESPONSE)
+        let reply = jsonrpc.parse_response_view_with(raw, limits)?.to_response()?
+        if reply.id != request.id { fail Finding.Broken { why: "$method: the reply answers another request" } }
+        if reply.error() is .Some(e) { return .Refused { code: e.code, message: e.message.clone() } }
+        .Result { value: reply.decode_result<std.json.Value>()? }
+    } catch {
+        std.sys.IoError { kind, .. } => fail .Broken { why: "$method: ${kind.message()}" },
+        std.Malformed { .. } => fail .Broken { why: "$method: the reply is not UTF-8" },
+        jsonrpc.Error { message, .. } => fail .Broken { why: "$method: not a JSON-RPC 2.0 reply: $message" },
+        Finding.Broken { why } | Finding.Lax { why } | Finding.Absent { why } => fail .Broken { why: "$method: $why" },
+    }
+}
+
+priv fn accepted(path: str, method: str, params: str) -> std.json.Value
+    needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } fails { Finding } {
+    match move probe(path, method, params)? {
+        .Result { value } => value,
+        .Refused { code, message } => fail .Broken { why: "$method $params was refused: $code $message" },
+    }
+}
+
+priv fn refused(path: str, method: str, params: str, codes: [i32]) -> i32
+    needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } fails { Finding } {
+    let wanted = std.text.join([std.text.show(c) for c in codes], " or ")
+    let .Refused { code, .. } = probe(path, method, params)? else { fail .Broken { why: "$method $params was accepted, expected error $wanted" } }
+    let known = false
+    for c in codes { known = known || c == code }
+    require(known, "$method $params failed with $code, expected $wanted")?
+    code
+}
+
+priv fn text_at(v: std.json.Value, key: str) -> str fails { Finding } {
+    let .Some(item) = v.get_view(key) else { fail .Broken { why: "$key is missing" } }
+    item.as_str() ?? fail .Broken { why: "$key is not a string" }
+}
+priv fn count_at(v: std.json.Value, key: str) -> u64 fails { Finding } {
+    let .Some(item) = v.get_view(key) else { fail .Broken { why: "$key is missing" } }
+    item.as_u64() ?? fail .Broken { why: "$key is not an unsigned integer" }
+}
+priv fn list_at(v: std.json.Value, key: str) -> Vec<std.json.Value> fails { Finding } {
+    let .Some(item) = v.get_view(key) else { fail .Broken { why: "$key is missing" } }
+    listed(item, key)?
+}
+priv fn listed(v: std.json.Value, what: str) -> Vec<std.json.Value> fails { Finding } {
+    require(v.is_array(), "$what is not a list")?
+    let items: Vec<std.json.Value> = []
+    for i in 0..v.len() { if v.at_view(i) is .Some(item) { items.push(item.to_owned()) } }
+    items
+}
+priv fn flag_at(v: std.json.Value, key: str) -> bool fails { Finding } {
+    let .Some(item) = v.get_view(key) else { fail .Broken { why: "$key is missing" } }
+    item.as_bool() ?? fail .Broken { why: "$key is not a boolean" }
+}
+
+priv fn quoted(text: str) -> str { std.json.encode(text) }
+
+/// Whether this is a name of the 2,352-word vocabulary.
+priv fn is_spoken(handle: str) -> bool {
+    let words = SPOKEN_WORDS.split(" ")
+    let parts = handle.split("-")
+    parts.len() <= 2 && parts.all({ part => words.contains(part) })
+}
+
+priv fn scene_windows(path: str, params: str) -> Vec<std.json.Value>
+    needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } fails { Finding } {
+    list_at(accepted(path, "scene_graph", params)?, "windows")?
+}
+
+/// What a preview may not change. Leaves out what moves by itself, as idle time and animated rectangles.
+priv fn settled_state(path: str) -> str needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } fails { Finding } {
+    let state = ""
+    for w in scene_windows(path, "{}")? {
+        for key in ["win_id", "world_id", "output_id", "workspace_id", "target_rect", "layout", "focused", "status"] {
+            if w.get_view(key) is .Some(item) { state.push(item.encode()) }
+            state.push(" ")
+        }
+    }
+    state
+}
+
+/// The windows with the focus. No lease may change them.
+priv fn focused_ids(path: str) -> Vec<u64> needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } fails { Finding } {
+    let ids: Vec<u64> = []
+    for w in scene_windows(path, "{}")? { if flag_at(w, "focused")? { ids.push(count_at(w, "win_id")?) } }
+    ids
+}
+
+/// Runs every check that the server's own capabilities call for.
+pub fn run_conformance(path: str) -> ConformanceReport needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } {
+    let r = ConformanceReport { socket: path.clone() }
+    let hello = try verify_hello(path, mut r)
+    r.record("hello.negotiation", hello)
+    // Nothing else means anything on a socket that does not say who is calling.
+    if hello.is_ok() {
+        r.record("hello.unsupported_capability", try verify_wants(path))
+        r.record("params.unknown_field", try verify_strict(path))
+        r.record("scene_graph.windows", try verify_scene(path, r))
+        r.record("scene_graph.telemetry", try verify_telemetry(path))
+        r.record("handles.vocabulary", try verify_handles(path))
+        r.record("window_status.round_trip", try verify_status(path, r))
+        r.record("window_status.unknown_handle", try verify_status_unknown(path))
+        r.record("lease.events", try verify_lease_events(path))
+        r.record("lease.ttl_limit", try verify_lease_ttl(path))
+        r.record("lease.unknown_handle", try verify_lease_unknown(path))
+        r.record("lease.life_cycle", try verify_lease(path, r))
+        verify_extensions(path, mut r)
+    }
+    r.ok = r.failed == 0
+    r
+}
+
+priv fn verify_extensions(path: str, mut r: ConformanceReport) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } {
+    if r.has("actions.v1") { r.record("actions.catalog", try verify_actions(path)) }
+    if r.has("actions.v1") && r.principal == "agent" { r.record("actions.human_only", try verify_human_only(path)) }
+    if r.has("dry_run.v1") { r.record("actions.dry_run", try verify_dry_run(path, r)) }
+    if r.has("undo.v1") { r.record("undo.history", try verify_undo(path, r)) }
+    if r.has("batch.commit_gate.v1") { r.record("batch.dry_run", try verify_batch(path, r)) }
+    if r.has("agents.v1") { r.record("agents.permissions", try verify_agents(path, r)) }
+    if r.has("dvr.v1") { r.record("dvr.stats", try verify_dvr(path, r)) }
+    if r.has("stage.v1") { r.record("stage.status", try verify_stage(path)) }
+    if r.has("spectacle.v1") { r.record("spectacle.status", try verify_spectacle(path, r)) }
+    if r.has("world.freeze.v1") { r.record("world.freeze", try verify_freeze_principal(r)) }
+}
+
+priv fn verify_hello(path: str, mut r: ConformanceReport) -> str
+    needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } fails { Finding } {
+    let reply = accepted(path, "hello", r#"{"client":"bleed-conformance"}"#)?
+    r.principal = text_at(reply, "principal")?
+    r.world_id = count_at(reply, "world_id")?
+    for item in list_at(reply, "capabilities")? {
+        r.capabilities.push(item.as_str() ?? fail .Broken { why: "capabilities holds something other than names" })
+    }
+    require(r.world_id >= 1, "world_id is 0")?
+    let expected = if r.world_id == 1 { "human" } else { "agent" }
+    require(r.principal == expected, "World ${r.world_id} calls itself ${r.principal}, expected $expected")?
+    for name in CORE_PROFILE { require(r.has(name), "the Core Profile lacks $name")? }
+    "${r.principal} on World ${r.world_id}"
+}
+
+priv fn verify_wants(path: str) -> str needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } fails { Finding } {
+    let _ = refused(path, "hello", r#"{"client":"bleed-conformance","wants":["nonexistent.cap.v99"]}"#, [INVALID_PARAMS])?
+    "refused with $INVALID_PARAMS"
+}
+
+/// lease_acquire decides: it takes hold of a window. Queries that ignore the field are named in a warning.
+priv fn verify_strict(path: str) -> str needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } fails { Finding } {
+    let target = quoted(NO_SUCH_HANDLE)
+    if scene_windows(path, "{}")?.get_view(0) is .Some(w) { target = quoted(text_at(w, "handle")?) }
+    match probe(path, "lease_acquire", "{\"handle\":$target,\"__bogus_field\":1}")? {
+        .Refused { code, .. } => require(code == INVALID_PARAMS, "lease_acquire with an unknown field failed with $code, expected $INVALID_PARAMS")?,
+        .Result { value } => {
+            let id = count_at(value, "lease_id")?
+            let _ = accepted(path, "lease_abort", "{\"lease_id\":$id}")?
+            fail .Broken { why: "lease_acquire took an unknown field" }
+        }
+    }
+    let lax: Vec<str> = []
+    for method in ["hello", "scene_graph"] {
+        if probe(path, method, r#"{"__bogus_field":1}"#)? is .Result { .. } { lax.push(method.clone()) }
+    }
+    let others = std.text.join(lax, " and ")
+    if !lax.is_empty() { fail .Broken { why: "$others accepted an unknown field" } }
+    "hello, scene_graph and lease_acquire refuse it"
+}
+
+priv fn verify_rect(w: std.json.Value, key: str) fails { Finding } {
+    let .Some(rect) = w.get_view(key) else { fail .Broken { why: "$key is missing" } }
+    for side in ["x", "y", "w", "h"] {
+        let whole = if rect.get_view(side) is .Some(n) { n.as_i64().is_some() } else { false }
+        require(whole, "$key.$side is not an integer")?
+    }
+}
+
+priv fn verify_window(w: std.json.Value) fails { Finding } {
+    for key in ["win_id", "world_id", "output_id", "idle_ms"] { let _ = count_at(w, key)? }
+    for key in ["handle", "app_id", "title"] { let _ = text_at(w, key)? }
+    for key in ["focused", "ask_pending", "anr"] { let _ = flag_at(w, key)? }
+    for key in ["workspace_id", "status"] {
+        let .Some(item) = w.get_view(key) else { fail .Broken { why: "$key is missing" } }
+        require(item.is_null() || (if key == "status" { item.is_str() } else { item.as_u64().is_some() }), "$key has the wrong type")?
+    }
+    for tag in list_at(w, "tags")? { require(tag.is_str(), "tags holds something other than text")? }
+    for key in ["rect", "target_rect"] { verify_rect(w, key)? }
+    let .Some(layout) = w.get_view("layout") else { fail .Broken { why: "layout is missing" } }
+    let _ = text_at(layout, "kind")?
+    for key in ["column", "slot"] { require(layout.get_view(key).is_some(), "layout.$key is missing")? }
+    for key in ["floating", "fullscreen", "minimized", "tabbed"] { let _ = flag_at(layout, key)? }
+}
+
+priv fn verify_scene(path: str, r: ConformanceReport) -> str needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } fails { Finding } {
+    let windows = scene_windows(path, "{}")?
+    let foreign: u64 = 0
+    for w in windows {
+        verify_window(w)?
+        for key in ["neighbors", "painting_fps"] { require(w.get_view(key).is_none(), "$key was sent unasked")? }
+        let wid = count_at(w, "world_id")?
+        if r.world_id != 1 && wid != r.world_id && wid != 1 { foreign += 1 }
+    }
+    if foreign != 0 { fail .Broken { why: "an Agent of World ${r.world_id} sees $foreign of ${windows.len()} windows in another Agent World" } }
+    "${windows.len()} windows"
+}
+
+priv fn verify_telemetry(path: str) -> str needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } fails { Finding } {
+    let windows = scene_windows(path, r#"{"include":["neighbors","painting_fps"]}"#)?
+    for w in windows {
+        let _ = count_at(w, "painting_fps")?
+        let .Some(sides) = w.get_view("neighbors") else { fail .Broken { why: "neighbors is missing" } }
+        for side in ["left", "right", "up", "down"] {
+            let known = if sides.get_view(side) is .Some(id) { id.is_null() || id.as_u64().is_some() } else { false }
+            require(known, "neighbors.$side is no window ID or null")?
+        }
+    }
+    "${windows.len()} windows with neighbors and painting_fps"
+}
+
+priv fn verify_handles(path: str) -> str needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } fails { Finding } {
+    let seen: Vec<str> = []
+    for w in scene_windows(path, "{}")? {
+        let handle = text_at(w, "handle")?
+        require(is_spoken(handle), "$handle is not in the vocabulary")?
+        require(!seen.contains(handle), "two live windows are called $handle")?
+        seen.push(move handle)
+    }
+    if seen.is_empty() { fail .Absent { why: "no window is open" } }
+    std.text.join(seen, ", ")
+}
+
+/// Windows to try a mutation on: those of the caller's own World come first.
+priv fn candidates(path: str, r: ConformanceReport) -> Vec<std.json.Value>
+    needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } fails { Finding } {
+    let own: Vec<std.json.Value> = []
+    let rest: Vec<std.json.Value> = []
+    for w in scene_windows(path, "{}")? { if count_at(w, "world_id")? == r.world_id { own.push(w.clone()) } else { rest.push(w.clone()) } }
+    own.append_move(move rest)
+    if own.is_empty() { fail .Absent { why: "no window is open" } }
+    own
+}
+
+priv fn status_of(path: str, handle: str) -> Option<str> needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } fails { Finding } {
+    for w in scene_windows(path, "{}")? {
+        if text_at(w, "handle")? == handle && w.get_view("status") is .Some(status) { return status.as_str() }
+    }
+    .None
+}
+
+priv fn verify_status(path: str, r: ConformanceReport) -> str needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } fails { Finding } {
+    let handle = text_at(candidates(path, r)?[0], "handle")?
+    let name = quoted(handle)
+    let before = status_of(path, handle)?
+    let _ = accepted(path, "set_window_status", "{\"handle\":$name,\"status\":${quoted(PROBE_STATUS)}}")?
+    let shown = try status_of(path, handle)
+    let _ = accepted(path, "set_window_status", "{\"handle\":$name,\"status\":null}")?
+    let cleared = status_of(path, handle)?
+    if before is .Some(text) { let _ = accepted(path, "set_window_status", "{\"handle\":$name,\"status\":${quoted(text)}}")? }
+    require(shown == .Ok(.Some(PROBE_STATUS.clone())), "scene_graph does not show the status set on $handle")?
+    require(cleared.is_none(), "null does not clear the status of $handle")?
+    "set, shown and cleared on $handle"
+}
+
+priv fn verify_status_unknown(path: str) -> str needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } fails { Finding } {
+    let code = refused(path, "set_window_status", "{\"handle\":${quoted(NO_SUCH_HANDLE)},\"status\":\"x\"}", [UNKNOWN_WINDOW, INVALID_PARAMS])?
+    "refused with $code"
+}
+
+priv fn ended_leases(path: str) -> Vec<std.json.Value> needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } fails { Finding } {
+    let reply = accepted(path, "lease_events", "{}")?
+    // The specification calls the reply a list and does not name an envelope.
+    if reply.is_array() { listed(reply, "lease_events")? } else { list_at(reply, "events")? }
+}
+
+priv fn verify_lease_events(path: str) -> str needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } fails { Finding } {
+    let events = ended_leases(path)?
+    require(events.len() <= 64, "${events.len()} events, more than 64")?
+    for e in events {
+        for key in ["lease_id", "win_id", "owner_world"] { let _ = count_at(e, key)? }
+        let reason = text_at(e, "reason")?
+        let known = reason is "committed" | "aborted" | "expired" | "target_gone" | "preempted" | "human_busy" | "session_locked" | "world_frozen" | "no_text_sink" | "taken_over" | "revoked"
+        require(known, "$reason is no LeaseEnded reason")?
+    }
+    "${events.len()} events"
+}
+
+priv fn verify_lease_ttl(path: str) -> str needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } fails { Finding } {
+    let .Some(w) = scene_windows(path, "{}")?.get_cloned(0) else {
+        // The missing window may be refused before the time is looked at.
+        if refused(path, "lease_acquire", "{\"handle\":${quoted(NO_SUCH_HANDLE)},\"ttl_ms\":999999}", [INVALID_PARAMS, UNKNOWN_WINDOW])? == UNKNOWN_WINDOW {
+            fail .Absent { why: "no window is open" }
+        }
+        return "999999 ms refused with $INVALID_PARAMS"
+    }
+    let _ = refused(path, "lease_acquire", "{\"handle\":${quoted(text_at(w, "handle")?)},\"ttl_ms\":999999}", [INVALID_PARAMS])?
+    "999999 ms refused with $INVALID_PARAMS"
+}
+
+priv fn verify_lease_unknown(path: str) -> str needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } fails { Finding } {
+    let code = refused(path, "lease_acquire", "{\"handle\":${quoted(NO_SUCH_HANDLE)}}", [UNKNOWN_WINDOW, INVALID_PARAMS])?
+    "refused with $code"
+}
+
+/// Leases a window that no one dictates to now, and lets it go without a word typed.
+priv fn verify_lease(path: str, r: ConformanceReport) -> str needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } fails { Finding } {
+    let focus = focused_ids(path)?
+    for w in candidates(path, r)? {
+        let handle = text_at(w, "handle")?
+        let reply: std.json.Value = match move probe(path, "lease_acquire", "{\"handle\":${quoted(handle)},\"ttl_ms\":5000}")? {
+            .Result { value } => value,
+            .Refused { code, .. } if code == BACKEND_FAILED || code == NEEDS_APPROVAL => continue,
+            .Refused { code, message } => fail .Broken { why: "lease_acquire on $handle was refused: $code $message" },
+        }
+        let id = count_at(reply, "lease_id")?
+        let used = try use_lease(path, w, handle, reply, id)
+        let ended = probe(path, "lease_abort", "{\"lease_id\":$id}")?
+        let _ = used?
+        require(ended is .Result { .. }, "lease_abort was refused")?
+        let told = false
+        for e in ended_leases(path)? {
+            told = told || (count_at(e, "lease_id")? == id && text_at(e, "reason")? == "aborted" && count_at(e, "win_id")? == count_at(w, "win_id")?)
+        }
+        require(told, "lease_events does not tell that lease $id was aborted")?
+        let _ = refused(path, "lease_update", "{\"lease_id\":$id,\"partial\":\"late\"}", [INVALID_PARAMS])?
+        require(focused_ids(path)? == focus, "the lease moved the focus")?
+        let delivery = text_at(reply, "delivery")?
+        let sink = text_at(reply, "sink")?
+        return "$handle: $delivery, $sink, busy for a second lease, aborted, focus unmoved"
+    }
+    fail .Absent { why: "every window has a lease or needs approval" }
+}
+
+priv fn use_lease(path: str, w: std.json.Value, handle: str, reply: std.json.Value, id: u64)
+    needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } fails { Finding } {
+    require(id >= 1, "lease_id is 0")?
+    require(count_at(reply, "win_id")? == count_at(w, "win_id")? && text_at(reply, "handle")? == handle, "the lease names another window than $handle")?
+    let delivery = text_at(reply, "delivery")?
+    require(delivery == "live" || delivery == "deferred", "$delivery is no delivery mode")?
+    let sink = text_at(reply, "sink")?
+    require(sink == "text_input" || sink == "keymap" || sink == "pending", "$sink is no sink")?
+    let ttl = count_at(reply, "ttl_ms")?
+    require(ttl >= 1 && ttl <= 60_000, "ttl_ms is $ttl")?
+    let _ = refused(path, "lease_acquire", "{\"handle\":${quoted(handle)}}", [BACKEND_FAILED])?
+    let _ = accepted(path, "lease_update", "{\"lease_id\":$id,\"partial\":\"testing\"}")?
+}
+
+priv fn catalog(path: str) -> Vec<std.json.Value> needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } fails { Finding } {
+    let actions = listed(accepted(path, "actions", "{}")?, "actions")?
+    require(!actions.is_empty(), "the catalog is empty")?
+    actions
+}
+
+priv fn action_names(path: str) -> Vec<str> needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } fails { Finding } {
+    let names: Vec<str> = []
+    for a in catalog(path)? { names.push(text_at(a, "name")?) }
+    names
+}
+
+/// The properties an action takes, when its schema is a flat and closed object.
+priv fn action_fields(a: std.json.Value) -> u64 fails { Finding } {
+    let name = text_at(a, "name")?
+    let .Some(schema) = a.get_view("args_schema") else { fail .Broken { why: "$name has no args_schema" } }
+    require(text_at(schema, "type")? == "object" && !flag_at(schema, "additionalProperties")?, "$name.args_schema is no closed object")?
+    let .Some(fields) = schema.get_view("properties") else { return 0 }
+    require(fields.is_object(), "$name.args_schema.properties is no object")?
+    fields.len()
+}
+
+priv fn verify_actions(path: str) -> str needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } fails { Finding } {
+    let names: Vec<str> = []
+    let actions = catalog(path)?
+    for a in actions {
+        let name = text_at(a, "name")?
+        require(!name.is_empty() && !names.contains(name), "an action has no name of its own: '$name'")?
+        require(!text_at(a, "bind")?.is_empty(), "$name has no bind")?
+        for key in ["category", "description"] { let _ = text_at(a, key)? }
+        let _ = flag_at(a, "undoable")?
+        let _ = action_fields(a)?
+        names.push(move name)
+    }
+    "${actions.len()} actions"
+}
+
+/// An action of the catalog that takes no arguments. The first two harm nobody, should a server run them after all.
+priv fn plain_action(path: str) -> str needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } fails { Finding } {
+    let plain: Vec<str> = []
+    for a in catalog(path)? { if action_fields(a)? == 0 { plain.push(text_at(a, "name")?) } }
+    for name in ["FocusNext", "FocusPrev"] { if plain.contains(name) { return name.clone() } }
+    plain.get_cloned(0) ?? fail .Absent { why: "every action takes arguments" }
+}
+
+/// An Agent may be told that a preview needs the Human's approval. Nobody else may be refused.
+priv fn previewed(path: str, method: str, params: str, r: ConformanceReport) -> str
+    needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } fails { Finding } {
+    let before = settled_state(path)?
+    let asks = pending_asks(path)
+    let reply = probe(path, method, params)?
+    require(settled_state(path)? == before, "the preview changed the desk")?
+    require(pending_asks(path) == asks, "the preview left a permission request")?
+    match reply {
+        .Result { .. } => "previewed, nothing changed",
+        .Refused { code, .. } if r.principal == "agent" && (code == NEEDS_APPROVAL || code == BACKEND_FAILED) => "needs the Human's approval ($code), nothing changed",
+        .Refused { code, message } if r.principal == "agent" && code == INVALID_PARAMS => fail .Absent { why: "nothing here for an Agent to preview: $message" },
+        .Refused { code, message } => fail .Broken { why: "$method $params was refused: $code $message" },
+    }
+}
+
+/// How many requests wait, or nothing where the server does not list them.
+priv fn pending_asks(path: str) -> Option<u64> needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } {
+    let .Ok(.Result { value }) = try probe(path, "pending_permissions", "{}") else { return .None }
+    .Some(value.len())
+}
+
+/// An Agent previews a lease of its own window, which it needs no approval for.
+priv fn verify_dry_run(path: str, r: ConformanceReport) -> str needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } fails { Finding } {
+    let action = quoted(plain_action(path)?)
+    if r.principal == "agent" && action_names(path)?.contains("LeaseAcquire") {
+        for w in scene_windows(path, "{}")? {
+            if count_at(w, "world_id")? != r.world_id { continue }
+            action = "{\"LeaseAcquire\":{\"win_id\":${count_at(w, "win_id")?}}}"
+            break
+        }
+    }
+    let said = previewed(path, "action", "{\"action\":$action,\"dry_run\":true}", r)?
+    "$action: $said"
+}
+
+priv fn verify_human_only(path: str) -> str needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } fails { Finding } {
+    for a in catalog(path)? {
+        let name = text_at(a, "name")?
+        if !(name is "Takeover" | "StageClear" | "SwitchVt") || action_fields(a)? != 0 { continue }
+        for action in [quoted(name), "{\"Chain\":{\"actions\":[${quoted(name)}]}}"] {
+            let _ = refused(path, "action", "{\"action\":$action,\"dry_run\":true}", [INVALID_PARAMS, BACKEND_FAILED])?
+        }
+        return "$name is refused, alone and in a Chain"
+    }
+    fail .Absent { why: "the catalog has no Human-only action without arguments" }
+}
+
+priv fn verify_undo(path: str, r: ConformanceReport) -> str needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } fails { Finding } {
+    let names = action_names(path)?
+    for name in ["LayoutUndo", "LayoutRedo"] {
+        require(names.contains(name), "the catalog lacks $name")?
+        let _ = previewed(path, "action", "{\"action\":${quoted(name)},\"dry_run\":true}", r)?
+    }
+    "LayoutUndo and LayoutRedo previewed"
+}
+
+priv fn verify_batch(path: str, r: ConformanceReport) -> str needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } fails { Finding } {
+    previewed(path, "batch", r#"{"ops":[{"action":"FocusNext"}],"dry_run":true}"#, r)?
+}
+
+priv fn verify_agents(path: str, r: ConformanceReport) -> str needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } fails { Finding } {
+    require(r.principal == "human", "agents.v1 is the Human's alone")?
+    let asks = listed(accepted(path, "pending_permissions", "{}")?, "pending_permissions")?
+    "${asks.len()} requests wait"
+}
+
+priv fn verify_dvr(path: str, r: ConformanceReport) -> str needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } fails { Finding } {
+    let world = r.world_id
+    if world == 1 {
+        world = 2
+        for w in scene_windows(path, "{}")? { if count_at(w, "world_id")? >= 2 { world = count_at(w, "world_id")?; break } }
+    }
+    let stats = accepted(path, "dvr_stats", "{\"world_id\":$world}")?
+    require(stats.is_object(), "dvr_stats is no object")?
+    let _ = list_at(accepted(path, "dvr_list", "{\"world_id\":$world}")?, "items")?
+    "recorder of World $world"
+}
+
+priv fn verify_stage(path: str) -> str needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } fails { Finding } {
+    let mode = text_at(accepted(path, "stage_status", "{}")?, "mode")?
+    require(mode is "empty" | "windows" | "workspace" | "world", "$mode is no Stage mode")?
+    "mode $mode"
+}
+
+priv fn verify_spectacle(path: str, r: ConformanceReport) -> str needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } fails { Finding } {
+    require(r.principal == "human", "spectacle.v1 is the Human's alone")?
+    let preset = text_at(accepted(path, "spectacle_status", "{}")?, "preset")?
+    require(preset is "off" | "subtle" | "crimson" | "visceral", "$preset is no preset")?
+    "preset $preset"
+}
+
+/// Nothing is frozen to find out: the World may be at work.
+priv fn verify_freeze_principal(r: ConformanceReport) -> str fails { Finding } {
+    require(r.principal == "human", "world.freeze.v1 is the Human's alone")?
+    "advertised to the Human"
+}
+
+pub fn conformance_text(r: ConformanceReport) -> str {
+    let out = "${r.protocol} conformance of ${r.socket}\n"
+    if !r.principal.is_empty() {
+        out.push("principal ${r.principal}, World ${r.world_id}\ncapabilities ${std.text.join(r.capabilities, ", ")}\n")
+    }
+    out.push("\n")
+    for c in r.checks {
+        let mark = if c.outcome == "fail" { "FAIL" } else { c.outcome.clone() }
+        let pad = ""
+        while c.name.len() + pad.len() < 30 { pad.push(" ") }
+        out.push("  $mark  ${c.name}$pad${c.detail}\n")
+    }
+    out.push("\n${r.passed} passed, ${r.failed} failed, ${r.warned} warnings, ${r.skipped} skipped\n")
+    out
+}
+
+priv fn conformance_cli(args: Vec<str>) -> u8
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let socket = ""
+    let json = false
+    let i: u64 = 1
+    while i < args.len() {
+        match args[i] {
+            "--json" => json = true,
+            "--socket" if i + 1 < args.len() => { i += 1; socket = args[i].clone() }
+            _ => { socket = ""; break }
+        }
+        i += 1
+    }
+    if socket.is_empty() { std.sys.Stdio.eprintln("usage: bleed conformance --socket PATH [--json]"); return 2 }
+    let report = run_conformance(socket)
+    std.sys.Stdio.write_out(if json { "${std.json.encode(report)}\n" } else { conformance_text(report) })?
+    if report.ok { 0 } else { 1 }
+}

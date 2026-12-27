@@ -125,7 +125,7 @@ lotus, moss, nova, olive, prism, quill, reed, sage, topaz, verge, wren, yew
   - Optional telemetry (omitted unless requested in `include`):
     - `neighbors: { left, right, up, down }` (nullable `u64` IDs)
     - `painting_fps: u64`
-- **Isolation:** An `agent` caller receives ONLY windows in its own World and NEVER sees windows protected by `block_out: ["agent"]` (including swallowed children). Requesting another World from an `agent` socket fails with `-32007` (`UnknownWorld`).
+- **Isolation:** An `agent` caller receives ONLY windows in its own World and, on compositors offering permission-mediated Human targeting, non-`block_out` Human World `1` windows; it NEVER sees windows belonging to other Agent Worlds (`world_id >= 2 && world_id != caller`) or windows protected by `block_out: ["agent"]` (including swallowed children). Requesting another Agent World from an `agent` socket fails with `-32007` (`UnknownWorld`).
 
 #### `set_window_status`
 - **Params:** `{ "win_id"?: u64, "handle"?: str, "status": str | null }`
