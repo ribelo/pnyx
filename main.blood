@@ -518,7 +518,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Uni
         }
         return 0
     }
-    std.sys.Stdio.write_out("bleed 0.0.1-dev (use --version, probe, probe-header, doctor, portals-conf, or mcp [--socket PATH])\nbleed eval [--socket PATH] [--fuel N] <script-or-@file>\nbleed --kms [--pci DDDD:BB:DD.F] [--watchdog-ms MS] [--socket NAME] [--agent-socket NAME]... [--control-socket PATH] [--config FILE]\nbleed (--nested | --headless) [--socket-dir DIR] [--socket NAME] [--agent-socket NAME]... [--control-socket PATH] [--config FILE] [--software] [--outputs COUNT] [--width PX] [--height PX]\n")?
+    std.sys.Stdio.write_out("bleed 0.0.1-dev (use --version, probe, probe-header, doctor, portals-conf, or mcp [--socket PATH])\nbleed eval [--socket PATH] [--fuel N] [--hook window-map|focus-change --event JSON] <script-or-@file>\nbleed --kms [--pci DDDD:BB:DD.F] [--watchdog-ms MS] [--socket NAME] [--agent-socket NAME]... [--control-socket PATH] [--config FILE]\nbleed (--nested | --headless) [--socket-dir DIR] [--socket NAME] [--agent-socket NAME]... [--control-socket PATH] [--config FILE] [--software] [--outputs COUNT] [--width PX] [--height PX]\n")?
     0
 }
 
@@ -526,31 +526,40 @@ priv fn eval_cli(args: Vec<str>) -> u8
     needs { std.tasks.Tasks, std.sys.Signals, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, bwl.ScmSys, ControlFd }
     fails { std.sys.IoError } {
     let path = resolve_mcp_socket([])
+    let name: Option<str> = .None
+    let payload: Option<str> = .None
     let fuel: u64 = 1_000_000
     let i: u64 = 1
     while i + 1 < args.len() {
         match args[i] {
             "--socket" => path = args[i + 1].clone(),
+            "--hook" if name.is_none() => name = .Some(args[i + 1].clone()),
+            "--event" if payload.is_none() => payload = .Some(args[i + 1].clone()),
             "--fuel" => fuel = std.num.parse_u64(args[i + 1]) ?? 0,
             _ => return 2,
         }
         i += 2
     }
-    if fuel == 0 || i >= args.len() { std.sys.Stdio.eprintln("usage: bleed eval [--socket PATH] [--fuel N] <script-or-@file>"); return 2 }
+    if fuel == 0 || i >= args.len() { std.sys.Stdio.eprintln("usage: bleed eval [--socket PATH] [--fuel N] [--hook window-map|focus-change --event JSON] <script-or-@file>"); return 2 }
+    let script_path = if args[i].starts_with("@") { args[i][1..].clone() } else { "" }
+    let hook: BleedScriptHook = if name.is_none() && payload.is_none() { .RunScript { path: script_path.clone() } }
+    else {
+        let .Some(event) = script_hook(name ?? "", payload ?? "") else { std.sys.Stdio.eprintln("invalid --hook or --event"); return 2 }
+        event
+    }
     let source = if args[i].starts_with("@") {
-        std.sys.Fs.read_text(args[i][1..].clone()) catch { _ => { std.sys.Stdio.eprintln("cannot read script"); return 2 } }
+        std.sys.Fs.read_text(script_path) catch { _ => { std.sys.Stdio.eprintln("cannot read script"); return 2 } }
     } else { args[i].clone() }
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer { std.sys.Signals.close(move signals) ?? () }
     let done = std.sync.Atomic.new(false)
-    let script_path = if args[i].starts_with("@") { args[i][1..].clone() } else { "" }
     let cancelled = std.sync.Atomic.new(false)
     let result = scope {
         let worker = fork {
             defer done.store(true, std.sync.Ordering.Release)
             let client = ControlSimState { status: unreachable_control_status("remote") }
             provide { ControlBackend.Socket(path) } {
-                eval_hook(mut client, .RunScript { path: script_path.clone() }, source, fuel, cancelled)
+                eval_hook(mut client, hook, source, fuel, cancelled)
             }
         }
         while !done.load(std.sync.Ordering.Acquire) {

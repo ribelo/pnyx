@@ -356,3 +356,101 @@ test "Live KMS rehome round-trips keep floating, pinned, rectangle and the previ
         }
     } }
 }
+
+priv fn kms_wire_stage(mut rig: LoopRig, path: str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Poll, bwl.ScmSys, bwl.SocketIo, bwl.DmabufBackend, Renderer }
+    fails { std.sys.IoError, LayoutError } {
+    let until = std.sys.Clock.now() + 8_000_000_000
+    while !std.sys.Fs.exists(path)? {
+        assert std.sys.Clock.now() < until
+        let events: Vec<bwl.CompositorEvent> = []
+        rig.r.now = std.sys.Clock.now()
+        rig.r.c.step(mut rig.poller, .Some(1_000_000), (rig.r.now / 1_000_000 & 0xffff_ffff).to_u32(), mut events)?
+        let damaged: Map<bwl.SurfaceId, Vec<PixelRect>> = Map.new()
+        kms_client_events(mut rig.r, mut rig.k, events, mut damaged)?
+    }
+}
+
+priv fn kms_wire_request(mut rig: LoopRig, method: str, params: str) -> str
+    needs { Display, std.sys.Net, Renderer, BleedVk, bwl.SocketIo, bwl.ScmSys, std.sys.Env, std.sys.Process, BleedHw, std.sys.Unix }
+    fails { std.sys.IoError, std.Malformed } {
+    let fd = control_send("${rig.dir}/ctl", method, params)?
+    defer std.sys.Net.close_quiet(move fd)
+    let got = std.bytes.Bytes.new()
+    for _ in 0..32 {
+        kms_controls(mut rig.r, mut rig.k, rig.listener, mut rig.peers)
+        let _ = std.sys.Net.recv_upto(fd, mut got, 65536) catch { e => { assert e.kind is .WouldBlock; 0u64 } }
+        if std.bytes.find_byte(got, 0, got.len(), '\n') < got.len() { break }
+    }
+    got.to_str()?
+}
+
+test "Live KMS output two delivers local and global motion and centers scroll-first and button-first batches" {
+    provide { std.Unsafe } { provide { std.sys.Host, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+            let rig = open_rig(handle, dir, "", true)?
+            defer close_rig(move rig)
+            assert rig.r.layout.outputs.len() == 2
+            let origin = rig.r.layout.outputs[0].width.to_f64()
+            let second = rig.r.layout.outputs[1].id
+            rig.r.layout.focus_output(second)?
+            let peer = wire_peer(dir, """
+                shell_globals()
+                window()
+                fd=shm(20,21,0xffd32535)
+                attach(10,21)
+                stage('mapped')
+                sync()
+                assert last(33,0)[4:]==words(10,8*256,9*256), last(33,0)
+                assert last(33,2)[4:]==words(15*256,16*256), last(33,2)
+                stage('motion')
+                sync()
+                def center(name):
+                    x,y=map(int,(root/(name+'.ok')).read_text().split())
+                    assert last(33,2)[4:]==words(x*256,y*256), last(33,2)
+                center('motion')
+                assert last(33,4)[4:]==words(0,3*256), last(33,4)
+                stage('scroll')
+                sync()
+                center('scroll')
+                assert last(33,3)[8:]==words(272,0), last(33,3)
+                stage('button')
+                """)?
+            defer std.sys.IoChild.abort(move peer)
+            kms_wire_stage(mut rig, "$dir/mapped")?
+            let id = rig.r.windows[0].id
+            let rect = rig.r.windows[0].rect
+            assert rig.r.layout.outputs[window_path(rig.r.layout, id)?.output].id == second && origin > 0.0
+            let x = origin + rect.x.to_f64()
+            let y = rect.y.to_f64()
+            let batch = ControlBatchRequest { world_id: 1, target_win_id: .Some(id.raw), steps: [.PointerMotion { world_id: 1, x: 8.0, y: 9.0 }] }
+            assert kms_wire_request(mut rig, "input_batch", std.json.encode(batch))?.contains(r#""applied":1"#)
+            assert rig.r.pointer.x == x + 8.0 && rig.r.pointer.y == y + 9.0
+            let global = ControlBatchRequest { world_id: 1, guard_win_id: .Some(id.raw), steps: [.PointerMotion { world_id: 1, x: x + 15.0, y: y + 16.0 }] }
+            assert kms_wire_request(mut rig, "input_batch", std.json.encode(global))?.contains(r#""applied":1"#)
+            assert rig.r.pointer.x == x + 15.0 && rig.r.pointer.y == y + 16.0
+            std.sys.write_text("$dir/mapped.ok", "")?
+            kms_wire_stage(mut rig, "$dir/motion")?
+            rig.r.pointer = PointerPos {}
+            batch.steps = [.PointerScroll { world_id: 1, dx_x10: 0, dy_x10: 30 }]
+            assert kms_wire_request(mut rig, "input_batch", std.json.encode(batch))?.contains(r#""applied":1"#)
+            assert rig.r.pointer.x == x + (rect.w / 2).to_f64() && rig.r.pointer.y == y + (rect.h / 2).to_f64()
+            std.sys.write_text("$dir/motion.ok", "${rect.w / 2} ${rect.h / 2}")?
+            kms_wire_stage(mut rig, "$dir/scroll")?
+            assert !kms_wire_request(mut rig, "action", std.json.encode(ControlActionParams { action: .ToggleFloating }))?.contains("error")
+            let floating = rig.r.windows[0].rect
+            assert rig.r.floats.windows[0].output_id == second
+            rig.r.pointer = PointerPos {}
+            batch.steps = [.PointerButton { world_id: 1, button: 272, pressed: true }, .PointerButton { world_id: 1, button: 272, pressed: false }]
+            assert kms_wire_request(mut rig, "input_batch", std.json.encode(batch))?.contains(r#""applied":2"#)
+            assert rig.r.pointer.x == origin + floating.x.to_f64() + (floating.w / 2).to_f64()
+            assert rig.r.pointer.y == floating.y.to_f64() + (floating.h / 2).to_f64()
+            std.sys.write_text("$dir/scroll.ok", "${floating.w / 2} ${floating.h / 2}")?
+            kms_wire_stage(mut rig, "$dir/button")?
+        }
+    } }
+}

@@ -386,10 +386,6 @@ priv fn kms_home(l: LayoutState) -> OutputId { l.focused_output ?? DESKTOP }
 
 priv fn BleedRuntime.kms_ms(r: BleedRuntime) -> u32 { ((r.now / 1_000_000) & 0xffff_ffff).to_u32() }
 
-priv fn BleedRuntime.kms_record(mut r: BleedRuntime, move event: ControlEvent) {
-    publish(mut r.events, move event)
-}
-
 priv fn BleedRuntime.kms_is_float(r: BleedRuntime, id: WinId) -> bool {
     r.floats.windows.any { w => w.win_id == id }
 }
@@ -433,7 +429,7 @@ priv fn BleedRuntime.kms_reflow(mut r: BleedRuntime) needs { bwl.SocketIo } fail
         r.on_demand_layer = .None
         focus_keyboard(mut r)
         let win_id = focused.map { move id => id.raw }
-        r.kms_record(.FocusChanged { win_id, world_id: 1 })
+        record_event(mut r, .FocusChanged { win_id, world_id: 1 })
     }
 }
 
@@ -477,7 +473,7 @@ priv fn BleedRuntime.kms_map_surface(mut r: BleedRuntime, surface: bwl.SurfaceId
         r.c.focus_surface(surface) ?? ()
     }
     r.windows.push(LiveWindow { id, world: home.raw, rect, blocked, info })
-    r.kms_record(.WindowMapped { win_id: id.raw, world_id: home.raw, app_id: app_id.clone() })
+    record_event(mut r, .WindowMapped { win_id: id.raw, world_id: home.raw, app_id: app_id.clone() })
     if home == HUMAN { kms_select_window(mut r, id)? }
 }
 
@@ -489,7 +485,7 @@ priv fn BleedRuntime.kms_unmap_surface(mut r: BleedRuntime, surface: bwl.Surface
     if buffer != 0 && buffer < GPU_BASE { retire_texture(mut r.renderer, buffer) ?? () }
     r.windows.retain { w => w.id != id }
     agent_window_closed(mut r, ClientId { raw: client.raw }, id)
-    r.kms_record(.WindowUnmapped { win_id: id.raw, world_id: world })
+    record_event(mut r, .WindowUnmapped { win_id: id.raw, world_id: world })
     if world == 1 {
         if r.kms_is_float(id) { r.floats.remove_floating(r.layout, id) ?? () } else { r.layout.unmap_window(id) ?? () }
         r.floats.on_parent_closed(r.layout, id)
@@ -549,7 +545,7 @@ priv fn BleedRuntime.kms_manage(mut r: BleedRuntime, action: ControlAction) need
         .WorkspaceNext | .WorkspacePrev => r.layout.focus_workspace_delta(if action is .WorkspaceNext { 1 } else { -1 })?
         .ToggleOverview => {
             r.overview = !r.overview
-            r.kms_record(.OverviewToggled { active: r.overview })
+            record_event(mut r, .OverviewToggled { active: r.overview })
             r.zoom.retarget(r.now, if r.overview { 0.90 } else { r.factor })
         }
         .ZoomSet { factor } => {
@@ -946,6 +942,7 @@ priv fn kms_controls(mut r: BleedRuntime, mut k: KmsRuntime, listener: std.os.Fd
     for peer in move current {
         if kms_advance(mut peer, mut r, mut k) { peers.push_linear(move peer) } else { close_peer(move peer, mut r) }
     }
+    launch_hooks(mut r)
 }
 
 
@@ -1151,7 +1148,7 @@ priv fn kms_present(mut h: KmsHead, mut r: BleedRuntime) needs { bwl.SocketIo } 
     let time = r.kms_ms()
     r.c.notify_vblank(HUMAN, time)
     for v in r.agents.visuals { r.c.notify_vblank(bwl.WorldId { raw: v.world }, time) }
-    r.kms_record(.FrameRendered { output_id: h.id.raw, seq: h.seq })
+    record_event(mut r, .FrameRendered { output_id: h.id.raw, seq: h.seq })
 }
 
 priv fn kms_redraw(mut k: KmsRuntime, mut r: BleedRuntime, raw: u64)

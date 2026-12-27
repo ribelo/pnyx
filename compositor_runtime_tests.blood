@@ -906,3 +906,89 @@ test "Live runtime applies startup output settings, repeats held keys and tracks
         }
     } }
 }
+
+@timeout(secs: 120)
+test "Live asynchronous OnWindowMap and OnFocusChange run bleed eval against the compositor socket" {
+    provide { std.Unsafe } { provide { std.sys.Host, bwl.ScmSys, ControlFd } {
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        // /proc/self/exe must be the compositor, not the test runner.
+        let _ = std.sys.Process.run(std.sys.argv_command(["blood", "build", "--dev", "bleed.main", "-o", "$dir/bleed"]))?
+        std.sys.write_text("$dir/config", "[hooks]\non_window_map='$dir/map.ps'\non_focus_change='$dir/focus.ps'\n")?
+        std.sys.write_text("$dir/map.ps", r#"
+            const m = event.OnWindowMap;
+            if (m.app_id !== 'first') return;
+            const w = bleed.windows()[0];
+            if (w.win_id !== m.win_id || w.world_id !== m.world_id || w.app_id !== m.app_id) return;
+            bleed.action({ZoomSet:{factor:1.25}});
+            const next = bleed.wait({WaitWindow:{app_id_contains:'second', world_id:m.world_id, timeout_ms:5000}});
+            if (next.satisfied) bleed.clipboard_set('text/plain', JSON.stringify(m));
+        "#)?
+        std.sys.write_text("$dir/focus.ps", r#"
+            const f = event.OnFocusChange;
+            const windows = bleed.windows();
+            if (f.world_id !== 1) return;
+            if (windows.length === 1 && f.win_id === windows[0].win_id) bleed.clipboard_set('text/plain', 'ready');
+            if (windows.length !== 2) return;
+            if (f.win_id === windows[1].win_id && windows[1].focused) bleed.action({ZoomSet:{factor:1.5}});
+            if (f.win_id === windows[0].win_id && windows[0].focused) bleed.action({ZoomSet:{factor:2}});
+        "#)?
+        let cmd = std.sys.argv_command(["$dir/bleed", "--headless", "--socket-dir", dir.clone(), "--socket", "human",
+            "--control-socket", "$dir/ctl", "--config", "$dir/config", "--width", "256", "--height", "160"])
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Inherit, own_group: true, reset_sigpipe: true })?
+        defer std.sys.IoChild.abort(move child)
+        let until = std.sys.Clock.now() + 10_000_000_000
+        await_endpoint("$dir/ctl", until)?
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let canvas = bwl.PixelCanvas.new_solid(64, 32, 211, 37, 53, 255)
+        let first = test_window("$dir/human", "first", canvas, mut poller, 1)?
+        defer bwl.WaylandWindow.close(move first, mut poller)
+        provide { ControlBackend.Socket("$dir/ctl") } {
+            let local = ControlSimState { status: unreachable_control_status("hook test") }
+            let events: Vec<bwl.ClientEvent> = []
+            while ControlBackend.status(local)?.zoom_factor != 1.25 || ControlBackend.clipboard_get(mut local, 1, false, "text/plain")?.text != .Some("ready") {
+                assert std.sys.Clock.now() < until
+                first.step(mut poller, .Some(5_000_000), mut events)?
+            }
+            // The first hook waits for a future map. The compositor must keep dispatching.
+            let second = test_window("$dir/human", "second", canvas, mut poller, 2)?
+            defer bwl.WaylandWindow.close(move second, mut poller)
+            while ControlBackend.status(local)?.zoom_factor != 1.5 { assert std.sys.Clock.now() < until; second.step(mut poller, .Some(5_000_000), mut events)? }
+            let windows = ControlBackend.list_windows(local)?
+            assert windows.len() == 2 && windows[1].focused
+            let expected = std.json.encode(WindowMapEvent { world_id: 1, win_id: windows[0].win_id, app_id: "first" })
+            while ControlBackend.clipboard_get(mut local, 1, false, "text/plain")?.text != .Some(expected.clone()) {
+                assert std.sys.Clock.now() < until
+                second.step(mut poller, .Some(5_000_000), mut events)?
+            }
+            ControlBackend.run_action(mut local, .FocusPrev)?
+            while ControlBackend.status(local)?.zoom_factor != 2.0 { assert std.sys.Clock.now() < until; second.step(mut poller, .Some(5_000_000), mut events)? }
+            assert ControlBackend.list_windows(local)?[0].focused
+        }
+    } }
+}
+
+test "Synthetic modifier cleanup follows a lost batch surface, client death and Agent World removal" {
+    provide { std.Unsafe } { provide { std.sys.Host, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(false), KmsIo.Scripted } {
+            let rig = open_rig(handle, dir, "[agents]\nenabled=true\nworlds=['a']", false)?
+            defer close_rig(move rig)
+            let client = ClientId { raw: 41 }
+            let other = ClientId { raw: 42 }
+            rig.r.synth_mods = [SynthModifier { world: 1, client, key: 42 }, SynthModifier { world: 1, client, key: 29 },
+                SynthModifier { world: 1, client: other, key: 56 }, SynthModifier { world: 2, client: ClientId { raw: 43 }, key: 42 }]
+            let held: Option<HeldInput> = .Some(HeldInput { client, surface: WinId { raw: 99 }, keys: [42] })
+            release_batch(mut rig.r, mut held)
+            assert held.is_none() && [m.key for m in rig.r.synth_mods] == [29u32, 56, 42]
+            abandon_client(mut rig.r, client)
+            assert [m.key for m in rig.r.synth_mods] == [56u32, 42]
+            close_agent_world(mut rig.r, 2, mut rig.poller, mut rig.sockets, mut rig.peers)
+            assert rig.r.synth_mods.len() == 1 && rig.r.synth_mods[0].client == other
+        }
+    } }
+}

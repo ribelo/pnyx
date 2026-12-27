@@ -52,7 +52,13 @@ priv struct Drag {
     priv edges: u32
 }
 
+priv struct PendingHook { priv path: str, priv name: str, priv payload: str }
+
+@derive(Copy)
+priv struct SynthModifier { priv world: u64, priv client: ClientId, priv key: u32 }
+
 pub linear struct BleedRuntime {
+    priv hooks: Vec<PendingHook> = []
     priv c: bwl.Compositor
     priv control_path: str = ""
     priv children: Vec<std.sys.IoChild>
@@ -70,7 +76,7 @@ pub linear struct BleedRuntime {
     /// Keys the nested host holds down. A second press of one is its repeat.
     priv host_keys: Vec<u32> = []
     /// Modifier keycodes currently held by synthetic control/agent input, per World.
-    priv synth_mods: Map<u64, Vec<u32>> = Map.new()
+    priv synth_mods: Vec<SynthModifier> = []
     /// What KMS drives, for a config reload to check modes against.
     priv connectors: Vec<ConnectorState> = []
     priv config: BleedConfig
@@ -106,7 +112,20 @@ priv fn surface_of(id: WinId) -> bwl.SurfaceId { bwl.SurfaceId { raw: id.raw } }
 
 priv fn BleedRuntime.ms(r: BleedRuntime) -> u32 { ((r.now / 1_000_000) & 0xffff_ffff).to_u32() }
 
-priv fn BleedRuntime.record(mut r: BleedRuntime, move event: ControlEvent) {
+priv fn record_event(mut r: BleedRuntime, move event: ControlEvent) {
+    // Snapshot the script and event at the transition. Only the control
+    // loop launches processes, after the layout and input work has finished.
+    match event {
+        .WindowMapped { win_id, world_id, app_id } => if r.config.hooks.on_window_map is .Some(path) {
+            let payload = std.json.encode(WindowMapEvent { world_id, win_id, app_id: app_id.clone() })
+            r.hooks.push(PendingHook { path: path.clone(), name: "window-map", payload })
+        }
+        .FocusChanged { win_id, world_id: 1 } => if r.config.hooks.on_focus_change is .Some(path) {
+            let payload = std.json.encode(FocusChangeEvent { world_id: 1, win_id })
+            r.hooks.push(PendingHook { path: path.clone(), name: "focus-change", payload })
+        }
+        _ => (),
+    }
     publish(mut r.events, move event)
 }
 
@@ -155,7 +174,7 @@ priv fn BleedRuntime.reflow(mut r: BleedRuntime) needs { bwl.SocketIo } fails { 
         r.on_demand_layer = .None
         focus_keyboard(mut r)
         let win_id = focused.map { move id => id.raw }
-        r.record(.FocusChanged { win_id, world_id: 1 })
+        record_event(mut r, .FocusChanged { win_id, world_id: 1 })
     }
 }
 
@@ -269,7 +288,7 @@ priv fn BleedRuntime.map_surface(mut r: BleedRuntime, surface: bwl.SurfaceId, cl
         r.c.focus_surface(surface) ?? ()
     }
     r.windows.push(LiveWindow { id, world: home.raw, rect, blocked, info })
-    r.record(.WindowMapped { win_id: id.raw, world_id: home.raw, app_id: app_id.clone() })
+    record_event(mut r, .WindowMapped { win_id: id.raw, world_id: home.raw, app_id: app_id.clone() })
     if home == HUMAN { r.select_window(id)? }
 }
 
@@ -281,7 +300,7 @@ priv fn BleedRuntime.unmap_surface(mut r: BleedRuntime, surface: bwl.SurfaceId, 
     if buffer != 0 && buffer < GPU_BASE { retire_texture(mut r.renderer, buffer) ?? () }
     r.windows.retain { w => w.id != id }
     agent_window_closed(mut r, ClientId { raw: client.raw }, id)
-    r.record(.WindowUnmapped { win_id: id.raw, world_id: world })
+    record_event(mut r, .WindowUnmapped { win_id: id.raw, world_id: world })
     if world == 1 {
         if r.is_float(id) { r.floats.remove_floating(r.layout, id) ?? () } else { r.layout.unmap_window(id) ?? () }
         r.floats.on_parent_closed(r.layout, id)
@@ -375,7 +394,7 @@ priv fn BleedRuntime.manage(mut r: BleedRuntime, action: ControlAction) needs { 
         .WorkspaceNext | .WorkspacePrev => r.layout.focus_workspace_delta(if action is .WorkspaceNext { 1 } else { -1 })?
         .ToggleOverview => {
             r.overview = !r.overview
-            r.record(.OverviewToggled { active: r.overview })
+            record_event(mut r, .OverviewToggled { active: r.overview })
             r.zoom.retarget(r.now, if r.overview { 0.90 } else { r.factor })
         }
         .ZoomSet { factor } => {
@@ -508,7 +527,18 @@ priv fn BleedRuntime.pointer_event(mut r: BleedRuntime, event: bwl.ClientEvent) 
 }
 
 priv fn run_bound_script(mut r: BleedRuntime, path: str) needs { std.sys.Process } {
-    let cmd = std.sys.argv_command(["/proc/self/exe", "eval", "--socket", r.control_path.clone(), "@$path"])
+    spawn_eval(mut r, ["/proc/self/exe", "eval", "--socket", r.control_path.clone(), "@$path"])
+}
+
+priv fn launch_hooks(mut r: BleedRuntime) needs { std.sys.Process } {
+    for hook in move std.mem.replace(mut r.hooks, []) {
+        let argv: Vec<str> = ["/proc/self/exe", "eval", "--socket", r.control_path.clone(), "--hook", hook.name, "--event", hook.payload, "@${hook.path}"]
+        spawn_eval(mut r, argv)
+    }
+}
+
+priv fn spawn_eval(mut r: BleedRuntime, argv: Vec<str>) needs { std.sys.Process } {
+    let cmd = std.sys.argv_command(argv)
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true }) catch {
         e => { r.config_error = .Some(config_banner("Cannot run script: $e")); r.dirty = true; return }
     }
@@ -553,13 +583,20 @@ priv fn inject_synthetic_key(mut r: BleedRuntime, world: u64, surface: bwl.Surfa
     needs { bwl.SocketIo } fails { bwl.CompositorError } {
     r.c.inject_key(surface, time, keycode, pressed)?
     if modifier_bit(keycode) == 0 { return }
-    let keys = r.synth_mods.get_cloned(world) ?? []
-    if pressed { if !keys.contains(keycode) { keys.push(keycode) } }
-    else { keys.retain { k => k != keycode } }
+    r.synth_mods.retain { m => m.world != world || m.key != keycode }
+    if pressed && agent_client(r, WinId { raw: surface.raw }) is .Some(client) {
+        r.synth_mods.push(SynthModifier { world, client, key: keycode })
+    }
     let depressed: u32 = 0
-    for k in keys { depressed = depressed | modifier_bit(k) }
-    if keys.is_empty() { r.synth_mods.remove(world) } else { r.synth_mods.insert(world, move keys) }
+    for m in r.synth_mods { if m.world == world { depressed = depressed | modifier_bit(m.key) } }
     r.c.inject_modifiers(surface, bwl.ModifierState { depressed, latched: 0, locked: 0, group: 0 })?
+}
+
+priv fn target_origin(r: BleedRuntime, id: WinId, kms: bool) -> i32 {
+    if !kms { return 0 }
+    if find_window(r.layout, id) is .Some(p) { return kms_origin(r.layout, r.layout.outputs[p.output].id) }
+    if r.floats.windows.find({ f => f.win_id == id }) is .Some(f) { return kms_origin(r.layout, f.output_id) }
+    0
 }
 
 /// Pin a guarded human batch to its surface. Global hit testing would otherwise
@@ -569,14 +606,24 @@ priv fn human_target_input(mut r: BleedRuntime, id: WinId, rect: PixelRect, req:
     select_target(mut r, id, kms)?
     let time = r.ms()
     let surface = surface_of(id)
+    let left = rect.x.to_f64() + target_origin(r, id, kms).to_f64()
+    let top = rect.y.to_f64()
+    let warp = false
     if req is .PointerMotion { x, y, .. } {
-        let pos = if local { PointerPos { x: x + rect.x.to_f64(), y: y + rect.y.to_f64() } } else { PointerPos { x, y } }
+        let pos = if local { PointerPos { x: x + left, y: y + top } } else { PointerPos { x, y } }
         if !(pos.x.abs() <= 8_000_000.0 && pos.y.abs() <= 8_000_000.0) { fail .InvalidParams { detail: "invalid coordinates" } }
         r.pointer = pos
+    } else if req is .PointerScroll { .. } | .PointerButton { .. } {
+        if r.pointer.x < left || r.pointer.x >= left + rect.w.to_f64() || r.pointer.y < top || r.pointer.y >= top + rect.h.to_f64() {
+            r.pointer = PointerPos { x: left + (rect.w / 2).to_f64(), y: top + (rect.h / 2).to_f64() }
+            warp = true
+        }
     }
-    let sx = bwl.Fixed.from_f64(std.num.clamp(r.pointer.x - rect.x.to_f64(), -8_000_000.0, 8_000_000.0))
-    let sy = bwl.Fixed.from_f64(std.num.clamp(r.pointer.y - rect.y.to_f64(), -8_000_000.0, 8_000_000.0))
+    let sx = bwl.Fixed.from_f64(std.num.clamp(r.pointer.x - left, -8_000_000.0, 8_000_000.0))
+    let sy = bwl.Fixed.from_f64(std.num.clamp(r.pointer.y - top, -8_000_000.0, 8_000_000.0))
     try {
+        // Axis and button events carry no coordinates on an already entered surface.
+        if warp { r.c.inject_pointer_move(surface, time, sx, sy)? }
         match req {
             .Pause { .. } => (),
             .Key { keycode, pressed, .. } => inject_synthetic_key(mut r, 1, surface, time, keycode, pressed)?,
@@ -839,7 +886,7 @@ priv fn desktop_render(mut r: BleedRuntime, mut poller: std.sys.Poller, raw: u64
     r.c.notify_vblank(HUMAN, time)
     for v in r.agents.visuals { r.c.notify_vblank(bwl.WorldId { raw: v.world }, time) }
     r.dirty = r.camera.is_active(r.now) || r.zoom.is_active(r.now) || animate_agents(r)
-    r.record(.FrameRendered { output_id: 1, seq: r.seq })
+    record_event(mut r, .FrameRendered { output_id: 1, seq: r.seq })
     if !nested { return .None }
     r.can_present = false
     let rgba = read_frame(mut r.renderer, scene.draws)?
@@ -1059,6 +1106,7 @@ priv fn desktop_controls(mut r: BleedRuntime, listener: std.os.Fd, mut peers: Ve
     for peer in move current {
         if peer.advance(mut r) { peers.push_linear(move peer) } else { close_peer(move peer, mut r) }
     }
+    launch_hooks(mut r)
 }
 
 priv fn socket_path(dir: str, name: str) -> str {
@@ -1436,6 +1484,7 @@ priv fn release_batch(mut r: BleedRuntime, mut slot: Option<HeldInput>) needs { 
     let .Some(h) = std.mem.replace(mut slot, .None) else { return }
     let time = r.ms()
     let surface = surface_of(h.surface)
+    defer { r.synth_mods.retain { m => m.client != h.client || !h.keys.contains(m.key) } }
     if agent_client(r, h.surface) != .Some(h.client) { return }
     if r.agents.controller.state.is_client_locked(h.client) { return } // takeover already released the seat
     let world_id = match r.c.client_world(bwl.ClientId { raw: h.client.raw }) { .Some(w) => w.raw, .None => 1 }
