@@ -172,6 +172,10 @@ priv layer Renderer.LoseAt(handle: RendererHandle, fault: std.sync.Atomic<u64>):
         let _ = fault_hit(handle, fault, .Import)
         Renderer.import_buffer(mut state, id, desc)?
     }
+    fn update_shm(mut state: RendererState, id: u64, width: u32, height: u32, pixels: [u8], damage: [PixelRect]) fails { RendererError } {
+        let _ = fault_hit(handle, fault, .Import)
+        Renderer.update_shm(mut state, id, width, height, pixels, damage)?
+    }
     fn retire_buffer(mut state: RendererState, id: u64) fails { RendererError } {
         // An injected loss leaves fences waitable. A real one fails this wait.
         if fault_hit(handle, fault, .Retire) { fail .DeviceLost }
@@ -219,7 +223,7 @@ priv fn lost_device_clients(human: str, agent: str, control: str, fault: std.syn
     let red = bwl.PixelCanvas.new_solid(64, 32, 211, 37, 53, 255)
     let blue = bwl.PixelCanvas.new_solid(32, 24, 19, 38, 207, 255)
     let green = bwl.PixelCanvas.new_solid(64, 32, 28, 198, 40, 255)
-    let gold = bwl.PixelCanvas.new_solid(32, 24, 230, 180, 20, 255)
+    let gold = bwl.PixelCanvas.new_solid(40, 24, 230, 180, 20, 255)
     let desk = test_window(human, "desk", red, mut poller, 1)?
     defer bwl.WaylandWindow.close(move desk, mut poller)
     let robot = test_window(agent, "robot", blue, mut poller, 2)?
@@ -312,7 +316,8 @@ priv fn lost_device_session(software: bool)
     let fault = std.sync.Atomic.new(FaultAt.Never.code())
     let counts = drive_lost_device(cfg, human, agent, control, handle, signals, fault)?
     std.sys.Stdio.eprintln("$name: $counts")
-    assert counts == RendererCounters { device_gen: 6 }
+    assert counts.device_gen == 6 && counts.live_images == 1 + counts.live_outputs
+    assert counts.live_fds == 0 && counts.live_syncobjs == 0 && counts.live_staging == 0
 }
 
 priv fn drive_lost_device(cfg: RuntimeConfig, human: str, agent: str, control: str, handle: RendererHandle, signals: std.sys.SignalWatcher, fault: std.sync.Atomic<u64>) -> RendererCounters
@@ -370,10 +375,12 @@ test "Dma-buf import finds a lost device, resets it and keeps the client's pixel
                 let id = bwl.DmabufBackend.import_buffer(bwl.DmabufSpec { width: 64, height: 64, format: f.format, flags: 0,
                     planes: [bwl.DmabufPlane { plane_idx: 0, fd, stride, offset, modifier: f.modifier }] })?
                 let counts = Renderer.counters(state)
-                assert counts.device_gen == 2 && counts.live_images == 1 && counts.live_fds == 1
+                assert counts.device_gen == 2 && counts.live_images == 2 && counts.live_fds == 2
                 assert bwl.DmabufBackend.readback_rgba(id, 64, 64)? == bwl.PixelCanvas.new_solid(64, 64, 211, 37, 53, 255).rgba
                 bwl.DmabufBackend.release_buffer(id)
-                assert Renderer.counters(state) == RendererCounters { device_gen: 2 }
+                let retired = Renderer.counters(state)
+                assert retired.device_gen == 2 && retired.live_images == 2 && retired.live_outputs == 1
+                assert retired.live_fds == 1 && retired.live_syncobjs == 0
                 tested = true
                 break
             }
@@ -410,6 +417,343 @@ test "Vulkan reset drains 16 overlapping captures before destroying the device" 
                     captures[i].close_fds()
                 }
             }
+        }
+    } }
+}
+
+// A wire peer independent of bwl's convenience client. The latter always
+// damages the entire window and cannot assign shell roles or sync points.
+priv fn wire_peer(dir: str, script: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let source = """
+        import array, os, socket, struct, sys, time
+        from pathlib import Path
+        root = Path(sys.argv[1])
+        sock = socket.socket(socket.AF_UNIX)
+        sock.settimeout(8)
+        sock.connect(str(root / 'human'))
+        def words(*nums):
+            return struct.pack('<' + 'I'*len(nums), *nums)
+        def text(value):
+            data = value.encode() + bytes(1)
+            return words(len(data)) + data + bytes(-len(data) % 4)
+        def send(obj, op, *args, fd=None):
+            data = b''.join(words(n) if isinstance(n,int) else n for n in args)
+            rights = [] if fd is None else [(socket.SOL_SOCKET,socket.SCM_RIGHTS,array.array('i',[fd]))]
+            sock.sendmsg([words(obj,op | ((len(data)+8)<<16)),data],rights)
+        globals_by_name = {}
+        def expect(obj, op):
+            while True:
+                head = sock.recv(8,socket.MSG_WAITALL)
+                assert len(head)==8, 'compositor disconnected'
+                who, event, size = struct.unpack('<IHH',head)
+                body = sock.recv(size-8,socket.MSG_WAITALL) if size>8 else b''
+                if (who,event)==(1,0): raise RuntimeError(body)
+                if (who,event)==(2,0):
+                    name,n = struct.unpack_from('<II',body)
+                    globals_by_name[body[8:7+n].decode()] = name
+                if (who,event)==(obj,op): return body
+        def bind(name, obj, version=1):
+            send(2,0,globals_by_name[name],text(name),version,obj)
+        def stage(name):
+            send(1,0,80)
+            expect(80,0)
+            (root/name).touch()
+            until = time.monotonic()+8
+            while not (root/(name+'.ok')).exists():
+                assert time.monotonic()<until,name
+                time.sleep(.002)
+        def shm(pool, buf, color, width=128, height=96):
+            fd=os.memfd_create('bleed-test')
+            size=width*height*4
+            os.write(fd,words(color)*(width*height))
+            send(5,0,pool,size,fd=fd)
+            send(pool,0,buf,0,width,height,width*4,1)
+            return fd
+        def attach(surface,buf,x=0,y=0,w=128,h=96):
+            send(surface,1,buf,0,0)
+            send(surface,2,x,y,w,h)
+            send(surface,6)
+        def window():
+            bind('xdg_wm_base',6)
+            send(4,0,10)
+            send(6,2,11,10)
+            send(11,1,12)
+            send(10,6)
+            send(11,4,expect(11,0))
+        send(1,1,2)
+        send(1,0,3)
+        expect(3,0)
+        bind('wl_compositor',4,4)
+        bind('wl_shm',5)
+        """
+    source.push("\n")
+    source.push(script)
+    std.sys.spawn_io(std.sys.argv_command(["python3", "-c", source, dir.clone()]), std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Inherit, own_group: true, reset_sigpipe: true })?
+}
+
+priv fn wire_stage(mut r: BleedRuntime, mut poller: std.sys.Poller, raw: u64, path: str)
+    needs { DesktopServices, std.sys.Process, std.sys.Poll, std.sys.Clock, std.sys.Fs, bwl.ScmSys, bwl.SocketIo, bwl.DmabufBackend, Renderer, BleedVk }
+    fails { std.sys.IoError, RendererError, LayoutError } {
+    let until = std.sys.Clock.now() + 8_000_000_000
+    while !std.sys.Fs.exists(path)? {
+        assert std.sys.Clock.now() < until
+        let _ = desktop_pump(mut r, mut poller, raw)?
+    }
+}
+
+priv fn rendered(mut r: BleedRuntime, draws: OutputDrawList) -> Vec<u8> needs { Renderer, BleedVk } fails { RendererError } {
+    let sub = submit_frame(mut r.renderer, draws)?
+    BleedVk.close_fd(sub.sync_fd)
+    read_frame(mut r.renderer, draws)?
+}
+
+test "Live SHM partial damage preserves exact pixels and renaming updates redaction" {
+    provide { std.Unsafe } { provide { std.sys.Host, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop } {
+            let cfg = RuntimeConfig { nested: false, human_socket: "human", width: 128, height: 96, config_path: .Some("$dir/config") }
+            std.sys.write_text("$dir/config", "[[window-rule]]\ntitle_contains='secret'\nfloating=true\nblock_out=['agent']\n[[window-rule]]\napp_id='private'\nblock_out=['screencast']\n")?
+            let r = start_runtime(cfg, handle, mut poller, dir)?
+            defer close_runtime(move r, mut poller)
+            let child = wire_peer(dir, """
+                window()
+                first=shm(20,21,0xffd32535)
+                attach(10,21)
+                stage('mapped')
+                second=shm(22,23,0xffd32535)
+                os.pwrite(second,words(0xff1cc628)*2,(128*12+10)*4)
+                send(12,2,text('secret'))
+                attach(10,23,10,12,2,1)
+                stage('partial')
+                send(12,2,text('public'))
+                send(12,3,text('private'))
+                stage('renamed')
+                """)?
+            defer std.sys.IoChild.abort(move child)
+            wire_stage(mut r, mut poller, handle.raw(), "$dir/mapped")?
+            assert r.windows.len() == 1 && r.windows[0].blocked.is_empty()
+            let id = r.windows[0].id.raw
+            std.sys.write_text("$dir/mapped.ok", "")?
+            wire_stage(mut r, mut poller, handle.raw(), "$dir/partial")?
+            assert r.floats.windows.any { f => f.win_id.raw == id }
+            let bytes = Renderer.counters(r.renderer).last_shm_upload_bytes
+            assert bytes > 0 && bytes < 128 * 96 * 4
+            let plain = capture_draws(r, .Window { win_id: id })?
+            let expected = bwl.PixelCanvas.new_solid(128, 96, 211, 37, 53, 255)
+            for i in 10..12u64 {
+                let offset = (128 * 12 + i) * 4
+                expected.rgba[offset] = 28
+                expected.rgba[offset + 1] = 198
+                expected.rgba[offset + 2] = 40
+            }
+            assert rendered(mut r, plain)? == expected.rgba
+            assert capture_draws(r, .Window { win_id: id, redaction: .Some(.Agent) })?.quads.is_empty()
+            std.sys.write_text("$dir/partial.ok", "")?
+            wire_stage(mut r, mut poller, handle.raw(), "$dir/renamed")?
+            assert r.windows[0].blocked == [.Screencast] && r.floats.windows.is_empty()
+            assert capture_draws(r, .Window { win_id: id, redaction: .Some(.Screencast) })?.quads.is_empty()
+        }
+    } }
+}
+
+priv fn await_endpoint(path: str, until: u64) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    while !std.sys.Fs.exists(path)? { assert std.sys.Clock.now() < until; std.sys.Clock.sleep(std.time.millis(1)) }
+}
+
+test "Live nested Wayland presents to a private parent, forwards keys and advertises two Human outputs" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, ControlFd, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let path = "$dir/config"
+        std.sys.write_text(path, "")?
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let cfg = RuntimeConfig { nested: true, outputs: 2, socket_dir: dir.clone(), human_socket: "human", parent_socket: .Some("$dir/parent"),
+            width: 256, height: 192, config_path: .Some(path.clone()), control_socket: "ctl" }
+        let stop = std.sync.Atomic.new(false)
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer { std.sys.Signals.close(move signals) ?? () }
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle) } {
+            scope {
+                let parent = fork { let ok: Option<()> = try nested_parent(dir, stop); ok.is_some() }
+                defer { stop.store(true, std.sync.Ordering.Release); assert parent.join_ok() }
+                let until = std.sys.Clock.now() + 10_000_000_000
+                await_endpoint("$dir/parent", until)?
+                let client = fork {
+                    defer stop.store(true, std.sync.Ordering.Release)
+                    provide { ControlBackend.Socket("$dir/ctl") } {
+                        let ok: Option<()> = try nested_client(dir, until)
+                        ok.is_some()
+                    }
+                }
+                defer { assert client.join_ok() }
+                drive_runtime(cfg, handle, signals, stop)?
+            }
+        }
+    } }
+}
+
+priv fn nested_parent(dir: str, stop: std.sync.Atomic<bool>)
+    needs { std.sys.Fs, std.sys.Poll, std.sys.Net, std.sys.Random, std.sys.Clock, bwl.SocketIo, bwl.ScmSys }
+    fails { std.sys.IoError, bwl.CompositorError } {
+    provide { bwl.DmabufBackend.Linear(.None) } {
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = bwl.Compositor.new(bwl.CompositorConfig { socket_dir: dir.clone(), desktop_protocols: true })?
+        defer bwl.Compositor.close(move c, mut poller)
+        c.add_world(mut poller, bwl.WorldConfig { id: HUMAN, kind: .Human, socket_name: "$dir/parent", seat_name: "seat0",
+            focus_policy: .SingleActive, hidden_pacing: .HiddenHuman {}, globals: bwl.GlobalScopePolicy.human(),
+            initial_outputs: [desktop_output(256, 192, 120)] })?
+        let events: Vec<bwl.CompositorEvent> = []
+        let sent = false
+        let until = std.sys.Clock.now() + 12_000_000_000
+        while !stop.load(std.sync.Ordering.Acquire) && std.sys.Clock.now() < until {
+            c.step(mut poller, .Some(5_000_000), 1, mut events)?
+            c.notify_vblank(HUMAN, 1)
+            for event in events {
+                if event is .WindowDamaged { surface, .. } && !sent {
+                    let frame = c.capture_window(surface, true)?
+                    if count_rgb(frame.canvas.rgba, 211, 37, 53) > 100 {
+                        c.focus_surface(surface)?
+                        c.inject_key(surface, 2, 30, true)?
+                        sent = true
+                    }
+                }
+            }
+        }
+        assert sent
+    }
+}
+
+priv fn nested_client(dir: str, until: u64)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, bwl.ScmSys, ControlBackend }
+    fails { std.sys.IoError, bwl.ClientError, ControlError } {
+    await_endpoint("$dir/ctl", until)?
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    let win = test_window("$dir/human", "nested-app", bwl.PixelCanvas.new_solid(64, 32, 211, 37, 53, 255), mut poller, 22)?
+    defer bwl.WaylandWindow.close(move win, mut poller)
+    let status = ControlBackend.status(ControlSimState { status: unreachable_control_status("remote") })?
+    assert status.outputs.len() == 2 && status.outputs[0].name == "BLEED-1" && status.outputs[1].name == "BLEED-2"
+    let events: Vec<bwl.ClientEvent> = []
+    while !events.any({ e => e is .Key { key: 30, pressed: true, .. } }) {
+        assert std.sys.Clock.now() < until
+        win.step(mut poller, .Some(5_000_000), mut events)?
+    }
+}
+
+test "Live DRM SyncAcquireWanted gates a DMA-BUF commit and SyncReleaseDue signals after submission" {
+    provide { std.Unsafe } { provide { std.sys.Host, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let raw = handle.raw()
+        let dev = BleedVk.render_node_rdev(raw)
+        if dev == 0 { std.sys.Stdio.eprintln("No DRM render node for syncobj"); return }
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop } {
+            let cfg = RuntimeConfig { nested: false, human_socket: "human", width: 128, height: 96, config_path: .Some("$dir/config") }
+            std.sys.write_text("$dir/config", "")?
+            let r = start_runtime(cfg, handle, mut poller, dir)?
+            defer close_runtime(move r, mut poller)
+            let listener = control_listener("$dir/transfer")?
+            defer std.sys.Net.close_quiet(move listener)
+            let dma: i32 = -1
+            let stride: u32 = 0
+            let offset: u32 = 0
+            let modifier: u64 = 0
+            for f in bwl.DmabufBackend.supported_formats() {
+                if f.format != bwl.DRM_FORMAT_XRGB8888 { continue }
+                if BleedVk.scanout_fd(raw, 16, 128, 96, f.modifier, mut stride, mut offset, mut dma) == 0 { modifier = f.modifier; break }
+            }
+            assert dma >= 0
+            defer BleedVk.close_fd(dma)
+            std.sys.write_text("$dir/spec", "$dev $stride $offset $modifier")?
+            let child = wire_peer(dir, """
+                import ctypes as c
+                dev,stride,offset,mod=map(int,(root/'spec').read_text().split())
+                node=next(p for p in Path('/dev/dri').glob('renderD*') if p.stat().st_rdev==dev)
+                drm=c.CDLL('libdrm.so.2')
+                card=os.open(node,os.O_RDWR)
+                obj=c.c_uint()
+                timeline=c.c_int()
+                assert drm.drmSyncobjCreate(card,0,c.byref(obj))==0
+                assert drm.drmSyncobjHandleToFD(card,obj,c.byref(timeline))==0
+                side=socket.socket(socket.AF_UNIX)
+                side.connect(str(root/'transfer'))
+                side.sendmsg([b'T'],[(socket.SOL_SOCKET,socket.SCM_RIGHTS,array.array('i',[timeline.value]))])
+                stage('connected')
+                _,fds,_,_=side.recvmsg(1,socket.CMSG_SPACE(4))
+                dma=struct.unpack('i',fds[0][2])[0]
+                window()
+                shm(20,21,0xffd32535)
+                attach(10,21)
+                stage('initial')
+                bind('zwp_linux_dmabuf_v1',30,3)
+                bind('wp_linux_drm_syncobj_manager_v1',31)
+                send(31,1,32,10)
+                send(31,2,33,fd=timeline.value)
+                send(30,1,34)
+                send(34,1,0,offset,stride,mod>>32,mod&0xffffffff,fd=dma)
+                send(34,3,35,128,96,0x34325258,0)
+                send(32,1,33,0,5)
+                send(32,2,33,0,6)
+                attach(10,35)
+                stage('waiting')
+                point=c.c_uint64(5)
+                assert drm.drmSyncobjTimelineSignal(card,c.byref(obj),c.byref(point),1)==0
+                stage('signalled')
+                send(32,0)
+                attach(10,21)
+                stage('replace')
+                """)?
+            defer std.sys.IoChild.abort(move child)
+            wire_stage(mut r, mut poller, raw, "$dir/connected")?
+            let peer = std.sys.Net.accept_nonblocking(listener)?
+            defer std.sys.Net.close_quiet(move peer)
+            let msg: Vec<u8> = [0]
+            let fds: Vec<i32> = [-1]
+            let _ = bwl.scm_recv_raw(peer.borrow().raw_fd(), mut msg, mut fds)?
+            let timeline = fds[0]
+            assert timeline >= 0
+            defer std.sys.Net.close_quiet(std.os.from_raw(timeline))
+            let release = BleedVk.syncobj_arm_eventfd(raw, timeline, 6)
+            assert release >= 0 && Renderer.counters(r.renderer).live_syncobjs == 1
+            let _ = bwl.scm_send_raw(peer.borrow().raw_fd(), msg, [dma])?
+            std.sys.write_text("$dir/connected.ok", "")?
+            wire_stage(mut r, mut poller, raw, "$dir/initial")?
+            let surface = surface_of(r.windows[0].id)
+            let initial = r.c.surface_commit(surface)
+            std.sys.write_text("$dir/initial.ok", "")?
+            wire_stage(mut r, mut poller, raw, "$dir/waiting")?
+            assert r.c.surface_commit(surface) == initial && r.c.surface_buffer(surface) is .Some(.Shm { .. })
+            assert Renderer.counters(r.renderer).live_syncobjs == 1
+            std.sys.write_text("$dir/waiting.ok", "")?
+            wire_stage(mut r, mut poller, raw, "$dir/signalled")?
+            let until = std.sys.Clock.now() + 3_000_000_000
+            while r.c.surface_commit(surface) == initial {
+                assert std.sys.Clock.now() < until
+                let _ = desktop_pump(mut r, mut poller, raw)?
+            }
+            assert r.c.surface_buffer(surface) is .Some(.Gpu { sync_mode: .ExplicitSyncobj, .. })
+            let _ = desktop_render(mut r, mut poller, raw, false)?
+            assert !BleedVk.poll(release, 0)
+            std.sys.write_text("$dir/signalled.ok", "")?
+            wire_stage(mut r, mut poller, raw, "$dir/replace")?
+            assert r.releases.len() == 1 && !BleedVk.poll(release, 0)
+            let _ = desktop_render(mut r, mut poller, raw, false)?
+            assert BleedVk.poll(release, 3000)
+            BleedVk.close_fd(release)
+            assert Renderer.counters(r.renderer).live_syncobjs == 0
+            std.sys.Stdio.eprintln("DRM $dev: acquire 5 held, release 6 observed after Vulkan submission")
         }
     } }
 }

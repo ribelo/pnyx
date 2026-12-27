@@ -41,8 +41,15 @@ priv fn vk_capture(mut state: RendererState, draws: OutputDrawList, hardware: bo
     if hardware { assert submission.sync_fd >= 0 }
     let .Some(crop) = gpu.DeviceBox.new(0, 0, 80, 80) else { fail .InvalidDescriptor }
     // Queue the copy immediately. The compositor must not need a CPU wait here.
+    let drawn = Renderer.counters(state)
     let capture = Renderer.request_capture(mut state, CaptureRequest { output: OutputId { raw: 7 }, crop })?
     defer capture.close_fds()
+    let queued = Renderer.counters(state)
+    let fences = if submission.sync_fd >= 0 { 1u64 } else { 0u64 }
+    assert queued.live_fds == fences + 2 + queued.live_staging * 2
+    assert queued.live_syncobjs == fences + 1 + queued.live_staging
+    assert queued.live_bytes >= drawn.live_bytes + queued.live_staging * capture.byte_len
+    std.sys.Stdio.eprintln("capture queued: $queued")
     assert capture.stride == 320 && capture.byte_len == 25600
     assert capture.fence_fd >= 0 && capture.memfd >= 0
     assert BleedVk.poll(capture.fence_fd, 5000)
@@ -74,17 +81,20 @@ priv fn vk_roundtrip(software: bool) needs { BleedVk, std.sys.Stdio } fails { Re
     let state = RendererState.new([])?
     let draws = vk_scene()
     provide { Renderer.Vulkan(handle) } {
-        assert Renderer.counters(state) == RendererCounters {}
+        let base = Renderer.counters(state)
+        assert base.live_images == 1 && base.live_bytes >= 128 * 64
+        assert base.live_outputs == 0 && base.live_fds == 0 && base.live_syncobjs == 0
         assert (try Renderer.submit_output(mut state, draws)) is .Err(.InvalidDescriptor)
         assert (try Renderer.import_buffer(mut state, 99, .Shm { width: 1, height: 1, pixels: [] })) is .Err(.InvalidDescriptor)
         Renderer.import_buffer(mut state, 99, checkerboard())?
         assert (try Renderer.import_buffer(mut state, 99, checkerboard())) is .Err(.InvalidDescriptor)
-        assert Renderer.counters(state) == RendererCounters { live_images: 1, live_bytes: 16384 }
+        let retained = Renderer.counters(state)
+        assert retained.live_images == 2 && retained.live_bytes >= base.live_bytes + 16384
+        assert retained.last_shm_upload_bytes == 16384
         let before = vk_capture(mut state, draws, name.contains("NVIDIA"))?
         let .Some(crop) = gpu.DeviceBox.new(8, 16, 12, 20) else { fail .InvalidDescriptor }
         let crop_request = CaptureRequest { output: OutputId { raw: 7 }, crop }
         let capture = Renderer.request_capture(mut state, crop_request)?
-        defer capture.close_fds()
         assert BleedVk.poll(capture.fence_fd, 5000)
         assert capture.stride == 16 && capture.byte_len == 64
         assert capture.read_rgba8()?.slice(0, 4) == [0, 0, 255, 255]
@@ -92,12 +102,18 @@ priv fn vk_roundtrip(software: bool) needs { BleedVk, std.sys.Stdio } fails { Re
         assert (try Renderer.submit_output(mut state, draws)) is .Err(.DeviceLost)
         assert (try Renderer.request_capture(mut state, crop_request)) is .Err(.DeviceLost)
         Renderer.reset_device(mut state)?
-        assert Renderer.counters(state) == RendererCounters { live_images: 1, live_bytes: 16384, device_gen: 2 }
+        // Device reset drops outputs and drains workers, not caller-owned fds.
+        assert Renderer.counters(state) == RendererCounters { live_fds: 2, live_syncobjs: 1, device_gen: 2, ..retained }
+        capture.close_fds()
+        assert Renderer.counters(state) == RendererCounters { device_gen: 2, ..retained }
         let after = vk_capture(mut state, draws, name.contains("NVIDIA"))?
         assert before == after
         Renderer.retire_buffer(mut state, 99)?
         assert (try Renderer.retire_buffer(mut state, 99)) is .Err(.InvalidDescriptor)
-        assert Renderer.counters(state) == RendererCounters { device_gen: 2 }
+        let retired = Renderer.counters(state)
+        assert retired.live_images == 2 && retired.live_outputs == 1
+        assert retired.live_bytes >= base.live_bytes + 80 * 80 * 4
+        assert retired.live_syncobjs == 0 && retired.live_fds == 0
         std.sys.Stdio.eprintln("identical bytes=${after.len()} retired=${Renderer.counters(state)}")
     }
 }
@@ -110,18 +126,20 @@ test "Vulkan explicit lavapipe renders checkerboard and HUD and recovers from De
     provide { std.Unsafe } { provide { std.sys.SystemStdio, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } { vk_roundtrip(true)? } }
 }
 
-test "Vulkan 1000 import and retire cycles return all live counters to zero" {
+test "Vulkan 1000 import and retire cycles return to the atlas baseline" {
     provide { std.Unsafe } { provide { std.sys.SystemStdio, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
         let handle = RendererHandle.open_vulkan(false)?
         defer RendererHandle.close_vulkan(move handle)
         let state = RendererState.new([])?
         let desc = ImportedBufferDesc.Shm { width: 1, height: 1, pixels: [1, 2, 3, 255] }
         provide { Renderer.Vulkan(handle) } {
+            let base = Renderer.counters(state)
             for i in 0..1000 {
                 Renderer.import_buffer(mut state, i, desc)?
-                assert Renderer.counters(state) == RendererCounters { live_images: 1, live_bytes: 4 }
+                let live = Renderer.counters(state)
+                assert live.live_images == base.live_images + 1 && live.live_bytes >= base.live_bytes + 4
                 Renderer.retire_buffer(mut state, i)?
-                assert Renderer.counters(state) == RendererCounters {}
+                assert Renderer.counters(state) == RendererCounters { last_shm_upload_bytes: 4, ..base }
             }
             std.sys.Stdio.eprintln("1000 cycles: ${Renderer.counters(state)}")
         }
@@ -160,7 +178,75 @@ test "Vulkan capture preserves an earlier frame across redraws and texture retir
             assert BleedVk.poll(snapshot.fence_fd, 5000)
             assert latest.read_rgba8()? == [0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255]
             assert snapshot.read_rgba8()? == [128, 0, 127, 255, 64, 64, 127, 255, 0, 128, 127, 255]
-            assert Renderer.counters(state) == RendererCounters {}
+            let live = Renderer.counters(state)
+            assert live.live_images == 2 && live.live_outputs == 1
+            assert live.live_fds == 4 && live.live_syncobjs == 2 && live.live_staging == 0
+        }
+    } }
+}
+
+priv fn verify_texture(mut state: RendererState, width: u32, height: u32, expected: Vec<u8>, uploaded: u64)
+    needs { Renderer, BleedVk, std.sys.Stdio } fails { RendererError } {
+    let draws = OutputDrawList {
+        header: OutputDrawHeader { output_id: 7, width, height, rect_count: 0, quad_count: 1, glyph_count: 0 }
+        quads: [DrawQuad { buffer_id: 9, x: 0, y: 0, width, height, opacity: 255, z: 1 }]
+    }
+    let sub = Renderer.submit_output(mut state, draws)?
+    let live = Renderer.counters(state)
+    assert live.live_images == 3 && live.live_outputs == 1
+    assert live.last_shm_upload_bytes == uploaded
+    if sub.sync_fd >= 0 { assert live.live_syncobjs == 1 && live.live_fds == 1 }
+    BleedVk.close_fd(sub.sync_fd)
+    let closed = Renderer.counters(state)
+    assert closed.live_syncobjs == 0 && closed.live_fds == 0
+    let actual = read_frame(mut state, draws)?
+    assert actual == expected
+    std.sys.Stdio.eprintln("$width x $height RGBA8 matched, upload=$uploaded syncobjs=${live.live_syncobjs} -> ${closed.live_syncobjs}")
+}
+
+test "Vulkan retained shm stages only damaged rows and preserves the reset shadow" {
+    provide { std.Unsafe } { provide { std.sys.SystemStdio, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        std.sys.Stdio.eprintln(handle.device_name()?)
+        let state = RendererState.new([])?
+        provide { Renderer.Vulkan(handle) } {
+            let bottom = bwl.PixelCanvas.new_solid(128, 128, 0, 0, 255, 255)
+            let source = bwl.PixelCanvas.new_solid(128, 128, 0, 255, 0, 255)
+            let damage = [PixelRect { x: 16, y: 16, w: 32, h: 24 }]
+            Renderer.update_shm(mut state, 9, 128, 128, bottom.rgba, damage)?
+            verify_texture(mut state, 128, 128, bottom.rgba, 65536)?
+            for y in 16..40u64 {
+                for x in 16..48u64 {
+                    let at = (128 * y + x) * 4
+                    source.rgba[at] = 255
+                    source.rgba[at + 1] = 0
+                    bottom.rgba[at] = 255
+                    bottom.rgba[at + 2] = 0
+                }
+            }
+            Renderer.update_shm(mut state, 9, 128, 128, source.rgba, damage)?
+            verify_texture(mut state, 128, 128, bottom.rgba, 3072)?
+            handle.inject_device_lost()
+            Renderer.reset_device(mut state)?
+            verify_texture(mut state, 128, 128, bottom.rgba, 3072)?
+            let clipped = [
+                PixelRect { x: -1, y: -2, w: 4, h: 3 }
+                PixelRect { x: 126, y: 126, w: std.u32.MAX, h: 5 }
+                PixelRect { x: 128, y: 128, w: 4, h: 4 }
+            ]
+            bottom.rgba.copy_from_slice(0, source.rgba, 0, 12)
+            for at in [65016u64, 65528u64] { bottom.rgba.copy_from_slice(at, source.rgba, at, 8) }
+            Renderer.update_shm(mut state, 9, 128, 128, source.rgba, clipped)?
+            verify_texture(mut state, 128, 128, bottom.rgba, 28)?
+            Renderer.update_shm(mut state, 9, 128, 128, source.rgba, [clipped[2]])?
+            verify_texture(mut state, 128, 128, bottom.rgba, 0)?
+            Renderer.update_shm(mut state, 9, 128, 128, source.rgba, [])?
+            verify_texture(mut state, 128, 128, source.rgba, 65536)?
+            let resized = bwl.PixelCanvas.new_solid(65, 64, 11, 23, 45, 255)
+            Renderer.update_shm(mut state, 9, 65, 64, resized.rgba, damage)?
+            verify_texture(mut state, 65, 64, resized.rgba, 16640)?
+            Renderer.retire_buffer(mut state, 9)?
         }
     } }
 }

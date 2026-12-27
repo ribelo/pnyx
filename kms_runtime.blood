@@ -459,16 +459,9 @@ priv fn BleedRuntime.kms_map_surface(mut r: BleedRuntime, surface: bwl.SurfaceId
     let id = WinId { raw: surface.raw }
     if r.windows.any({ w => w.id == id }) { return }
     let oi = focused_output_index(r.layout)?
-    let info = WindowMatchInfo { app_id: app_id.clone(), title: title.clone(), output_name: if home == HUMAN { r.layout.outputs[oi].name.clone() } else { "AGENT-1" } }
-    let blocked: Vec<BlockOut> = []
-    let floating = false
-    let pinned = false
-    for rule in r.config.window_rules {
-        if !rule.matcher.matches(info) { continue }
-        floating = floating || rule.floating || rule.pinned
-        pinned = pinned || rule.pinned
-        for kind in rule.block_out { if !blocked.contains(kind) { blocked.push(kind) } }
-    }
+    let token = pending_token(mut r, home.raw)
+    let info = WindowMatchInfo { app_id: app_id.clone(), title: title.clone(), spawn_token: token, output_name: if home == HUMAN { r.layout.outputs[oi].name.clone() } else { "AGENT-${home.raw - 1}" } }
+    let (floating, pinned, blocked) = rule_properties(r.config.window_rules, info)
     let rect = PixelRect { x: 0, y: 0, w: 0, h: 0 }
     if home == HUMAN {
         if floating {
@@ -488,7 +481,7 @@ priv fn BleedRuntime.kms_map_surface(mut r: BleedRuntime, surface: bwl.SurfaceId
         set_agent_focus(mut r, home.raw, .Some(id))
         r.c.focus_surface(surface) ?? ()
     }
-    r.windows.push(LiveWindow { id, world: home.raw, rect, blocked })
+    r.windows.push(LiveWindow { id, world: home.raw, rect, blocked, info })
     r.kms_record(.WindowMapped { win_id: id.raw, world_id: home.raw, app_id: app_id.clone() })
     if home == HUMAN { r.kms_select_window(id)? }
 }
@@ -511,39 +504,6 @@ priv fn BleedRuntime.kms_unmap_surface(mut r: BleedRuntime, surface: bwl.Surface
     }
 }
 
-priv fn BleedRuntime.kms_damage(mut r: BleedRuntime, surface: bwl.SurfaceId)
-    needs { Renderer, bwl.ScmSys, bwl.DmabufBackend } fails { RendererError } {
-    let .Some(i) = r.windows.find_index({ w => w.id.raw == surface.raw }) else { return }
-    if r.windows[i].world == 1 || r.agents.peek == .Some(r.windows[i].world) || r.overview { r.dirty = true }
-    if r.windows[i].world != 1 { cast_touch(mut r.casts, agent_cast_key(r.windows[i].world)) }
-    let old = r.windows[i].buffer
-    let snapshot = r.c.window_snapshot(surface)
-    let tree = snapshot is .Some(s) && (s.popup_count != 0 || s.subsurface_count != 0)
-    if !tree && r.c.surface_buffer(surface) is .Some(.Gpu { handle, width, height, .. }) {
-        if old != 0 && old < GPU_BASE { retire_texture(mut r.renderer, old)? }
-        r.windows[i].buffer = handle.raw
-        r.windows[i].width = width
-        r.windows[i].height = height
-        return
-    }
-    let .Ok(shot) = try r.c.capture_window(surface, true) else { return }
-    if old != 0 && old < GPU_BASE { retire_texture(mut r.renderer, old)? }
-    r.windows[i].buffer = 0
-    let width = shot.canvas.width
-    let height = shot.canvas.height
-    let desc: ImportedBufferDesc = .Shm { width, height, pixels: shot.canvas.rgba }
-    Renderer.import_buffer(mut r.renderer, surface.raw, desc) catch {
-        RendererError.DeviceLost => {
-            Renderer.reset_device(mut r.renderer)?
-            Renderer.import_buffer(mut r.renderer, surface.raw, desc)?
-        }
-        e => fail e
-    }
-    r.windows[i].buffer = surface.raw
-    r.windows[i].width = width
-    r.windows[i].height = height
-}
-
 priv fn BleedRuntime.kms_spawn(mut r: BleedRuntime, world: u64, argv: Vec<str>)
     needs { std.sys.Process, BleedHw, std.sys.Env } fails { ControlError } {
     if argv.is_empty() || argv[0].is_empty() { fail .InvalidParams { detail: "empty argv" } }
@@ -552,6 +512,9 @@ priv fn BleedRuntime.kms_spawn(mut r: BleedRuntime, world: u64, argv: Vec<str>)
     let display = ""
     for x in r.satellites { if x.world == world { display = x.display.clone() } }
     let (args, env) = spawn_args(world, argv, path, display)
+    let token = r.c.mint_activation_token(bwl.WorldId { raw: world })
+    env.retain { v => !v.starts_with("XDG_ACTIVATION_TOKEN=") }
+    env.push("XDG_ACTIVATION_TOKEN=$token")
     let cmd = std.sys.argv_command(args)
     cmd.env = .Some(move env)
     if BleedHw.child_restore_nofile() != 0 { fail .BackendFailed { detail: "restore child NOFILE" } }
@@ -559,6 +522,9 @@ priv fn BleedRuntime.kms_spawn(mut r: BleedRuntime, world: u64, argv: Vec<str>)
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true }) catch {
         e => fail .BackendFailed { detail: "spawn: $e" }
     }
+    let now = r.now
+    r.pending_tokens.retain { t => t.2 > now }
+    r.pending_tokens.push((world, token, now + 30_000_000_000))
     r.children.push_linear(move child)
 }
 
@@ -740,7 +706,7 @@ priv fn BleedRuntime.kms_desktop_event(mut r: BleedRuntime, event: bwl.DesktopEv
             let efd = BleedVk.syncobj_arm_eventfd(raw, fd, point)
             if efd < 0 { r.c.reject_timeline(mut poller, timeline); return }
             let watched: Option<()> = try r.c.watch_sync_eventfd(mut poller, surface, commit_seq, efd)
-            if watched.is_none() {
+            if watched.is_some() { BleedVk.transfer_fd(efd) } else {
                 BleedVk.close_fd(efd)
                 r.c.reject_timeline(mut poller, timeline)
             }
@@ -841,14 +807,14 @@ priv fn kms_capture_draws(r: BleedRuntime, target: ControlShotTarget) -> OutputD
             let .Some(i) = r.windows.find_index({ w => w.id.raw == win_id }) else { fail .UnknownWindow { win_id } }
             let w: view LiveWindow = r.windows[i]
             if w.buffer == 0 { fail .CaptureFailed { detail: "no content" } }
-            let blocked = (r.keys.locked && w.world == 1) || (redaction is .Some(kind) && w.blocked.contains(kind))
+            let blocked = r.keys.locked || (redaction is .Some(kind) && w.blocked.contains(kind))
             build_window_offscreen_scene(OutputId { raw: READBACK_OUTPUT }, w.id, w.width, w.height, w.buffer, blocked) catch {
                 _ => fail .CaptureFailed { detail: "invalid window scene" }
             }
         }
         .Output { output_id, .. } => {
             if (r.layout.outputs.any { o => o.connected && o.id.raw == output_id }) {
-                let scene = r.kms_scene(OutputId { raw: output_id }, redaction) catch { _ => fail .CaptureFailed { detail: "invalid output scene" } }
+                let scene = r.kms_scene(OutputId { raw: output_id }, if r.keys.locked { .Some(.Agent) } else { redaction }) catch { _ => fail .CaptureFailed { detail: "invalid output scene" } }
                 scene.draws.header.output_id = 4
                 return scene.draws
             }
@@ -858,7 +824,7 @@ priv fn kms_capture_draws(r: BleedRuntime, target: ControlShotTarget) -> OutputD
                 rects: [DrawRect { x: 0, y: 0, width: 1280, height: 800, rgba8: 0x11151cff, z: 0 }] }
             for w in r.windows {
                 if w.world != world || w.buffer == 0 { continue }
-                if redaction is .Some(kind) && w.blocked.contains(kind) {
+                if r.keys.locked || (redaction is .Some(kind) && w.blocked.contains(kind)) {
                     d.rects.push(DrawRect { x: 0, y: 0, width: 1280, height: 800, rgba8: BLOCKED_RGBA, z: d.header.rect_count + d.header.quad_count })
                     d.header.rect_count += 1
                 } else {
@@ -1267,6 +1233,7 @@ priv fn kms_loop(cfg: KmsConfig, node: DrmNode, handle: RendererHandle, signals:
     let r = start_runtime(cfg.desktop, handle, mut poller, dir)?
     defer close_runtime(move r, mut poller)
     let _ = xkb_keymap(r.config.input.xkb_layout ?? "us", r.config.input.xkb_variant ?? "")?
+    r.kms_mode = true
     r.layout = LayoutState.new()
     let listener = control_listener(path)?
     defer { std.sys.Net.close_quiet(move listener); std.sys.Fs.remove(path) ?? () }
@@ -1307,17 +1274,18 @@ priv fn kms_loop(cfg: KmsConfig, node: DrmNode, handle: RendererHandle, signals:
         let time = r.kms_ms()
         r.c.step(mut poller, .Some(wait_ns), time, mut events)?
         r.now = std.sys.Clock.now()
-        let damaged: Set<bwl.SurfaceId> = Set.new()
+        let damaged: Map<bwl.SurfaceId, Vec<PixelRect>> = Map.new()
         for event in events {
             match event {
                 .WindowMapped { surface, client, app_id, title } => {
                     r.kms_map_surface(surface, client, app_id, title)?
-                    let _ = damaged.insert(surface)
+                    damaged.insert(surface, [])
                 }
                 .WindowDamaged { surface, damage_seq, rects } => {
-                    record_damage(mut r, surface, damage_seq, rects)
-                    let _ = damaged.insert(surface)
+                    record_damage(mut r, surface, damage_seq, rects, mut damaged)
                 }
+                .WindowTitleChanged { surface, title } => refresh_rules(mut r, surface, .Some(title.clone()), .None),
+                .WindowAppIdChanged { surface, app_id } => refresh_rules(mut r, surface, .None, .Some(app_id.clone())),
                 .WindowUnmapped { surface, .. } => {
                     k.repeat.unmapped(WinId { raw: surface.raw })
                     r.kms_unmap_surface(surface)
@@ -1342,7 +1310,10 @@ priv fn kms_loop(cfg: KmsConfig, node: DrmNode, handle: RendererHandle, signals:
                 releases.push_linear(KmsRelease { after, timeline, fd: move dup, point })
             } else { r.kms_desktop_event(event, mut poller, raw) }
         }
-        for surface in damaged.items_view() { r.kms_damage(surface)? }
+        for surface in damaged.keys_view() {
+            if damaged.get_view(surface) is .Some(rects) { upload_damage(mut r, surface, rects.view_of())? }
+        }
+        sync_shell_textures(mut r)?
         let tracked = std.mem.replace(mut r.children, Vec.new_linear<std.sys.IoChild>())
         for child in move tracked {
             if (child.try_wait() ?? .None).is_some() { std.sys.IoChild.abort(move child) }
@@ -1393,4 +1364,12 @@ priv fn run_kms(cfg: KmsConfig)
         for f in bwl.DmabufBackend.supported_formats() { if f.format == bwl.DRM_FORMAT_XRGB8888 { mods.push(f.modifier) } }
         provide { LiveDesktop, KmsIo.Live(input, handle.raw(), cfg.watchdog_ms, mods) } { kms_loop(cfg, node, handle, signals)? }
     }
+}
+
+priv fn rehome_kms(mut r: BleedRuntime, target: Option<WinId>) needs { bwl.SocketIo } fails { LayoutError } {
+    if target is .Some(id) { r.kms_select_window(id)? } else { r.kms_reflow()? }
+}
+
+priv fn kms_rule_float(mut r: BleedRuntime, id: WinId) needs { bwl.SocketIo } fails { LayoutError } {
+    r.kms_toggle_float(id)?
 }

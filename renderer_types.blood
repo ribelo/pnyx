@@ -86,10 +86,17 @@ pub enum ImportedBufferDesc {
 
 @derive(Copy, std.Eq, std.Show)
 pub struct RendererCounters {
+    /// Includes the glyph atlas, retained textures and output targets.
     pub live_images: u64 = 0
+    pub live_outputs: u64 = 0
+    pub live_staging: u64 = 0
+    /// Vulkan allocations, including staging, not retained CPU copies.
     pub live_bytes: u64 = 0
+    /// Retained dma-bufs, capture worker fds and outstanding exports.
     pub live_fds: u64 = 0
+    /// Subset of live_fds: outstanding sync files and eventfds.
     pub live_syncobjs: u64 = 0
+    pub last_shm_upload_bytes: u64 = 0
     pub device_gen: u64 = 1
 }
 
@@ -134,6 +141,9 @@ pub struct RenderSubmission {
 /// retry at default priority on VK_ERROR_NOT_PERMITTED_KHR (heisenbug).
 pub service Renderer {
     fn import_buffer(mut state: RendererState, id: u64, desc: ImportedBufferDesc) fails { RendererError }
+    /// Upsert tight RGBA8. Empty damage, new IDs and resizes upload all pixels.
+    fn update_shm(mut state: RendererState, id: u64, width: u32, height: u32, pixels: [u8], damage: [PixelRect]) fails { RendererError }
+    fn close_fd(mut state: RendererState, fd: i32)
     fn retire_buffer(mut state: RendererState, id: u64) fails { RendererError }
     fn submit_output(mut state: RendererState, draws: OutputDrawList) -> RenderSubmission fails { RendererError }
     fn request_capture(mut state: RendererState, request: CaptureRequest) -> CaptureResult fails { RendererError }
@@ -146,6 +156,10 @@ pub struct RendererSimState {
     pub device_lost: bool = false
     pub submitted: Vec<OutputDrawList> = []
     pub captures: Vec<CaptureRequest> = []
+    /// Opt in to caller-owned synthetic fds instead of synchronous -1 results.
+    pub export_fds: bool = false
+    priv next_fd: i32 = 1
+    priv exports: Map<i32, bool> = Map.new()
 }
 
 pub struct RendererState {
@@ -228,29 +242,102 @@ priv fn ImageCache.bind(mut cache: ImageCache, id: u64, cost: ImageCost) fails {
     cache.counts.live_fds += cost.fds
 }
 
+priv fn sim_import(mut state: RendererState, id: u64, desc: ImportedBufferDesc) fails { RendererError } {
+    if state.sim.device_lost { fail .DeviceLost }
+    if state.retained.contains(id) { fail .InvalidDescriptor }
+    let cost = image_cost(desc, state.formats)?
+    state.cache.bind(id, cost)?
+    state.retained.insert(id, desc.clone())
+    if desc is .Shm { .. } { state.cache.counts.last_shm_upload_bytes = cost.bytes }
+}
+
+priv fn sim_retire(mut state: RendererState, id: u64) fails { RendererError } {
+    let .Some(desc) = state.retained.get_view(id) else { fail .InvalidDescriptor }
+    let cost = image_cost(desc, state.formats)?
+    let .Some(slot) = state.cache.slots.peek(gpu.CacheKey.from_u64(id)) else { fail .InvalidDescriptor }
+    let .Some(resource) = state.cache.bindings.lookup(id) else { fail .InvalidDescriptor }
+    if !state.cache.leases.retire(resource) || state.cache.leases.reclaim() != .Some(resource) { fail .SubmitFailed }
+    let _ = state.cache.slots.remove(slot)
+    let _ = state.cache.bindings.remove(id)
+    let _ = state.retained.remove(id)
+    state.cache.counts.live_images = state.cache.leases.live_count()
+    state.cache.counts.live_bytes -= cost.bytes
+    state.cache.counts.live_fds -= cost.fds
+}
+
+priv fn RendererSimState.export_fd(mut sim: RendererSimState, sync: bool) -> i32 {
+    if !sim.export_fds { return -1 }
+    let fd = sim.next_fd
+    sim.next_fd += 1
+    sim.exports.insert(fd, sync)
+    fd
+}
+
+priv fn count_exports(mut c: RendererCounters, exports: Map<i32, bool>) {
+    c.live_fds += exports.len()
+    exports.for_each { _, sync => if sync { c.live_syncobjs += 1 } }
+}
+
+/// Widen signed origins before adding unsigned extents. A non-empty list
+/// clipped entirely away is a no-op, distinct from unspecified damage.
+priv fn shm_regions(w: u32, h: u32, damage: [PixelRect]) -> Vec<PixelRect> {
+    if damage.is_empty() { return [PixelRect { x: 0, y: 0, w, h }] }
+    let regions: Vec<PixelRect> = []
+    for r in damage {
+        let x = std.num.max(0, r.x)
+        let y = std.num.max(0, r.y)
+        let right = std.num.min(w.to_i64(), r.x.to_i64() + r.w.to_i64())
+        let bottom = std.num.min(h.to_i64(), r.y.to_i64() + r.h.to_i64())
+        if right > x.to_i64() && bottom > y.to_i64() {
+            regions.push(PixelRect { x, y, w: right.to_u32() - x.to_u32(), h: bottom.to_u32() - y.to_u32() })
+        }
+    }
+    move regions
+}
+
+priv fn shm_rows(width: u32, rect: PixelRect, row: (u64, u64) -> () from { row }) {
+    let stride = width.to_u64() * 4
+    let start = rect.y.to_u64() * stride + rect.x.to_u64() * 4
+    let bytes = rect.w.to_u64() * 4
+    for y in 0..rect.h.to_u64() { row(start + y * stride, bytes) }
+}
+
 /// Synchronous model of the hardware boundary. No simulated integer fd is
 /// usable by the OS. Capture records the request, not the contents of a memfd.
 pub layer Renderer.Sim: Renderer {
     fn import_buffer(mut state: RendererState, id: u64, desc: ImportedBufferDesc) fails { RendererError } {
-        if state.sim.device_lost { fail .DeviceLost }
-        if state.retained.contains(id) { fail .InvalidDescriptor }
-        let cost = image_cost(desc, state.formats)?
-        state.cache.bind(id, cost)?
-        state.retained.insert(id, desc.clone())
+        sim_import(mut state, id, desc)?
     }
 
     fn retire_buffer(mut state: RendererState, id: u64) fails { RendererError } {
-        let .Some(desc) = state.retained.get_view(id) else { fail .InvalidDescriptor }
-        let cost = image_cost(desc, state.formats)?
-        let .Some(slot) = state.cache.slots.peek(gpu.CacheKey.from_u64(id)) else { fail .InvalidDescriptor }
-        let .Some(resource) = state.cache.bindings.lookup(id) else { fail .InvalidDescriptor }
-        if !state.cache.leases.retire(resource) || state.cache.leases.reclaim() != .Some(resource) { fail .SubmitFailed }
-        let _ = state.cache.slots.remove(slot)
-        let _ = state.cache.bindings.remove(id)
-        let _ = state.retained.remove(id)
-        state.cache.counts.live_images = state.cache.leases.live_count()
-        state.cache.counts.live_bytes -= cost.bytes
-        state.cache.counts.live_fds -= cost.fds
+        sim_retire(mut state, id)?
+    }
+
+    fn close_fd(mut state: RendererState, fd: i32) { let _ = state.sim.exports.remove(fd) }
+
+    fn update_shm(mut state: RendererState, id: u64, width: u32, height: u32, pixels: [u8], damage: [PixelRect]) fails { RendererError } {
+        if state.sim.device_lost { fail .DeviceLost }
+        let .Some(rows) = gpu.RowLayout.tight(width, height, 4) else { fail .InvalidDescriptor }
+        if pixels.is_empty() || pixels.len() != rows.total_bytes() { fail .InvalidDescriptor }
+        let data: Vec<u8> = []
+        let bytes = pixels.len()
+        if state.retained.get_view(id) is .Some(old) {
+            let .Shm { width: w, height: h, pixels: prior } = old else { fail .InvalidDescriptor }
+            if w == width && h == height && !damage.is_empty() {
+                data = prior.clone()
+                bytes = 0
+                for rect in shm_regions(w, h, damage) {
+                    shm_rows(w, rect) { at, len =>
+                        data.copy_from_slice(at, pixels, at, len)
+                        bytes += len
+                    }
+                }
+            }
+            sim_retire(mut state, id)?
+        }
+        if data.is_empty() { data = [x for x in pixels] }
+        sim_import(mut state, id, .Shm { width, height, pixels: move data })?
+        state.cache.counts.last_shm_upload_bytes = bytes
     }
 
     fn submit_output(mut state: RendererState, draws: OutputDrawList) -> RenderSubmission fails { RendererError } {
@@ -274,7 +361,7 @@ pub layer Renderer.Sim: Renderer {
         let completed = state.cache.leases.complete(fence)
         if !finished || !completed || !state.cache.frames.complete(fence) { fail .SubmitFailed }
         state.sim.submitted.push(draws.clone())
-        RenderSubmission { sync_fd: -1, device_gen }
+        RenderSubmission { sync_fd: state.sim.export_fd(true), device_gen }
     }
 
     fn request_capture(mut state: RendererState, request: CaptureRequest) -> CaptureResult fails { RendererError } {
@@ -283,13 +370,15 @@ pub layer Renderer.Sim: Renderer {
         let .Some(rows) = gpu.RowLayout.tight(box_px.width(), box_px.height(), 4) else { fail .ReadbackFailed }
         let .Some(stride) = rows.aligned_bpr_u32() else { fail .ReadbackFailed }
         state.sim.captures.push(request)
-        CaptureResult { fence_fd: -1, memfd: -1, stride, byte_len: rows.total_bytes() }
+        let fence_fd = state.sim.export_fd(true)
+        CaptureResult { fence_fd, memfd: state.sim.export_fd(false), stride, byte_len: rows.total_bytes() }
     }
 
     fn reset_device(mut state: RendererState) fails { RendererError } {
         let generation = state.cache.counts.device_gen.checked_add(1) catch { std.Overflow {} => fail .DeviceLost }
         // Rebuild separately. A failure cannot publish a partially rebound device.
         let next = ImageCache.new(generation)?
+        next.counts.last_shm_upload_bytes = state.cache.counts.last_shm_upload_bytes
         for id in state.retained.keys_view() {
             let .Some(desc) = state.retained.get_view(id) else { fail .InvalidDescriptor }
             next.bind(id, image_cost(desc, state.formats)?)?
@@ -298,5 +387,9 @@ pub layer Renderer.Sim: Renderer {
         state.sim.device_lost = false
     }
 
-    fn counters(state: RendererState) -> RendererCounters { state.cache.counts }
+    fn counters(state: RendererState) -> RendererCounters {
+        let c = state.cache.counts
+        count_exports(mut c, state.sim.exports)
+        c
+    }
 }

@@ -200,6 +200,7 @@ priv struct PermissionHudQueue {
     priv once: Vec<PendingRequest> = []
     priv grants: Vec<PermissionRequest> = []
     priv always: Vec<PermissionRequest> = []
+    priv journal: Vec<(u64, str)> = []
     priv audit: Vec<AgentAuditEvent> = []
 }
 
@@ -316,6 +317,10 @@ priv fn agent_context(wm: AgentWmState, cfg: AgentsConfig, world: u64, operation
 }
 
 priv fn finish_gate(mut q: PermissionHudQueue, ctx: AgentWorldCtx, operation: str, error: Option<AgentControlError>) fails { ControlError } {
+    for entry in ctx.journal {
+        if q.journal.len() >= EVENT_CAP { q.journal.drop_front(1) }
+        q.journal.push((ctx.caller_world.raw, entry.clone()))
+    }
     if error is .Some(err) {
         if err is .HumanControlLocked { client_id } { fail .BlockedByTakeover { client_id: client_id.raw } }
         if err is .PendingPermission { req_id } && ctx.pending.get_view(0) is .Some(req) {
@@ -420,10 +425,10 @@ priv fn agent_scene(r: BleedRuntime, move input: SceneBuildInput) -> BuiltScene 
     scene
 }
 
-priv fn open_agent_worlds(cfg: RuntimeConfig, dir: str, mut c: bwl.Compositor, mut poller: std.sys.Poller,
+priv fn open_agent_worlds(cfg: RuntimeConfig, configured: Vec<str>, dir: str, mut c: bwl.Compositor, mut poller: std.sys.Poller,
     mut worlds: Vec<ControlWorldInfo>, mut wm: AgentWmState)
     needs { std.sys.Poll, bwl.SocketIo, std.sys.Fs } fails { bwl.CompositorError, std.sys.IoError } {
-    let names: Vec<str> = [cfg.agent_socket.clone() ?? "bleed-agent-1"]
+    let names: Vec<str> = if cfg.agent_socket.is_none() && !configured.is_empty() { configured.clone() } else { [cfg.agent_socket.clone() ?? "bleed-agent-1"] }
     for name in cfg.more_agent_sockets { names.push(name.clone()) }
     for i in 0..names.len() {
         let agent = socket_path(dir, names[i])
@@ -604,8 +609,19 @@ priv fn rehome_transition(mut r: BleedRuntime, id: WinId, to: Option<u64>, human
         r.floats = move floats
         for w in mut r.windows { if members.contains(w.id) { w.world = dest } }
         for member in members { drop_agent_focus(mut r, from.raw, member) }
-        if dest == 1 { r.focus = .Some(id) }
-        else if r.focus is .Some(focus) && members.contains(focus) { r.focus = r.layout.focused_window() }
+        if dest != 1 {
+            for w in mut r.windows {
+                if !members.contains(w.id) { continue }
+                w.rect = PixelRect { x: 0, y: 0, w: AGENT_WIDTH, h: AGENT_HEIGHT }
+                r.c.resize_window(surface_of(w.id), AGENT_WIDTH, AGENT_HEIGHT) ?? ()
+            }
+        }
+        for member in members { refresh_rules(mut r, surface_of(member), .None, .None) }
+        try {
+            if dest == 1 {
+                if r.kms_mode { rehome_kms(mut r, .Some(id))? } else { rehome_desktop(mut r, .Some(id))? }
+            } else if r.kms_mode { rehome_kms(mut r, .None)? } else { rehome_desktop(mut r, .None)? }
+        } catch { e => fail .BackendFailed { detail: "rehome reflow: $e" } }
     }
     r.agents.controller = move controller
     if dest != 1 { set_agent_focus(mut r, dest, .Some(id)) }
@@ -624,7 +640,10 @@ priv fn rehome_transition(mut r: BleedRuntime, id: WinId, to: Option<u64>, human
     try {
         r.c.set_unicode_keymap(surface, symbols)?
         r.c.inject_modifiers(surface, bwl.ModifierState { depressed: 0, latched: 0, locked: 0, group: 0 })?
-        r.c.focus_surface(surface)?
+        // rehome_client already cleared the departing seat's focus.
+        if moved && dest != 1 {
+            if r.focus is .Some(next) { r.c.focus_surface(surface_of(next))? }
+        } else { r.c.focus_surface(surface)? }
     } catch { e => fail .BackendFailed { detail: "keyboard reset: $e" } }
     reset.applied
 }
@@ -707,7 +726,7 @@ priv fn agent_capture(mut r: BleedRuntime, target: ControlShotTarget, kms: bool)
         return .Window { win_id, redaction: .Some(.Agent) }
     }
     let .Output { output_id, .. } = target else { fail .InvalidParams { detail: "missing output" } }
-    let own = if kms { GPU_BASE + (caller - 2) } else { caller }
+    let own = if kms { GPU_BASE + (caller - 2) } else { desktop_agent_output(r, caller) }
     if output_id != own {
         if !(r.layout.outputs.any { o => o.id.raw == output_id }) { fail .UnknownOutput { output_id } }
         gate_action(mut r, .CaptureWindow, .None, "output:$output_id")?
@@ -752,11 +771,6 @@ priv fn agent_call(mut r: BleedRuntime, req: jsonrpc.Request, mut out: std.bytes
                 agent_input(mut r, caller, .Some(target), p.ops[0])?
                 if p.ops.len() > 1 { r.agents.controller.batches.push(AgentBatch { client, target, world: caller, ops: p.ops, applied: 1 }) }
                 jsonrpc.encode_result_into(req.id, client.raw, mut out)
-            }
-            "wait_handoff" => {
-                let p: AgentWindowParams = control_params(req)?
-                let .Some(client) = agent_client(r, WinId { raw: p.win_id }) else { fail .UnknownWindow { win_id: p.win_id } }
-                jsonrpc.encode_result_into(req.id, !r.agents.controller.state.is_client_locked(client), mut out)
             }
             "action" => {
                 let p: ControlActionParams = control_params(req)?
@@ -866,7 +880,7 @@ priv fn accept_agents(listeners: Vec<AgentListener>, mut peers: Vec<ControlPeer>
 /// listeners: a partial request must not survive a World ID being reused.
 priv fn sync_agent_worlds(mut r: BleedRuntime, cfg: RuntimeConfig, dir: str, mut poller: std.sys.Poller,
     mut listeners: Vec<AgentListener>, mut peers: Vec<ControlPeer>)
-    needs { DesktopServices, std.sys.Poll, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process, bwl.SocketIo, bwl.DmabufBackend }
+    needs { BleedVk, std.sys.Env, DesktopServices, std.sys.Poll, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process, bwl.SocketIo, bwl.DmabufBackend }
     fails { std.sys.IoError, bwl.CompositorError } {
     if r.agents.queue.changed {
         save_agent_grants(mut r.agents.queue, r.worlds) catch {
@@ -880,8 +894,8 @@ priv fn sync_agent_worlds(mut r: BleedRuntime, cfg: RuntimeConfig, dir: str, mut
     if r.config.agents.enabled == !r.agents.visuals.is_empty() { return }
     r.dirty = true
     if r.config.agents.enabled {
-        open_agent_worlds(cfg, dir, mut r.c, mut poller, mut r.worlds, mut r.agents)?
-        if cfg.config_path is .Some(path) { load_agent_grants(mut r.agents, r.worlds, path) }
+        open_agent_worlds(cfg, r.config.agents.sockets, dir, mut r.c, mut poller, mut r.worlds, mut r.agents)?
+        if config_file(cfg) is .Some(path) { load_agent_grants(mut r.agents, r.worlds, path) }
         let added = r.worlds.slice(1, r.worlds.len())
         DesktopServices.listen(added, mut r.satellites, mut poller)?
         agent_listeners(r, mut listeners)?

@@ -235,8 +235,7 @@ test "live BleedRuntime: two synthetic seats do not interrupt Polish typing, pee
         let dir = service_dir()?
         defer { std.sys.Fs.remove_tree(dir) ?? () }
         let path = "$dir/agents.toml"
-        let cfg = RuntimeConfig { nested: false, width: 1280, height: 800, config_path: .Some(path.clone()), human_socket: "h",
-            agent_socket: .Some("a"), more_agent_sockets: ["b"] }
+        let cfg = RuntimeConfig { nested: false, width: 1280, height: 800, config_path: .Some(path.clone()), human_socket: "h" }
         let handle = RendererHandle.open_vulkan(false)?
         defer RendererHandle.close_vulkan(move handle)
         let poller = std.sys.Poll.open()?
@@ -247,7 +246,7 @@ test "live BleedRuntime: two synthetic seats do not interrupt Polish typing, pee
             assert off.worlds.len() == 1 && off.agents.visuals.is_empty() && off.satellites.len() == 1
             assert !(std.sys.Fs.exists("$dir/a") ?? true) && !(std.sys.Fs.exists("$dir/b") ?? true)
             close_runtime(move off, mut poller)
-            std.sys.write_text(path, "[agents]\nenabled = true\n[[window-rule]]\napp_id = 'private'\nblock_out = ['agent']\n")?
+            std.sys.write_text(path, "[agents]\nenabled = true\nworlds = ['a','b']\n[[window-rule]]\noutput = 'AGENT-2'\nblock_out = ['screencast']\n[[window-rule]]\napp_id = 'private'\nblock_out = ['agent']\n")?
             let r = start_runtime(cfg, handle, mut poller, dir)?
             defer close_runtime(move r, mut poller)
             assert r.worlds.len() == 3 && r.satellites.len() == 3
@@ -262,17 +261,16 @@ test "live BleedRuntime: two synthetic seats do not interrupt Polish typing, pee
                     let result: Option<()> = try collision_clients(dir, finished)
                     result.is_some()
                 }
-                let result: Option<()> = try collision_server(mut r, mut poller, handle)
-                finished.store(true, std.sync.Ordering.Release)
-                assert clients.join_ok() && result.is_some()
+                defer { finished.store(true, std.sync.Ordering.Release); assert clients.join_ok() }
+                collision_server(mut r, mut poller, handle)?
             }
         }
     } }
 }
 
 priv fn collision_server(mut r: BleedRuntime, mut poller: std.sys.Poller, handle: RendererHandle)
-    needs { DesktopServices, std.sys.Process, std.sys.Poll, std.sys.Clock, std.sys.Fs, bwl.ScmSys, bwl.SocketIo, bwl.DmabufBackend, Renderer, BleedVk, std.sys.Env }
-    fails { std.sys.IoError, RendererError, LayoutError, bwl.CompositorError, ControlError } {
+    needs { std.sys.Net, DesktopServices, std.sys.Process, std.sys.Poll, std.sys.Clock, std.sys.Fs, bwl.ScmSys, bwl.SocketIo, bwl.DmabufBackend, Renderer, BleedVk, std.sys.Env }
+    fails { std.os.Errno, std.sys.IoError, RendererError, LayoutError, bwl.CompositorError, ControlError } {
     let until = std.sys.Clock.now() + 5_000_000_000
     while r.windows.len() < 3 && std.sys.Clock.now() < until { let _ = desktop_pump(mut r, mut poller, handle.raw())? }
     assert r.windows.len() == 3
@@ -288,9 +286,13 @@ priv fn collision_server(mut r: BleedRuntime, mut poller: std.sys.Poller, handle
     filter_agent_windows(mut r, mut list)?
     assert list.len() == 1 && list[0].world_id == 2
     let target = agent_capture(mut r, .Output { output_id: 1 }, false)?
-    let scene = desktop_scene(r, SceneBuildInput { output_id: DESKTOP })?
+    let .Some(meta) = r.windows.find({ w => w.id == human }) else { assert false; return }
+    let windows: Vec<WindowRenderMeta> = [WindowRenderMeta { win_id: human, world_id: WorldId { raw: 1 }, buffer_id: meta.buffer, block_out: meta.blocked.clone() }]
+    let scene = desktop_scene(r, SceneBuildInput { output_id: DESKTOP, windows })?
+    assert r.windows.any { w => w.world == 3 && w.blocked.contains(.Screencast) }
+    assert !r.windows.any({ w => w.world == 2 && w.blocked.contains(.Screencast) })
     let redacted = desktop_scene_for_runtime(r, capture_filter(target))?
-    assert scene.draws.quads.is_empty() && redacted.draws.quads.is_empty() && redacted.draws.rects.any({ rect => rect.rgba8 == BLOCKED_RGBA })
+    assert !scene.draws.quads.is_empty() && redacted.draws.quads.is_empty() && redacted.draws.rects.any({ rect => rect.rgba8 == BLOCKED_RGBA })
     r.agents.caller = 1
     let polish = "Zażółć gęślą jaźń"
     r.c.set_world_clipboard(HUMAN, CLIP_TEXT, std.bytes.of_str(polish))
@@ -344,7 +346,18 @@ priv fn collision_server(mut r: BleedRuntime, mut poller: std.sys.Poller, handle
     assert peek_pointer_allowed(r.agents.controller, client)
     let blocked = try agent_input(mut r, 2, .None, .Key { world_id: 2, keycode: 32, pressed: true })
     assert blocked is .Err(.BlockedByTakeover { .. })
-    let _ = rehome_transition(mut r, a, .None, false)?
+    let peer = ControlPeer { fd: bwl.scm_eventfd()?, world: 2 }
+    defer close_peer(move peer)
+    let params = std.json.encode(HandoffRequest { win_id: a.raw })
+    r.agents.caller = 2
+    peer.pending = start_job(mut r, jsonrpc.Request { method: "wait_handoff", id: .Null, params: .Some(params) }, false)?
+    r.agents.caller = 1
+    assert advance_job(mut peer, mut r, false) && peer.pending.is_some() && peer.tx.is_empty()
+    let reply = std.bytes.Bytes.new()
+    let release = jsonrpc.Request { method: "release", id: .Null, params: .Some(std.json.encode(RpcTakeover { client_id: client.raw })) }
+    assert live_control(mut r, release, mut reply)?
+    assert advance_job(mut peer, mut r, false) && peer.pending.is_none() && (peer.tx.to_str() ?? "").contains("true")
+    assert r.agents.queue.journal.len() > 2
     assert !peek_pointer_allowed(r.agents.controller, client) && r.focus == .Some(human)
     let _ = desktop_pump(mut r, mut poller, handle.raw())?
 }
@@ -379,4 +392,46 @@ test "permission buttons map exactly and only Always survives a compositor resta
         ctx.policy.rules.push(PermissionRule { level: .Deny })
         assert ctx.policy.evaluate(target, .InputWindow) == .Deny
     }
+}
+
+test "Live rehome reflows both Worlds, restores Human focus and refuses disabled controls" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let path = "$dir/config"
+        std.sys.write_text(path, "[agents]\nenabled = true")?
+        let .Some(cfg) = runtime_args(["--headless", "--socket", "h", "--agent-socket", "a", "--agent-socket", "b", "--config", path.clone()]) else { assert false; return }
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop } {
+            let r = start_runtime(cfg, handle, mut poller, dir)?
+            defer close_runtime(move r, mut poller)
+            assert r.worlds.len() == 3
+            let stop = std.sync.Atomic.new(false)
+            scope {
+                let clients = fork { let ok: Option<()> = try hold_cast_clients("$dir/h", "$dir/a", stop); ok.is_some() }
+                defer { stop.store(true, std.sync.Ordering.Release); assert clients.join_ok() }
+                let until = std.sys.Clock.now() + 5_000_000_000
+                while r.windows.len() < 3 && std.sys.Clock.now() < until { let _ = desktop_pump(mut r, mut poller, handle.raw())? }
+                let .Some(human) = r.focus else { assert false; return }
+                let .Some(a) = agent_focus(r, 2) else { assert false; return }
+                let _ = rehome_transition(mut r, a, .Some(1), true)?
+                assert r.focus == .Some(a) && (try window_path(r.layout, a)).is_ok()
+                assert r.windows.any { w => w.id == a && w.world == 1 && w.rect.w > 0 && w.rect.w < AGENT_WIDTH }
+                let _ = rehome_transition(mut r, a, .Some(2), false)?
+                assert r.focus == .Some(human) && (try window_path(r.layout, a)).is_err()
+                assert r.windows.any { w => w.id == a && w.world == 2 && w.rect.w == AGENT_WIDTH && w.rect.h == AGENT_HEIGHT }
+                r.config.agents.enabled = false
+                let .Some(client) = agent_client(r, human) else { assert false; return }
+                for method in ["takeover", "release", "rehome"] {
+                    let req = jsonrpc.Request { id: .Null, method: method.clone(), params: .Some(std.json.encode(RpcTakeover { client_id: client.raw })) }
+                    let out = std.bytes.Bytes.new()
+                    assert (try live_control(mut r, req, mut out)) is .Err(.InvalidParams { detail: "agents disabled" })
+                    assert r.agents.peek.is_none() && !r.agents.controller.state.is_client_locked(client)
+                }
+            }
+        }
+    } }
 }

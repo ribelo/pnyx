@@ -493,13 +493,54 @@ priv fn lock_surfaces(c: bwl.Compositor) -> Vec<bwl.LockSurface> {
     }
 }
 
+@derive(Copy)
+priv struct ShellTexture { priv surface: bwl.SurfaceId, priv commit: u64 }
+
+priv fn import_canvas(mut renderer: RendererState, id: u64, move canvas: bwl.PixelCanvas) needs { Renderer } fails { RendererError } {
+    let desc: ImportedBufferDesc = .Shm { width: canvas.width, height: canvas.height, pixels: canvas.rgba }
+    Renderer.import_buffer(mut renderer, id, desc) catch {
+        RendererError.DeviceLost => {
+            Renderer.reset_device(mut renderer)?
+            Renderer.import_buffer(mut renderer, id, desc)?
+        }
+        e => fail e
+    }
+}
+
+priv fn shell_buffer(r: BleedRuntime, surface: bwl.SurfaceId) -> Option<u64> {
+    if r.c.surface_buffer(surface) is .Some(.Gpu { handle, .. }) { return .Some(handle.raw) }
+    if r.shell_textures.any({ t => t.surface == surface }) { return .Some(surface.raw) }
+    .None
+}
+
+// Only the compositor owns these textures. The DMA-BUF backend retains GPU handles.
+priv fn sync_shell_textures(mut r: BleedRuntime) needs { Renderer, bwl.ScmSys, bwl.DmabufBackend } fails { RendererError } {
+    let current: Vec<bwl.SurfaceId> = []
+    for layer in r.c.layer_surfaces(HUMAN) { current.push(layer.state.surface) }
+    for lock in lock_surfaces(r.c) { current.push(lock.surface) }
+    for tex in std.mem.take(mut r.shell_textures) {
+        let surface = tex.surface
+        if current.contains(surface) && r.c.surface_commit(surface) == .Some(tex.commit) && r.c.surface_buffer(surface) is .Some(.Shm { .. }) {
+            r.shell_textures.push(tex)
+        } else { retire_texture(mut r.renderer, surface.raw)? }
+    }
+    for surface in current {
+        if shell_buffer(r, surface).is_some() { continue }
+        let .Some(.Shm { .. }) = r.c.surface_buffer(surface) else { continue }
+        let .Some(commit) = r.c.surface_commit(surface) else { continue }
+        let .Ok(shot) = try r.c.capture_surface(surface, true) else { continue }
+        import_canvas(mut r.renderer, surface.raw, move shot.canvas)?
+        r.shell_textures.push(ShellTexture { surface, commit })
+    }
+}
+
 priv fn desktop_scene(r: BleedRuntime, move input: SceneBuildInput) -> BuiltScene fails { LayoutError } {
     let o: view OutputState = r.layout.outputs[holding_output(r.layout, input.output_id)?]
     if r.keys.locked {
         if input.redaction.is_none() {
             for lock in lock_surfaces(r.c) {
-                if lock.output.to_u64() == o.id.raw && r.c.surface_buffer(lock.surface) is .Some(.Gpu { handle, .. }) {
-                    return blank_scene(o, .Some(handle.raw))?
+                if lock.output.to_u64() == o.id.raw && shell_buffer(r, lock.surface) is .Some(buffer) {
+                    return blank_scene(o, .Some(buffer))?
                 }
             }
         }
@@ -508,8 +549,8 @@ priv fn desktop_scene(r: BleedRuntime, move input: SceneBuildInput) -> BuiltScen
     let shell: Vec<ShellQuad> = []
     for layer in r.c.layer_surfaces(HUMAN) {
         if layer.output.to_u64() != o.id.raw { continue }
-        if r.c.surface_buffer(layer.state.surface) is .Some(.Gpu { handle, .. }) {
-            shell.push(ShellQuad { level: layer.state.level, buffer: handle.raw, rect: physical(layer.rect, o.scale_x120) })
+        if shell_buffer(r, layer.state.surface) is .Some(buffer) {
+            shell.push(ShellQuad { level: layer.state.level, buffer, rect: physical(layer.rect, o.scale_x120) })
         }
     }
     merge_desktop(r.layout, r.floats, move input, usable(r.c, o), shell)?

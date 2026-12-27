@@ -15,6 +15,7 @@ pub service BleedVk {
     fn supported_dmabuf_modifiers(raw: u64, fourcc: u32, mut out: [u64]) -> u64
     fn syncobj_arm_eventfd(raw: u64, timeline_fd: i32, point: u64) -> i32
     fn syncobj_signal_from_syncfd(raw: u64, timeline_fd: i32, point: u64, sync_fd: i32) -> i32
+    priv fn update_shm(raw: u64, id: u64, width: u32, height: u32, pixels: [u8], damage: [PixelRect]) -> i32
     priv fn import_shm(raw: u64, id: u64, width: u32, height: u32, pixels: [u8]) -> i32
     fn import_dmabuf(raw: u64, id: u64, width: u32, height: u32, fourcc: u32, modifier: u64,
         usage: u32, fd: i32, stride: u32, offset: u32, allocation_bytes: u64) -> i32
@@ -24,8 +25,10 @@ pub service BleedVk {
     priv fn capture(raw: u64, output: u64, x: u32, y: u32, width: u32, height: u32,
         mut event: i32, mut memfd: i32) -> i32
     priv fn reset(raw: u64) -> i32
-    priv fn counters(raw: u64, mut images: u64, mut bytes: u64, mut fds: u64, mut generation: u64)
+    priv fn counters(raw: u64) -> RendererCounters
     priv fn inject(raw: u64)
+    /// Stop tracking an exported descriptor when ownership passes to another subsystem.
+    fn transfer_fd(fd: i32)
     fn close_fd(fd: i32)
     fn poll(fd: i32, timeout_ms: i32) -> bool
     fn seals(fd: i32) -> i32
@@ -57,7 +60,27 @@ priv fn vk_use(table: std.sync.Mutex<Vec<VkSession>>, raw: u64, op: (mut VkSessi
     }
 }
 
-pub layer BleedVk.Pure: BleedVk needs { bgpu_vk.Driver, BleedHw, std.sys.Threads } {
+priv fn vk_forget(table: std.sync.Mutex<Vec<VkSession>>, fd: i32) {
+    if fd < 0 { return }
+    table.with { mut sessions =>
+        for i in 0..sessions.len_linear() {
+            if !sessions.view_linear()[i].exports.contains(fd) { continue }
+            let session = sessions.swap_remove(i) ?? return
+            let _ = session.exports.remove(fd)
+            sessions.push_linear(move session)
+            break
+        }
+    }
+}
+
+priv fn RendererCounters.add_image(mut c: RendererCounters, im: VkImage) {
+    if !im.image.is_null() { c.live_images += 1 }
+    c.live_bytes += im.allocation
+}
+
+pub bundle BleedVk.Pure = { std.sys.ProcSys, BleedVk.Driver }
+
+priv layer BleedVk.Driver: BleedVk needs { bgpu_vk.Driver, BleedHw, std.sys.Threads, std.sys.ProcSys } {
     let table: std.sync.Mutex<Vec<VkSession>> = vk_registry()
     defer vk_release_registry(move table)
     fn open(prefer_software: bool, major: u32, minor: u32, mut status: i32) -> Option<VkPointer> {
@@ -72,7 +95,7 @@ pub layer BleedVk.Pure: BleedVk needs { bgpu_vk.Driver, BleedHw, std.sys.Threads
     }
     fn scanout_fd(raw: u64, output: u64, width: u32, height: u32, modifier: u64, mut stride: u32, mut offset: u32, mut fd: i32) -> i32 {
         vk_use(table, raw) { mut s =>
-            try { vk_scanout(mut s.r, output, width, height, modifier, mut stride, mut offset, mut fd)?; 0i32 } catch {
+            try { vk_scanout(mut s.r, output, width, height, modifier, mut stride, mut offset, mut fd)?; if fd >= 0 { s.exports.insert(fd, false) }; 0i32 } catch {
                 VkFault { code } => code,
                 bgpu_vk.Error { result } => vk_code(result),
             }
@@ -87,6 +110,7 @@ pub layer BleedVk.Pure: BleedVk needs { bgpu_vk.Driver, BleedHw, std.sys.Threads
                     stride = b.stride
                     offset = b.offset
                     n = BleedHw.fd_dup_cloexec(b.fd)
+                    if n >= 0 { s.exports.insert(n, false) }
                 }
             }
             0i32
@@ -130,6 +154,7 @@ pub layer BleedVk.Pure: BleedVk needs { bgpu_vk.Driver, BleedHw, std.sys.Threads
         let n: i32 = -1
         let _ = vk_use(table, raw) { mut s =>
             n = BleedHw.syncobj_arm_eventfd(s.r.render_fd, timeline_fd, point)
+            if n >= 0 { s.exports.insert(n, true) }
             0i32
         }
         n
@@ -141,6 +166,14 @@ pub layer BleedVk.Pure: BleedVk needs { bgpu_vk.Driver, BleedHw, std.sys.Threads
             0i32
         }
         n
+    }
+    fn update_shm(raw: u64, id: u64, width: u32, height: u32, pixels: [u8], damage: [PixelRect]) -> i32 {
+        vk_use(table, raw) { mut s =>
+            try { vk_update_shm(mut s.r, id, width, height, pixels, damage)?; 0i32 } catch {
+                VkFault { code } => code,
+                bgpu_vk.Error { result } => vk_code(result),
+            }
+        }
     }
     fn import_shm(raw: u64, id: u64, width: u32, height: u32, pixels: [u8]) -> i32 {
         vk_use(table, raw) { mut s =>
@@ -170,7 +203,7 @@ pub layer BleedVk.Pure: BleedVk needs { bgpu_vk.Driver, BleedHw, std.sys.Threads
     fn submit(raw: u64, header: OutputDrawHeader, rects: [DrawRect], quads: [DrawQuad],
         glyphs: [HudGlyphQuad], mut fd: i32) -> i32 {
         vk_use(table, raw) { mut s =>
-            try { vk_submit(mut s.r, header, rects, quads, glyphs, mut fd)?; 0i32 } catch {
+            try { vk_submit(mut s.r, header, rects, quads, glyphs, mut fd)?; if fd >= 0 { s.exports.insert(fd, true) }; 0i32 } catch {
                 VkFault { code } => code,
                 bgpu_vk.Error { result } => vk_code(result),
             }
@@ -193,19 +226,27 @@ pub layer BleedVk.Pure: BleedVk needs { bgpu_vk.Driver, BleedHw, std.sys.Threads
             }
         }
     }
-    fn counters(raw: u64, mut images: u64, mut bytes: u64, mut fds: u64, mut generation: u64) {
+    fn counters(raw: u64) -> RendererCounters {
+        let c = RendererCounters { device_gen: 0 }
         let _ = vk_use(table, raw) { mut s =>
-            images = 0
-            bytes = 0
-            fds = 0
-            generation = s.r.generation
+            vk_reap(mut s, false)
+            c.device_gen = s.r.generation
+            c.last_shm_upload_bytes = s.r.last_shm_upload
+            c.live_staging = s.pending
+            c.live_bytes = s.staging_bytes
+            c.live_fds = s.pending * 2
+            c.live_syncobjs = s.pending
+            count_exports(mut c, s.exports)
+            c.add_image(s.r.device.atlas)
+            c.live_outputs = s.r.outputs.len()
+            for out in s.r.outputs { c.add_image(out.gpu) }
             for b in s.r.clients {
-                if !b.gpu.image.is_null() { images += 1 }
-                if !b.gpu.memory.is_null() { bytes += b.spec.bytes }
-                if b.spec.fd >= 0 { fds += 1 }
+                c.add_image(b.gpu)
+                if b.spec.fd >= 0 { c.live_fds += 1 }
             }
             0i32
         }
+        c
     }
     fn inject(raw: u64) {
         let _ = vk_use(table, raw) { mut s =>
@@ -213,7 +254,9 @@ pub layer BleedVk.Pure: BleedVk needs { bgpu_vk.Driver, BleedHw, std.sys.Threads
             0i32
         }
     }
+    fn transfer_fd(fd: i32) { vk_forget(table, fd) }
     fn close_fd(fd: i32) {
+        vk_forget(table, fd)
         BleedHw.fd_close(fd)
     }
     fn poll(fd: i32, timeout_ms: i32) -> bool {
@@ -287,12 +330,7 @@ pub fn CaptureResult.close_fds(result: CaptureResult) needs { BleedVk } {
 }
 
 priv fn vk_counts(handle: RendererHandle) -> RendererCounters needs { BleedVk } {
-    let images: u64 = 0
-    let bytes: u64 = 0
-    let fds: u64 = 0
-    let generation: u64 = 0
-    BleedVk.counters(handle.raw(), mut images, mut bytes, mut fds, mut generation)
-    RendererCounters { live_images: images, live_bytes: bytes, live_fds: fds, device_gen: generation }
+    BleedVk.counters(handle.raw())
 }
 
 /// Draw colors use pkg/color 0xRRGGBBAA, texture opacity is 0..255. The caller
@@ -308,6 +346,12 @@ pub layer Renderer.Vulkan(handle: RendererHandle): Renderer needs { BleedVk } {
             },
         }
     }
+
+    fn update_shm(mut state: RendererState, id: u64, width: u32, height: u32, pixels: [u8], damage: [PixelRect]) fails { RendererError } {
+        vk_status(BleedVk.update_shm(handle.raw(), id, width, height, pixels, damage))?
+    }
+
+    fn close_fd(mut state: RendererState, fd: i32) { BleedVk.close_fd(fd) }
 
     fn retire_buffer(mut state: RendererState, id: u64) fails { RendererError } {
         vk_status(BleedVk.retire(handle.raw(), id))?

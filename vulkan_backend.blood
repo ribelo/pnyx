@@ -14,6 +14,7 @@ priv fn vk_code(result: bgpu_vk.VkResult) -> i32 {
 
 @derive(Copy)
 priv struct VkImage {
+    priv allocation: u64 = 0
     priv image: bgpu_vk.Image = bgpu_vk.Image {}
     priv iv: bgpu_vk.ImageView = bgpu_vk.ImageView {}
     priv memory: bgpu_vk.DeviceMemory = bgpu_vk.DeviceMemory {}
@@ -81,6 +82,7 @@ priv struct VkGpu {
     priv max_size: u32 = 0
     priv lost: bool = true
     priv generation: u64 = 0
+    priv last_shm_upload: u64 = 0
     priv clients: Vec<VkClient> = []
     priv outputs: Vec<VkOutput> = []
     priv device: VkDevice = VkDevice {}
@@ -171,7 +173,13 @@ priv fn vk_device(mut r: VkGpu) needs { bgpu_vk.Driver } fails { bgpu_vk.Error, 
             r.instance.create_device(r.gpu, ci)?
         }
     }
-    let d = bgpu_vk.Device.load(r.instance, handle, bgpu_vk.API_VERSION_1_3) ?? fail VkFault { code: 5 }
+    let d = try { bgpu_vk.Device.load(r.instance, handle, bgpu_vk.API_VERSION_1_3)? } catch {
+        _ => {
+            let partial = bgpu_vk.Device.load_partial(r.instance, handle, bgpu_vk.API_VERSION_1_3)
+            if partial.destroy_device_fp != 0 { partial.destroy_device() }
+            fail VkFault { code: 5 }
+        }
+    }
     let queue = d.get_device_queue(r.family, 0)
     r.device = VkDevice { d: move d, queue, family: r.family, sync, dma: has[3] && has[4] && has[5] && has[6],
         memory: r.instance.get_physical_device_memory_properties(r.gpu),
@@ -258,6 +266,7 @@ priv fn vk_memory(v: VkDevice, bits: u32, flags: bgpu_vk.MemoryPropertyFlags) ->
 }
 @derive(Copy)
 priv struct VkStaging {
+    priv allocation: u64 = 0
     priv buffer: bgpu_vk.Buffer = bgpu_vk.Buffer {}
     priv memory: bgpu_vk.DeviceMemory = bgpu_vk.DeviceMemory {}
     priv mapped: bgpu_vk.Ptr = bgpu_vk.Ptr {}
@@ -274,6 +283,7 @@ priv fn vk_staging(v: VkDevice, size: u64, readback: bool) -> VkStaging needs { 
     s.buffer = v.d.create_buffer(bgpu_vk.BufferCreateInfo { size, usage })?
     let req = v.d.get_buffer_memory_requirements(s.buffer)
     let flags = if readback { bgpu_vk.MemoryPropertyFlags.HOST_CACHED } else { bgpu_vk.MemoryPropertyFlags.HOST_COHERENT }
+    s.allocation = req.size
     s.memory = v.d.allocate_memory(bgpu_vk.MemoryAllocateInfo { allocation_size: req.size,
         memory_type_index: vk_memory(v, req.memory_type_bits, flags.or(bgpu_vk.MemoryPropertyFlags.HOST_VISIBLE))? })?
     v.d.bind_buffer_memory(s.buffer, s.memory, 0)?
@@ -400,6 +410,7 @@ priv fn vk_image(v: VkDevice, b: VkSpec, sampler: bgpu_vk.Sampler) -> VkImage ne
         if imp.fd < 0 { fail VkFault { code: 2 } }
         ai.p_next = bgpu_vk.At.import_memory_fd_info_khr(imp)
     } else if b.scanout { ai.p_next = bgpu_vk.At.export_memory_allocate_info(exp) }
+    im.allocation = req.size
     im.memory = try { v.d.allocate_memory(ai)? } catch { e => { BleedHw.fd_close(imp.fd); fail e } }
     v.d.bind_image_memory(im.image, im.memory, 0)?
     let vi = bgpu_vk.ImageViewCreateInfo { image: im.image, view_type: bgpu_vk.ImageViewType.TYPE_2D, format: b.format, subresource_range: vk_range() }
@@ -524,8 +535,66 @@ priv fn vk_retain(mut r: VkGpu, id: u64, desc: VkSpec, pixels: [u8]) needs { bgp
     }
     errdefer BleedHw.fd_close(b.fd)
     let im = vk_rebuild(r, b, pixels)?
+    if b.fd < 0 { r.last_shm_upload = pixels.len() }
     r.clients.push(VkClient { id, spec: b, gpu: im, pixels: [x for x in pixels] })
 }
+// Pack just the clipped rows. The image remains allocated; never discard its
+// previous layout or overwrite the reset shadow outside the submitted regions.
+priv fn vk_patch(v: VkDevice, mut client: VkClient, pixels: [u8], damage: [PixelRect]) -> u64
+    needs { bgpu_vk.Driver } fails { bgpu_vk.Error, VkFault } {
+    let w = client.spec.w
+    let regions = shm_regions(w, client.spec.h, damage)
+    let bytes = 0u64
+    for rect in regions { bytes += rect.w.to_u64() * rect.h.to_u64() * 4 }
+    if bytes == 0 { return 0 }
+    let s = vk_staging(v, bytes, false)?
+    defer vk_drop_staging(v.d, s)
+    let b = VkBatch {}
+    defer vk_drop_batch(v.d, b)
+    vk_begin(v, mut b)?
+    let image = client.gpu.image
+    let sampled = bgpu_vk.ImageLayout.SHADER_READ_ONLY_OPTIMAL
+    let dst = bgpu_vk.ImageLayout.TRANSFER_DST_OPTIMAL
+    vk_transition(v.d, b.cmd, image, sampled, dst)
+    let offset = 0u64
+    for rect in regions {
+        // Consecutive rectangles may overlap. Order transfer writes in that case.
+        if offset != 0 { vk_transition(v.d, b.cmd, image, dst, dst) }
+        let copy = vk_copy(rect.x.to_u32(), rect.y.to_u32(), rect.w, rect.h)
+        copy.buffer_offset = offset
+        shm_rows(w, rect) { at, len =>
+            s.mapped.add(offset).upload_u8(pixels[at..at + len])
+            offset += len
+        }
+        v.d.cmd_copy_buffer_to_image(b.cmd, s.buffer, image, dst, [copy])
+    }
+    vk_transition(v.d, b.cmd, image, dst, sampled)
+    let _ = vk_queue(v, mut b, false)?
+    vk_wait(v.d, mut b)?
+    for rect in regions {
+        shm_rows(w, rect) { at, len => client.pixels.copy_from_slice(at, pixels, at, len) }
+    }
+    offset
+}
+
+priv fn vk_update_shm(mut r: VkGpu, id: u64, w: u32, h: u32, pixels: [u8], damage: [PixelRect])
+    needs { bgpu_vk.Driver, BleedHw } fails { bgpu_vk.Error, VkFault } {
+    if r.lost { fail VkFault { code: 1 } }
+    let spec = VkSpec { w, h, bytes: pixels.len() }
+    let .Some(i) = vk_lookup(r, id) else { vk_retain(mut r, id, spec, pixels)?; return }
+    let old = r.clients[i].spec
+    if old.fd >= 0 || !r.extent(w, h) || pixels.len() != w.to_u64() * h.to_u64() * 4 { fail VkFault { code: 4 } }
+    if old.w == w && old.h == h {
+        r.last_shm_upload = vk_patch(r.device, mut r.clients[i], pixels, damage)?
+    } else {
+        // The synchronous upload also fences earlier draws on this queue.
+        let gpu = vk_rebuild(r, spec, pixels)?
+        vk_drop_image(r.device, r.clients[i].gpu)
+        r.clients[i] = VkClient { id, spec, gpu, pixels: [x for x in pixels] }
+        r.last_shm_upload = pixels.len()
+    }
+}
+
 priv fn vk_retire(mut r: VkGpu, id: u64) needs { bgpu_vk.Driver, BleedHw } fails { bgpu_vk.Error, VkFault } {
     let .Some(i) = vk_lookup(r, id) else { fail VkFault { code: 4 } }
     for b in mut r.frames { vk_wait(r.device.d, mut b)? }
@@ -666,14 +735,16 @@ priv struct VkCapture {
 }
 priv linear struct VkReceiver {
     priv jobs: std.sync.Channel<VkCapture>
-    priv done: std.sync.Sink<bool>
+    priv done: std.sync.Sink<u64>
 }
 priv linear struct VkSession {
     priv r: VkGpu
     priv jobs: std.sync.Sink<VkCapture>
-    priv done: std.sync.Channel<bool>
+    priv done: std.sync.Channel<u64>
     priv worker: std.sys.Thread<()>
     priv pending: u64 = 0
+    priv staging_bytes: u64 = 0
+    priv exports: Map<i32, bool> = Map.new()
 }
 priv fn vk_seal(c: VkCapture) -> bool needs { bgpu_vk.Driver, BleedHw } {
     let waited = c.d.wait_for_fences([c.batch.fence], 1, std.u64.MAX) ?? return false
@@ -683,16 +754,15 @@ priv fn vk_seal(c: VkCapture) -> bool needs { bgpu_vk.Driver, BleedHw } {
     BleedHw.memfd_write_seal(c.memfd, c.staging.mapped.addr, c.bytes)
 }
 priv fn vk_worker(move rx: VkReceiver) needs { bgpu_vk.Driver, BleedHw } {
-    BleedHw.block_signals()
     loop {
         let c = rx.jobs.recv() ?? break
         let ok = vk_seal(c)
-        BleedHw.eventfd_signal(c.event, if ok { 1 } else { 2 })
         vk_drop_staging(c.d, c.staging)
         vk_drop_batch(c.d, c.batch)
         BleedHw.fd_close(c.memfd)
+        BleedHw.eventfd_signal(c.event, if ok { 1 } else { 2 })
         BleedHw.fd_close(c.event)
-        let _ = rx.done.send(ok)
+        let _ = rx.done.send(c.staging.allocation)
     }
     let VkReceiver { jobs, done } = move rx
     std.sync.Channel.release(move jobs)
@@ -708,7 +778,7 @@ priv fn vk_enqueue(mut s: VkSession, id: u64, x: u32, y: u32, w: u32, h: u32, mu
             break
         }
     }
-    while s.pending > 0 && s.done.try_recv().is_ok() { s.pending -= 1 }
+    vk_reap(mut s, false)
     if image.is_null() || s.pending >= 16 { fail VkFault { code: 6 } }
     let ev = BleedHw.eventfd_new()
     errdefer BleedHw.fd_close(ev)
@@ -739,12 +809,19 @@ priv fn vk_enqueue(mut s: VkSession, id: u64, x: u32, y: u32, w: u32, h: u32, mu
         fail VkFault { code: 6 }
     }
     s.pending += 1
+    s.staging_bytes += staging.allocation
+    s.exports.insert(event, true)
+    s.exports.insert(memfd, false)
 }
-priv fn vk_shutdown(mut s: VkSession) needs { bgpu_vk.Driver } {
+priv fn vk_reap(mut s: VkSession, wait: bool) {
     while s.pending > 0 {
-        let _ = s.done.recv() ?? break
+        let bytes = if wait { s.done.recv() ?? break } else { s.done.try_recv().ok() ?? break }
+        s.staging_bytes -= bytes
         s.pending -= 1
     }
+}
+priv fn vk_shutdown(mut s: VkSession) needs { bgpu_vk.Driver } {
+    vk_reap(mut s, true)
     s.r.lost = true
     if s.r.device.d.handle.is_null() { return }
     let v = std.mem.replace(mut s.r.device, VkDevice {})
@@ -793,18 +870,37 @@ priv fn vk_close(move s: VkSession) needs { bgpu_vk.Driver, BleedHw } {
     r.instance.destroy_instance()
     r.entry.close()
 }
-priv fn vk_open(software: bool, major: u32, minor: u32) -> VkSession needs { bgpu_vk.Driver, BleedHw, std.sys.Threads } fails { bgpu_vk.Error, VkFault } {
+priv fn vk_open(software: bool, major: u32, minor: u32) -> VkSession needs { bgpu_vk.Driver, BleedHw, std.sys.Threads, std.sys.ProcSys } fails { bgpu_vk.Error, VkFault } {
     let entry = bgpu_vk.Entry.load() ?? fail VkFault { code: 5 }
     let app = bgpu_vk.ApplicationInfo { p_application_name: bgpu_vk.CStrPtr.of(c"bleed"), api_version: bgpu_vk.API_VERSION_1_3 }
     let ci = bgpu_vk.InstanceCreateInfo { p_application_info: bgpu_vk.At.application_info(app) }
     let handle = try { entry.create_instance(ci)? } catch { e => { entry.close(); fail e } }
-    let instance = bgpu_vk.Instance.load(entry, handle, bgpu_vk.API_VERSION_1_3) ?? fail VkFault { code: 5 }
+    let instance = try { bgpu_vk.Instance.load(entry, handle, bgpu_vk.API_VERSION_1_3)? } catch {
+        _ => {
+            let partial = bgpu_vk.Instance.load_partial(entry, handle, bgpu_vk.API_VERSION_1_3)
+            if partial.destroy_instance_fp != 0 { partial.destroy_instance() }
+            entry.close()
+            fail VkFault { code: 5 }
+        }
+    }
     let r = VkGpu { entry: move entry, instance: move instance }
+    // pthread_create inherits the mask. Blocking in the worker would race
+    // delivery between thread creation and the first instruction in vk_worker.
+    let prior = std.sys.SigSet { words: [0; 16] }
+    let all = std.sys.SigSet { words: [std.u64.MAX; 16] }
+    let rc = std.sys.ProcSys.sigmask(std.sys.SIG_BLOCK, mut all, mut prior)
+    if rc != 0 {
+        r.instance.destroy_instance()
+        r.entry.close()
+        fail VkFault { code: 5 }
+    }
     let jobs = std.sync.Channel.new<VkCapture>(16)
-    let done = std.sync.Channel.new<bool>(16)
+    let done = std.sync.Channel.new<u64>(16)
     let tx = jobs.sink()
     let rx = VkReceiver { jobs: move jobs, done: done.sink() }
-    let thread = match std.sys.Thread.spawn(move rx, { move arg => vk_worker(move arg) }) {
+    let spawned = std.sys.Thread.spawn(move rx, { move arg => vk_worker(move arg) })
+    let _ = std.sys.ProcSys.sigmask(std.sys.SIG_SETMASK, mut prior, mut all)
+    let thread = match move spawned {
         .Ok(t) => move t,
         .Err(e) => {
             let std.sys.Thread.SpawnError { arg, .. } = move e

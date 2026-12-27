@@ -420,3 +420,60 @@ test "Live desktop poller reloads TOML, owns two X11 endpoints and blanks on loc
         }
     } }
 }
+
+test "Live SHM layer and session lock composite actual pixels, retire and redact" {
+    provide { std.Unsafe } { provide { std.sys.Host, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), DesktopServices.Embedded } {
+            let cfg = RuntimeConfig { nested: false, human_socket: "human", width: 128, height: 96, config_path: .Some("$dir/config") }
+            std.sys.write_text("$dir/config", "")?
+            let r = start_runtime(cfg, handle, mut poller, dir)?
+            defer close_runtime(move r, mut poller)
+            let child = wire_peer(dir, """
+                bind('wl_output',6)
+                bind('zwlr_layer_shell_v1',7)
+                bind('ext_session_lock_manager_v1',8)
+                send(4,0,10)
+                send(7,0,11,10,6,3,text('test'))
+                send(11,0,128,96)
+                send(10,6)
+                send(11,6,expect(11,0)[:4])
+                shm(20,21,0xffd32535)
+                attach(10,21)
+                stage('layer')
+                send(11,7)
+                send(10,0)
+                send(8,1,12)
+                send(4,0,13)
+                send(12,1,14,13,6)
+                send(14,1,expect(14,0)[:4])
+                shm(22,23,0xff1cc628)
+                attach(13,23)
+                stage('lock')
+                expect(12,0)
+                send(12,2)
+                stage('unlocked')
+                """)?
+            defer std.sys.IoChild.abort(move child)
+            wire_stage(mut r, mut poller, handle.raw(), "$dir/layer")?
+            let layer = desktop_scene_for_runtime(r, .None)?
+            assert rendered(mut r, layer.draws)? == bwl.PixelCanvas.new_solid(128, 96, 211, 37, 53, 255).rgba
+            std.sys.write_text("$dir/layer.ok", "")?
+            wire_stage(mut r, mut poller, handle.raw(), "$dir/lock")?
+            assert r.keys.locked && r.shell_textures.len() == 1
+            let lock = desktop_scene_for_runtime(r, .None)?
+            assert rendered(mut r, lock.draws)? == bwl.PixelCanvas.new_solid(128, 96, 28, 198, 40, 255).rgba
+            let hidden = capture_draws(r, .Output { output_id: 1 })?
+            assert rendered(mut r, hidden)? == bwl.PixelCanvas.new_solid(128, 96, 0, 0, 0, 255).rgba
+            confirm_blank(mut r)
+            std.sys.write_text("$dir/lock.ok", "")?
+            wire_stage(mut r, mut poller, handle.raw(), "$dir/unlocked")?
+            assert !r.keys.locked && r.shell_textures.is_empty()
+        }
+    } }
+}

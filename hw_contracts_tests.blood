@@ -98,7 +98,7 @@ test "device loss persists until reset, rebuilding both descriptor kinds under t
         let state = RendererState.new([rtx_caps()])?
         Renderer.import_buffer(mut state, 1, dma_desc(GBM_CHOICE, .Sampled))?
         Renderer.import_buffer(mut state, 2, .Shm { width: 1, height: 1, pixels: [1, 2, 3, 4] })?
-        let expected = RendererCounters { live_images: 2, live_bytes: 262148, live_fds: 1 }
+        let expected = RendererCounters { live_images: 2, live_bytes: 262148, live_fds: 1, last_shm_upload_bytes: 4 }
         assert Renderer.counters(state) == expected
         state.sim.device_lost = true
         assert (try Renderer.submit_output(mut state, frame_for(1))) is .Err(.DeviceLost)
@@ -113,7 +113,7 @@ test "device loss persists until reset, rebuilding both descriptor kinds under t
         }
         Renderer.retire_buffer(mut state, 2)?
         Renderer.retire_buffer(mut state, 1)?
-        assert Renderer.counters(state) == RendererCounters { device_gen: 4 }
+        assert Renderer.counters(state) == RendererCounters { device_gen: 4, last_shm_upload_bytes: 4 }
     }
 }
 
@@ -165,5 +165,42 @@ test "Input drains scripted gestures, merges per-device updates and returns None
         assert state.configs.is_empty()
         assert Input.next_event(mut state).is_none()
         assert Input.next_event(mut state).is_none()
+    }
+}
+
+test "Sim submission and capture fds remain live until each close" {
+    provide { Renderer.Sim } {
+        let state = RendererState.new([rtx_caps()])?
+        state.sim.export_fds = true
+        Renderer.import_buffer(mut state, 7, dma_desc(GBM_CHOICE, .Sampled))?
+        let baseline = Renderer.counters(state)
+        let sub = Renderer.submit_output(mut state, frame_for(7))?
+        assert sub.sync_fd >= 0
+        assert Renderer.counters(state) == RendererCounters { live_syncobjs: 1, live_fds: 2, ..baseline }
+        let .Some(crop) = gpu.DeviceBox.new(0, 0, 4, 4) else { fail RendererError.InvalidDescriptor }
+        let cap = Renderer.request_capture(mut state, CaptureRequest { output: OutputId { raw: 1 }, crop })?
+        assert Renderer.counters(state) == RendererCounters { live_syncobjs: 2, live_fds: 4, ..baseline }
+        Renderer.close_fd(mut state, sub.sync_fd)
+        Renderer.close_fd(mut state, cap.fence_fd)
+        assert Renderer.counters(state) == RendererCounters { live_fds: 2, ..baseline }
+        Renderer.close_fd(mut state, cap.memfd)
+        assert Renderer.counters(state) == baseline
+        Renderer.retire_buffer(mut state, 7)?
+        assert Renderer.counters(state) == RendererCounters {}
+    }
+}
+
+test "Sim retained shm keeps undamaged bytes and rejects dma-buf replacement" {
+    provide { Renderer.Sim } {
+        let state = RendererState.new([rtx_caps()])?
+        let damage = [PixelRect { x: 1, y: 0, w: 1, h: 1 }]
+        Renderer.update_shm(mut state, 9, 2, 1, [1, 2, 3, 4, 5, 6, 7, 8], damage)?
+        assert Renderer.counters(state).last_shm_upload_bytes == 8
+        Renderer.update_shm(mut state, 9, 2, 1, [0, 0, 0, 0, 9, 8, 7, 6], damage)?
+        assert Renderer.counters(state).last_shm_upload_bytes == 4
+        let .Shm { pixels, .. } = state.retained.get(9)? else { fail RendererError.InvalidDescriptor }
+        assert pixels == [1, 2, 3, 4, 9, 8, 7, 6]
+        Renderer.import_buffer(mut state, 7, dma_desc(GBM_CHOICE, .Sampled))?
+        assert (try Renderer.update_shm(mut state, 7, 1, 1, [1, 2, 3, 4], [])) is .Err(.InvalidDescriptor)
     }
 }
