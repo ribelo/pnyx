@@ -303,12 +303,15 @@ priv fn resolve_mcp_socket(args: Vec<str>) -> str needs { std.sys.Env } {
     "$runtime_dir/bleed-ctl.sock"
 }
 
-/// Parse the two live desktop modes before opening any sockets.
-priv fn add_agent_socket(mut cfg: RuntimeConfig, name: str) {
+/// Every --agent-socket names a World of its own: false for a name given twice.
+priv fn add_agent_socket(mut cfg: RuntimeConfig, name: str) -> bool {
+    if cfg.agent_socket == .Some(name.clone()) || cfg.more_agent_sockets.contains(name) { return false }
     if cfg.agent_socket.is_none() { cfg.agent_socket = .Some(name.clone()) }
     else { cfg.more_agent_sockets.push(name.clone()) }
+    true
 }
 
+/// Parse the two live desktop modes before opening any sockets.
 priv fn runtime_args(args: Vec<str>) -> Option<RuntimeConfig> {
     let cfg = RuntimeConfig { nested: args[0] == "--nested" }
     let i: u64 = 1
@@ -321,7 +324,7 @@ priv fn runtime_args(args: Vec<str>) -> Option<RuntimeConfig> {
         match flag {
             "--socket-dir" => cfg.socket_dir = value.clone(),
             "--socket" => cfg.human_socket = value.clone(),
-            "--agent-socket" => add_agent_socket(mut cfg, value),
+            "--agent-socket" => if !add_agent_socket(mut cfg, value) { return .None },
             "--control-socket" => cfg.control_socket = value.clone(),
             "--config" => cfg.config_path = .Some(value.clone()),
             "--outputs" => {
@@ -363,6 +366,9 @@ priv fn reserved_socket(path: str) -> bool {
     path == "wayland-1" || path.ends_with("/wayland-1")
 }
 
+/// The first of these sockets that is the host session's. The TOML's [agents] worlds pass here too.
+priv fn reserved_name(names: Vec<str>) -> Option<str> { names.find({ name => reserved_socket(name) }) }
+
 /// Resolve all socket names before any stale-socket cleanup or seat open.
 priv fn kms_args(args: Vec<str>) -> Option<KmsConfig> {
     let cfg = KmsConfig {}
@@ -380,13 +386,13 @@ priv fn kms_args(args: Vec<str>) -> Option<KmsConfig> {
             "--config" => cfg.desktop.config_path = .Some(value.clone()),
             "--socket" => cfg.desktop.human_socket = value.clone(),
             "--control-socket" => cfg.desktop.control_socket = value.clone(),
-            "--agent-socket" => add_agent_socket(mut cfg.desktop, value),
+            "--agent-socket" => if !add_agent_socket(mut cfg.desktop, value) { return .None },
             _ => return .None,
         }
         i += 2
     }
     if reserved_socket(cfg.desktop.human_socket) || reserved_socket(cfg.desktop.control_socket)
-        || reserved_socket(cfg.desktop.agent_socket ?? "") { return .None }
+        || reserved_socket(cfg.desktop.agent_socket ?? "") || reserved_name(cfg.desktop.more_agent_sockets).is_some() { return .None }
     .Some(cfg)
 }
 

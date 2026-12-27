@@ -200,7 +200,7 @@ priv fn unsupported_mode(connectors: Vec<ConnectorState>, configs: Vec<OutputCon
 }
 
 /// Reopen by name only after the last event. Never cache the symlink target.
-/// A mode the KMS connectors lack rejects the file as a syntax error does.
+/// A mode the KMS connectors lack, or a reserved agent socket, rejects the file as a syntax error does.
 priv fn reload_tick(mut cfg: ConfigReloader, now_ms: u64, readable: bool, connectors: Vec<ConnectorState>, mut active: BleedConfig,
     mut banner: Option<HudBannerSpec>) -> Reload needs { BleedHw, std.sys.Fs } {
     if readable {
@@ -218,6 +218,10 @@ priv fn reload_tick(mut cfg: ConfigReloader, now_ms: u64, readable: bool, connec
     if error is .Some(message) { banner = .Some(config_banner(message.clone())); return .Rejected }
     if unsupported_mode(connectors, next.outputs) is .Some(name) {
         banner = .Some(config_banner("Config outputs: unsupported mode for $name"))
+        return .Rejected
+    }
+    if reserved_name(next.agents.sockets) is .Some(name) {
+        banner = .Some(config_banner("Config agents.worlds: reserved socket '$name'"))
         return .Rejected
     }
     active = move next
@@ -369,18 +373,8 @@ priv fn service_tick(mut r: BleedRuntime, events: Vec<bwl.CompositorEvent>, mut 
         let rows = desktop_outputs(r.layout)
         for output in move rows { r.c.apply_output_change(HUMAN, .Updated { output }) ?? () }
     }
-    for w in mut r.windows {
-        let .Some(snapshot) = r.c.window_snapshot(surface_of(w.id)) else { continue }
-        let loc = find_window(r.layout, w.id)
-        let name = if w.world != 1 { "AGENT-1" } else if loc is .Some(p) { r.layout.outputs[p.output].name.clone() } else { "BLEED-1" }
-        let info = WindowMatchInfo { app_id: snapshot.app_id, title: snapshot.title, output_name: name }
-        w.blocked.clear()
-        for rule in r.config.window_rules {
-            if !rule.matcher.matches(info) { continue }
-            for kind in rule.block_out { if !w.blocked.contains(kind) { w.blocked.push(kind) } }
-        }
-        if loc is .Some(p) { r.layout.outputs[p.output].workspaces[p.workspace].columns[p.column].windows[p.slot].block_out = w.blocked.clone() }
-    }
+    let ids = [w.id for w in r.windows]
+    for id in ids { refresh_rules(mut r, surface_of(id), .None, .None) }
     true
 }
 

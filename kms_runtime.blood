@@ -438,7 +438,8 @@ priv fn BleedRuntime.kms_reflow(mut r: BleedRuntime) needs { bwl.SocketIo } fail
 }
 
 priv fn kms_select_window(mut r: BleedRuntime, id: WinId) needs { bwl.SocketIo } fails { LayoutError } {
-    if r.kms_is_float(id) {
+    if r.floats.windows.find({ w => w.win_id == id }) is .Some(f) {
+        r.layout.focus_output(f.output_id)?
         let ws = kms_ws(r.layout)
         r.floats.focus_floating(r.layout, id, ws)?
         r.floats.set_focus_layer(r.layout, ws, .Floating)?
@@ -465,13 +466,7 @@ priv fn BleedRuntime.kms_map_surface(mut r: BleedRuntime, surface: bwl.SurfaceId
     let rect = PixelRect { x: 0, y: 0, w: 0, h: 0 }
     if home == HUMAN {
         if floating {
-            let w = r.layout.outputs[oi].width
-            let h = r.layout.outputs[oi].height
-            let ws = kms_ws(r.layout)
-            r.floats.add_floating(r.layout, FloatingWindow {
-                win_id: id, output_id: kms_home(r.layout), workspace_id: if pinned { .None } else { .Some(ws) }, pinned,
-                rect: PixelRect { x: (w / 4).to_i32(), y: (h / 4).to_i32(), w: std.num.max(1, w / 2), h: std.num.max(1, h / 2) },
-            })?
+            r.floats.add_floating(r.layout, rule_float(r.layout.outputs[oi], id, pinned))?
         } else {
             let _ = r.layout.map_window_with_rules(kms_home(r.layout), id, info, r.config.window_rules, .Proportion { ratio: 0.5 })?
         }
@@ -486,13 +481,14 @@ priv fn BleedRuntime.kms_map_surface(mut r: BleedRuntime, surface: bwl.SurfaceId
     if home == HUMAN { kms_select_window(mut r, id)? }
 }
 
-priv fn BleedRuntime.kms_unmap_surface(mut r: BleedRuntime, surface: bwl.SurfaceId) needs { Renderer, bwl.SocketIo } {
+priv fn BleedRuntime.kms_unmap_surface(mut r: BleedRuntime, surface: bwl.SurfaceId, client: bwl.ClientId) needs { Renderer, bwl.SocketIo } {
     let id = WinId { raw: surface.raw }
     let .Some(i) = r.windows.find_index({ w => w.id == id }) else { return }
     let world = r.windows[i].world
     let buffer = r.windows[i].buffer
     if buffer != 0 && buffer < GPU_BASE { retire_texture(mut r.renderer, buffer) ?? () }
     r.windows.retain { w => w.id != id }
+    agent_window_closed(mut r, ClientId { raw: client.raw }, id)
     r.kms_record(.WindowUnmapped { win_id: id.raw, world_id: world })
     if world == 1 {
         if r.kms_is_float(id) { r.floats.remove_floating(r.layout, id) ?? () } else { r.layout.unmap_window(id) ?? () }
@@ -940,7 +936,7 @@ priv fn kms_advance(mut peer: ControlPeer, mut r: BleedRuntime, mut k: KmsRuntim
     send_control_reply(mut peer)
 }
 
-priv fn BleedRuntime.kms_controls(mut r: BleedRuntime, mut k: KmsRuntime, listener: std.os.Fd, mut peers: Vec<ControlPeer>)
+priv fn kms_controls(mut r: BleedRuntime, mut k: KmsRuntime, listener: std.os.Fd, mut peers: Vec<ControlPeer>)
     needs { Display, std.sys.Net, Renderer, BleedVk, bwl.SocketIo, bwl.ScmSys, std.sys.Env, std.sys.Process, BleedHw } {
     for _ in 0..32 {
         let fd = std.sys.Net.accept_nonblocking(listener) catch { std.sys.IoError { .. } => break }
@@ -1199,6 +1195,29 @@ priv fn kms_redraw(mut k: KmsRuntime, mut r: BleedRuntime, raw: u64)
     r.dirty = r.zoom.is_active(r.now) || animate_agents(r)
 }
 
+priv fn kms_client_events(mut r: BleedRuntime, mut k: KmsRuntime, events: Vec<bwl.CompositorEvent>, mut damaged: Map<bwl.SurfaceId, Vec<PixelRect>>)
+    needs { Renderer, bwl.SocketIo } fails { LayoutError } {
+    for event in events {
+        match event {
+            .WindowMapped { surface, client, app_id, title } => {
+                r.kms_map_surface(surface, client, app_id, title)?
+                damaged.insert(surface, [])
+            }
+            .WindowDamaged { surface, damage_seq, rects } => {
+                record_damage(mut r, surface, damage_seq, rects, mut damaged)
+            }
+            .WindowTitleChanged { surface, title } => refresh_rules(mut r, surface, .Some(title.clone()), .None),
+            .WindowAppIdChanged { surface, app_id } => refresh_rules(mut r, surface, .None, .Some(app_id.clone())),
+            .WindowUnmapped { surface, client } => {
+                k.repeat.unmapped(WinId { raw: surface.raw })
+                r.kms_unmap_surface(surface, client)
+            }
+            .ClientDisconnected { client } => abandon_client(mut r, ClientId { raw: client.raw }),
+            _ => (),
+        }
+    }
+}
+
 priv fn kms_loop(cfg: KmsConfig, node: DrmNode, handle: RendererHandle, signals: std.sys.SignalWatcher)
     needs { DesktopServices, Session, Input, Renderer, Display, KmsIo, BleedHw, BleedVk, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend,
         std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Signals, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process }
@@ -1253,24 +1272,7 @@ priv fn kms_loop(cfg: KmsConfig, node: DrmNode, handle: RendererHandle, signals:
         r.c.step(mut poller, .Some(wait_ns), time, mut events)?
         r.now = std.sys.Clock.now()
         let damaged: Map<bwl.SurfaceId, Vec<PixelRect>> = Map.new()
-        for event in events {
-            match event {
-                .WindowMapped { surface, client, app_id, title } => {
-                    r.kms_map_surface(surface, client, app_id, title)?
-                    damaged.insert(surface, [])
-                }
-                .WindowDamaged { surface, damage_seq, rects } => {
-                    record_damage(mut r, surface, damage_seq, rects, mut damaged)
-                }
-                .WindowTitleChanged { surface, title } => refresh_rules(mut r, surface, .Some(title.clone()), .None),
-                .WindowAppIdChanged { surface, app_id } => refresh_rules(mut r, surface, .None, .Some(app_id.clone())),
-                .WindowUnmapped { surface, .. } => {
-                    k.repeat.unmapped(WinId { raw: surface.raw })
-                    r.kms_unmap_surface(surface)
-                }
-                _ => (),
-            }
-        }
+        kms_client_events(mut r, mut k, events, mut damaged)?
         if DesktopServices.tick(mut r, events, mut poller) {
             k.next_probe_ms = 0
             if !k.paused { kms_publish(mut r, k.heads)? }
@@ -1297,13 +1299,13 @@ priv fn kms_loop(cfg: KmsConfig, node: DrmNode, handle: RendererHandle, signals:
             if (child.try_wait() ?? .None).is_some() { std.sys.IoChild.abort(move child) }
             else { r.children.push_linear(move child) }
         }
-        sync_agent_worlds(mut r, cfg.desktop, dir, mut poller, mut agent_sockets, mut peers)?
+        sync_agent_worlds(mut r, cfg.desktop, dir, mut poller, mut agent_sockets, mut peers)
         if r.config.agents.enabled {
             accept_agents(agent_sockets, mut peers)
             agent_batches(mut r)
         }
         deliver_handoffs(mut r)
-        r.kms_controls(mut k, listener, mut peers)
+        kms_controls(mut r, mut k, listener, mut peers)
         k.repeat.focus_changed(r.focus)
         kms_redraw(mut k, mut r, raw) catch {
             RendererError.DeviceLost => {

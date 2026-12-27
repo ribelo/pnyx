@@ -52,7 +52,7 @@ test "client lock resets a drag, preserves siblings and reports the applied pref
     record_held(mut t, client, win, .Key { world_id: 2, keycode: 16, pressed: true })
     let end = end_takeover(mut t, client)
     assert end.keymap == .Minimal && end.released_keys == [16] && end.enter_keys.is_empty()
-    assert !peek_pointer_allowed(t, client) && t.handoff_released.contains(client)
+    assert !peek_pointer_allowed(t, client)
 }
 
 @derive(Copy, std.Hash, std.Eq, std.Show)
@@ -432,6 +432,438 @@ test "Live rehome reflows both Worlds, restores Human focus and refuses disabled
                     assert r.agents.peek.is_none() && !r.agents.controller.state.is_client_locked(client)
                 }
             }
+        }
+    } }
+}
+
+/// Either runtime with its real sockets, poller and control loop, but without a seat or frames.
+priv linear struct LoopRig {
+    priv r: BleedRuntime
+    priv k: KmsRuntime
+    priv poller: std.sys.Poller
+    priv raw: u64
+    priv cfg: RuntimeConfig
+    priv dir: str
+    priv listener: std.os.Fd
+    priv sockets: Vec<AgentListener>
+    priv peers: Vec<ControlPeer>
+}
+
+priv fn open_rig(handle: RendererHandle, dir: str, toml: str, kms: bool) -> LoopRig
+    needs { DesktopServices, Session, Display, KmsIo, Renderer, std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.Random, std.sys.Fs, std.sys.Poll, bwl.SocketIo, bwl.DmabufBackend, BleedVk }
+    fails { ConfigError, RendererError, std.sys.IoError, std.Malformed, bwl.CompositorError, LayoutError, SessionError, InputError, DisplayError } {
+    std.sys.write_text("$dir/config", toml)?
+    let cfg = RuntimeConfig { nested: false, width: 1280, height: 800, config_path: .Some("$dir/config"), human_socket: "human" }
+    let poller = std.sys.Poll.open()?
+    errdefer { std.sys.Poll.close(mut poller) ?? () }
+    let r = start_runtime(cfg, handle, mut poller, dir)?
+    errdefer close_runtime(move r, mut poller)
+    let k = KmsRuntime { seat: SessionState { poll_descriptor: 4, events: [.Enable] } }
+    if kms {
+        r.kms_mode = true
+        r.layout = LayoutState.new()
+        assert kms_dispatch(mut k, kms_test_node(), mut r.layout, mut r.floats, r.config.outputs, mut r.renderer, 0)?
+        kms_adopt(mut r, k.heads)?
+    }
+    let listener = control_listener("$dir/ctl")?
+    errdefer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let sockets = Vec.new_linear<AgentListener>()
+    errdefer Vec.drain_with(move sockets) { move socket => close_agent_listener(move socket) }
+    agent_listeners(r, mut sockets)?
+    LoopRig { r, k, poller, raw: handle.raw(), cfg, dir: dir.clone(), listener, sockets, peers: Vec.new_linear<ControlPeer>() }
+}
+
+priv fn close_rig(move rig: LoopRig)
+    needs { DesktopServices, Renderer, BleedVk, std.sys.Poll, std.sys.Fs, std.sys.Net, std.sys.Process, bwl.SocketIo, bwl.DmabufBackend } {
+    let LoopRig { r, poller, listener, sockets, peers, .. } = move rig
+    Vec.drain_with(move peers) { move peer => close_peer(move peer, mut r) }
+    Vec.drain_with(move sockets) { move socket => close_agent_listener(move socket) }
+    std.sys.Net.close_quiet(move listener)
+    close_runtime(move r, mut poller)
+    std.sys.Poll.close(mut poller) ?? ()
+}
+
+/// One pass of the loop of either runtime.
+priv fn LoopRig.turn(mut rig: LoopRig)
+    needs { DesktopServices, Display, Renderer, BleedVk, BleedHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend,
+        std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process }
+    fails { std.sys.IoError, RendererError, LayoutError } {
+    if rig.r.kms_mode {
+        let events: Vec<bwl.CompositorEvent> = []
+        rig.r.c.step(mut rig.poller, .Some(1_000_000), (std.sys.Clock.now() / 1_000_000 & 0xffff_ffff).to_u32(), mut events)?
+        rig.r.now = std.sys.Clock.now()
+        let damaged: Map<bwl.SurfaceId, Vec<PixelRect>> = Map.new()
+        kms_client_events(mut rig.r, mut rig.k, events, mut damaged)?
+        let _ = DesktopServices.tick(mut rig.r, events, mut rig.poller)
+    } else {
+        rig.r.can_present = false
+        let _ = desktop_pump(mut rig.r, mut rig.poller, rig.raw)?
+    }
+    sync_agent_worlds(mut rig.r, rig.cfg, rig.dir, mut rig.poller, mut rig.sockets, mut rig.peers)
+    if rig.r.config.agents.enabled { accept_agents(rig.sockets, mut rig.peers) }
+    if rig.r.kms_mode { kms_controls(mut rig.r, mut rig.k, rig.listener, mut rig.peers) } else { desktop_controls(mut rig.r, rig.listener, mut rig.peers) }
+}
+
+priv fn LoopRig.until_file(mut rig: LoopRig, path: str)
+    needs { DesktopServices, Display, Renderer, BleedVk, BleedHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend,
+        std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process }
+    fails { std.sys.IoError, RendererError, LayoutError } {
+    let until = std.sys.Clock.now() + 8_000_000_000
+    while !std.sys.Fs.exists(path)? { assert std.sys.Clock.now() < until; rig.turn()? }
+}
+
+/// Connects like any control client and sends one request, whose answer may take its time.
+priv fn control_send(path: str, method: str, params: str) -> std.os.Fd needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Unix.connect(path)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    let line = rpc_line(method, params)
+    std.sys.Net.send(fd, "$line\n")?
+    std.sys.Net.set_nonblocking(fd, true)?
+    fd
+}
+
+/// What has arrived on a control connection after `turns` passes, or as soon as a line has.
+priv fn LoopRig.listen(mut rig: LoopRig, fd: std.os.Fd, turns: u64) -> str
+    needs { DesktopServices, Display, Renderer, BleedVk, BleedHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend,
+        std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process }
+    fails { std.sys.IoError, RendererError, LayoutError, std.Malformed } {
+    let got = std.bytes.Bytes.new()
+    for _ in 0..turns {
+        rig.turn()?
+        let _ = std.sys.Net.recv_upto(fd, mut got, 65536) catch { e => { assert e.kind is .WouldBlock; 0u64 } }
+        if std.bytes.find_byte(got, 0, got.len(), '\n') < got.len() { break }
+    }
+    got.to_str()?
+}
+
+priv fn LoopRig.ask(mut rig: LoopRig, method: str, params: str) -> str
+    needs { DesktopServices, Display, Renderer, BleedVk, BleedHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend,
+        std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process }
+    fails { std.sys.IoError, RendererError, LayoutError, std.Malformed } {
+    let fd = control_send("${rig.dir}/ctl", method, params)?
+    defer std.sys.Net.close_quiet(move fd)
+    rig.listen(fd, 2000)?
+}
+
+/// Waits for a hand-off a while, then hangs up without an answer.
+priv fn LoopRig.quit_waiting(mut rig: LoopRig, params: str)
+    needs { DesktopServices, Display, Renderer, BleedVk, BleedHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend,
+        std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process }
+    fails { std.sys.IoError, RendererError, LayoutError, std.Malformed } {
+    let fd = control_send("${rig.dir}/ctl", "wait_handoff", params)?
+    defer std.sys.Net.close_quiet(move fd)
+    assert rig.listen(fd, 20)?.is_empty() && rig.peers.len() == 1
+}
+
+/// A raw Wayland client of `socket`, with its stage files in a directory of its own.
+priv fn world_client(dir: str, name: str, socket: str, script: str) -> std.sys.IoChild
+    needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.create_dir("$dir/$name")?
+    std.sys.Fs.symlink("$dir/$socket", "$dir/$name/human")?
+    wire_peer("$dir/$name", script)?
+}
+
+/// Every way a wait_handoff ends, over the real control socket of either runtime.
+priv fn check_handoff_socket(handle: RendererHandle, kms: bool)
+    needs { DesktopServices, Session, Display, KmsIo, Renderer, BleedVk, BleedHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend, std.sys.Random,
+        std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process }
+    fails { ConfigError, RendererError, std.sys.IoError, std.Malformed, bwl.CompositorError, LayoutError, SessionError, InputError, DisplayError, std.NotFound } {
+    let dir = service_dir()?
+    defer { std.sys.Fs.remove_tree(dir) ?? () }
+    let rig = open_rig(handle, dir, "[agents]\nenabled = true\nworlds = ['a']\n", kms)?
+    defer close_rig(move rig)
+    let ctl = "$dir/ctl"
+    let clients = Vec.new_linear<std.sys.IoChild>()
+    defer Vec.drain_with(move clients) { move child => std.sys.IoChild.abort(move child) }
+    clients.push_linear(world_client(dir, "p1", "a", """
+        window()
+        shm(20,21,0xffd32535)
+        attach(10,21)
+        stage('mapped')
+        send(10,1,0,0,0)
+        send(10,6)
+        stage('unmapped')
+        """)?)
+    rig.until_file("$dir/p1/mapped")?
+    let .Some(win) = agent_focus(rig.r, 2) else { assert false; return }
+    let .Some(client) = agent_client(rig.r, win) else { assert false; return }
+    let who = std.json.encode(RpcTakeover { client_id: client.raw })
+    let forever = std.json.encode(HandoffRequest { win_id: win.raw })
+
+    // It blocks while the client is taken over and wakes on release.
+    assert !rig.ask("takeover", who)?.contains("error") && rig.r.agents.controller.state.is_client_locked(client)
+    let waiter = control_send(ctl, "wait_handoff", forever)?
+    defer std.sys.Net.close_quiet(move waiter)
+    assert rig.listen(waiter, 40)?.is_empty() && rig.peers.len() == 1
+    assert !rig.ask("release", who)?.contains("error")
+    assert rig.listen(waiter, 200)?.contains("\"result\":true")
+
+    // It expires on its timeout, with the takeover intact.
+    assert !rig.ask("takeover", who)?.contains("error")
+    let began = std.sys.Clock.now()
+    let expired = rig.ask("wait_handoff", std.json.encode(HandoffRequest { win_id: win.raw, timeout_ms: .Some(40) }))?
+    assert expired.contains("\"result\":false") && std.sys.Clock.now() - began >= 40_000_000
+    assert rig.r.agents.controller.state.is_client_locked(client)
+
+    // A waiter that hangs up leaves no peer behind.
+    rig.quit_waiting(forever)?
+    rig.turn()?
+    rig.turn()?
+    assert rig.peers.is_empty() && rig.r.agents.controller.state.is_client_locked(client)
+
+    // The last window closes while its client stays connected.
+    let orphan = control_send(ctl, "wait_handoff", forever)?
+    defer std.sys.Net.close_quiet(move orphan)
+    assert rig.listen(orphan, 20)?.is_empty() && rig.r.agents.peek == .Some(2)
+    std.sys.write_text("$dir/p1/mapped.ok", "")?
+    assert rig.listen(orphan, 2000)?.contains("\"result\":true")
+    assert rig.r.windows.is_empty() && rig.r.agents.peek.is_none() && !rig.r.agents.controller.state.is_client_locked(client)
+    assert rig.r.c.client_world(bwl.ClientId { raw: client.raw }) == .Some(bwl.WorldId { raw: 2 })
+    // A lock without a window can be released by client ID, and dies with the connection.
+    assert rig.ask("release", who)?.contains("unknown client")
+    rig.r.agents.controller.state.lock_client(client)
+    assert !rig.ask("release", who)?.contains("error") && !rig.r.agents.controller.state.is_client_locked(client)
+    rig.r.agents.controller.state.lock_client(client)
+    std.sys.IoChild.abort(clients.pop_linear()?)
+    let until = std.sys.Clock.now() + 2_000_000_000
+    while rig.r.agents.controller.state.is_client_locked(client) { assert std.sys.Clock.now() < until; rig.turn()? }
+
+    // One of two windows closes with a key held on it: the takeover stays and can still end.
+    clients.push_linear(world_client(dir, "p2", "a", """
+        window()
+        shm(20,21,0xffd32535)
+        attach(10,21)
+        send(4,0,13)
+        send(6,2,14,13)
+        send(14,1,15)
+        send(13,6)
+        send(14,4,expect(14,0))
+        shm(22,23,0xff1cc628)
+        attach(13,23)
+        stage('mapped')
+        send(13,1,0,0,0)
+        send(13,6)
+        stage('one')
+        """)?)
+    rig.until_file("$dir/p2/mapped")?
+    assert rig.r.windows.len() == 2
+    let .Some(top) = agent_focus(rig.r, 2) else { assert false; return }
+    let .Some(owner) = agent_client(rig.r, top) else { assert false; return }
+    let owned = std.json.encode(RpcTakeover { client_id: owner.raw })
+    assert !rig.ask("takeover", owned)?.contains("error")
+    rig.r.c.inject_key(surface_of(top), 0, 30, true)?
+    track_keyboard(mut rig.r, top, 30, true)
+    std.sys.write_text("$dir/p2/mapped.ok", "")?
+    rig.until_file("$dir/p2/one")?
+    assert rig.r.windows.len() == 1 && rig.r.windows[0].id != top && rig.r.agents.controller.state.is_client_locked(owner)
+    let left = std.json.encode(HandoffRequest { win_id: rig.r.windows[0].id.raw })
+    let holding = control_send(ctl, "wait_handoff", left)?
+    defer std.sys.Net.close_quiet(move holding)
+    assert rig.listen(holding, 20)?.is_empty()
+    assert !rig.ask("release", owned)?.contains("error")
+    assert rig.listen(holding, 200)?.contains("\"result\":true")
+
+    // The taken-over client dies.
+    assert !rig.ask("takeover", owned)?.contains("error")
+    let mourner = control_send(ctl, "wait_handoff", left)?
+    defer std.sys.Net.close_quiet(move mourner)
+    assert rig.listen(mourner, 20)?.is_empty()
+    std.sys.IoChild.abort(clients.pop_linear()?)
+    assert rig.listen(mourner, 2000)?.contains("\"result\":true")
+    assert !rig.r.agents.controller.state.is_client_locked(owner) && rig.r.agents.controller.held.is_empty()
+
+    rig.r.config.agents.enabled = false
+    let refused = rig.ask("wait_handoff", left)?
+    assert refused.contains("agents disabled") && !refused.contains("result")
+    let deadline = std.sys.Clock.now() + 2_000_000_000
+    while !rig.peers.is_empty() { assert std.sys.Clock.now() < deadline; rig.turn()? }
+}
+
+@timeout(secs: 60)
+test "Live wait_handoff over the desktop control socket wakes on release, timeout, last window, client death and hangup" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+            check_handoff_socket(handle, false)?
+        }
+    } }
+}
+
+priv fn app_window(r: BleedRuntime, app: str) -> LiveWindow {
+    r.windows.find({ w => w.info.app_id == app }) ?? LiveWindow { id: WinId { raw: 0 }, world: 0, rect: PixelRect { x: 0, y: 0, w: 0, h: 0 } }
+}
+
+priv fn floats_now(r: BleedRuntime, id: WinId) -> bool { r.floats.windows.any { f => f.win_id == id } }
+
+priv fn select_human(mut r: BleedRuntime, id: WinId) needs { bwl.SocketIo } fails { LayoutError } {
+    if r.kms_mode { rehome_kms(mut r, .Some(id))? } else { rehome_desktop(mut r, .Some(id))? }
+}
+
+/// "secret" is pinned by a rule, "shown" is tiled, and "robot" comes from the Agent World.
+priv fn check_float_rehome(handle: RendererHandle, kms: bool, robot_floats: bool)
+    needs { DesktopServices, Session, Display, KmsIo, Renderer, BleedVk, BleedHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend, std.sys.Random,
+        std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process }
+    fails { ConfigError, RendererError, std.sys.IoError, std.Malformed, bwl.CompositorError, LayoutError, SessionError, InputError, DisplayError, ControlError } {
+    let dir = service_dir()?
+    defer { std.sys.Fs.remove_tree(dir) ?? () }
+    let toml = "[agents]\nenabled = true\nworlds = ['a']\n[[window-rule]]\napp_id = 'secret'\npinned = true\n[[window-rule]]\ntitle_contains = 'hush'\nblock_out = ['screencast']\n"
+    if robot_floats { toml.push("[[window-rule]]\napp_id = 'robot'\nfloating = true\n") }
+    let rig = open_rig(handle, dir, toml, kms)?
+    defer close_rig(move rig)
+    let stop = std.sync.Atomic.new(false)
+    scope {
+        let clients = fork { let ok: Option<()> = try hold_cast_clients("$dir/human", "$dir/a", stop); ok.is_some() }
+        defer { stop.store(true, std.sync.Ordering.Release); assert clients.join_ok() }
+        let until = std.sys.Clock.now() + 5_000_000_000
+        while rig.r.windows.len() < 3 { assert std.sys.Clock.now() < until; rig.turn()? }
+        let secret = app_window(rig.r, "secret").id
+        let shown = app_window(rig.r, "shown").id
+        let robot = app_window(rig.r, "robot").id
+        for f in mut rig.r.floats.windows { if f.win_id == secret { f.rect = PixelRect { x: 33, y: 44, w: 555, h: 333 } } }
+        select_human(mut rig.r, secret)?
+        assert rig.r.focus == .Some(secret) && (try window_path(rig.r.layout, shown)).is_ok()
+
+        // An Agent window visits. The focus goes back to the float, not to the tile.
+        let _ = rehome_transition(mut rig.r, robot, .Some(1), false)?
+        assert rig.r.focus == .Some(robot) && floats_now(rig.r, robot) == robot_floats
+        let _ = rehome_transition(mut rig.r, robot, .Some(2), false)?
+        assert rig.r.focus == .Some(secret) && !floats_now(rig.r, robot) && (try window_path(rig.r.layout, robot)).is_err()
+
+        // The pinned float goes out and returns as it was, focus included.
+        let before = rig.r.floats.windows.clone()
+        assert before.len() == 1 && before[0].pinned
+        let _ = rehome_transition(mut rig.r, secret, .Some(2), false)?
+        assert rig.r.focus == .Some(shown) && rig.r.floats.windows.is_empty() && app_window(rig.r, "secret").rect.w == AGENT_WIDTH
+        let _ = rehome_transition(mut rig.r, secret, .Some(1), false)?
+        assert rig.r.focus == .Some(secret) && rig.r.floats.windows == before && app_window(rig.r, "secret").rect == before[0].rect
+
+        // What the Human chose since then wins over the rules, both ways.
+        for id in [shown, secret] {
+            select_human(mut rig.r, id)?
+            assert !rig.ask("action", std.json.encode(ControlActionParams { action: .ToggleFloating }))?.contains("error")
+        }
+        for id in [shown, secret] {
+            let _ = rehome_transition(mut rig.r, id, .Some(2), false)?
+            let _ = rehome_transition(mut rig.r, id, .Some(1), false)?
+            assert rig.r.focus == .Some(id) && floats_now(rig.r, id) == (id == shown)
+        }
+        assert rig.r.floats.windows.len() == 1 && !rig.r.floats.windows[0].pinned && rig.r.floats.windows[0].workspace_id == .Some(kms_ws(rig.r.layout))
+
+        // A tile that no longer matches a redaction rule is no longer redacted.
+        refresh_rules(mut rig.r, surface_of(secret), .Some("hush"), .None)
+        assert rig.r.layout.is_blocked_from(secret, .Screencast)? && app_window(rig.r, "secret").blocked == [.Screencast]
+        refresh_rules(mut rig.r, surface_of(secret), .Some("open"), .None)
+        assert !rig.r.layout.is_blocked_from(secret, .Screencast)? && app_window(rig.r, "secret").blocked.is_empty()
+    }
+}
+
+@timeout(secs: 60)
+test "Live desktop rehome round-trips keep floating, pinned, rectangle and the previous floating focus" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(false), KmsIo.Scripted } {
+            for robot_floats in [false, true] { check_float_rehome(handle, false, robot_floats)? }
+        }
+    } }
+}
+
+@timeout(secs: 60)
+test "Live TOML reload adds and removes Agent Worlds while agents stay enabled" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+            let dir = service_dir()?
+            defer { std.sys.Fs.remove_tree(dir) ?? () }
+            let rules = "[[window-rule]]\noutput = 'AGENT-2'\nblock_out = ['screencast']\n"
+            let rig = open_rig(handle, dir, "[agents]\nenabled = true\nworlds = ['a', 'b']\n", false)?
+            defer close_rig(move rig)
+            let script = """
+                window()
+                shm(20,21,0xffd32535)
+                attach(10,21)
+                stage('mapped')
+                """
+            let doomed = world_client(dir, "pa", "a", script)?
+            defer std.sys.IoChild.abort(move doomed)
+            let kept = world_client(dir, "pb", "b", script)?
+            defer std.sys.IoChild.abort(move kept)
+            rig.until_file("$dir/pa/mapped")?
+            rig.until_file("$dir/pb/mapped")?
+            let .Some(lost) = agent_focus(rig.r, 2) else { assert false; return }
+            let .Some(stays) = agent_focus(rig.r, 3) else { assert false; return }
+            let .Some(client) = agent_client(rig.r, lost) else { assert false; return }
+            for world in [2u64, 3u64] {
+                let grant = PermissionRequest { req_id: world, world_id: WorldId { raw: world }, app_id: "app", action: .InputWindow, win_id: .None }
+                rig.r.agents.queue.always.push(grant.clone())
+                rig.r.agents.queue.grants.push(grant.clone())
+                rig.r.agents.queue.pending.push(PendingRequest { request: grant, operation: "op" })
+            }
+            rig.r.agents.queue.changed = true
+            assert !rig.ask("takeover", std.json.encode(RpcTakeover { client_id: client.raw }))?.contains("error")
+            let waiter = control_send("$dir/ctl", "wait_handoff", std.json.encode(HandoffRequest { win_id: lost.raw }))?
+            defer std.sys.Net.close_quiet(move waiter)
+            let idle = std.sys.Unix.connect("$dir/a.ctl")?
+            defer std.sys.Net.close_quiet(move idle)
+            assert rig.listen(waiter, 20)?.is_empty() && rig.peers.len() == 2 && !std.sys.Fs.exists("$dir/c")?
+
+            std.sys.write_text("$dir/config", "[agents]\nenabled = true\nworlds = ['b', 'c']\n$rules")?
+            rig.until_file("$dir/c.ctl")?
+            assert !std.sys.Fs.exists("$dir/a")? && !std.sys.Fs.exists("$dir/a.ctl")?
+            assert rig.r.agents.names == ["b", "c"] && [v.world for v in rig.r.agents.visuals] == [2u64, 3u64]
+            assert rig.r.worlds.any({ w => w.world_id == 2 && w.socket_path == "$dir/c" }) && rig.r.worlds.any({ w => w.world_id == 3 && w.socket_path == "$dir/b" })
+            assert rig.sockets.len() == 2 && rig.r.satellites.len() == 3 && rig.r.agents.peek.is_none()
+            // The removed World took its takeover, its peer and its approvals with it.
+            assert rig.listen(waiter, 2000)?.contains("\"result\":true") && !rig.r.agents.controller.state.is_client_locked(client)
+            assert rig.r.agents.queue.always.len() == 1 && rig.r.agents.queue.grants.len() == 1 && rig.r.agents.queue.pending.len() == 1
+            assert rig.r.agents.queue.pending[0].request.world_id.raw == 3
+            // The other one kept its ID, client and window, and its rules see its own output.
+            assert rig.r.windows.len() == 1 && rig.r.windows[0].id == stays && agent_focus(rig.r, 3) == .Some(stays) && agent_client(rig.r, stays).is_some()
+            assert rig.r.windows[0].blocked == [.Screencast]
+            let fd = control_send("$dir/c.ctl", "status", "{}")?
+            defer std.sys.Net.close_quiet(move fd)
+            assert rig.listen(fd, 200)?.contains("\"principal_world_id\":2")
+            // Both Worlds are a step away on the workspace strip.
+            for world in [2u64, 3u64] { assert agent_workspace(mut rig.r, .WorkspaceNext) && rig.r.agents.peek == .Some(world) }
+            assert agent_workspace(mut rig.r, .WorkspacePrev) && rig.r.agents.peek == .Some(2)
+
+            // A World that comes back finds its durable approval.
+            rig.r.agents.queue.changed = true
+            std.sys.write_text("$dir/config", "[agents]\nenabled = true\nworlds = ['b', 'a']\n")?
+            rig.until_file("$dir/a.ctl")?
+            assert rig.r.agents.queue.always.any({ p => p.world_id.raw == 2 }) && rig.r.agents.queue.grants.len() == 1
+            assert rig.r.windows[0].id == stays && !std.sys.Fs.exists("$dir/c")?
+
+            // The Human's own socket cannot become an Agent World. That costs a banner, not the session.
+            std.sys.write_text("$dir/config", "[agents]\nenabled = true\nworlds = ['b', 'human', 'd']\n")?
+            rig.until_file("$dir/d.ctl")?
+            assert rig.r.config_error is .Some(banner) && banner.text.contains("human")
+            assert rig.r.worlds.len() == 3 && std.sys.Fs.exists("$dir/human")? && rig.r.windows[0].id == stays
+            // The host session's socket rejects the whole file.
+            std.sys.write_text("$dir/config", "[agents]\nenabled = true\nworlds = ['b', 'wayland-1']\n")?
+            let until = std.sys.Clock.now() + 3_000_000_000
+            while !(rig.r.config_error is .Some(banner) && banner.text.contains("wayland-1")) { assert std.sys.Clock.now() < until; rig.turn()? }
+            assert rig.r.config.agents.sockets == ["b", "human", "d"] && rig.r.worlds.len() == 3
+        }
+    } }
+}
+
+test "startup refuses the host session's socket among TOML agent worlds" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+            let rig = open_rig(handle, dir, "[agents]\nenabled = true\nworlds = ['a', '/run/user/1000/wayland-1']\n", true) catch {
+                ConfigError { path, message } => { assert path == "agents.worlds" && message.contains("wayland-1"); return }
+                _ => { assert false; return }
+            }
+            close_rig(move rig)
+            assert false
         }
     } }
 }

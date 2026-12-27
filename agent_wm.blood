@@ -122,7 +122,6 @@ priv struct AgentTakeoverController {
     priv state: TakeoverState = TakeoverState {}
     priv held: Vec<HeldInput> = []
     priv batches: Vec<AgentBatch> = []
-    priv handoff_released: Vec<ClientId> = []
 }
 
 priv fn peek_pointer_allowed(controller: AgentTakeoverController, client_id: ClientId) -> bool {
@@ -155,13 +154,11 @@ priv fn reset_ownership(mut t: AgentTakeoverController, client: ClientId, keys: 
 
 priv fn begin_takeover(mut t: AgentTakeoverController, client: ClientId, held_keys: Vec<u32>, held_buttons: Vec<u32>) -> SeatTransition {
     t.state.lock_client(client)
-    t.handoff_released.retain { c => c != client }
     reset_ownership(mut t, client, held_keys, held_buttons, true)
 }
 
 priv fn end_takeover(mut t: AgentTakeoverController, client: ClientId) -> SeatTransition {
     t.state.unlock_client(client)
-    if !t.handoff_released.contains(client) { t.handoff_released.push(client) }
     let held = t.held.find({ h => h.client == client })
     if held is .Some(h) { return reset_ownership(mut t, client, h.keys, h.buttons, false) }
     reset_ownership(mut t, client, [], [], false)
@@ -210,6 +207,8 @@ priv struct PermissionHudQueue {
 }
 
 priv struct AgentWmState {
+    /// The sockets the open Agent Worlds were asked for by. Empty while agents are off.
+    priv names: Vec<str> = []
     priv visuals: Vec<AgentVisualState> = []
     priv controller: AgentTakeoverController = AgentTakeoverController {}
     priv queue: PermissionHudQueue = PermissionHudQueue {}
@@ -377,6 +376,26 @@ priv fn agent_client(r: BleedRuntime, id: WinId) -> Option<ClientId> {
     .Some(ClientId { raw: s.client_id.raw })
 }
 
+/// Ends what a client owned that is gone or has no window left. Nothing remains to release its
+/// takeover on, and a pending wait_handoff would otherwise never wake.
+priv fn abandon_client(mut r: BleedRuntime, client: ClientId) {
+    let locked = r.agents.controller.state.is_client_locked(client)
+    let _ = end_takeover(mut r.agents.controller, client)
+    if !locked { return }
+    if r.agents.peek is .Some(world) && !(r.windows.any { w => w.world == world }) { r.agents.peek = .None }
+    audit_agent(mut r.agents.queue, .TakeoverEnded { client_id: client.raw })
+    r.dirty = true
+}
+
+/// Follow a closed window: held input moves to another window of its client,
+/// where its release can still be delivered. The last window ends the takeover.
+priv fn agent_window_closed(mut r: BleedRuntime, client: ClientId, id: WinId) {
+    let left: Option<WinId> = .None
+    for w in r.windows { if agent_client(r, w.id) == .Some(client) { left = .Some(w.id) } }
+    let .Some(next) = left else { return abandon_client(mut r, client) }
+    for held in mut r.agents.controller.held { if held.client == client && held.surface == id { held.surface = next } }
+}
+
 priv fn agent_slots(r: BleedRuntime, o: OutputState) -> Vec<(u64, PixelRect)> {
     let slots: Vec<(u64, PixelRect)> = []
     if !r.config.agents.enabled || r.keys.locked || o.width == 0 || o.height == 0 { return slots }
@@ -434,21 +453,31 @@ priv fn agent_scene(r: BleedRuntime, move input: SceneBuildInput) -> BuiltScene 
     scene
 }
 
-priv fn open_agent_worlds(cfg: RuntimeConfig, configured: Vec<str>, dir: str, mut c: bwl.Compositor, mut poller: std.sys.Poller,
+/// The sockets to serve: none while agents are off, and the command line before the TOML.
+priv fn agent_names(cfg: RuntimeConfig, agents: AgentsConfig) -> Vec<str> {
+    if !agents.enabled { return [] }
+    if cfg.agent_socket.is_none() && !agents.sockets.is_empty() { return agents.sockets.clone() }
+    let names: Vec<str> = [cfg.agent_socket.clone() ?? "bleed-agent-1"]
+    for name in cfg.more_agent_sockets { names.push(name.clone()) }
+    names
+}
+
+priv fn open_agent_world(path: str, world: u64, mut c: bwl.Compositor, mut poller: std.sys.Poller, mut worlds: Vec<ControlWorldInfo>, mut wm: AgentWmState)
+    needs { std.sys.Poll, bwl.SocketIo, std.sys.Fs } fails { bwl.CompositorError, std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$path.profile")?
+    c.add_world(mut poller, bwl.WorldConfig { id: bwl.WorldId { raw: world }, kind: .Agent, socket_name: path.clone(), seat_name: "agent${world - 2}",
+        focus_policy: .PerClientSpoofed, visible_pacing: .VblankDriven, hidden_pacing: .TimerPaced {}, globals: bwl.GlobalScopePolicy.agent(),
+        initial_outputs: [bwl.OutputDescriptor { id: world.to_u32(), name: "AGENT-${world - 1}", width: AGENT_WIDTH, height: AGENT_HEIGHT, synthetic: true }] })?
+    worlds.push(ControlWorldInfo { world_id: world, kind: "Agent", socket_path: path.clone(), window_count: 0 })
+    wm.visuals.push(AgentVisualState { world })
+    wm.visuals.sort_by({ a, b => a.world.cmp(b.world) })
+}
+
+priv fn open_agent_worlds(cfg: RuntimeConfig, agents: AgentsConfig, dir: str, mut c: bwl.Compositor, mut poller: std.sys.Poller,
     mut worlds: Vec<ControlWorldInfo>, mut wm: AgentWmState)
     needs { std.sys.Poll, bwl.SocketIo, std.sys.Fs } fails { bwl.CompositorError, std.sys.IoError } {
-    let names: Vec<str> = if cfg.agent_socket.is_none() && !configured.is_empty() { configured.clone() } else { [cfg.agent_socket.clone() ?? "bleed-agent-1"] }
-    for name in cfg.more_agent_sockets { names.push(name.clone()) }
-    for i in 0..names.len() {
-        let agent = socket_path(dir, names[i])
-        std.sys.Fs.make_dir_all("$agent.profile")?
-        let world = i + 2
-        c.add_world(mut poller, bwl.WorldConfig { id: bwl.WorldId { raw: world }, kind: .Agent, socket_name: agent.clone(), seat_name: "agent$i",
-            focus_policy: .PerClientSpoofed, visible_pacing: .VblankDriven, hidden_pacing: .TimerPaced {}, globals: bwl.GlobalScopePolicy.agent(),
-            initial_outputs: [bwl.OutputDescriptor { id: world.to_u32(), name: "AGENT-${i + 1}", width: AGENT_WIDTH, height: AGENT_HEIGHT, synthetic: true }] })?
-        worlds.push(ControlWorldInfo { world_id: world, kind: "Agent", socket_path: agent, window_count: 0 })
-        wm.visuals.push(AgentVisualState { world })
-    }
+    wm.names = agent_names(cfg, agents)
+    for i in 0..wm.names.len() { open_agent_world(socket_path(dir, wm.names[i]), i + 2, mut c, mut poller, mut worlds, mut wm)? }
 }
 
 priv fn animate_agents(r: BleedRuntime) -> bool {
@@ -562,7 +591,7 @@ priv fn agent_input(mut r: BleedRuntime, world: u64, target: Option<WinId>, req:
     }
     try {
         match req {
-            .Key { keycode, pressed, .. } => r.c.inject_key(surface, time, keycode, pressed)?,
+            .Key { keycode, pressed, .. } => inject_synthetic_key(mut r, window.world, surface, time, keycode, pressed)?,
             .Text { text, .. } => {
                 if !r.c.inject_text(surface, text)? { fail ControlError.InvalidParams { detail: "text input not active" } }
             }
@@ -577,6 +606,37 @@ priv fn agent_input(mut r: BleedRuntime, world: u64, target: Option<WinId>, req:
     track_visual(mut r.agents.visuals[i], req, r.now / 1_000_000)
     if window.world == world { r.agents.visuals[i].focus = .Some(id) }
     if r.overview || r.agents.peek == .Some(world) { r.dirty = true }
+}
+
+/// Where a window stood in the Human World when it left for an Agent World.
+priv enum HumanPlace {
+    Tiled
+    Floating { window: FloatingWindow }
+}
+
+/// Give a window its former place among the Human's windows, or the one its
+/// rules ask for when it was never there. It joins the workspace on show.
+priv fn enter_human(mut layout: LayoutState, mut floats: FloatingLayerState, rules: Vec<WindowRule>, w: LiveWindow) fails { LayoutError } {
+    let at = focused_output_index(layout)?
+    let place: HumanPlace = .Tiled
+    if w.place is .Some(known) { place = known.clone() } else {
+        let info = w.info.clone()
+        info.output_name = layout.outputs[at].name.clone()
+        let (floating, pinned, _) = rule_properties(rules, info)
+        if floating { place = .Floating { window: rule_float(layout.outputs[at], w.id, pinned) } }
+    }
+    let .Floating { window } = place else { return layout.map_window(layout.outputs[at].id, w.id, .Proportion { ratio: 0.5 })? }
+    let home = layout.outputs.find_index({ o => o.connected && o.id == window.output_id }) ?? at
+    let o: view OutputState = layout.outputs[home]
+    let workspace_id: Option<WorkspaceId> = if window.pinned { .None } else { .Some(o.workspaces[o.active_workspace].id) }
+    floats.add_floating(layout, FloatingWindow { output_id: o.id, workspace_id, rect: slide_inside(window.rect, o), ..window.clone() })?
+}
+
+/// Whether the Human sees this window on the workspace that has the focus.
+priv fn shown_to_human(r: BleedRuntime, id: WinId) -> bool {
+    let ws = kms_ws(r.layout)
+    if find_window(r.layout, id) is .Some(p) { return r.layout.outputs[p.output].workspaces[p.workspace].id == ws }
+    r.floats.windows.any { f => f.win_id == id && shows_on(f, kms_home(r.layout), ws) }
 }
 
 /// Shared seat transition. bwl moves the whole connection and announces the
@@ -603,14 +663,19 @@ priv fn rehome_transition(mut r: BleedRuntime, id: WinId, to: Option<u64>, human
     for w in r.windows { if agent_client(r, w.id) == .Some(client) { members.push(w.id) } }
     let layout = r.layout.clone()
     let floats = r.floats.clone()
+    let before = r.focus
+    // Leaving with the focus hands it back to whoever had it before.
+    let next_focus: Option<WinId> = .None
     if moved {
         for member in members {
+            let .Some(i) = r.windows.find_index({ w => w.id == member }) else { continue }
+            if from.raw == 1 && before == .Some(member) { next_focus = r.windows[i].return_focus }
             try {
                 if from.raw == 1 {
                     if floats.windows.any({ f => f.win_id == member }) { floats.remove_floating(layout, member)? }
                     else { layout.unmap_window(member)? }
                 }
-                if dest == 1 { layout.map_window(kms_home(r.layout), member, .Proportion { ratio: 0.5 })? }
+                if dest == 1 { enter_human(mut layout, mut floats, r.config.window_rules, r.windows[i])? }
             } catch { e => fail .BackendFailed { detail: "rehome layout: $e" } }
         }
     }
@@ -622,9 +687,17 @@ priv fn rehome_transition(mut r: BleedRuntime, id: WinId, to: Option<u64>, human
         if moved { r.c.rehome_client(connection, bwl.WorldId { raw: dest })? }
     } catch { e => fail .BackendFailed { detail: "seat transition: $e" } }
     if moved {
+        for w in mut r.windows {
+            if !members.contains(w.id) { continue }
+            w.world = dest
+            if from.raw == 1 {
+                let window = r.floats.windows.find({ f => f.win_id == w.id })
+                w.place = .Some(if window is .Some(f) { .Floating { window: f } } else { .Tiled })
+            }
+            w.return_focus = if dest == 1 { before } else { .None }
+        }
         r.layout = move layout
         r.floats = move floats
-        for w in mut r.windows { if members.contains(w.id) { w.world = dest } }
         for member in members { drop_agent_focus(mut r, from.raw, member) }
         if dest != 1 {
             for w in mut r.windows {
@@ -633,11 +706,16 @@ priv fn rehome_transition(mut r: BleedRuntime, id: WinId, to: Option<u64>, human
                 r.c.resize_window(surface_of(w.id), AGENT_WIDTH, AGENT_HEIGHT) ?? ()
             }
         }
-        for member in members { refresh_rules(mut r, surface_of(member), .None, .None) }
+        for member in members {
+            // The place is settled. Another output name must not count as a change of match.
+            let name = human_output_name(r, member)
+            if name is .Some(human_name) { for w in mut r.windows { if w.id == member { w.info.output_name = human_name.clone() } } }
+            refresh_rules(mut r, surface_of(member), .None, .None)
+        }
+        if next_focus is .Some(old) && !shown_to_human(r, old) { next_focus = .None }
+        let target: Option<WinId> = if dest == 1 { .Some(id) } else { next_focus }
         try {
-            if dest == 1 {
-                if r.kms_mode { rehome_kms(mut r, .Some(id))? } else { rehome_desktop(mut r, .Some(id))? }
-            } else if r.kms_mode { rehome_kms(mut r, .None)? } else { rehome_desktop(mut r, .None)? }
+            if r.kms_mode { rehome_kms(mut r, target)? } else { rehome_desktop(mut r, target)? }
         } catch { e => fail .BackendFailed { detail: "rehome reflow: $e" } }
     }
     r.agents.controller = move controller
@@ -645,7 +723,7 @@ priv fn rehome_transition(mut r: BleedRuntime, id: WinId, to: Option<u64>, human
     r.drag = .None
     r.dirty = true
     if !moved && human {
-        r.agents.peek = .Some(dest)
+        r.agents.peek = if dest == 1 { .None } else { .Some(dest) }
         r.agents.output = .Some(kms_home(r.layout))
         r.overview = false
         audit_agent(mut r.agents.queue, .TakeoverStarted { client_id: client.raw, applied: reset.applied })
@@ -656,6 +734,8 @@ priv fn rehome_transition(mut r: BleedRuntime, id: WinId, to: Option<u64>, human
     if reset.keymap == .HumanPolish { for cp in "ąćęłńóśźżĄĆĘŁŃÓŚŹŻ".chars() { let scalar: u32 = cp; symbols.push(scalar) } }
     try {
         r.c.set_unicode_keymap(surface, symbols)?
+        r.synth_mods.remove(from.raw)
+        r.synth_mods.remove(dest)
         r.c.inject_modifiers(surface, bwl.ModifierState { depressed: 0, latched: 0, locked: 0, group: 0 })?
         // rehome_client already cleared the departing seat's focus.
         if moved && dest != 1 {
@@ -872,16 +952,18 @@ priv fn close_agent_listener(move listener: AgentListener) needs { std.sys.Net, 
     std.sys.Fs.remove(path) ?? ()
 }
 
+priv fn agent_listener(w: ControlWorldInfo) -> AgentListener
+    needs { std.sys.Net, std.sys.Fs, std.sys.Unix } fails { std.sys.IoError } {
+    let path = "${w.socket_path}.ctl"
+    let fd = control_listener(path)?
+    errdefer { std.sys.Net.close_quiet(move fd); std.sys.Fs.remove(path) ?? () }
+    std.sys.Net.set_nonblocking(fd, true)?
+    AgentListener { world: w.world_id, path, fd }
+}
+
 priv fn agent_listeners(r: BleedRuntime, mut listeners: Vec<AgentListener>)
     needs { std.sys.Net, std.sys.Fs, std.sys.Unix } fails { std.sys.IoError } {
-    for w in r.worlds {
-        if w.world_id == 1 { continue }
-        let path = "${w.socket_path}.ctl"
-        let fd = control_listener(path)?
-        errdefer { std.sys.Net.close_quiet(move fd); std.sys.Fs.remove(path) ?? () }
-        std.sys.Net.set_nonblocking(fd, true)?
-        listeners.push_linear(AgentListener { world: w.world_id, path, fd })
-    }
+    for w in r.worlds { if w.world_id != 1 { listeners.push_linear(agent_listener(w)?) } }
 }
 
 priv fn accept_agents(listeners: Vec<AgentListener>, mut peers: Vec<ControlPeer>) needs { std.sys.Net } {
@@ -893,12 +975,48 @@ priv fn accept_agents(listeners: Vec<AgentListener>, mut peers: Vec<ControlPeer>
     }
 }
 
-/// The same gate applies on hot reload. Drop accepted peers as well as
-/// listeners: a partial request must not survive a World ID being reused.
+/// Open one World while running. On failure close_agent_world undoes the part that succeeded.
+priv fn attach_agent_world(mut r: BleedRuntime, path: str, world: u64, mut poller: std.sys.Poller, mut listeners: Vec<AgentListener>)
+    needs { DesktopServices, std.sys.Poll, std.sys.Fs, std.sys.Net, std.sys.Unix, bwl.SocketIo } fails { std.sys.IoError, bwl.CompositorError } {
+    open_agent_world(path, world, mut r.c, mut poller, mut r.worlds, mut r.agents)?
+    let added: Vec<ControlWorldInfo> = [ControlWorldInfo { world_id: world, kind: "Agent", socket_path: path.clone(), window_count: 0 }]
+    DesktopServices.listen(added, mut r.satellites, mut poller)?
+    listeners.push_linear(agent_listener(added[0])?)
+}
+
+/// Drop accepted peers as well as listeners, and whatever was asked for or
+/// granted: none of it may survive the World ID being reused.
+priv fn close_agent_world(mut r: BleedRuntime, world: u64, mut poller: std.sys.Poller, mut listeners: Vec<AgentListener>, mut peers: Vec<ControlPeer>)
+    needs { BleedVk, std.sys.Poll, std.sys.Fs, std.sys.Net, std.sys.Process, bwl.SocketIo, bwl.DmabufBackend } {
+    for socket in move std.mem.replace(mut listeners, Vec.new_linear<AgentListener>()) {
+        if socket.world != world { listeners.push_linear(move socket) } else { close_agent_listener(move socket) }
+    }
+    for peer in move std.mem.replace(mut peers, Vec.new_linear<ControlPeer>()) {
+        if peer.world != world { peers.push_linear(move peer) } else { close_peer(move peer, mut r) }
+    }
+    for x in move std.mem.replace(mut r.satellites, Vec.new_linear<XwaylandSupervisor>()) {
+        if x.world != world { r.satellites.push_linear(move x) } else { close_x11(move x, mut poller) }
+    }
+    r.c.remove_world(mut poller, bwl.WorldId { raw: world })
+    r.worlds.retain { w => w.world_id != world }
+    r.pending_tokens.retain { t => t.0 != world }
+    r.agents.visuals.retain { v => v.world != world }
+    r.agents.queue.pending.retain { p => p.request.world_id.raw != world }
+    r.agents.queue.once.retain { p => p.request.world_id.raw != world }
+    r.agents.queue.handoffs.retain { p => p.world_id.raw != world }
+    r.agents.queue.grants.retain { p => p.world_id.raw != world }
+    r.agents.queue.always.retain { p => p.world_id.raw != world }
+    if r.agents.peek == .Some(world) { r.agents.peek = .None }
+    r.hud.clear()
+    r.hits.clear()
+}
+
+/// Follow the configured Agent Worlds on hot reload. A World whose socket stays
+/// configured keeps its ID, its clients and its peers. A new one takes the
+/// lowest free ID. One that cannot open raises a banner, never ends the session.
 priv fn sync_agent_worlds(mut r: BleedRuntime, cfg: RuntimeConfig, dir: str, mut poller: std.sys.Poller,
     mut listeners: Vec<AgentListener>, mut peers: Vec<ControlPeer>)
-    needs { BleedVk, std.sys.Env, DesktopServices, std.sys.Poll, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process, bwl.SocketIo, bwl.DmabufBackend }
-    fails { std.sys.IoError, bwl.CompositorError } {
+    needs { BleedVk, std.sys.Env, DesktopServices, std.sys.Poll, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process, bwl.SocketIo, bwl.DmabufBackend } {
     if r.agents.queue.changed {
         save_agent_grants(mut r.agents.queue, r.worlds) catch {
             std.sys.IoError { .. } => {
@@ -908,31 +1026,28 @@ priv fn sync_agent_worlds(mut r: BleedRuntime, cfg: RuntimeConfig, dir: str, mut
             }
         }
     }
-    if r.config.agents.enabled == !r.agents.visuals.is_empty() { return }
+    let names = agent_names(cfg, r.config.agents)
+    if names == r.agents.names { return }
     r.dirty = true
-    if r.config.agents.enabled {
-        open_agent_worlds(cfg, r.config.agents.sockets, dir, mut r.c, mut poller, mut r.worlds, mut r.agents)?
-        if config_file(cfg) is .Some(path) { load_agent_grants(mut r.agents, r.worlds, path) }
-        let added = r.worlds.slice(1, r.worlds.len())
-        DesktopServices.listen(added, mut r.satellites, mut poller)?
-        agent_listeners(r, mut listeners)?
-        return
+    let paths = [socket_path(dir, name) for name in names]
+    for w in r.worlds.clone() {
+        if w.world_id != 1 && !paths.contains(w.socket_path) { close_agent_world(mut r, w.world_id, mut poller, mut listeners, mut peers) }
     }
-    let sockets = std.mem.replace(mut listeners, Vec.new_linear<AgentListener>())
-    Vec.drain_with(move sockets) { move socket => close_agent_listener(move socket) }
-    let accepted = std.mem.replace(mut peers, Vec.new_linear<ControlPeer>())
-    for peer in move accepted {
-        if peer.world == 1 { peers.push_linear(move peer) } else { close_peer(move peer, mut r) }
+    if names.is_empty() { r.agents = AgentWmState {}; return }
+    for path in paths {
+        if r.worlds.any({ w => w.world_id != 1 && w.socket_path == path }) { continue }
+        let world: u64 = 2
+        while r.worlds.any({ w => w.world_id == world }) { world += 1 }
+        let opened: Option<()> = try attach_agent_world(mut r, path, world, mut poller, mut listeners)
+        if opened.is_none() {
+            close_agent_world(mut r, world, mut poller, mut listeners, mut peers)
+            r.config_error = .Some(config_banner("Cannot open agent world $path"))
+            continue
+        }
+        let added: Vec<ControlWorldInfo> = [ControlWorldInfo { world_id: world, kind: "Agent", socket_path: path.clone(), window_count: 0 }]
+        if config_file(cfg) is .Some(file) { load_agent_grants(mut r.agents, added, file) }
     }
-    let satellites = std.mem.replace(mut r.satellites, Vec.new_linear<XwaylandSupervisor>())
-    for x in move satellites {
-        if x.world == 1 { r.satellites.push_linear(move x) } else { close_x11(move x, mut poller) }
-    }
-    for v in r.agents.visuals { r.c.remove_world(mut poller, bwl.WorldId { raw: v.world }) }
-    r.worlds.retain { w => w.world_id == 1 }
-    r.agents = AgentWmState {}
-    r.hud.clear()
-    r.hits.clear()
+    r.agents.names = move names
 }
 
 /// Agent slots follow the last desktop workspace on the selected monitor.
@@ -942,12 +1057,15 @@ priv fn agent_workspace(mut r: BleedRuntime, action: ControlAction) -> bool {
     if !(action is .WorkspacePrev || action is .WorkspaceNext) { return false }
     let output = kms_home(r.layout)
     let .Some(o) = r.layout.outputs.find({ item => item.id == output }) else { return false }
+    // World IDs can have gaps after a reload, so step through the open ones.
+    let ids = [v.world for v in r.agents.visuals]
     if r.agents.peek is .Some(world) {
-        if action is .WorkspacePrev { r.agents.peek = if world == 2 { .None } else { .Some(world - 1) } }
-        else if world < r.worlds.len() { r.agents.peek = .Some(world + 1) }
+        let at = ids.find_index({ id => id == world }) ?? 0
+        if action is .WorkspacePrev { r.agents.peek = if at == 0 { .None } else { ids.get_cloned(at - 1) } }
+        else if at + 1 < ids.len() { r.agents.peek = .Some(ids[at + 1]) }
     } else {
         if action is .WorkspacePrev || o.active_workspace + 1 < o.workspaces.len() { return false }
-        r.agents.peek = .Some(2)
+        r.agents.peek = ids.get_cloned(0)
     }
     r.agents.output = .Some(output)
     r.dirty = true
@@ -982,6 +1100,9 @@ priv fn load_agent_grants(mut wm: AgentWmState, worlds: Vec<ControlWorldInfo>, p
 priv fn save_agent_grants(mut q: PermissionHudQueue, worlds: Vec<ControlWorldInfo>) needs { std.sys.Fs } fails { std.sys.IoError } {
     if !q.changed || q.store.is_empty() { return }
     let grants: Vec<DurableGrant> = []
+    // The approvals of a World that is not configured now stay for its return.
+    let saved: Option<Vec<DurableGrant>> = try { std.json.decode<Vec<DurableGrant>>(std.sys.Fs.read_text(q.store)?)? }
+    for grant in saved ?? [] { if !(worlds.any { w => w.socket_path == grant.socket }) { grants.push(grant.clone()) } }
     for req in q.always {
         let .Some(w) = worlds.find({ world => world.world_id == req.world_id.raw }) else { continue }
         grants.push(DurableGrant { socket: w.socket_path.clone(), app: req.app_id.clone(), verb: "${req.action}" })

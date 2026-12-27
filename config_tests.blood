@@ -227,3 +227,26 @@ test "agent worlds parse TOML and repeatable desktop and KMS socket arguments" {
     let .Some(k) = kms_args(["--kms", "--agent-socket", "a", "--agent-socket", "b"]) else { assert false; return }
     assert k.desktop.agent_socket == .Some("a") && k.desktop.more_agent_sockets == ["b"]
 }
+
+test "a repeated agent socket name is refused on the command line of either runtime" {
+    for repeated in [["a", "a", "b"], ["a", "b", "a"], ["b", "a", "a"]] {
+        let args: Vec<str> = ["--kms"]
+        for name in repeated { args.push("--agent-socket"); args.push(name.clone()) }
+        assert kms_args(args).is_none()
+        for mode in ["--nested", "--headless"] {
+            args[0] = mode.clone()
+            assert runtime_args(args).is_none()
+        }
+    }
+}
+
+test "every agent socket is checked against the host session, on the command line and in TOML" {
+    assert reserved_name(["a", "/run/user/1000/wayland-1", "b"]) == .Some("/run/user/1000/wayland-1")
+    assert reserved_name(["a", "wayland-10", "b"]).is_none()
+    let toml = parse_bleed_config("[agents]\nenabled = true\nworlds = ['a', 'wayland-1']")?
+    assert reserved_name(toml.agents.sockets) == .Some("wayland-1")
+    // The command line comes before the TOML, and neither counts while agents are off.
+    let cli = RuntimeConfig { agent_socket: .Some("x"), more_agent_sockets: ["y"] }
+    assert agent_names(cli, toml.agents) == ["x", "y"] && agent_names(RuntimeConfig {}, toml.agents) == ["a", "wayland-1"]
+    assert agent_names(cli, AgentsConfig {}).is_empty() && agent_names(RuntimeConfig {}, AgentsConfig { enabled: true }) == ["bleed-agent-1"]
+}

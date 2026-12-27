@@ -14,7 +14,7 @@ priv fn kms_test_monitor(dp: bool) -> ConnectorState {
         connected: true, modes: [mode], fourcc: bwl.DRM_FORMAT_XRGB8888, scanout_modifiers: [0x0300000000606014] }
 }
 
-priv layer Display.KmsTest(dual: bool): Display {
+pub layer Display.KmsTest(dual: bool): Display {
     fn enumerate_connectors(device: DrmDevice, gpu_id: GpuIdentity) -> Vec<ConnectorState> {
         let rows: Vec<ConnectorState> = [kms_test_monitor(true)]
         if dual { rows.push(kms_test_monitor(false)) }
@@ -29,7 +29,7 @@ priv layer Display.KmsTest(dual: bool): Display {
     fn negotiate_modifiers(plane: Vec<u64>, color_attachments: Vec<u64>) -> Vec<u64> { negotiate_modifiers(plane, color_attachments) }
 }
 
-priv layer KmsIo.Scripted: KmsIo {
+pub layer KmsIo.Scripted: KmsIo {
     fn arm(fd: i32, restarting: bool) fails { SessionError } {
         if fd < 101 || restarting != (fd > 101) { fail .DeviceOpenDenied }
     }
@@ -57,6 +57,10 @@ test "KMS CLI selects PCI and refuses host socket aliases before startup" {
     for flag in ["--socket", "--agent-socket", "--control-socket"] {
         assert kms_args(["--kms", flag.clone(), "wayland-1"]).is_none()
         assert kms_args(["--kms", flag.clone(), "/run/user/1000/wayland-1"]).is_none()
+    }
+    for name in ["wayland-1", "/run/user/1000/wayland-1"] {
+        assert kms_args(["--kms", "--agent-socket", "a", "--agent-socket", name.clone()]).is_none()
+        assert kms_args(["--kms", "--agent-socket", "a", "--agent-socket", "b", "--agent-socket", name.clone()]).is_none()
     }
     assert kms_args(["--kms", "--pci", "card2"]).is_none()
     assert kms_args(["--kms", "--watchdog-ms", "0"]).is_none()
@@ -327,6 +331,28 @@ test "KMS reload with a mode the monitor lacks keeps the running config and rais
             assert service_tick(mut r, [], mut poller)
             assert r.config_error.is_none() && r.config.binds[0].chord.key == "b" && r.layout.outputs[0].scale_x120 == 240
             kms_pause(mut k)?
+        }
+    } }
+}
+
+@timeout(secs: 60)
+test "Live wait_handoff over the KMS control socket wakes on release, timeout, last window, client death and hangup" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+            check_handoff_socket(handle, true)?
+        }
+    } }
+}
+
+@timeout(secs: 60)
+test "Live KMS rehome round-trips keep floating, pinned, rectangle and the previous floating focus" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+            for robot_floats in [false, true] { check_float_rehome(handle, true, robot_floats)? }
         }
     } }
 }

@@ -35,6 +35,10 @@ priv struct LiveWindow {
     priv damage_seq: u64 = 0
     priv damage_at: u64 = 0
     priv history: Vec<DamageRecord> = []
+    /// Set when it leaves the Human World, for its return.
+    priv place: Option<HumanPlace> = .None
+    /// Who had the Human's focus when it came from an Agent World.
+    priv return_focus: Option<WinId> = .None
 }
 
 @derive(Copy)
@@ -63,6 +67,8 @@ pub linear struct BleedRuntime {
     priv on_demand_layer: Option<bwl.SurfaceId> = .None
     /// Keys the nested host holds down. A second press of one is its repeat.
     priv host_keys: Vec<u32> = []
+    /// Modifier keycodes currently held by synthetic control/agent input, per World.
+    priv synth_mods: Map<u64, Vec<u32>> = Map.new()
     /// What KMS drives, for a config reload to check modes against.
     priv connectors: Vec<ConnectorState> = []
     priv config: BleedConfig
@@ -191,6 +197,28 @@ priv fn rule_properties(rules: Vec<WindowRule>, info: WindowMatchInfo) -> (bool,
     (floating, pinned, blocked)
 }
 
+/// Where a window with a floating rule opens: the middle half of the output.
+priv fn rule_float(o: OutputState, win_id: WinId, pinned: bool) -> FloatingWindow {
+    FloatingWindow { win_id, output_id: o.id, workspace_id: if pinned { .None } else { .Some(o.workspaces[o.active_workspace].id) }, pinned,
+        rect: PixelRect { x: (o.width / 4).to_i32(), y: (o.height / 4).to_i32(), w: std.num.max(1, o.width / 2), h: std.num.max(1, o.height / 2) } }
+}
+
+/// The output that shows a window of the Human World, tiled or floating.
+priv fn human_output_name(r: BleedRuntime, id: WinId) -> Option<str> {
+    if find_window(r.layout, id) is .Some(p) { return .Some(r.layout.outputs[p.output].name.clone()) }
+    let .Some(f) = r.floats.windows.find({ w => w.win_id == id }) else { return .None }
+    for o in r.layout.outputs { if o.id == f.output_id { return .Some(o.name.clone()) } }
+    .None
+}
+
+/// Captures also consult the layout's copy of the redaction flags.
+priv fn sync_block_out(mut r: BleedRuntime, id: WinId) {
+    let .Some(p) = find_window(r.layout, id) else { return }
+    for w in r.windows {
+        if w.id == id { r.layout.outputs[p.output].workspaces[p.workspace].columns[p.column].windows[p.slot].block_out = w.blocked.clone() }
+    }
+}
+
 priv fn refresh_rules(mut r: BleedRuntime, surface: bwl.SurfaceId, title: Option<str>, app: Option<str>) needs { bwl.SocketIo } {
     let id = WinId { raw: surface.raw }
     let .Some(i) = r.windows.find_index({ w => w.id == id }) else { return }
@@ -200,7 +228,7 @@ priv fn refresh_rules(mut r: BleedRuntime, surface: bwl.SurfaceId, title: Option
     if app is .Some(value) { info.app_id = value.clone() }
     let world = r.windows[i].world
     if world != 1 { info.output_name = "AGENT-${world - 1}" }
-    else if (try window_path(r.layout, id)) is .Ok(path) { info.output_name = r.layout.outputs[path.output].name.clone() }
+    else if human_output_name(r, id) is .Some(name) { info.output_name = name.clone() }
     let (floating, pinned, blocked) = rule_properties(r.config.window_rules, info)
     r.windows[i].blocked = move blocked
     r.windows[i].info = move info
@@ -214,6 +242,7 @@ priv fn refresh_rules(mut r: BleedRuntime, surface: bwl.SurfaceId, title: Option
         r.floats.toggle_pinned(r.layout, id, kms_ws(r.layout)) ?? ()
         if r.kms_mode { rehome_kms(mut r, .None) ?? () } else { r.reflow() ?? () }
     }
+    sync_block_out(mut r, id)
 }
 
 priv fn BleedRuntime.map_surface(mut r: BleedRuntime, surface: bwl.SurfaceId, client: bwl.ClientId, app_id: str, title: str)
@@ -227,13 +256,7 @@ priv fn BleedRuntime.map_surface(mut r: BleedRuntime, surface: bwl.SurfaceId, cl
     let rect = PixelRect { x: 0, y: 0, w: 0, h: 0 }
     if home == HUMAN {
         if floating {
-            let w = r.layout.outputs[0].width
-            let h = r.layout.outputs[0].height
-            let ws = active_ws(r.layout)
-            r.floats.add_floating(r.layout, FloatingWindow {
-                win_id: id, output_id: DESKTOP, workspace_id: if pinned { .None } else { .Some(ws) }, pinned,
-                rect: PixelRect { x: (w / 4).to_i32(), y: (h / 4).to_i32(), w: std.num.max(1, w / 2), h: std.num.max(1, h / 2) },
-            })?
+            r.floats.add_floating(r.layout, rule_float(r.layout.outputs[0], id, pinned))?
         } else {
             let _ = r.layout.map_window_with_rules(DESKTOP, id, info, r.config.window_rules, .Proportion { ratio: 0.5 })?
         }
@@ -248,13 +271,14 @@ priv fn BleedRuntime.map_surface(mut r: BleedRuntime, surface: bwl.SurfaceId, cl
     if home == HUMAN { r.select_window(id)? }
 }
 
-priv fn BleedRuntime.unmap_surface(mut r: BleedRuntime, surface: bwl.SurfaceId) needs { Renderer, bwl.SocketIo } {
+priv fn BleedRuntime.unmap_surface(mut r: BleedRuntime, surface: bwl.SurfaceId, client: bwl.ClientId) needs { Renderer, bwl.SocketIo } {
     let id = WinId { raw: surface.raw }
     let .Some(i) = r.windows.find_index({ w => w.id == id }) else { return }
     let world = r.windows[i].world
     let buffer = r.windows[i].buffer
     if buffer != 0 && buffer < GPU_BASE { retire_texture(mut r.renderer, buffer) ?? () }
     r.windows.retain { w => w.id != id }
+    agent_window_closed(mut r, ClientId { raw: client.raw }, id)
     r.record(.WindowUnmapped { win_id: id.raw, world_id: world })
     if world == 1 {
         if r.is_float(id) { r.floats.remove_floating(r.layout, id) ?? () } else { r.layout.unmap_window(id) ?? () }
@@ -513,6 +537,29 @@ priv fn select_target(mut r: BleedRuntime, id: WinId, kms: bool) needs { bwl.Soc
     }
 }
 
+priv fn modifier_bit(keycode: u32) -> u32 {
+    match keycode {
+        42 | 54 => 1u32
+        29 | 97 => 4u32
+        56 | 100 => 8u32
+        125 | 126 => 64u32
+        _ => 0u32
+    }
+}
+
+priv fn inject_synthetic_key(mut r: BleedRuntime, world: u64, surface: bwl.SurfaceId, time: u32, keycode: u32, pressed: bool)
+    needs { bwl.SocketIo } fails { bwl.CompositorError } {
+    r.c.inject_key(surface, time, keycode, pressed)?
+    if modifier_bit(keycode) == 0 { return }
+    let keys = r.synth_mods.get_cloned(world) ?? []
+    if pressed { if !keys.contains(keycode) { keys.push(keycode) } }
+    else { keys.retain { k => k != keycode } }
+    let depressed: u32 = 0
+    for k in keys { depressed = depressed | modifier_bit(k) }
+    if keys.is_empty() { r.synth_mods.remove(world) } else { r.synth_mods.insert(world, move keys) }
+    r.c.inject_modifiers(surface, bwl.ModifierState { depressed, latched: 0, locked: 0, group: 0 })?
+}
+
 /// Pin a guarded human batch to its surface. Global hit testing would otherwise
 /// redirect a button to the overview, a HUD button or an overlapping client.
 priv fn human_target_input(mut r: BleedRuntime, id: WinId, rect: PixelRect, req: ControlInputRequest, local: bool, kms: bool)
@@ -530,7 +577,7 @@ priv fn human_target_input(mut r: BleedRuntime, id: WinId, rect: PixelRect, req:
     try {
         match req {
             .Pause { .. } => (),
-            .Key { keycode, pressed, .. } => r.c.inject_key(surface, time, keycode, pressed)?,
+            .Key { keycode, pressed, .. } => inject_synthetic_key(mut r, 1, surface, time, keycode, pressed)?,
             .Text { text, .. } => { if !r.c.inject_text(surface, text)? { fail ControlError.InvalidParams { detail: "text input not active" } } }
             .PointerMotion { .. } => r.c.inject_pointer_move(surface, time, sx, sy)?,
             .PointerButton { button, pressed, .. } => r.c.inject_pointer_button(surface, time, button, pressed, sx, sy)?,
@@ -702,7 +749,8 @@ priv fn desktop_pump(mut r: BleedRuntime, mut poller: std.sys.Poller, raw: u64) 
             }
             .WindowTitleChanged { surface, title } => refresh_rules(mut r, surface, .Some(title.clone()), .None),
             .WindowAppIdChanged { surface, app_id } => refresh_rules(mut r, surface, .None, .Some(app_id.clone())),
-            .WindowUnmapped { surface, .. } => r.unmap_surface(surface),
+            .WindowUnmapped { surface, client } => r.unmap_surface(surface, client),
+            .ClientDisconnected { client } => abandon_client(mut r, ClientId { raw: client.raw }),
             .External { event: poll } => {
                 if poll.token == HOST_TOKEN {
                     ready = bwl.ClientPollReady { readable: poll.readable, writable: poll.writable, hangup: poll.error || poll.hangup }
@@ -997,7 +1045,7 @@ priv fn close_peer(move peer: ControlPeer, mut r: BleedRuntime) needs { std.sys.
     std.sys.Net.close_quiet(move fd)
 }
 
-priv fn BleedRuntime.controls(mut r: BleedRuntime, listener: std.os.Fd, mut peers: Vec<ControlPeer>)
+priv fn desktop_controls(mut r: BleedRuntime, listener: std.os.Fd, mut peers: Vec<ControlPeer>)
     needs { std.sys.Net, Renderer, BleedVk, bwl.SocketIo, bwl.ScmSys, std.sys.Env, std.sys.Process } {
     for _ in 0..32 {
         let fd = std.sys.Net.accept_nonblocking(listener) catch { std.sys.IoError { .. } => break }
@@ -1046,6 +1094,7 @@ priv fn start_runtime(cfg: RuntimeConfig, handle: RendererHandle, mut poller: st
         DesktopServices.watch(path, mut watchers, mut poller)?
         if cfg.config_path.is_some() || std.sys.Fs.exists(path)? { config = parse_bleed_config(std.sys.Fs.read_text(path)?)? }
     }
+    if reserved_name(config.agents.sockets) is .Some(name) { fail ConfigError { path: "agents.worlds", message: "reserved socket '$name'" } }
     let layout = LayoutState.new()
     for i in 0..cfg.outputs {
         let id = i + 1
@@ -1066,7 +1115,7 @@ priv fn start_runtime(cfg: RuntimeConfig, handle: RendererHandle, mut poller: st
     let worlds: Vec<ControlWorldInfo> = [ControlWorldInfo { world_id: 1, kind: "Human", socket_path: human, window_count: 0 }]
     let agents = AgentWmState {}
     if config.agents.enabled {
-        open_agent_worlds(cfg, config.agents.sockets, dir, mut c, mut poller, mut worlds, mut agents)?
+        open_agent_worlds(cfg, config.agents, dir, mut c, mut poller, mut worlds, mut agents)?
         if config_file(cfg) is .Some(path) { load_agent_grants(mut agents, worlds, path) }
     }
     let spring = motion.Spring { duration: 0.26, bounce: 0.0 }
@@ -1116,13 +1165,13 @@ priv fn drive_desktop(cfg: RuntimeConfig, handle: RendererHandle, signals: std.s
             for event in host_events { desktop_host_event(mut r, event) }
         }
         if r.done { break }
-        sync_agent_worlds(mut r, cfg, dir, mut poller, mut agent_sockets, mut peers)?
+        sync_agent_worlds(mut r, cfg, dir, mut poller, mut agent_sockets, mut peers)
         if r.config.agents.enabled {
             accept_agents(agent_sockets, mut peers)
             agent_batches(mut r)
         }
         deliver_handoffs(mut r)
-        r.controls(listener, mut peers)
+        desktop_controls(mut r, listener, mut peers)
         if cfg.max_frames.is_some() { r.dirty = true }
         let before = r.seq
         if desktop_render(mut r, mut poller, handle.raw(), cfg.nested)? is .Some(canvas) {
@@ -1294,7 +1343,13 @@ priv fn live_control(mut r: BleedRuntime, req: jsonrpc.Request, mut out: std.byt
                 let p: RpcTakeover = control_params(req)?
                 (p.client_id, .None)
             }
-            let .Some(win) = r.windows.find({ w => agent_client(r, w.id) == .Some(ClientId { raw: client }) }) else {
+            let found = r.windows.find({ w => agent_client(r, w.id) == .Some(ClientId { raw: client }) })
+            if found.is_none() && caller == 1 && req.method == "release" && r.agents.controller.state.is_client_locked(ClientId { raw: client }) {
+                abandon_client(mut r, ClientId { raw: client })
+                jsonrpc.encode_result_null_into(req.id, mut out)
+                return true
+            }
+            let .Some(win) = found else {
                 fail .InvalidParams { detail: "unknown client" }
             }
             if caller != 1 {
@@ -1326,6 +1381,7 @@ priv fn start_job(mut r: BleedRuntime, req: jsonrpc.Request, kms: bool) -> Optio
     needs { Renderer, BleedVk } fails { ControlError } {
     match req.method {
         "wait_handoff" => {
+            if !r.config.agents.enabled { fail .InvalidParams { detail: "agents disabled" } }
             let p: HandoffRequest = control_params(req)?
             let .Some(client) = agent_client(r, WinId { raw: p.win_id }) else { fail .UnknownWindow { win_id: p.win_id } }
             if r.agents.caller != 1 && r.c.client_world(bwl.ClientId { raw: client.raw }) != .Some(bwl.WorldId { raw: r.agents.caller }) {
@@ -1378,7 +1434,8 @@ priv fn release_batch(mut r: BleedRuntime, mut slot: Option<HeldInput>) needs { 
     let surface = surface_of(h.surface)
     if agent_client(r, h.surface) != .Some(h.client) { return }
     if r.agents.controller.state.is_client_locked(h.client) { return } // takeover already released the seat
-    for key in h.keys { r.c.inject_key(surface, time, key, false) ?? () }
+    let world_id = match r.c.client_world(bwl.ClientId { raw: h.client.raw }) { .Some(w) => w.raw, .None => 1 }
+    for key in h.keys { inject_synthetic_key(mut r, world_id, surface, time, key, false) ?? () }
     if !h.buttons.is_empty() && r.c.client_world(bwl.ClientId { raw: h.client.raw }) is .Some(world) { r.c.cancel_drag(world) }
     for button in h.buttons { r.c.inject_pointer_button(surface, time, button, false, bwl.Fixed { raw: 0 }, bwl.Fixed { raw: 0 }) ?? () }
     for item in mut r.agents.controller.held {
