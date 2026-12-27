@@ -3,7 +3,7 @@ namespace bleed
 pub fn plan_frame(input: FramePlanInput) -> FrameGraph {
     let layer = input.layer
     let canonical = input.tap == .Canonical || (layer is .Some(k) && k.redaction.is_some())
-    let sink = if canonical { ColorDesc {} } else { input.sink_color }
+    let sink = if canonical { ColorDesc {} } else { input.sink_color.clone() }
     let blur = if canonical { KawaseBlurParams {} } else { input.blur }
     blur.passes = std.num.clamp(blur.passes, 1, 8)
     let decor: Option<SdfDecorStyle> = if canonical || input.opaque_fullscreen { .None } else { input.decor }
@@ -15,12 +15,14 @@ pub fn plan_frame(input: FramePlanInput) -> FrameGraph {
     let user = !canonical && input.user
     let view_item: Option<LayerView> = if canonical { .None } else { input.view }
     let spectacle = !canonical && (input.transform_3d || input.warp || input.screen_post)
+    let linear = input.blend == .Linear || !input.surface_colors.is_empty() || input.source_color != ColorDesc {} || sink != ColorDesc {}
     let composed = blur.enabled || (!canonical && input.backdrop) || user || decor.is_some() || layer.is_some() ||
-        !views.is_empty() || !decor_items.is_empty() || view_item.is_some() || input.blend != .Legacy || input.source_color != sink || sink != ColorDesc {}
+        !views.is_empty() || !decor_items.is_empty() || view_item.is_some() || linear
     let tier: RenderTier = if spectacle { .Tier3Spectacle } else if composed { .Tier2Composed }
         else if !canonical && input.opaque_fullscreen && input.surfaces == 1 && !input.hud { .Tier0DirectScanout }
         else { .Tier1Flat }
-    FrameGraph { tier, tap: if canonical { .Canonical } else { .Presented }, sink, blur, blur_z: input.blur_z,
+    FrameGraph { tier, blend: if linear { .Linear } else { .Legacy }, source_color: input.source_color.clone(),
+        surface_colors: input.surface_colors.clone(), tap: if canonical { .Canonical } else { .Presented }, sink, blur, blur_z: input.blur_z,
         blur_rect: if canonical { .None } else { input.blur_rect }, blur_rects, decor_items, views, decor, decor_z: input.decor_z, user,
         redact: if canonical || input.redaction.is_some() { input.block_out.clone() } else { [] }, layer,
         mip_levels: std.num.min(input.mip_levels, 16), view: view_item }
@@ -65,12 +67,33 @@ priv fn surface_blur(c: bwl.Compositor, surface: bwl.SurfaceId, rect: PixelRect,
     true
 }
 
+priv fn surface_desc(desc: bwl.SurfaceColorDesc) -> ColorDesc {
+    let primaries: ColorPrimaries = match desc.primaries {
+        .Srgb => .Srgb, .DisplayP3 => .DisplayP3, .Bt2020 => .Bt2020,
+        .Custom { rx,ry,gx,gy,bx,by,wx,wy } => .Custom([rx.to_f32()/1000000.0,ry.to_f32()/1000000.0,
+            gx.to_f32()/1000000.0,gy.to_f32()/1000000.0,bx.to_f32()/1000000.0,by.to_f32()/1000000.0,
+            wx.to_f32()/1000000.0,wy.to_f32()/1000000.0]),
+    }
+    let transfer: TransferFn = match desc.transfer {
+        .Srgb | .ExtSrgb => .Srgb, .Linear => .ExtLinear, .St2084Pq => .Pq, .Hlg => .Hlg,
+        .Gamma22 => .Gamma22, .Power(g) => .Power(g.to_f32()/10000.0),
+    }
+    let peak = if desc.mastering is .Some(m) && m.max_cll != 0 { m.max_cll } else { desc.max_lum }
+    ColorDesc { primaries,transfer,min_nits: desc.min_lum.to_f32()/10000.0,max_nits: peak.to_f32(),ref_nits: desc.ref_lum.to_f32() }
+}
+priv fn plan_surface_color(c: bwl.Compositor, surface: bwl.SurfaceId, z: u32, mut plan: FramePlanInput) {
+    if c.surface_color_desc(surface) is .Some(desc) {
+        let color = surface_desc(desc)
+        if (color != ColorDesc {}) { plan.surface_colors.push((z,move color)) }
+    }
+}
 priv fn build_frame_plan(r: BleedRuntime, scene: BuiltScene, tap: CaptureTap, redaction: Option<BlockOut>, move views: Vec<LayerView>) -> FramePlanInput {
     let d: view DecorationConfig = r.config.decoration
     let plan = FramePlanInput { tap, redaction, surfaces: scene.draws.header.quad_count, hud: scene.hud || !scene.portals.is_empty(), views, blur: d.blur }
     plan.blur.enabled = false
     for w in scene.windows {
         if w.redacted { plan.block_out.push(w.z); continue }
+        plan_surface_color(r.c,surface_of(w.win_id),w.z,mut plan)
         if tap == .Canonical { continue }
         if w.fullscreen && w.opacity == 255 { plan.opaque_fullscreen = true }
         else if has_sdf(d) || (r.shader_gen.is_some() && r.config.shader.slot == .Decoration) {
@@ -79,8 +102,9 @@ priv fn build_frame_plan(r: BleedRuntime, scene: BuiltScene, tap: CaptureTap, re
         let requested = d.client_blur && surface_blur(r.c,surface_of(w.win_id),w.rect,w.z,mut plan)
         if !requested && d.blur.enabled && w.opacity < 255 { plan.blur_rects.push((w.z,w.rect)) }
     }
-    if tap == .Presented && d.client_blur {
-        for (z,surface,rect) in scene.shells { let _ = surface_blur(r.c,surface,rect,z,mut plan) }
+    for (z,surface,rect) in scene.shells {
+        plan_surface_color(r.c,surface,z,mut plan)
+        if tap == .Presented && d.client_blur { let _ = surface_blur(r.c,surface,rect,z,mut plan) }
     }
     if redaction.is_some() {
         for item in scene.draws.rects {

@@ -1,0 +1,338 @@
+namespace bleed
+
+priv const IDENTITY_RGB: [f32; 9] = [1.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,1.0]
+
+@derive(Copy, std.Eq, std.Show)
+priv enum ColorError { InvalidPrimaries, InvalidProfile }
+
+/// Row-major throughout. RGB xy pairs, then white xy.
+priv fn chroma(p: ColorPrimaries) -> [f32; 8] {
+    match p {
+        .Srgb => [0.64,0.33,0.30,0.60,0.15,0.06,0.3127,0.3290],
+        .DisplayP3 => [0.68,0.32,0.265,0.69,0.15,0.06,0.3127,0.3290],
+        .Bt2020 => [0.708,0.292,0.170,0.797,0.131,0.046,0.3127,0.3290],
+        .Custom(xy) => xy,
+    }
+}
+priv fn color_mul(a: [f32; 9], b: [f32; 9]) -> [f32; 9] {
+    let m = IDENTITY_RGB
+    for i in 0..9 {
+        let j = (i / 3) * 3
+        let k = i % 3
+        m[i] = a[j]*b[k]+a[j+1]*b[k+3]+a[j+2]*b[k+6]
+    }
+    m
+}
+priv fn color_inverse(m: [f32; 9]) -> [f32; 9] fails { ColorError } {
+    let r = IDENTITY_RGB
+    for i in 0..9 {
+        let x = (i/3+1)%3
+        let y = ((i+1)%3)*3
+        let u = (x+1)%3
+        let v = (y+3)%9
+        r[i] = m[y+x]*m[v+u]-m[y+u]*m[v+x]
+    }
+    let det = m[0]*r[0]+m[1]*r[3]+m[2]*r[6]
+    if !det.is_finite() || det.abs() < 0.0000001 { fail .InvalidPrimaries }
+    for i in 0..9 { r[i] /= det }
+    r
+}
+priv fn color_apply(m: [f32; 9], rgb: [f32; 3]) -> [f32; 3] {
+    [m[0]*rgb[0]+m[1]*rgb[1]+m[2]*rgb[2], m[3]*rgb[0]+m[4]*rgb[1]+m[5]*rgb[2], m[6]*rgb[0]+m[7]*rgb[1]+m[8]*rgb[2]]
+}
+priv fn rgb_xyz(p: ColorPrimaries) -> ([f32; 9],[f32; 3]) fails { ColorError } {
+    let a = chroma(p)
+    if a[7] <= 0.0 { fail .InvalidPrimaries }
+    let w: [f32; 3] = [a[6]/a[7],1.0,(1.0-a[6]-a[7])/a[7]]
+    let m = IDENTITY_RGB
+    for i in 0..3 {
+        m[i] = a[i*2]
+        m[i+3] = a[i*2+1]
+        m[i+6] = 1.0-a[i*2]-a[i*2+1]
+    }
+    let scale = color_apply(color_inverse(m)?,w)
+    for i in 0..9 { m[i] *= scale[i%3] }
+    (m,w)
+}
+priv fn primaries_matrix(src: ColorPrimaries, dst: ColorPrimaries) -> [f32; 9] fails { ColorError } {
+    let (a,wa) = rgb_xyz(src)?
+    let (b,wb) = rgb_xyz(dst)?
+    let bradford: [f32; 9] = [0.8951,0.2664,-0.1614,-0.7502,1.7135,0.0367,0.0389,-0.0685,1.0296]
+    if wa != wb {
+        let sa = color_apply(bradford,wa)
+        let sb = color_apply(bradford,wb)
+        let diagonal = IDENTITY_RGB
+        for i in 0..3 { diagonal[i*4] = sb[i]/sa[i] }
+        a = color_mul(color_inverse(bradford)?, color_mul(diagonal,color_mul(bradford,a)))
+    }
+    let m = color_mul(color_inverse(b)?,a)
+    for i in 0..9 { if !m[i].is_finite() { fail .InvalidPrimaries } }
+    m
+}
+
+/// Normalized linear light; 1 means 10,000 cd/m² for ST 2084. HLG uses
+/// the ARIB B67 scene curve, not a display-specific system gamma.
+priv fn eotf(tf: TransferFn, x: f64) -> f64 {
+    match tf {
+        .Linear | .ExtLinear => x,
+        .Srgb => if x <= 0.04045 { x/12.92 } else { ((x+0.055)/1.055).pow(2.4) },
+        .Gamma22 => x.pow(2.2),
+        .Power(g) => x.pow(g.to_f64()),
+        .Pq => {
+            let y = x.clamp(0.0,1.0).pow(32.0/2523.0)
+            ((y-3424.0/4096.0).max(0.0)/(2413.0/128.0-2392.0/128.0*y)).pow(16384.0/2610.0)
+        },
+        .Hlg => if x <= 0.5 { x*x/3.0 } else { (((x-0.55991073)/0.17883277).exp()+0.28466892)/12.0 },
+    }
+}
+priv fn oetf(tf: TransferFn, x: f64) -> f64 {
+    match tf {
+        .Linear | .ExtLinear => x,
+        .Srgb => if x <= 0.0031308 { x*12.92 } else { 1.055*x.pow(1.0/2.4)-0.055 },
+        .Gamma22 => x.pow(1.0/2.2),
+        .Power(g) => x.pow(1.0/g.to_f64()),
+        .Pq => {
+            let y = x.clamp(0.0,1.0).pow(2610.0/16384.0)
+            ((3424.0/4096.0+2413.0/128.0*y)/(1.0+2392.0/128.0*y)).pow(2523.0/32.0)
+        },
+        .Hlg => if x <= 1.0/12.0 { (3.0*x).sqrt() } else { 0.17883277*(12.0*x-0.28466892).ln()+0.55991073 },
+    }
+}
+
+/// BT.2390 zero black offset, in absolute PQ coordinates. The standard
+/// knee is raised to protect paper white when it fits. If that would make
+/// the Hermite overshoot, shorten its span (unit slope, flat endpoint).
+priv fn eetf_knee(src: f64, dst: f64, white: f64) -> [f64; 3] {
+    let hi = oetf(.Pq,src/10000.0)
+    let peak = oetf(.Pq,dst/10000.0)
+    let knee = (1.5*peak-0.5*hi).max(0.0)
+    if white < dst { knee = knee.max(oetf(.Pq,white/10000.0)) }
+    [knee,peak,(hi-knee).min(3.0*(peak-knee))]
+}
+priv fn bt2390(nits: f64, src: f64, dst: f64, white: f64) -> f64 {
+    if src <= dst { return nits }
+    if nits >= src { return dst }
+    let p = eetf_knee(src,dst,white)
+    let x = oetf(.Pq,nits/10000.0)
+    if x <= p[0] { return nits }
+    if x >= p[0]+p[2] { return dst }
+    let t = (x-p[0])/p[2]
+    let y = p[0]+(p[1]-p[0])*t*t*(3.0-2.0*t)+p[2]*t*(1.0-t)*(1.0-t)
+    (10000.0*eotf(.Pq,y)).min(dst)
+}
+
+/// Smooth reciprocal-temperature gains, normalized to D65.
+priv fn kelvin_gain(kelvin: u32) -> [f32; 3] {
+    let k = std.num.clamp(kelvin,2000,10000).to_f32()
+    let t = k/6500.0
+    if k <= 6500.0 { [1.0,t.sqrt(),t*t] } else { [1.0/t,1.0/t.sqrt(),1.0] }
+}
+priv fn night_lut(kelvin: u32, count: u32) -> Vec<GammaLutEntry> {
+    let g = kelvin_gain(kelvin)
+    let lut: Vec<GammaLutEntry> = []
+    if count < 2 { return lut }
+    for i in 0..count.to_u64() {
+        let x = i.to_f32()*65535.0/(count-1).to_f32()
+        lut.push(GammaLutEntry { red: (x*g[0]+0.5).to_u16(), green: (x*g[1]+0.5).to_u16(), blue: (x*g[2]+0.5).to_u16() })
+    }
+    lut
+}
+priv fn encode_hdr_cursor_rgba8(pixels: [u8], sdr_white_nits: f32, output: ColorDesc) -> Vec<u8> fails { ColorError } {
+    let matrix = primaries_matrix(.Srgb,output.primaries)?
+    let scale = if output.transfer == .Pq { sdr_white_nits.to_f64()/10000.0 } else { 1.0 }
+    let result: Vec<u8> = []
+    for i in 0..pixels.len()/4 {
+        let a = pixels[4*i+3]
+        let alpha = std.num.max(a,1).to_f64()
+        let rgb: [f32; 3] = [0.0,0.0,0.0]
+        for j in 0..3 { rgb[j] = eotf(.Srgb,pixels[i*4+j].to_f64()/alpha).to_f32() }
+        let out = color_apply(matrix,rgb)
+        for j in 0..3 {
+            let x = oetf(output.transfer,out[j].to_f64().clamp(0.0,1.0)*scale)
+            let bias: f64 = if output.transfer == .Pq { 0.0 } else { 0.5 }
+            result.push((x*a.to_f64()+bias).clamp(0.0,255.0).to_u8())
+        }
+        result.push(a)
+    }
+    result
+}
+
+/// Bidirectional ICC RGB transforms. Last CLUT index fastest; B2A is
+/// distinct from A2B, not the same table in reverse order.
+priv struct IccTransform {
+    priv matrix: [f32; 9] = IDENTITY_RGB
+    priv bias: [f32; 3] = [0.0,0.0,0.0]
+    priv input: Vec<Vec<f32>> = []
+    priv middle: Vec<Vec<f32>> = []
+    priv output: Vec<Vec<f32>> = []
+    priv grid: [u8; 3] = [0,0,0]
+    priv clut: Vec<f32> = []
+}
+priv struct IccProfile {
+    priv matrix: [f32; 9] = IDENTITY_RGB
+    priv white: [f32; 3] = [0.9642,1.0,0.8249]
+    priv chad: [f32; 9] = IDENTITY_RGB
+    priv trc: Vec<Vec<f32>> = [[],[],[]]
+    priv a2b: Option<IccTransform> = .None
+    priv b2a: Option<IccTransform> = .None
+}
+
+/// Widen every length before arithmetic, even on malformed 32-bit offsets.
+priv fn icc16(b: [u8], i: u64) -> u64 { b[i].to_u64()*256+b[i+1].to_u64() }
+priv fn icc32(b: [u8], i: u64) -> u64 { icc16(b,i)*65536+icc16(b,i+2) }
+priv fn fixed16(b: [u8], i: u64) -> f64 {
+    let x = icc32(b,i).to_f64()
+    if x >= 2147483648.0 { x -= 4294967296.0 }
+    x/65536.0
+}
+priv fn icc_is(b: [u8], i: u64, sig: str) -> bool {
+    for j in 0..4 { if b[i+j] != sig.byte(j) { return false } }
+    true
+}
+priv fn icc_curve(b: [u8], mut out: Vec<f32>) -> u64 fails { ColorError } {
+    if b.len() < 12 { fail .InvalidProfile }
+    let size: u64 = 12
+    let n: u64 = 0
+    let p: [f64; 7] = [1.0,1.0,0.0,0.0,0.0,0.0,0.0]
+    if icc_is(b,0,"curv") {
+        n = icc32(b,8)
+        size += n*2
+        if size > b.len() { fail .InvalidProfile }
+        if n == 1 { p[0] = icc16(b,12).to_f64()/256.0 }
+    } else if icc_is(b,0,"para") {
+        let kind = icc16(b,8)
+        let count: u64 = match kind { 0 => 1, 1 => 3, 2 => 4, 3 => 5, 4 => 7, _ => fail .InvalidProfile }
+        size += count*4
+        if size > b.len() { fail .InvalidProfile }
+        for i in 0..count { p[i] = fixed16(b,12+i*4) }
+        if kind == 1 || kind == 2 {
+            if p[1] == 0.0 { fail .InvalidProfile }
+            p[4] = -p[2]/p[1]
+            p[5] = p[3]
+            p[6] = p[3]
+            p[3] = 0.0
+        }
+    } else { fail .InvalidProfile }
+    if p[0] <= 0.0 { fail .InvalidProfile }
+    for i in 0..1024 {
+        let x = i.to_f64()/1023.0
+        let y = if n > 1 {
+            let pos = x*(n-1).to_f64()
+            let j = std.num.min(pos.to_u64(),n-2)
+            let a = icc16(b,12+j*2).to_f64()
+            let z = icc16(b,14+j*2).to_f64()
+            (a+(z-a)*(pos-j.to_f64()))/65535.0
+        } else if x < p[4] { p[3]*x+p[6] } else { (p[1]*x+p[2]).max(0.0).pow(p[0])+p[5] }
+        if !y.to_f32().is_finite() { fail .InvalidProfile }
+        out.push(y.to_f32())
+    }
+    size
+}
+priv fn icc_samples(b: [u8], at: u64, n: u64, step: u64) -> Vec<f32> fails { ColorError } {
+    if (step != 1 && step != 2) || at+n*step > b.len() { fail .InvalidProfile }
+    let v = Vec.with_capacity<f32>(n)
+    for i in 0..n {
+        v.push(if step == 1 { b[at+i].to_f32()/255.0 } else { icc16(b,at+i*2).to_f32()/65535.0 })
+    }
+    v
+}
+priv fn icc_transform(b: [u8], forward: bool) -> IccTransform fails { ColorError } {
+    if b.len() < 32 || b[8] != 3 || b[9] != 3 { fail .InvalidProfile }
+    let t = IccTransform {}
+    if icc_is(b,0,"mft1") || icc_is(b,0,"mft2") {
+        let step: u64 = if b[3] == '1' { 1 } else { 2 }
+        let at: u64 = if step == 1 { 48 } else { 52 }
+        if at > b.len() || b[10] < 2 { fail .InvalidProfile }
+        for j in 0..9 { t.matrix[j] = fixed16(b,12+j*4).to_f32() }
+        let ni: u64 = if step == 1 { 256 } else { icc16(b,48) }
+        let no: u64 = if step == 1 { 256 } else { icc16(b,50) }
+        if ni < 2 || no < 2 || ni > 4096 || no > 4096 { fail .InvalidProfile }
+        for j in 0..3 {
+            t.input.push(icc_samples(b,at,ni,step)?)
+            at += ni*step
+            t.grid[j] = b[10]
+        }
+        let g = b[10].to_u64()
+        let n = 3*g*g*g
+        t.clut = icc_samples(b,at,n,step)?
+        at += n*step
+        for j in 0..3 {
+            t.output.push(icc_samples(b,at,no,step)?)
+            at += no*step
+        }
+        return t
+    }
+    if !icc_is(b,0,if forward { "mAB " } else { "mBA " }) { fail .InvalidProfile }
+    // B, matrix, M, CLUT, A offsets; sections need not be sorted.
+    let offsets: [u64; 5] = [icc32(b,12),icc32(b,16),icc32(b,20),icc32(b,24),icc32(b,28)]
+    if offsets[0] == 0 || (offsets[1] == 0) != (offsets[2] == 0) || (offsets[3] == 0) != (offsets[4] == 0) { fail .InvalidProfile }
+    for i in 0..5 {
+        let at = offsets[i]
+        if at == 0 { continue }
+        if at < 32 || at%4 != 0 || at >= b.len() { fail .InvalidProfile }
+        let end = b.len()
+        for j in 0..5 { if offsets[j] > at { end = std.num.min(end,offsets[j]) } }
+        if i == 1 {
+            if at+48 > end { fail .InvalidProfile }
+            for k in 0..9 { t.matrix[k] = fixed16(b,at+4*k).to_f32() }
+            for k in 0..3 { t.bias[k] = fixed16(b,at+36+4*k).to_f32() }
+        } else if i == 3 {
+            if at+20 > end { fail .InvalidProfile }
+            let n: u64 = 3
+            for k in 0..3 {
+                if b[at+k] < 2 { fail .InvalidProfile }
+                t.grid[k] = b[at+k]
+                n *= b[at+k].to_u64()
+            }
+            t.clut = icc_samples(b[0..end],at+20,n,b[at+16].to_u64())?
+        } else {
+            let curves: Vec<Vec<f32>> = []
+            for k in 0..3 {
+                if at >= end { fail .InvalidProfile }
+                let c: Vec<f32> = []
+                let size = icc_curve(b[at..end],mut c)?
+                at += (size+3)/4*4
+                curves.push(move c)
+            }
+            if i == 2 { t.middle = move curves }
+            else if (i == 4) == forward { t.input = move curves }
+            else { t.output = move curves }
+        }
+    }
+    t
+}
+priv fn parse_icc_profile(bytes: [u8]) -> IccProfile fails { ColorError } {
+    if bytes.len() < 132 || bytes.len() > 4194304 || icc32(bytes,0) != bytes.len() || !icc_is(bytes,36,"acsp") ||
+        (bytes[8] != 2 && bytes[8] != 4) { fail .InvalidProfile }
+    let n = icc32(bytes,128)
+    if n > 1024 || 132+n*12 > bytes.len() { fail .InvalidProfile }
+    let p = IccProfile {}
+    let seen = Set.new<u64>()
+    let xyz: u64 = 0
+    let trc: u64 = 0
+    for i in 0..n {
+        let base = 132+12*i
+        let at = icc32(bytes,base+4)
+        let size = icc32(bytes,base+8)
+        if !seen.insert(icc32(bytes,base)) || size < 8 || at < 132+n*12 || at%4 != 0 || at+size > bytes.len() { fail .InvalidProfile }
+        let tag = bytes[at..at+size]
+        let channel: u64 = match bytes[base] { 'r' => 0, 'g' => 1, 'b' => 2, _ => 3 }
+        if icc_is(bytes,base,"wtpt") || icc_is(bytes,base,"rXYZ") || icc_is(bytes,base,"gXYZ") || icc_is(bytes,base,"bXYZ") {
+            if size < 20 || !icc_is(tag,0,"XYZ ") { fail .InvalidProfile }
+            for k in 0..3 {
+                let value = fixed16(tag,8+4*k).to_f32()
+                if channel == 3 { p.white[k] = value } else { p.matrix[3*k+channel] = value }
+            }
+            if channel < 3 { xyz += 1 }
+        } else if icc_is(bytes,base,"chad") {
+            if size < 44 || !icc_is(tag,0,"sf32") { fail .InvalidProfile }
+            for k in 0..9 { p.chad[k] = fixed16(tag,8+4*k).to_f32() }
+        } else if icc_is(bytes,base,"rTRC") || icc_is(bytes,base,"gTRC") || icc_is(bytes,base,"bTRC") {
+            let _ = icc_curve(tag,mut p.trc[channel])?
+            trc += 1
+        } else if icc_is(bytes,base,"A2B0") { p.a2b = .Some(icc_transform(tag,true)?) }
+        else if icc_is(bytes,base,"B2A0") { p.b2a = .Some(icc_transform(tag,false)?) }
+    }
+    if (xyz != 3 || trc != 3) && p.a2b.is_none() && p.b2a.is_none() { fail .InvalidProfile }
+    p
+}

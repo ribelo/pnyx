@@ -63,6 +63,19 @@ test "heisenbug RTX 5070 Ti read-only KMS enumeration matches M0.5" {
             let tiled = c.scanout_modifiers.filter { m => m != DRM_FORMAT_MOD_LINEAR }
             tiled.sort()
             assert tiled == expected
+            let a = c.color_caps
+            assert a.gamma_lut_size == 1024
+            if c.name == "DP-4" {
+                assert a.hdr_capable && a.bt2020_capable && a.pq_capable && a.edid_bpc == 10
+                assert a.edid_max_nits >= 380 && a.edid_max_nits <= 460
+                assert a.edid_min_nits_x10000 > 750 && a.edid_min_nits_x10000 < 900
+                assert a.has_hdr_metadata && a.has_colorspace && a.bt2020_rgb_enum == 9 && !a.has_max_bpc
+                assert a.has_vrr_enabled
+            } else { assert !a.hdr_capable && !a.bt2020_capable && !a.pq_capable }
+            for f in [AB30,XB30,AB4H,XB4H] {
+                assert c.format_modifiers.any { m => m.fourcc == f && !m.modifiers.is_empty() }
+            }
+            assert plane_modifiers(device.raw().to_i32(),c.primary_plane_id,0x30335241)?.is_empty()
             assert Display.negotiate_modifiers(expected, c.scanout_modifiers) == expected
         }
         assert crtcs.len() == 2
@@ -246,4 +259,20 @@ test "input ABI preserves gesture kinds, subpixel pinch and cancellation" {
     ev.kind = 10
     ev.pressed = 1
     assert decode_input(ev) is .Some(.GestureEnd { cancelled: true, .. })
+}
+
+test "M12 empty lease and missing CRTC fail without mutating a display" {
+    provide { BleedHw,Display.Drm } {
+        let node = DrmNode.by_pci(0,1,0,0)?
+        let device = DrmDevice.open_readonly(node)?
+        defer DrmDevice.close_readonly(move device)
+        assert (try kms_create_lease(device,[])) is .Err(.InvalidArgument)
+        assert (try kms_revoke_lease(device,0)) is .Err(.InvalidArgument)
+        assert (try kms_set_gamma_lut(device,0,night_lut(6500,1024))) is .Err(.InvalidArgument)
+        let commit = ScanoutCommit { crtc_id: 0,fb_id: 0,in_fence_fd: -1,test_only: true, colorspace: .Some(9),
+            vrr_enabled: .Some(false),hdr_metadata: .Some(HdrStaticMetadata { max_luminance: 418,max_cll: 1000 }) }
+        let c = atomic_color(commit)
+        assert c.test_only == 1 && c.set_vrr == 1 && c.vrr == 0 && c.set_hdr == 1 && c.max_cll == 1000 && c.colorspace == 9
+        assert (try Display.commit_crtc(device,commit)) is .Err(.InvalidArgument)
+    }
 }

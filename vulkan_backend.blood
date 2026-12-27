@@ -69,6 +69,15 @@ priv struct VkDevice {
     priv layout: bgpu_vk.PipelineLayout = bgpu_vk.PipelineLayout {}
     priv pipeline: bgpu_vk.Pipeline = bgpu_vk.Pipeline {}
     priv cache: bgpu_vk.PipelineCache = bgpu_vk.PipelineCache {}
+    priv decode: bgpu_vk.Pipeline = bgpu_vk.Pipeline {}
+    priv encode: bgpu_vk.Pipeline = bgpu_vk.Pipeline {}
+    priv encode_bgra: bgpu_vk.Pipeline = bgpu_vk.Pipeline {}
+    priv encode_ten: bgpu_vk.Pipeline = bgpu_vk.Pipeline {}
+    priv encode_fp: bgpu_vk.Pipeline = bgpu_vk.Pipeline {}
+    priv pass_fp: bgpu_vk.Pipeline = bgpu_vk.Pipeline {}
+    priv pass_ten: bgpu_vk.Pipeline = bgpu_vk.Pipeline {}
+    priv blur_fp: bgpu_vk.Pipeline = bgpu_vk.Pipeline {}
+    priv user_fp: bgpu_vk.Pipeline = bgpu_vk.Pipeline {}
     priv sdf: bgpu_vk.Pipeline = bgpu_vk.Pipeline {}
     priv kawase: bgpu_vk.Pipeline = bgpu_vk.Pipeline {}
     priv user: bgpu_vk.Pipeline = bgpu_vk.Pipeline {}
@@ -329,7 +338,8 @@ priv const VK_INVALID_MOD: u64 = 0x00ffffffffffffff
 priv fn vk_format(fourcc: u32) -> bgpu_vk.Format fails { VkFault } {
     if fourcc == bwl.DRM_FORMAT_XRGB8888 || fourcc == bwl.DRM_FORMAT_ARGB8888 { return bgpu_vk.Format.B8G8R8A8_UNORM }
     if fourcc == bwl.DRM_FORMAT_XBGR8888 || fourcc == bwl.DRM_FORMAT_ABGR8888 { return bgpu_vk.Format.R8G8B8A8_UNORM }
-    if fourcc == 0x30334241 { return bgpu_vk.Format.A2B10G10R10_UNORM_PACK32 }
+    if fourcc == AB30 || fourcc == XB30 { return bgpu_vk.Format.A2B10G10R10_UNORM_PACK32 }
+    if fourcc == AB4H || fourcc == XB4H { return bgpu_vk.Format.R16G16B16A16_SFLOAT }
     fail VkFault { code: 3 }
 }
 priv fn vk_modifiers(r: VkGpu, format: bgpu_vk.Format) -> Vec<bgpu_vk.DrmFormatModifierPropertiesEXT> needs { bgpu_vk.Driver } {
@@ -363,17 +373,18 @@ priv fn vk_check_mod(r: VkGpu, b: VkSpec, mods: [bgpu_vk.DrmFormatModifierProper
     let out = bgpu_vk.ImageFormatProperties2 { p_next: bgpu_vk.At.external_image_format_properties(mut ex) }
     r.instance.get_physical_device_image_format_properties2(r.gpu, ii, mut out)?
     if !ex.external_memory_properties.external_memory_features.contains(bgpu_vk.ExternalMemoryFeatureFlags.IMPORTABLE) { fail VkFault { code: 3 } }
+    if b.scanout && !ex.external_memory_properties.external_memory_features.contains(bgpu_vk.ExternalMemoryFeatureFlags.EXPORTABLE) { fail VkFault { code: 3 } }
     if b.w > out.image_format_properties.max_extent.width || b.h > out.image_format_properties.max_extent.height { fail VkFault { code: 4 } }
 }
 priv fn vk_supported(r: VkGpu, fourcc: u32, mut out: [u64]) -> u64 needs { bgpu_vk.Driver } {
-    if !r.device.dma || fourcc == 0x30334241 { return 0 }
+    if !r.device.dma { return 0 }
     let format = vk_format(fourcc) ?? return 0
     let mods = vk_modifiers(r, format)
     if out.is_empty() { return mods.len() }
     let n = 0u64
     for m in mods {
         if n == out.len() { break }
-        let b = VkSpec { w: 0, h: 0, format, usage: 1, modifier: m.drm_format_modifier }
+        let b = VkSpec { w: 0, h: 0, format, usage: 1, scanout: true, modifier: m.drm_format_modifier }
         vk_check_mod(r, b, mods) ?? continue
         out[n] = b.modifier
         n += 1
@@ -444,7 +455,7 @@ priv fn vk_image(v: VkDevice, b: VkSpec, sampler: bgpu_vk.Sampler) -> VkImage ne
     im.memory = try { v.d.allocate_memory(ai)? } catch { e => { BleedHw.fd_close(imp.fd); fail e } }
     v.d.bind_image_memory(im.image, im.memory, 0)?
     let vi = bgpu_vk.ImageViewCreateInfo { image: im.image, view_type: bgpu_vk.ImageViewType.TYPE_2D, format: b.format, subresource_range: vk_range() }
-    if b.fourcc == bwl.DRM_FORMAT_XRGB8888 || b.fourcc == bwl.DRM_FORMAT_XBGR8888 { vi.components.a = bgpu_vk.ComponentSwizzle.ONE }
+    if !b.scanout && (b.fourcc == bwl.DRM_FORMAT_XRGB8888 || b.fourcc == bwl.DRM_FORMAT_XBGR8888 || b.fourcc == XB30 || b.fourcc == XB4H) { vi.components.a = bgpu_vk.ComponentSwizzle.ONE }
     im.iv = v.d.create_image_view(vi)?
     if !sampler.is_null() { im.set = vk_descriptor(v, im.iv, sampler)? }
     im
@@ -532,6 +543,16 @@ priv fn vk_setup(mut v: VkDevice) needs { bgpu_vk.Driver, BleedHw } fails { bgpu
     let rgba = bgpu_vk.Format.R8G8B8A8_UNORM
     v.pipeline = vk_pipeline(v, module, rgba, module)?
     if v.dma { v.bgra = vk_pipeline(v, module, bgpu_vk.Format.B8G8R8A8_UNORM, module)? }
+    let fp = bgpu_vk.Format.R16G16B16A16_SFLOAT
+    let ten = bgpu_vk.Format.A2B10G10R10_UNORM_PACK32
+    v.decode = vk_fragment(v,module,VK_COLOR_DECODE_SPV,fp)?
+    v.encode = vk_fragment(v,module,VK_COLOR_ENCODE_SPV)?
+    v.encode_ten = vk_fragment(v,module,VK_COLOR_ENCODE_SPV,ten)?
+    v.encode_fp = vk_fragment(v,module,VK_COLOR_ENCODE_SPV,fp)?
+    if v.dma { v.encode_bgra = vk_fragment(v,module,VK_COLOR_ENCODE_SPV,bgpu_vk.Format.B8G8R8A8_UNORM)? }
+    v.pass_fp = vk_pipeline(v,module,fp,module)?
+    v.pass_ten = vk_pipeline(v,module,ten,module)?
+    v.blur_fp = vk_fragment(v,module,VK_KAWASE_SPV,fp)?
     v.sdf = vk_fragment(v, module, VK_SDF_SPV)?
     v.kawase = vk_fragment(v, module, VK_KAWASE_SPV)?
     v.atlas = vk_image(v, VkSpec { w: 128, h: 64, format: bgpu_vk.Format.R8_UNORM }, v.nearest)?
@@ -554,8 +575,9 @@ priv fn vk_retain(mut r: VkGpu, id: u64, desc: VkSpec, pixels: [u8]) needs { bgp
         if !r.device.dma || b.modifier == VK_INVALID_MOD { fail VkFault { code: 3 } }
         let size = BleedHw.fd_size(b.fd)
         if b.bytes == 0 { b.bytes = size }
-        if size == 0 || !r.extent(b.w, b.h) || b.stride < b.w * 4 || b.usage > 2 || size < b.bytes ||
-            (b.h - 1).to_u64() * b.stride.to_u64() + b.offset.to_u64() + 4 * b.w.to_u64() > b.bytes { fail VkFault { code: 4 } }
+        let row = b.w.to_u64() * (if b.fourcc == AB4H || b.fourcc == XB4H { 8 } else { 4 })
+        if size == 0 || !r.extent(b.w, b.h) || b.stride.to_u64() < row || b.usage > 2 || size < b.bytes ||
+            (b.h - 1).to_u64() * b.stride.to_u64() + b.offset.to_u64() + row > b.bytes { fail VkFault { code: 4 } }
     } else if !r.extent(b.w, b.h) || pixels.len() != b.w.to_u64() * b.h.to_u64() * 4 { fail VkFault { code: 4 } }
     if r.lost { fail VkFault { code: 1 } }
     if vk_lookup(r, id).is_some() { fail VkFault { code: 4 } }
@@ -637,7 +659,7 @@ priv fn vk_target(mut r: VkGpu, id: u64, spec: VkSpec) -> u64 needs { bgpu_vk.Dr
     for i in 0..r.outputs.len() {
         let out = r.outputs[i].clone()
         if out.id != id { continue }
-        if out.spec.w == spec.w && out.spec.h == spec.h && (!spec.scanout || (out.spec.scanout && out.spec.modifier == spec.modifier)) { return i }
+        if out.spec.w == spec.w && out.spec.h == spec.h && ((!spec.scanout && (out.spec.scanout || out.spec.format == spec.format)) || (spec.scanout && out.spec.scanout && out.spec.fourcc == spec.fourcc && out.spec.modifier == spec.modifier)) { return i }
         r.device.d.queue_wait_idle(r.device.queue)?
         let gpu = vk_image(r.device, spec, bgpu_vk.Sampler {})?
         vk_drop_image(r.device, out.gpu)
@@ -648,11 +670,13 @@ priv fn vk_target(mut r: VkGpu, id: u64, spec: VkSpec) -> u64 needs { bgpu_vk.Dr
     r.outputs.push(VkOutput { id, spec, gpu })
     r.outputs.len() - 1
 }
-priv fn vk_scanout(mut r: VkGpu, id: u64, w: u32, h: u32, modifier: u64, mut stride: u32, mut offset: u32, mut fd: i32)
+priv fn vk_scanout(mut r: VkGpu, id: u64, w: u32, h: u32, fourcc: u32, modifier: u64, mut stride: u32, mut offset: u32, mut fd: i32)
     needs { bgpu_vk.Driver, BleedHw } fails { bgpu_vk.Error, VkFault } {
     if r.lost { fail VkFault { code: 1 } }
     if !r.device.dma || modifier == VK_INVALID_MOD || !r.extent(w, h) { fail VkFault { code: 3 } }
-    let i = vk_target(mut r, id, VkSpec { w, h, modifier, scanout: true, format: bgpu_vk.Format.B8G8R8A8_UNORM })?
+    let spec = VkSpec { w, h, modifier, scanout: true, fourcc, format: vk_format(fourcc)?, usage: 2 }
+    vk_check_mod(r,spec,vk_modifiers(r,spec.format))?
+    let i = vk_target(mut r, id, spec)?
     let im = r.outputs[i].gpu
     let plane = bgpu_vk.ImageSubresource { aspect_mask: bgpu_vk.ImageAspectFlags.MEMORY_PLANE_0_EXT }
     let layout = r.device.d.get_image_subresource_layout(im.image, plane)
@@ -684,15 +708,18 @@ priv fn vk_record(v: VkDevice, cmd: bgpu_vk.CommandBuffer, out: VkOutput, items:
     let vp = bgpu_vk.Viewport { width: out.spec.w.to_f32(), height: out.spec.h.to_f32(), max_depth: 1.0 }
     v.d.cmd_set_viewport(cmd, 0, [vp])
     v.d.cmd_set_scissor(cmd, 0, [area])
-    v.d.cmd_bind_pipeline(cmd, bgpu_vk.PipelineBindPoint.GRAPHICS, if out.spec.scanout { v.bgra } else { v.pipeline })
+    let standard = if out.spec.format == bgpu_vk.Format.R16G16B16A16_SFLOAT { v.pass_fp }
+        else if out.spec.format == bgpu_vk.Format.A2B10G10R10_UNORM_PACK32 { v.pass_ten }
+        else if out.spec.format == bgpu_vk.Format.B8G8R8A8_UNORM { v.bgra } else { v.pipeline }
+    v.d.cmd_bind_pipeline(cmd, bgpu_vk.PipelineBindPoint.GRAPHICS, standard)
     let prev = bgpu_vk.DescriptorSet {}
     let sx = 2.0f32 / vp.width
     let sy = 2.0f32 / vp.height
     let push = Vec.filled<f32>(32, 0.0)
     defer bgpu_vk.keep(push)
-    let bound = if out.spec.scanout { v.bgra } else { v.pipeline }
+    let bound = standard
     for item in items {
-        let pipeline = if item.pipeline.is_null() { if out.spec.scanout { v.bgra } else { v.pipeline } } else { item.pipeline }
+        let pipeline = if item.pipeline.is_null() { standard } else { item.pipeline }
         if pipeline != bound {
             v.d.cmd_bind_pipeline(cmd, bgpu_vk.PipelineBindPoint.GRAPHICS, pipeline)
             bound = pipeline
@@ -805,19 +832,29 @@ priv fn vk_worker(move rx: VkReceiver) needs { bgpu_vk.Driver, BleedHw } {
     std.sync.Channel.release(move jobs)
     std.sync.Sink.release(move done)
 }
+// Never copy native HDR bytes into an RGBA8 memfd. Recompose the protected,
+// effect-free tap from the retained recipe, not from quantized PQ scanout.
+priv fn vk_capture_source(mut r: VkGpu, id: u64) -> Option<ResId> needs { bgpu_vk.Driver, BleedHw, VkDisk } fails { bgpu_vk.Error, VkFault } {
+    let .Some((graph,draws)) = r.recipes.get_cloned(id) else { return .None }
+    if graph.blend != .Linear || (graph.sink.bit_depth == 8 && graph.sink.transfer == .Srgb) { return .None }
+    let pass = plan_frame(FramePlanInput { tap: .Canonical,source_color: graph.source_color.clone(),surface_colors: graph.surface_colors.clone(),block_out: graph.redact.clone() })
+    let result = GraphResult {}
+    vk_execute(mut r,pass,draws,mut result)?
+    .Some(result.levels[0])
+}
 priv fn vk_enqueue(mut s: VkSession, id: u64, x: u32, y: u32, w: u32, h: u32, mut event: i32, mut memfd: i32, resource: Option<ResId> = .None)
     needs { bgpu_vk.Driver, BleedHw } fails { bgpu_vk.Error, VkFault } {
     if s.r.lost { fail VkFault { code: 1 } }
     let image = bgpu_vk.Image {}
     for out in s.r.outputs {
-        if out.id == id && out.ready && !out.spec.scanout && w > 0 && h > 0 && x < out.spec.w && y < out.spec.h && w <= out.spec.w - x && h <= out.spec.h - y {
+        if out.id == id && out.ready && out.spec.format == bgpu_vk.Format.R8G8B8A8_UNORM && !out.spec.scanout && w > 0 && h > 0 && x < out.spec.w && y < out.spec.h && w <= out.spec.w - x && h <= out.spec.h - y {
             image = out.gpu.image
             break
         }
     }
     if resource is .Some(key) {
         let src = vk_resolve(mut s.r,key)?
-        if w != src.spec.w || h != src.spec.h || x != 0 || y != 0 { fail VkFault { code: 4 } }
+        if src.spec.format != bgpu_vk.Format.R8G8B8A8_UNORM || x >= src.spec.w || y >= src.spec.h || w == 0 || h == 0 || w > src.spec.w-x || h > src.spec.h-y { fail VkFault { code: 4 } }
         image = src.gpu.image
     }
     vk_reap(mut s, false)
@@ -890,6 +927,9 @@ priv fn vk_shutdown(mut s: VkSession) needs { bgpu_vk.Driver } {
     }
     vk_drop_image(v, v.atlas)
     if !v.queries.is_null() { v.d.destroy_query_pool(v.queries) }
+    for pipe in [v.decode, v.encode, v.encode_bgra, v.encode_ten, v.encode_fp, v.pass_fp, v.pass_ten, v.blur_fp, v.user_fp] {
+        if !pipe.is_null() { v.d.destroy_pipeline(pipe) }
+    }
     if !v.sdf.is_null() { v.d.destroy_pipeline(v.sdf) }
     if !v.kawase.is_null() { v.d.destroy_pipeline(v.kawase) }
     if !v.user.is_null() { v.d.destroy_pipeline(v.user) }
@@ -987,10 +1027,10 @@ priv fn vk_open(software: bool, major: u32, minor: u32) -> VkSession needs { VkD
 priv fn vk_module(v: VkDevice, words: [u32]) -> bgpu_vk.ShaderModule needs { bgpu_vk.Driver } fails { bgpu_vk.Error } {
     v.d.create_shader_module(bgpu_vk.ShaderModuleCreateInfo { code_size: words.len() * 4, p_code: bgpu_vk.At.u32_slice(words) })?
 }
-priv fn vk_fragment(v: VkDevice, vertex: bgpu_vk.ShaderModule, words: [u32]) -> bgpu_vk.Pipeline needs { bgpu_vk.Driver } fails { bgpu_vk.Error } {
+priv fn vk_fragment(v: VkDevice, vertex: bgpu_vk.ShaderModule, words: [u32], format: bgpu_vk.Format = bgpu_vk.Format.R8G8B8A8_UNORM) -> bgpu_vk.Pipeline needs { bgpu_vk.Driver } fails { bgpu_vk.Error } {
     let module = vk_module(v, words)?
     defer v.d.destroy_shader_module(module)
-    vk_pipeline(v, vertex, bgpu_vk.Format.R8G8B8A8_UNORM, module)?
+    vk_pipeline(v, vertex, format, module)?
 }
 priv fn vk_le32(bytes: [u8], i: u64) -> u32 {
     bytes[i].to_u32() | bytes[i+1].to_u32()<<8 | bytes[i+2].to_u32()<<16 | bytes[i+3].to_u32()<<24
@@ -1077,21 +1117,22 @@ priv fn vk_trim(mut r: VkGpu, budget: u64) needs { bgpu_vk.Driver } fails { bgpu
         r.resources.bytes -= old.out.gpu.allocation
     }
 }
-priv fn vk_acquire(mut r: VkGpu, kind: TargetClass, w: u32, h: u32, tap: CaptureTap, key: Option<LayerTexKey>, source: u64 = 0) -> VkOutput
+priv fn vk_acquire(mut r: VkGpu, kind: TargetClass, w: u32, h: u32, tap: CaptureTap, key: Option<LayerTexKey>, source: u64 = 0, format: bgpu_vk.Format = bgpu_vk.Format.R8G8B8A8_UNORM) -> VkOutput
     needs { bgpu_vk.Driver, BleedHw } fails { bgpu_vk.Error, VkFault } {
     if !r.extent(w,h) { fail VkFault { code: 4 } }
     // A scratch image dies after its single consumer. Recycle the storage,
     // not the object: age still fences destruction until the next graph.
     for t in mut r.resources.targets {
         let free = t.age != r.resources.age || (t.scratch && t.out.id != source)
-        if free && t.kind == kind && t.key == key && t.tap == tap && t.out.spec.w == w && t.out.spec.h == h {
+        if free && t.out.spec.format == format && t.kind == kind && t.key == key && t.tap == tap && t.out.spec.w == w && t.out.spec.h == h {
             t.age = r.resources.age
             t.scratch = kind == .Blur
             return t.out.clone()
         }
     }
-    if w.to_u64()*h.to_u64()*4 > r.resources.budget { fail VkFault { code: 2 } }
-    let spec = VkSpec { w, h, offscreen: true }
+    let bpp: u64 = if format == bgpu_vk.Format.R16G16B16A16_SFLOAT { 8 } else { 4 }
+    if w.to_u64()*h.to_u64()*bpp > r.resources.budget { fail VkFault { code: 2 } }
+    let spec = VkSpec { w, h, format, offscreen: true }
     let gpu = vk_image(r.device,spec,r.device.bilinear)?
     errdefer vk_drop_image(r.device,gpu)
     if gpu.allocation > r.resources.budget { fail VkFault { code: 2 } }
@@ -1148,9 +1189,9 @@ priv fn vk_decor(v: VkDevice, item: VkDraw, style: SdfDecorStyle, shadow: bool) 
 }
 priv fn vk_filter(mut r: VkGpu, src: VkOutput, w: u32, h: u32, params: KawaseBlurParams, up: bool, finish: bool,
     tap: CaptureTap, key: Option<LayerTexKey>) -> VkOutput needs { bgpu_vk.Driver, BleedHw } fails { bgpu_vk.Error, VkFault } {
-    let dst = vk_acquire(mut r,if key.is_some() { .Layer } else { .Blur },w,h,tap,key,src.id)?
+    let dst = vk_acquire(mut r,if key.is_some() { .Layer } else { .Blur },w,h,tap,key,src.id,src.spec.format)?
     let draw = vk_texture(src,vk_full(w,h),0)
-    draw.pipeline = r.device.kawase
+    draw.pipeline = if src.spec.format == bgpu_vk.Format.R16G16B16A16_SFLOAT { r.device.blur_fp } else { r.device.kawase }
     let radius = params.size * 0.5
     draw.params[0] = radius/src.spec.w.to_f32()
     draw.params[1] = radius/src.spec.h.to_f32()
@@ -1211,7 +1252,7 @@ priv fn vk_graph_scene(mut r: VkGpu, graph: FrameGraph, draws: OutputDrawList, m
 priv fn vk_pyramid(mut r: VkGpu, graph: FrameGraph, w: u32, h: u32, items: [VkDraw]) -> VkOutput
     needs { bgpu_vk.Driver, BleedHw } fails { bgpu_vk.Error, VkFault } {
     let b = graph.blur
-    let current = vk_acquire(mut r,.Blur,w,h,graph.tap,.None)?
+    let current = vk_acquire(mut r,.Blur,w,h,graph.tap,.None,0,vk_work_format(graph))?
     vk_pass(r.device,r.graph_batch.cmd,current,items)
     let passes = std.num.clamp(b.passes,1,8)
     for i in 1..=passes {
@@ -1254,17 +1295,18 @@ priv fn vk_blur(mut r: VkGpu, graph: FrameGraph, w: u32, h: u32, mut items: Vec<
     items = move combined
 }
 priv fn vk_post(v: VkDevice, cmd: bgpu_vk.CommandBuffer, src: VkOutput, dst: VkOutput, regions: [PixelRect]) needs { bgpu_vk.Driver } {
+    let user = if dst.spec.format == bgpu_vk.Format.R16G16B16A16_SFLOAT { v.user_fp } else { v.user }
     let full = vk_texture(src,vk_full(dst.spec.w,dst.spec.h),0)
     let draws: Vec<VkDraw> = []
     if regions.is_empty() {
-        full.pipeline = v.user
+        full.pipeline = user
         draws.push(move full)
     } else {
         draws.push(move full)
         for rect in regions {
             let draw = vk_texture(src,rect,1)
             draw.crop_uv = true
-            draw.pipeline = v.user
+            draw.pipeline = user
             draws.push(move draw)
         }
     }
@@ -1301,6 +1343,8 @@ priv fn vk_finish_graph(mut r: VkGpu, measured: bool) -> u64 needs { bgpu_vk.Dri
     let ns = vk_elapsed(r)?
     if ns > r.shader_budget_ns {
         VkDisk.quarantine(r.shader_path)
+        r.device.d.destroy_pipeline(r.device.user_fp)
+        r.device.user_fp = bgpu_vk.Pipeline {}
         r.device.d.destroy_pipeline(r.device.user)
         r.device.user = bgpu_vk.Pipeline {}
         r.shader_path = ""
@@ -1319,7 +1363,10 @@ priv fn vk_trial(mut r: VkGpu, words: [u32], slot: EffectSlot, path: str, budget
     let vertex = vk_module(r.device,VK_QUAD_SPV)?
     defer r.device.d.destroy_shader_module(vertex)
     started = true
-    let pipeline = vk_fragment(r.device,vertex,words)?
+    let fp = vk_fragment(r.device,vertex,words,bgpu_vk.Format.R16G16B16A16_SFLOAT)?
+    let pipeline = vk_fragment(r.device,vertex,words) catch { e => { r.device.d.destroy_pipeline(fp); fail e } }
+    if !r.device.user_fp.is_null() { r.device.d.destroy_pipeline(r.device.user_fp) }
+    r.device.user_fp = fp
     if !r.device.user.is_null() { r.device.d.destroy_pipeline(r.device.user) }
     r.device.user = pipeline
     r.shader_slot = slot
@@ -1332,6 +1379,83 @@ priv fn vk_trial(mut r: VkGpu, words: [u32], slot: EffectSlot, path: str, budget
     vk_save_cache(r)
     ns
 }
+priv fn vk_work_format(g: FrameGraph) -> bgpu_vk.Format {
+    if g.blend == .Linear { bgpu_vk.Format.R16G16B16A16_SFLOAT } else { bgpu_vk.Format.R8G8B8A8_UNORM }
+}
+priv fn vk_sink_format(c: ColorDesc) -> bgpu_vk.Format {
+    if c.bit_depth > 10 { bgpu_vk.Format.R16G16B16A16_SFLOAT }
+    else if c.bit_depth > 8 { bgpu_vk.Format.A2B10G10R10_UNORM_PACK32 }
+    else { bgpu_vk.Format.R8G8B8A8_UNORM }
+}
+priv fn vk_curve(mut d: VkDraw, c: ColorDesc, matrix: [f32; 9], scale: f32) fails { VkFault } {
+    for i in 0..9 {
+        if !matrix[i].is_finite() { fail VkFault { code: 4 } }
+        d.params[i+i/3] = matrix[i]
+    }
+    if !scale.is_finite() || scale <= 0.0 || !c.max_nits.is_finite() || c.max_nits <= 0.0 { fail VkFault { code: 4 } }
+    d.params[12] = match c.transfer {
+        .Srgb => 0.0, .Linear | .ExtLinear => 1.0, .Pq => 2.0, .Hlg => 3.0, .Gamma22 | .Power(_) => 4.0,
+    }
+    d.params[13] = if c.transfer is .Power(gamma) { gamma } else { 2.2 }
+    if !d.params[13].is_finite() || d.params[13] <= 0.0 { fail VkFault { code: 4 } }
+    d.params[14] = scale
+}
+priv fn vk_nits(c: ColorDesc) -> f32 {
+    match c.transfer { .Pq => 10000.0, .Hlg => c.max_nits, _ => c.ref_nits }
+}
+priv fn vk_surface(g: FrameGraph, z: u32) -> ColorDesc {
+    for (band,desc) in g.surface_colors { if band == z { return desc.clone() } }
+    g.source_color.clone()
+}
+priv fn vk_decode_scene(mut r: VkGpu, graph: FrameGraph, mut items: Vec<VkDraw>) -> f32
+    needs { bgpu_vk.Driver, BleedHw } fails { bgpu_vk.Error, VkFault } {
+    // Absolute nits in linear BT.2020. Preserve SDR white across HDR and
+    // SDR surfaces in one scene; PQ values already carry absolute light.
+    let peak: f32 = 0.0
+    for item in mut items {
+        let c = vk_surface(graph,item.rect.z)
+        if item.pipeline == r.device.sdf {
+            // SDF uses the encoded source and produces a coverage mask.
+            // Decode its result before blending with the rest of the scene.
+            let rect = item.rect
+            if !r.extent(rect.width,rect.height) { fail VkFault { code: 4 } }
+            let tmp = vk_acquire(mut r,.Intermediate,rect.width,rect.height,graph.tap,.None)?
+            item.rect.x = 0
+            item.rect.y = 0
+            vk_pass(r.device,r.graph_batch.cmd,tmp,[item.clone()])
+            item = vk_texture(tmp,PixelRect { x: rect.x,y: rect.y,w: rect.width,h: rect.height },rect.z)
+        }
+        let matrix = primaries_matrix(c.primaries,.Bt2020) ?? fail VkFault { code: 4 }
+        let scale = vk_nits(c)
+        if graph.sink.transfer is .Pq | .Hlg && c.transfer is .Srgb | .Gamma22 | .Power(_) {
+            scale = graph.sink.sdr_white_nits
+        }
+        peak = peak.max(c.max_nits)
+        item.pipeline = r.device.decode
+        vk_curve(mut item,c,matrix,scale)?
+        item.params[15] = item.mode.to_f32()
+    }
+    peak
+}
+priv fn vk_encode_draw(v: VkDevice, src: VkOutput, sink: ColorDesc, peak: f32, format: bgpu_vk.Format, canonical: bool) -> VkDraw fails { VkFault } {
+    let draw = vk_texture(src,vk_full(src.spec.w,src.spec.h),0)
+    let m = primaries_matrix(.Bt2020,sink.primaries) ?? fail VkFault { code: 4 }
+    let gain = kelvin_gain(sink.night_light_kelvin)
+    for i in 0..9 { m[i] *= gain[i/3] }
+    vk_curve(mut draw,sink,color_mul(sink.icc_matrix,m),vk_nits(sink))?
+    draw.pipeline = if format == bgpu_vk.Format.R16G16B16A16_SFLOAT { v.encode_fp }
+        else if format == bgpu_vk.Format.A2B10G10R10_UNORM_PACK32 { v.encode_ten }
+        else if format == bgpu_vk.Format.B8G8R8A8_UNORM { v.encode_bgra } else { v.encode }
+    if !sink.icc_gamma.is_finite() || sink.icc_gamma < 0.0 { fail VkFault { code: 4 } }
+    draw.params[15] = sink.icc_gamma
+    if peak > sink.max_nits {
+        let tone = eetf_knee(peak.to_f64(),sink.max_nits.to_f64(),sink.sdr_white_nits.to_f64())
+        for i in 0..3 { draw.params[16+i] = tone[i].to_f32() }
+    }
+    if !canonical && sink.bit_depth <= 10 { draw.params[19] = if sink.bit_depth > 8 { 1.0/1023.0 } else { 1.0/255.0 } }
+    draw
+}
+
 priv fn vk_execute(mut r: VkGpu, graph: FrameGraph, draws: OutputDrawList, mut result: GraphResult)
     needs { bgpu_vk.Driver, BleedHw, VkDisk } fails { bgpu_vk.Error, VkFault } {
     if r.lost { fail VkFault { code: VK_LOST } }
@@ -1356,13 +1480,15 @@ priv fn vk_execute(mut r: VkGpu, graph: FrameGraph, draws: OutputDrawList, mut r
     let general = bgpu_vk.ImageLayout.GENERAL
     let sampled = bgpu_vk.ImageLayout.SHADER_READ_ONLY_OPTIMAL
     for image in foreign { vk_transition(r.device.d,cmd,image,general,sampled,bgpu_vk.QUEUE_FAMILY_FOREIGN_EXT,r.family) }
+    let linear = graph.blend == .Linear
+    let peak = if linear { vk_decode_scene(mut r,graph,mut items)? } else { 0.0f32 }
     if graph.blur.enabled { vk_blur(mut r,graph,h.width,h.height,mut items)? }
     let kind: TargetClass = if graph.layer.is_some() { .Layer } else { .Intermediate }
-    let current = vk_acquire(mut r,if graph.user { .Intermediate } else { kind },h.width,h.height,graph.tap,if graph.user { .None } else { graph.layer })?
+    let current = vk_acquire(mut r,if graph.user || linear { .Intermediate } else { kind },h.width,h.height,graph.tap,if graph.user || linear { .None } else { graph.layer },0,vk_work_format(graph))?
     vk_pass(r.device,cmd,current,items)
     for image in foreign { vk_transition(r.device.d,cmd,image,sampled,general,r.family,bgpu_vk.QUEUE_FAMILY_FOREIGN_EXT) }
     if graph.user {
-        let dst = vk_acquire(mut r,kind,h.width,h.height,graph.tap,graph.layer)?
+        let dst = vk_acquire(mut r,kind,h.width,h.height,graph.tap,graph.layer,0,vk_work_format(graph))?
         let regions: Vec<PixelRect> = []
         if r.shader_slot == .Decoration {
             for item in items {
@@ -1376,6 +1502,17 @@ priv fn vk_execute(mut r: VkGpu, graph: FrameGraph, draws: OutputDrawList, mut r
         r.shader_age = r.resources.age
         vk_post(r.device,cmd,current,dst,regions)
         current = move dst
+    }
+    let working = current.clone()
+    if linear {
+        // Layers and the public readback API always carry four-byte pixels.
+        // A wide output is encoded directly from working, never via this preview.
+        let preview = vk_acquire(mut r,kind,h.width,h.height,graph.tap,graph.layer)?
+        let neutral = graph.tap == .Canonical || graph.sink.bit_depth > 8
+        let sink = if neutral { ColorDesc {} } else { graph.sink.clone() }
+        let draw = vk_encode_draw(r.device,current,sink,peak,preview.spec.format,neutral)?
+        vk_pass(r.device,cmd,preview,[draw])
+        current = move preview
     }
     result.levels.push(ResId { device_gen: r.generation, serial: current.id })
     let base = current.clone()
@@ -1394,12 +1531,15 @@ priv fn vk_execute(mut r: VkGpu, graph: FrameGraph, draws: OutputDrawList, mut r
         if graph.layer.is_some() { target.source = .Some((draws.clone(),level.to_u32())) }
     }
     if graph.tap == .Presented && graph.layer.is_none() {
-        let index = vk_target(mut r,h.output_id,VkSpec { w: h.width,h: h.height })?
-        let draw = vk_texture(base,vk_full(h.width,h.height),0)
+        let index = vk_target(mut r,h.output_id,VkSpec { w: h.width,h: h.height,format: vk_sink_format(graph.sink) })?
+        let format = r.outputs[index].spec.format
+        if linear && graph.sink.bit_depth > 8 && format != vk_sink_format(graph.sink) { fail VkFault { code: 4 } }
+        let draw = if linear { vk_encode_draw(r.device,working,graph.sink,peak,format,false)? }
+            else { vk_texture(base,vk_full(h.width,h.height),0) }
         result.sync_fd = vk_frame(r.device,mut r.frames[r.frame],r.outputs[index],[draw],[])?
         r.frame = (r.frame+1)%3
         r.outputs[index].ready = true
-        if !r.outputs[index].spec.scanout { r.recipes.insert(h.output_id,(graph.clone(),draws.clone())) }
+        if linear || !r.outputs[index].spec.scanout { r.recipes.insert(h.output_id,(graph.clone(),draws.clone())) }
     }
 }
 

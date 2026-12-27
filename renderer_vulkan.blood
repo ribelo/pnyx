@@ -8,6 +8,7 @@ priv struct VkPointer { priv raw: u64 }
 pub service BleedVk {
     priv fn open(prefer_software: bool, major: u32, minor: u32, mut status: i32) -> Option<VkPointer>
     fn scanout_fd(raw: u64, output: u64, width: u32, height: u32, modifier: u64, mut stride: u32, mut offset: u32, mut fd: i32) -> i32
+    fn scanout_format(raw: u64, output: u64, width: u32, height: u32, modifier: u64, mut stride: u32, mut offset: u32, mut fd: i32, fourcc: u32) -> i32
     fn client_fd(raw: u64, id: u64, mut stride: u32, mut offset: u32) -> i32
     priv fn close(raw: u64)
     priv fn device_name(raw: u64, mut bytes: [u8]) -> u64
@@ -123,7 +124,15 @@ priv layer BleedVk.Driver: BleedVk needs { VkDisk, bgpu_vk.Driver, BleedHw, std.
     }
     fn scanout_fd(raw: u64, output: u64, width: u32, height: u32, modifier: u64, mut stride: u32, mut offset: u32, mut fd: i32) -> i32 {
         vk_use(table, raw) { mut s =>
-            try { vk_scanout(mut s.r, output, width, height, modifier, mut stride, mut offset, mut fd)?; if fd >= 0 { s.exports.insert(fd, false) }; 0i32 } catch {
+            try { vk_scanout(mut s.r, output, width, height, bwl.DRM_FORMAT_XRGB8888, modifier, mut stride, mut offset, mut fd)?; if fd >= 0 { s.exports.insert(fd, false) }; 0i32 } catch {
+                VkFault { code } => code,
+                bgpu_vk.Error { result } => vk_code(result),
+            }
+        }
+    }
+    fn scanout_format(raw: u64, output: u64, width: u32, height: u32, modifier: u64, mut stride: u32, mut offset: u32, mut fd: i32, fourcc: u32) -> i32 {
+        vk_use(table, raw) { mut s =>
+            try { vk_scanout(mut s.r, output, width, height, fourcc, modifier, mut stride, mut offset, mut fd)?; if fd >= 0 { s.exports.insert(fd, false) }; 0i32 } catch {
                 VkFault { code } => code,
                 bgpu_vk.Error { result } => vk_code(result),
             }
@@ -240,7 +249,11 @@ priv layer BleedVk.Driver: BleedVk needs { VkDisk, bgpu_vk.Driver, BleedHw, std.
     fn capture(raw: u64, output: u64, x: u32, y: u32, width: u32, height: u32,
         mut event: i32, mut memfd: i32) -> i32 {
         vk_use(table, raw) { mut s =>
-            try { vk_enqueue(mut s, output, x, y, width, height, mut event, mut memfd)?; 0i32 } catch {
+            try {
+                let source = vk_capture_source(mut s.r,output)?
+                vk_enqueue(mut s, output, x, y, width, height, mut event, mut memfd,source)?
+                0i32
+            } catch {
                 VkFault { code } => code,
                 bgpu_vk.Error { result } => vk_code(result),
             }
@@ -263,6 +276,8 @@ priv layer BleedVk.Driver: BleedVk needs { VkDisk, bgpu_vk.Driver, BleedHw, std.
             if s.r.lost { return VK_LOST }
             // Every user pass waits for its timestamp before returning.
             if !s.r.device.user.is_null() { s.r.device.d.destroy_pipeline(s.r.device.user) }
+            if !s.r.device.user_fp.is_null() { s.r.device.d.destroy_pipeline(s.r.device.user_fp) }
+            s.r.device.user_fp = bgpu_vk.Pipeline {}
             s.r.device.user = bgpu_vk.Pipeline {}
             s.r.shader_path = ""
             0i32

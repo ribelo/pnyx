@@ -1,0 +1,147 @@
+namespace bleed
+
+test "Bradford D65 and D50, P3 and BT2020 matrix roundtrips" {
+    let ident = primaries_matrix(.Srgb,.Srgb)?
+    for i in 0..9 { assert (ident[i]-IDENTITY_RGB[i]).abs() < 0.00001 }
+    let ps: Vec<ColorPrimaries> = [.DisplayP3,.Bt2020,.Custom([0.64,0.33,0.3,0.6,0.15,0.06,0.34567,0.3585])]
+    for p in ps {
+        let m = primaries_matrix(.Srgb,p)?
+        let r = color_mul(m,primaries_matrix(p,.Srgb)?)
+        for i in 0..9 { assert (r[i]-IDENTITY_RGB[i]).abs() < 0.0001 }
+        let w = color_apply(m,[1.0,1.0,1.0])
+        for i in 0..3 { assert (w[i]-1.0).abs() < 0.0001 }
+    }
+    assert (primaries_matrix(.Srgb,.Bt2020)?[0]-0.6274).abs() < 0.0001
+}
+
+test "ST2084 ARIB STD-B67 and SDR transfers and monotone BT2390 knee" {
+    let curves: Vec<TransferFn> = [.Srgb,.Hlg,.Pq,.Linear,.Gamma22,.Power(2.4),.ExtLinear]
+    for tf in curves {
+        for i in 0..101 {
+            let x = i.to_f64()/100.0
+            assert (eotf(tf,oetf(tf,x))-x).abs() < 0.000001
+        }
+    }
+    assert (oetf(.Pq,0.01)-0.50807842).abs() < 0.000001
+    assert bt2390(203.0,1000.0,418.0,203.0) == 203.0
+    assert bt2390(80.0,100.0,1000.0,203.0) == 80.0
+    for dst in [80.0f64,203.0,240.0,418.0] {
+        let prev: f64 = 0.0
+        for i in 0..1001 {
+            let y = bt2390(i.to_f64(),1000.0,dst,203.0)
+            assert y >= prev && y <= dst
+            prev = y
+        }
+    }
+}
+
+test "KMS LUT and HDR cursor match desktop paper white" {
+    assert kelvin_gain(6500) == [1.0,1.0,1.0]
+    let lut = night_lut(2500,1024)
+    assert lut.len() == 1024 && lut[1023].red == 65535 && lut[1023].green > lut[1023].blue
+    let cursor = encode_hdr_cursor_rgba8([255,255,255,255,0,0,0,0],203.0,ColorDesc { transfer: .Pq,primaries: .Bt2020 })?
+    let white = eotf(.Pq,cursor[0].to_f64()/255.0)*10000.0
+    assert white > 194.0 && white <= 203.0 && cursor[3] == 255 && cursor[7] == 0
+}
+
+priv fn icc_put(mut b: Vec<u8>, at: u64, v: u64) {
+    let n = v
+    for i in 0..4 {
+        b[at+3-i] = (n%256).to_u8()
+        n /= 256
+    }
+}
+priv fn icc_sig(mut b: Vec<u8>, at: u64, s: str) {
+    for i in 0..4 { b[at+i] = s.byte(i) }
+}
+priv fn icc_header(size: u64, tags: u64) -> Vec<u8> {
+    let b = Vec.filled<u8>(size,0)
+    icc_put(mut b,0,size)
+    icc_put(mut b,8,0x04300000)
+    icc_sig(mut b,12,"mntr")
+    icc_sig(mut b,16,"RGB ")
+    icc_sig(mut b,20,"XYZ ")
+    icc_sig(mut b,36,"acsp")
+    icc_put(mut b,128,tags)
+    b
+}
+priv fn matrix_icc() -> Vec<u8> {
+    let b = icc_header(412,8)
+    let tags: Vec<str> = ["rXYZ","gXYZ","bXYZ","wtpt","rTRC","gTRC","bTRC","chad"]
+    for i in 0..8 {
+        let at = 228+i*20
+        icc_sig(mut b,132+12*i,tags[i])
+        icc_put(mut b,136+12*i,at)
+        icc_put(mut b,140+12*i,if i == 7 { 44 } else { 20 })
+        if i < 4 {
+            icc_sig(mut b,at,"XYZ ")
+            icc_put(mut b,at+8+4*(i%3),65536)
+        } else if i == 7 {
+            icc_sig(mut b,at,"sf32")
+            for k in 0..3 { icc_put(mut b,at+8+16*k,65536) }
+        } else if i == 6 {
+            icc_sig(mut b,at,"para")
+            icc_put(mut b,at+12,131072)
+        } else {
+            icc_sig(mut b,at,"curv")
+            icc_put(mut b,at+8,1)
+            b[at+12] = 2
+        }
+    }
+    b
+}
+priv fn lut_icc(sig: str, size: u64) -> Vec<u8> {
+    let b = icc_header(144+size,1)
+    icc_sig(mut b,132,if sig == "mBA " { "B2A0" } else { "A2B0" })
+    icc_put(mut b,136,144)
+    icc_put(mut b,140,size)
+    icc_sig(mut b,144,sig)
+    icc_put(mut b,152,0x03030200)
+    if sig == "mft1" || sig == "mft2" {
+        for k in 0..3 { icc_put(mut b,156+16*k,65536) }
+        if sig == "mft2" { icc_put(mut b,192,0x00020002) }
+        else {
+            for i in 0..768 {
+                b[192+i] = (i%256).to_u8()
+                b[984+i] = (i%256).to_u8()
+            }
+            for i in 0..24 { b[960+i] = (i*10).to_u8() }
+        }
+    } else {
+        b[154] = 0
+        icc_put(mut b,156,32)
+        for i in 0..3 { icc_sig(mut b,176+12*i,"curv") }
+    }
+    b
+}
+
+test "ICC matrix and curve profiles, v2/v4 LUT8 LUT16 mAB mBA" {
+    let b = matrix_icc()
+    let p = parse_icc_profile(b)?
+    assert p.matrix == IDENTITY_RGB && p.chad == IDENTITY_RGB && p.white[0] == 1.0
+    for c in p.trc { assert c.len() == 1024 && (c[512]-0.25).abs() < 0.001 }
+    let lut = lut_icc("mft1",1608)
+    lut[8] = 2
+    let .Some(a) = parse_icc_profile(lut)?.a2b else { assert false; return }
+    assert a.clut.len() == 24 && a.grid == [2,2,2] && a.clut[23] > 0.90
+    assert a.input[0][255] == 1.0 && a.output[2][0] == 0.0
+    assert parse_icc_profile(lut_icc("mft2",124))?.a2b.is_some()
+    assert parse_icc_profile(lut_icc("mAB ",68))?.a2b.is_some()
+    assert parse_icc_profile(lut_icc("mBA ",68))?.b2a.is_some()
+}
+
+test "ICC rejects truncated and overflowing tag tables, curves and CLUTs" {
+    let b = matrix_icc()
+    for i in 0..b.len() { assert (try parse_icc_profile(b[0..i])).is_err() }
+    for at in [0u64,36,128,136,140,316] {
+        let bad = b.clone()
+        icc_put(mut bad,at,0xffffffff)
+        assert (try parse_icc_profile(bad)).is_err()
+    }
+    let bad = lut_icc("mft1",1608)
+    bad[154] = 255
+    assert (try parse_icc_profile(bad)).is_err()
+    let ab = lut_icc("mAB ",68)
+    icc_put(mut ab,156,0xfffffff0)
+    assert (try parse_icc_profile(ab)).is_err()
+}

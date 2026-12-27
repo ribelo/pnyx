@@ -51,12 +51,58 @@ priv struct HwInputEventC {
     priv pressed: u32 = 0
 }
 
+@repr(C) @derive(abi.C, Copy)
+priv struct HwColorC {
+    priv bt2020_rgb_enum: u64 = 0
+    priv hdr_capable: u32 = 0
+    priv bt2020_capable: u32 = 0
+    priv pq_capable: u32 = 0
+    priv hlg_capable: u32 = 0
+    priv edid_max_nits: u32 = 0
+    priv edid_min_nits_x10000: u32 = 0
+    priv vrr_capable: u32 = 0
+    priv gamma_lut_size: u32 = 0
+    priv has_hdr_metadata: u32 = 0
+    priv has_colorspace: u32 = 0
+    priv has_max_bpc: u32 = 0
+    priv has_vrr_enabled: u32 = 0
+    priv edid_bpc: u32 = 0
+}
+
+@repr(C) @derive(abi.C, Copy)
+priv struct HwAtomicC {
+    priv colorspace: u64 = 0
+    priv set_colorspace: u32 = 0
+    priv set_hdr: u32 = 0
+    priv set_vrr: u32 = 0
+    priv vrr: u32 = 0
+    priv max_bpc: u32 = 0
+    priv test_only: u32 = 0
+    priv clear_hdr: u32 = 0
+    priv eotf: u32 = 0
+    priv rx: u16 = 0
+    priv ry: u16 = 0
+    priv gx: u16 = 0
+    priv gy: u16 = 0
+    priv bx: u16 = 0
+    priv by: u16 = 0
+    priv wx: u16 = 0
+    priv wy: u16 = 0
+    priv max_luminance: u16 = 0
+    priv min_luminance: u16 = 0
+    priv max_cll: u16 = 0
+    priv max_fall: u16 = 0
+}
+
 pub fn hw_abi_header() -> str {
     abi.c_header("BLEED_HW_ABI_H", [
         abi.C.c_decl(Option<HwGpuC>.None)
         abi.C.c_decl(Option<HwConnectorC>.None)
         abi.C.c_decl(Option<HwModeC>.None)
         abi.C.c_decl(Option<HwInputEventC>.None)
+        abi.C.c_decl(Option<HwColorC>.None)
+        abi.C.c_decl(Option<HwAtomicC>.None)
+        abi.C.c_decl(Option<GammaLutEntry>.None)
     ])
 }
 
@@ -110,7 +156,12 @@ pub shareable extern service BleedHw {
     fn drm_drop_master(fd: i32) -> i32 = "bleed_hw_drm_drop_master";
     priv fn drm_set_dpms(fd: i32, crtc: u32, on: bool) -> i32 = "bleed_hw_drm_set_dpms";
     priv fn drm_plane_ids(fd: i32, crtc: u32, mut primary: u32, mut cursor: u32) = "bleed_hw_drm_plane_ids";
-    priv fn drm_commit_crtc(fd: i32, crtc: u32, primary: u32, cursor: u32, fb: u32, fence: i32, @ptr mode: Option<[HwModeC]>, cursor_fb: u32, x: i32, y: i32, width: u32, height: u32, async_flip: bool, on: bool, mut out_fence: i32, mut seq: u64) -> i32 = "bleed_hw_drm_commit_crtc";
+    priv fn drm_plane_modifiers(fd: i32, plane: u32, fourcc: u32, mut mods: [u64], mut count: u32) -> i32 = "bleed_hw_drm_plane_modifiers";
+    priv fn drm_color_caps(fd: i32, connector: u32, crtc: u32, mut caps: HwColorC) = "bleed_hw_drm_color_caps";
+    fn drm_set_gamma_lut(fd: i32, crtc: u32, entries: [GammaLutEntry]) -> i32 = "bleed_hw_drm_set_gamma_lut";
+    fn drm_create_lease(fd: i32, objects: [u32], mut lessee: u32) -> i32 = "bleed_hw_drm_create_lease";
+    fn drm_revoke_lease(fd: i32, lessee: u32) -> i32 = "bleed_hw_drm_revoke_lease";
+    priv fn drm_commit_crtc(fd: i32, crtc: u32, primary: u32, cursor: u32, fb: u32, fence: i32, @ptr mode: Option<[HwModeC]>, cursor_fb: u32, x: i32, y: i32, width: u32, height: u32, async_flip: bool, on: bool, mut color: HwAtomicC, mut out_fence: i32, mut seq: u64) -> i32 = "bleed_hw_drm_commit_crtc";
     priv fn input_open_udev(seat: u64, name: [u8]) -> Option<HwPointer> = "bleed_hw_input_open_udev";
     priv fn input_open_path() -> Option<HwPointer> = "bleed_hw_input_open_path";
     priv fn input_close(raw: u64) = "bleed_hw_input_close";
@@ -227,6 +278,66 @@ priv fn decode_connector(a: HwConnectorC, names: Vec<u8>, modes: Vec<HwModeC>, m
     }
 }
 
+/// Keep device-only extensions outside Display, which also models headless Worlds.
+priv fn kms_set_gamma_lut(device: DrmDevice, crtc: u32, entries: [GammaLutEntry]) needs { BleedHw } fails { DisplayError } {
+    drm_status(BleedHw.drm_set_gamma_lut(device.raw().to_i32(),crtc,entries))?
+}
+/// Caller owns the CLOEXEC lease fd. Revoke with the returned lessee ID.
+priv fn kms_create_lease(device: DrmDevice, objects: [u32]) -> (i32,u32) needs { BleedHw } fails { DisplayError } {
+    if objects.is_empty() { fail .InvalidArgument }
+    let lessee: u32 = 0
+    let fd = BleedHw.drm_create_lease(device.raw().to_i32(),objects,mut lessee)
+    if fd < 0 { fail .ModesetFailed }
+    (fd,lessee)
+}
+priv fn kms_revoke_lease(device: DrmDevice, lessee: u32) needs { BleedHw } fails { DisplayError } {
+    if lessee == 0 { fail .InvalidArgument }
+    drm_status(BleedHw.drm_revoke_lease(device.raw().to_i32(),lessee))?
+}
+
+priv fn plane_modifiers(fd: i32, plane: u32, fourcc: u32) -> Vec<u64> needs { BleedHw } fails { DisplayError } {
+    let mods = Vec.filled<u64>(4096, 0)
+    let n: u32 = 0
+    drm_status(BleedHw.drm_plane_modifiers(fd, plane, fourcc, mut mods, mut n))?
+    mods.slice(0,n.to_u64())
+}
+
+priv fn color_properties(fd: i32, mut c: ConnectorState) needs { BleedHw } fails { DisplayError } {
+    let a = HwColorC {}
+    BleedHw.drm_color_caps(fd,c.connector_id,c.crtc_id,mut a)
+    c.color_caps = ConnectorColorCaps {
+        hdr_capable: a.hdr_capable != 0,
+        bt2020_capable: a.bt2020_capable != 0,
+        pq_capable: a.pq_capable != 0,
+        hlg_capable: a.hlg_capable != 0,
+        edid_max_nits: a.edid_max_nits,
+        edid_min_nits_x10000: a.edid_min_nits_x10000,
+        vrr_capable: a.vrr_capable != 0,
+        gamma_lut_size: a.gamma_lut_size,
+        has_hdr_metadata: a.has_hdr_metadata != 0,
+        has_colorspace: a.has_colorspace != 0,
+        has_max_bpc: a.has_max_bpc != 0,
+        has_vrr_enabled: a.has_vrr_enabled != 0,
+        edid_bpc: a.edid_bpc,
+        bt2020_rgb_enum: a.bt2020_rgb_enum
+    }
+    if c.primary_plane_id != 0 {
+        c.format_modifiers.push(FormatModifiers { fourcc: c.fourcc, modifiers: c.scanout_modifiers.clone() })
+        for fourcc in [AB30,XB30,AB4H,XB4H] {
+            c.format_modifiers.push(FormatModifiers { fourcc, modifiers: plane_modifiers(fd,c.primary_plane_id,fourcc)? })
+        }
+    }
+}
+
+priv fn atomic_color(c: ScanoutCommit) -> HwAtomicC {
+    let m = c.hdr_metadata ?? HdrStaticMetadata {}
+    HwAtomicC { colorspace: c.colorspace ?? 0, set_colorspace: if c.colorspace.is_some() { 1 } else { 0 },
+        set_hdr: if c.hdr_metadata.is_some() { 1 } else { 0 }, clear_hdr: if c.clear_hdr { 1 } else { 0 },
+        set_vrr: if c.vrr_enabled.is_some() { 1 } else { 0 }, vrr: if c.vrr_enabled ?? false { 1 } else { 0 },
+        test_only: if c.test_only { 1 } else { 0 }, max_bpc: c.max_bpc ?? 0, eotf: m.eotf.to_u32(),
+        rx: m.rx, ry: m.ry, gx: m.gx, gy: m.gy, bx: m.bx, by: m.by, wx: m.wx, wy: m.wy, max_luminance: m.max_luminance, min_luminance: m.min_luminance, max_cll: m.max_cll, max_fall: m.max_fall }
+}
+
 /// Enumerate before first commit and again on hotplug. Plane routing and
 /// property IDs belong to that fd's snapshot, never to a global active CRTC.
 pub layer Display.Drm: Display needs { BleedHw } {
@@ -239,7 +350,11 @@ pub layer Display.Drm: Display needs { BleedHw } {
         drm_status(BleedHw.drm_enumerate(device.raw().to_i32(), gpu_id.primary_major, gpu_id.primary_minor,
             mut rows, mut modes, mut mods, mut names, mut count))?
         let connectors: Vec<ConnectorState> = []
-        for i in 0..count.to_u64() { connectors.push(decode_connector(rows[i], names, modes, mods)?) }
+        for i in 0..count.to_u64() {
+            let c = decode_connector(rows[i], names, modes, mods)?
+            if c.connected { color_properties(device.raw().to_i32(),mut c)? }
+            connectors.push(move c)
+        }
         move connectors
     }
 
@@ -255,9 +370,10 @@ pub layer Display.Drm: Display needs { BleedHw } {
         }
         let out_fence_fd: i32 = -1
         let pageflip_seq: u64 = 0
+        let color = atomic_color(commit)
         drm_status(BleedHw.drm_commit_crtc(fd, commit.crtc_id, primary, cursor, commit.fb_id, commit.in_fence_fd,
             if modes.is_empty() { .None } else { .Some(modes.view_of()) }, c.fb_id, c.x, c.y, c.width, c.height,
-            commit.async_flip, commit.dpms_on, mut out_fence_fd, mut pageflip_seq))?
+            commit.async_flip, commit.dpms_on, mut color, mut out_fence_fd, mut pageflip_seq))?
         CommitOutcome { out_fence_fd, pageflip_seq }
     }
 

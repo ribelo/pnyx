@@ -389,6 +389,7 @@ struct plane {
 };
 struct route {
     uint32_t connector, link, crtc, mode, active, out_fence;
+    uint32_t hdr, space, bpc, gamma, vrr;
     struct plane primary, cursor;
     uint64_t seq;
 };
@@ -478,7 +479,7 @@ static uint32_t edid_key(int fd, uint32_t id, char *out) {
     drmModeFreePropertyBlob(b);
     return n;
 }
-static int scanout_formats(int fd, uint32_t blob, uint64_t *mods, size_t cap, uint32_t *count) {
+static int scanout_formats(int fd, uint32_t blob, uint32_t fourcc, uint64_t *mods, size_t cap, uint32_t *count) {
     if (!blob)
         return 0;
     drmModePropertyBlobPtr b = drmModeGetPropertyBlob(fd, blob);
@@ -487,7 +488,7 @@ static int scanout_formats(int fd, uint32_t blob, uint64_t *mods, size_t cap, ui
     drmModeFormatModifierIterator it = {0};
     int rc = 0;
     while (drmModeFormatModifierBlobIterNext(b, &it)) {
-        if (it.fmt != DRM_FORMAT_XRGB8888 || it.mod == DRM_FORMAT_MOD_INVALID)
+        if (it.fmt != fourcc || it.mod == DRM_FORMAT_MOD_INVALID)
             continue;
         if (*count >= cap) {
             rc = INVALID;
@@ -497,6 +498,84 @@ static int scanout_formats(int fd, uint32_t blob, uint64_t *mods, size_t cap, ui
     }
     drmModeFreePropertyBlob(b);
     return rc;
+}
+int bleed_hw_drm_plane_modifiers(int fd, uint32_t plane, uint32_t fourcc, uint64_t *mods, size_t cap,
+                                 uint32_t *count) {
+    uint64_t blob = 0;
+    *count = 0;
+    prop(fd, plane, DRM_MODE_OBJECT_PLANE, "IN_FORMATS", &blob);
+    return scanout_formats(fd, blob, fourcc, mods, cap, count);
+}
+
+static bool edid_checksum(const uint8_t *p) {
+    uint8_t sum = 0;
+    for (unsigned i = 0; i < 128; i++)
+        sum += p[i];
+    return !sum;
+}
+static void parse_edid(const uint8_t *p, size_t n, HwColorC *c) {
+    if (n < 128 || !edid_checksum(p))
+        return;
+    unsigned depth = (p[20] >> 4) & 7;
+    if (p[19] >= 4 && (p[20] & 128) && depth && depth < 7)
+        c->edid_bpc = 4 + 2 * depth;
+    for (unsigned block = 1; block <= p[126] && 128 * (block + 1) <= n; block++) {
+        const uint8_t *ext = p + 128 * block;
+        if (ext[0] != 2 || ext[1] < 3 || !edid_checksum(ext) || ext[2] > 127)
+            continue;
+        for (unsigned at = 4; at < ext[2];) {
+            unsigned header = ext[at++], len = header & 31;
+            const uint8_t *db = ext + at;
+            at += len;
+            if (at > ext[2])
+                break;
+            if ((header >> 5) != 7 || len < 2)
+                continue;
+            if (db[0] == 5)
+                c->bt2020_capable |= !!(db[1] & 0xe0);
+            if (db[0] != 6 || len < 3)
+                continue;
+            c->pq_capable |= !!(db[1] & 4);
+            c->hlg_capable |= !!(db[1] & 8);
+            c->hdr_capable = c->pq_capable || c->hlg_capable;
+            if (len >= 4 && db[3]) {
+                double max = 50;
+                for (unsigned i = 0; i < db[3]; i++)
+                    max *= 1.0218971486541166; // 2^(1/32)
+                c->edid_max_nits = max + 0.5;
+                if (len >= 6)
+                    c->edid_min_nits_x10000 = max * 100 * db[5] * db[5] / (255 * 255) + 0.5;
+            }
+        }
+    }
+}
+void bleed_hw_drm_color_caps(int fd, uint32_t id, uint32_t crtc, HwColorC *c) {
+    *c = (HwColorC){0};
+    uint64_t edid = 0, vrr = 0, size = 0;
+    prop(fd, id, DRM_MODE_OBJECT_CONNECTOR, "EDID", &edid);
+    drmModePropertyBlobPtr b = edid ? drmModeGetPropertyBlob(fd, edid) : NULL;
+    if (b) {
+        parse_edid(b->data, b->length, c);
+        drmModeFreePropertyBlob(b);
+    }
+    prop(fd, id, DRM_MODE_OBJECT_CONNECTOR, "vrr_capable", &vrr);
+    c->vrr_capable = !!vrr;
+    struct route *r = lookup(fd, crtc);
+    if (!r || r->connector != id)
+        return;
+    prop(fd, crtc, DRM_MODE_OBJECT_CRTC, "GAMMA_LUT_SIZE", &size);
+    c->gamma_lut_size = r->gamma ? size : 0;
+    c->has_hdr_metadata = !!r->hdr;
+    c->has_max_bpc = !!r->bpc;
+    c->has_vrr_enabled = !!r->vrr;
+    c->has_colorspace = !!r->space;
+    drmModePropertyPtr space = r->space ? drmModeGetProperty(fd, r->space) : NULL;
+    if (space) {
+        for (int i = 0; i < space->count_enums; i++)
+            if (!strcmp(space->enums[i].name, "BT2020_RGB"))
+                c->bt2020_rgb_enum = space->enums[i].value;
+        drmModeFreeProperty(space);
+    }
 }
 static bool plane_used(struct card *c, uint32_t id) {
     for (unsigned i = 0; i < c->n; i++)
@@ -604,6 +683,11 @@ int bleed_hw_drm_enumerate(int fd, uint32_t maj, uint32_t min, HwConnectorC *row
             r->active = prop(fd, r->crtc, DRM_MODE_OBJECT_CRTC, "ACTIVE", NULL);
             r->mode = prop(fd, r->crtc, DRM_MODE_OBJECT_CRTC, "MODE_ID", NULL);
             r->out_fence = prop(fd, r->crtc, DRM_MODE_OBJECT_CRTC, "OUT_FENCE_PTR", NULL);
+            r->hdr = prop(fd, r->connector, DRM_MODE_OBJECT_CONNECTOR, "HDR_OUTPUT_METADATA", NULL);
+            r->space = prop(fd, r->connector, DRM_MODE_OBJECT_CONNECTOR, "Colorspace", NULL);
+            r->bpc = prop(fd, r->connector, DRM_MODE_OBJECT_CONNECTOR, "max bpc", NULL);
+            r->vrr = prop(fd, r->crtc, DRM_MODE_OBJECT_CRTC, "VRR_ENABLED", NULL);
+            r->gamma = prop(fd, r->crtc, DRM_MODE_OBJECT_CRTC, "GAMMA_LUT", NULL);
             struct route *old = lookup(fd, r->crtc);
             if (old)
                 r->seq = old->seq;
@@ -611,7 +695,7 @@ int bleed_hw_drm_enumerate(int fd, uint32_t maj, uint32_t min, HwConnectorC *row
             a->primary_plane_id = r->primary.id;
             a->cursor_plane_id = r->cursor.id;
             a->mod_at = mod_at;
-            if (scanout_formats(fd, r->primary.formats, mods, modcap, &mod_at))
+            if (scanout_formats(fd, r->primary.formats, DRM_FORMAT_XRGB8888, mods, modcap, &mod_at))
                 goto done;
             a->mod_count = mod_at - a->mod_at;
             break;
@@ -696,9 +780,50 @@ void bleed_hw_drm_plane_ids(int fd, uint32_t crtc, uint32_t *primary, uint32_t *
     *primary = r ? r->primary.id : 0;
     *cursor = r ? r->cursor.id : 0;
 }
+int bleed_hw_drm_set_gamma_lut(int fd, uint32_t crtc, const GammaLutEntry *entries, size_t count) {
+    struct route *r = lookup(fd, crtc);
+    if (!r || !r->gamma || count > UINT32_MAX / sizeof(struct drm_color_lut))
+        return INVALID;
+    uint32_t blob = 0;
+    if (count) {
+        uint64_t size = 0;
+        prop(fd, crtc, DRM_MODE_OBJECT_CRTC, "GAMMA_LUT_SIZE", &size);
+        if (count != size)
+            return INVALID;
+        struct drm_color_lut *lut = calloc(count, sizeof *lut);
+        if (!lut)
+            return MODESET;
+        for (size_t i = 0; i < count; i++) {
+            lut[i].red = entries[i].red;
+            lut[i].green = entries[i].green;
+            lut[i].blue = entries[i].blue;
+        }
+        int rc = display_error(drmModeCreatePropertyBlob(fd, lut, count * sizeof *lut, &blob), false);
+        free(lut);
+        if (rc)
+            return rc;
+    }
+    drmModeAtomicReqPtr q = drmModeAtomicAlloc();
+    int rc = MODESET;
+    if (q) {
+        if (add(q, crtc, r->gamma, blob))
+            rc = display_error(drmModeAtomicCommit(fd, q, 0, NULL), false);
+        drmModeAtomicFree(q);
+    }
+    if (blob)
+        drmModeDestroyPropertyBlob(fd, blob);
+    return rc;
+}
+int bleed_hw_drm_create_lease(int fd, const uint32_t *objects, size_t count, uint32_t *lessee) {
+    *lessee = 0;
+    return count && count <= INT_MAX ? drmModeCreateLease(fd, objects, count, O_CLOEXEC, lessee) : -EINVAL;
+}
+int bleed_hw_drm_revoke_lease(int fd, uint32_t lessee) {
+    return display_error(drmModeRevokeLease(fd, lessee), false);
+}
 int bleed_hw_drm_commit_crtc(int fd, uint32_t crtc, uint32_t primary, uint32_t cursor, uint32_t fb, int fence,
                              const HwModeC *mode, uint32_t cursor_fb, int x, int y, uint32_t w, uint32_t h,
-                             bool async, bool on, int *out, uint64_t *seq) {
+                             bool async, bool on, const HwAtomicC *c, int *out, uint64_t *seq) {
     *out = -1;
     struct route *r = lookup(fd, crtc);
     if (!r || !primary || primary != r->primary.id || cursor != r->cursor.id || (on && !fb) ||
@@ -709,9 +834,22 @@ int bleed_hw_drm_commit_crtc(int fd, uint32_t crtc, uint32_t primary, uint32_t c
     drmModeAtomicReqPtr q = drmModeAtomicAlloc();
     if (!q)
         return MODESET;
-    uint32_t blob = 0, flags = DRM_MODE_ATOMIC_NONBLOCK;
+    uint32_t blob = 0, hdr = 0, flags = c->test_only ? DRM_MODE_ATOMIC_TEST_ONLY : DRM_MODE_ATOMIC_NONBLOCK;
     int rc = MODESET;
-    if (!add(q, crtc, r->out_fence, (uintptr_t)out))
+    if (c->set_hdr) {
+        struct hdr_output_metadata meta = {.hdmi_metadata_type1 = {
+            .eotf = c->eotf, .display_primaries = {{c->rx, c->ry}, {c->gx, c->gy}, {c->bx, c->by}},
+            .white_point = {c->wx, c->wy}, .max_display_mastering_luminance = c->max_luminance,
+            .min_display_mastering_luminance = c->min_luminance, .max_cll = c->max_cll, .max_fall = c->max_fall}};
+        if (!r->hdr || c->clear_hdr || drmModeCreatePropertyBlob(fd, &meta, sizeof meta, &hdr))
+            goto done;
+    }
+    if (((c->clear_hdr || hdr) && !add(q, r->connector, r->hdr, hdr)) ||
+        (c->set_colorspace && !add(q, r->connector, r->space, c->colorspace)) ||
+        (c->max_bpc && r->bpc && !add(q, r->connector, r->bpc, c->max_bpc)) ||
+        (c->set_vrr && !add(q, crtc, r->vrr, c->vrr)))
+        goto done;
+    if (!c->test_only && !add(q, crtc, r->out_fence, (uintptr_t)out))
         goto done;
     if (mode || !on) {
         flags |= DRM_MODE_ATOMIC_ALLOW_MODESET;
@@ -741,12 +879,14 @@ int bleed_hw_drm_commit_crtc(int fd, uint32_t crtc, uint32_t primary, uint32_t c
     }
     rc = display_error(drmModeAtomicCommit(fd, q, flags, NULL), async);
     if (!rc)
-        *seq = ++r->seq; // submission cookie, not a vblank timestamp
+        *seq = c->test_only ? r->seq : ++r->seq; // submission cookie, not a vblank timestamp
     else if (*out >= 0) {
         close(*out);
         *out = -1;
     }
 done:
+    if (hdr)
+        drmModeDestroyPropertyBlob(fd, hdr);
     if (blob)
         drmModeDestroyPropertyBlob(fd, blob);
     drmModeAtomicFree(q);

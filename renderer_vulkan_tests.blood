@@ -472,3 +472,118 @@ test "M11 three 4K blur bands, pinned layer pressure and natural flat expiry" {
         }
     } }
 }
+
+priv fn color_gpu(software: bool) needs { BleedVk, std.sys.Stdio } fails { RendererError,std.Malformed } {
+    let handle = RendererHandle.open_vulkan(software)?
+    defer RendererHandle.close_vulkan(move handle)
+    let name = handle.device_name()?
+    let state = RendererState.new([])?
+    provide { Renderer.Vulkan(handle) } {
+        let base = Renderer.counters(state)
+        let scene = graph_solid(32,32,0x000000ff)
+        scene.rects.push(DrawRect { x: 0,y: 0,width: 32,height: 32,rgba8: 0xffffff80,z: 1 })
+        scene.header.rect_count = 2
+        let flat = handle.execute_graph(plan_frame(FramePlanInput {}),scene)?
+        BleedVk.close_fd(flat.sync_fd)
+        let legacy = read_frame(mut state,scene)?
+        let linear = graph_present(handle,FramePlanInput { blend: .Linear },scene)?
+        std.sys.Stdio.eprintln("$name Legacy=${legacy[0]} Linear=${linear[0]}")
+        assert legacy[0] == 128 && linear[0] >= 187 && linear[0] <= 189
+        let hdr = ColorDesc { transfer: .Pq, primaries: .Bt2020, bit_depth: 10, max_nits: 1000.0 }
+        let sink = ColorDesc { max_nits: 418.0, ..hdr }
+        let patch = graph_solid(32,32,0x999999ff)
+        let input = FramePlanInput { source_color: hdr.clone(),sink_color: sink.clone() }
+        let presented = handle.execute_graph(plan_frame(input),patch)?
+        BleedVk.close_fd(presented.sync_fd)
+        let capture = read_frame(mut state,patch)?
+        input.tap = .Canonical
+        let shot = graph_present(handle,input,patch)?
+        let hash = std.enc.hex_str(std.hash.blake3(shot))
+        std.sys.Stdio.eprintln("$name SDR=${shot[0]} BLAKE3=$hash")
+        assert hash == "d2c19df4d605f7fedb19cfbfb017e08e63f89155c6d1c8910c7ff92fad08090e"
+        assert capture == shot && shot[0] > 210 && shot[0] < 255
+        input.sink_color = ColorDesc {}
+        assert std.enc.hex_str(std.hash.blake3(graph_present(handle,input,patch)?)) == hash
+        input.sink_color = ColorDesc { transfer: .Linear,bit_depth: 16,night_light_kelvin: 2500,icc_gamma: 2.0 }
+        assert std.enc.hex_str(std.hash.blake3(graph_present(handle,input,patch)?)) == hash
+        input.tap = .Presented
+        let _ = graph_present(handle,input,patch)?
+        let warm = graph_present(handle,FramePlanInput { sink_color: ColorDesc { night_light_kelvin: 2500 } },patch)?
+        assert warm[0] > warm[1] && warm[1] > warm[2]
+        let icc = ColorDesc { icc_matrix: [0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,1.0],icc_gamma: 2.0 }
+        let corrected = graph_present(handle,FramePlanInput { sink_color: icc.clone() },patch)?
+        assert corrected[0] <= 1 && corrected[1] > 180
+        handle.inject_device_lost()
+        assert (try handle.execute_graph(plan_frame(input),patch)) is .Err(.DeviceLost)
+        Renderer.reset_device(mut state)?
+        let reset = Renderer.counters(state)
+        assert reset.pool_targets == 0 && reset.live_images == base.live_images && reset.live_fds == 0 && reset.live_bytes == base.live_bytes
+    }
+}
+
+test "M12 linear FP16, 10-bit PQ sinks, deterministic Canonical capture and loss on both GPUs" {
+    provide { std.Unsafe } { provide { std.sys.Host,bgpu_vk.Driver,BleedHw,std.sys.Threads.Live,BleedVk.Cached } {
+        color_gpu(false)?
+        color_gpu(true)?
+    } }
+}
+
+test "M12 RTX wide DMA-BUF modifier roundtrips and PQ scanout pixels" {
+    provide { std.Unsafe } { provide { std.sys.Host,bgpu_vk.Driver,BleedHw,std.sys.Threads.Live,BleedVk.Cached } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        provide { DmabufBackend.Vulkan(handle) } {
+            let formats = bwl.DmabufBackend.supported_formats()
+            for fourcc in [AB30,XB30,AB4H,XB4H] {
+                let ten = fourcc == AB30 || fourcc == XB30
+                let tested: u64 = 0
+                for f in formats {
+                    if f.format != fourcc { continue }
+                    let stride: u32 = 0
+                    let offset: u32 = 0
+                    let fd: i32 = -1
+                    vk_status(BleedVk.scanout_format(handle.raw(),7,64,64,f.modifier,mut stride,mut offset,mut fd,fourcc))?
+                    defer BleedVk.close_fd(fd)
+                    assert stride >= (if ten { 256 } else { 512 })
+                    let src = ColorDesc { transfer: .Pq, bit_depth: 10, primaries: .Bt2020, max_nits: 1000.0 }
+                    let sink = ColorDesc { transfer: if ten { .Pq } else { .Linear }, bit_depth: if ten { 10 } else { 16 },
+                        primaries: .Bt2020, max_nits: 418.0, ref_nits: 418.0 }
+                    let patch = graph_solid(64,64,0xbfbfbfff)
+                    let plan = FramePlanInput { source_color: src.clone(),sink_color: sink.clone() }
+                    for warm in [false,true] {
+                        if warm { plan.sink_color.night_light_kelvin = 2500; plan.sink_color.icc_matrix[0] = 0.0 }
+                        let sent = handle.execute_graph(plan_frame(plan),patch)?
+                        if sent.sync_fd >= 0 { assert BleedVk.poll(sent.sync_fd,5000); BleedVk.close_fd(sent.sync_fd) }
+                        let id = bwl.DmabufBackend.import_buffer(bwl.DmabufSpec { width: 64,height: 64,format: fourcc,flags: 0,
+                            planes: [bwl.DmabufPlane { plane_idx: 0,fd,stride,offset,modifier: f.modifier }] })?
+                        defer bwl.DmabufBackend.release_buffer(id)
+                        if ten && !warm {
+                            // Feed the actual PQ DMA-BUF back as a described client
+                            // next to an undescribed SDR band, then capture both.
+                            let mixed = graph_solid(64,64,0x808080ff)
+                            mixed.header.output_id = 17
+                            mixed.header.quad_count = 1
+                            mixed.quads.push(DrawQuad { x: 0,y: 0,width: 32,height: 64,z: 1,buffer_id: id.raw,opacity: 255 })
+                            let dual = FramePlanInput { surface_colors: [(1,sink.clone())],sink_color: sink.clone() }
+                            let sub = handle.execute_graph(plan_frame(dual),mixed)?
+                            BleedVk.close_fd(sub.sync_fd)
+                            dual.tap = .Canonical
+                            let bytes = graph_present(handle,dual,mixed)?
+                            assert bytes[0] >= 253 && bytes[200] >= 119 && bytes[200] <= 128
+                            dual.sink_color = ColorDesc {}
+                            assert std.hash.blake3(bytes) == std.hash.blake3(graph_present(handle,dual,mixed)?)
+                        }
+                        let out = bwl.DmabufBackend.readback_rgba(id,64,64)?
+                        if tested == 0 { std.sys.Stdio.eprintln("fourcc=$fourcc warm=$warm rgba=${out[0]},${out[1]},${out[2]},${out[3]}") }
+                        if warm { assert out[0] < 2 && out[1] > out[2] && out[2] > 0 }
+                        else if ten { assert out[0] >= 165 && out[0] <= 168 && out[1] == out[0] && out[2] == out[0] }
+                        else { assert out[0] >= 253 && out[1] == out[0] && out[2] == out[0] }
+                    }
+                    tested += 1
+                }
+                std.sys.Stdio.eprintln("fourcc=$fourcc modifiers=$tested")
+                assert tested > 0
+            }
+        }
+    } }
+}
