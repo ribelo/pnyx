@@ -1,0 +1,185 @@
+namespace bleed
+
+priv fn sample_desk() -> DeskSnapshot fails { LayoutError } {
+    let layout = LayoutState.new()
+    for id in 1..=2 { layout.add_output(oid(id), MonitorInfo { name: "screen-$id", width: 900, height: 600 }, .Horizontal)? }
+    for id in 1..=3 { layout.map_window(oid(1), wid(id), .Proportion { ratio: 0.5 })? }
+    layout.focus_output(oid(1))?
+    layout.focus_column_delta(-1)?
+    let floats = FloatingLayerState.new()
+    floats.register_scratchpad(layout, "pad", wid(4), BOX)?
+    DeskSnapshot { layout, floats, focus: .Some(wid(2)) }
+}
+
+priv fn cases_for_undo() -> Vec<BleedAction> {
+    [.FocusNext, .FocusPrev, .WorkspaceNext, .WorkspacePrev, .ConsumeIntoColumn, .ExpelFromColumn,
+        .ToggleColumnTabbed, .MoveColumnToOutput { output_id: 2 }, .ToggleFullscreen, .ToggleFloating,
+        .TogglePinned, .ToggleScratch { name: "pad" }, .Chain { actions: [.ConsumeIntoColumn, .ToggleColumnTabbed] }]
+}
+
+/// One edge per action x desk size x release boundary. Every edge runs the
+/// implementation and checks both directions, including after lifecycle churn.
+priv fn desk_law(action: BleedAction, extra: u64, fault: str) -> str fails { LayoutError } {
+    let d = sample_desk()?
+    for i in 0..extra { d.layout.map_window(oid(2), wid(20 + i), .FixedPx { px: 111 })? }
+    d.layout.focus_output(oid(1))?
+    if action is .WorkspacePrev { d.layout.focus_workspace_delta(1)? }
+    if action is .ExpelFromColumn { d.layout.consume_into_column()? }
+    d.focus = desk_focus(d)
+    let initial = d.clone()
+    if rebase_desk(d, d) != d { return "identity" }
+    let ring = DeskUndoRing {}
+    ring.named_scenes.insert("before", initial.clone())
+    let history = ring.clone()
+    let preview = apply_desk_action(mut d, mut ring, action, true)
+    if fault == "dry" { ring.past.push(d.clone()) }
+    if d != initial || ring != history { return "dry" }
+    let committed = apply_desk_action(mut d, mut ring, action, false)
+    if committed.error.is_some() || !committed.changed || ring.past.len() != 1 { return "did not apply" }
+    if !preview.changed || preview.desk != d { return "preview" }
+    let after = d.clone()
+    let _ = apply_desk_action(mut d, mut ring, .LayoutUndo, false)
+    if fault == "undo" { d = after.clone() }
+    if d != initial || ring.future.len() != 1 || !ring.past.is_empty() { return "undo" }
+    let _ = apply_desk_action(mut d, mut ring, .LayoutRedo, false)
+    if d != after { return "redo" }
+    d.layout.unmap_window(wid(1))?
+    d.layout.map_window(oid(2), wid(10), .FixedPx { px: 200 })?
+    d.floats.add_floating(d.layout, rule_float(d.layout.outputs[1], wid(11), true))?
+    for step in [BleedAction.LayoutUndo, .LayoutRedo, .RestoreScene { name: "before" }] {
+        let _ = apply_desk_action(mut d, mut ring, step, false)
+        if fault == "dead" { d.layout.map_window(oid(1), wid(1), .FixedPx { px: 200 })? }
+        if fault == "new" { d.layout.unmap_window(wid(10))? }
+        if desk_members(d).contains(wid(1)) { return "dead" }
+        if find_window(d.layout, wid(10)).is_none() || floating_index(d.floats, wid(11)).is_none() { return "new" }
+        if rebase_desk(d, d) != d { return "identity" }
+    }
+    ""
+}
+
+priv fn key_law(boundary: u64, fault: str) -> str {
+    let cfg = BleedConfig { binds: [KeybindEntry { chord: KeyChord { mods: ModMask {}, key: "p" }, action: .Emit { name: "ptt" } }] }
+    let keys = KeyMachine.new()
+    let plain = ModMask {}
+    if !(keys.on_key(cfg, plain, "q", .Press) is .PassToClient) { return "forward" }
+    if !(keys.on_key(cfg, plain, "p", .Press) is .Consumed { .. }) { return "consume" }
+    let _ = keys.on_key(cfg, plain, "p", .Repeat)
+    if boundary == 1 { keys.set_locked(true) }
+    if boundary == 2 { keys.clear_transient() }
+    let up = keys.on_key(cfg, ModMask { bits: MOD_SUPER }, "P", .Release)
+    if !(up is .SwallowedRelease) || fault == "leak" { return "leak" }
+    if !(keys.on_key(cfg, plain, "q", .Release) is .PassToClient) { return "forward" }
+    if keys.on_key(cfg, plain, "q", .Release) is .PassToClient || fault == "forward" { return "forward" }
+    keys.clear_transient()
+    let signals = keys.drain_signals()
+    if fault == "pair" { let _ = try signals.pop() }
+    if signals != [ControlEvent.RouterSignal { name: "ptt", pressed: true }, .RouterSignal { name: "ptt", pressed: false }] { return "pair" }
+    ""
+}
+
+priv struct ActionModel { priv fault: str = "" }
+
+@derive(std.Eq, std.Hash)
+priv struct ProofCase { priv id: u64 = 0, priv broken: str = "" }
+
+impl verify.Model<ProofCase, u64> for ActionModel {
+    fn init(m: Self, mut out: Vec<ProofCase>) { out.push(ProofCase {}) }
+    fn actions(m: Self, s: ProofCase, mut out: Vec<u64>) {
+        if s.id == 0 { for id in 1..=3 + 3 * cases_for_undo().len() { out.push(id) } }
+    }
+    fn step(m: Self, s: ProofCase, id: u64) -> Option<ProofCase> {
+        let broken = if id <= 3 { key_law(id - 1, m.fault) } else {
+            desk_law(cases_for_undo()[(id - 4) / 3], (id - 4) % 3, m.fault) catch { e => "$e" }
+        }
+        .Some(ProofCase { id, broken })
+    }
+    fn check(m: Self, s: ProofCase, mut broken: Vec<verify.FailureId>) {
+        if !s.broken.is_empty() { broken.push(verify.FailureId.invariant(s.broken, .Custom("actions"))) }
+    }
+}
+
+impl verify.Named<u64> for ActionModel {
+    fn action_name(m: Self, id: u64) -> str {
+        if id <= 3 { return "release boundary $id" }
+        action_spec(cases_for_undo()[(id - 4) / 3]).name
+    }
+}
+
+priv fn broken_action(fault: str) -> verify.Proof<u64> {
+    verify.spec<ActionModel, ProofCase, u64>(ActionModel { fault: fault.clone() }).try_explore(.{ name: "action_fault" }).verdict
+}
+
+test "Plane A verifies undo redo rebase preview and key ownership at all release boundaries" {
+    let graph = verify.spec<ActionModel, ProofCase, u64>(ActionModel {}).explore(.{ name: "actions" })
+    assert graph.is_exhausted() && graph.states_len() == 43
+}
+
+test "Plane A proofs detect corrupt undo rebase dry run and key ownership" {
+    verify.assert_all_break([
+        verify.breaks("undo restores the wrong snapshot", broken_action("undo"), op: .Some("undo")),
+        verify.breaks("preview writes history", broken_action("dry"), op: .Some("dry")),
+        verify.breaks("rebase resurrects a closed window", broken_action("dead"), op: .Some("dead")),
+        verify.breaks("rebase loses a new tile", broken_action("new"), op: .Some("new")),
+        verify.breaks("consumed release leaks", broken_action("leak"), op: .Some("leak")),
+        verify.breaks("duplicate client release", broken_action("forward"), op: .Some("forward")),
+        verify.breaks("missing router release", broken_action("pair"), op: .Some("pair")),
+    ])
+}
+
+test "rebase across unplug and newly connected output retains the live inventory" {
+    let saved = sample_desk()?
+    let live = saved.clone()
+    live.layout.disconnect_output(oid(1))?
+    live.layout.add_output(oid(3), MonitorInfo { name: "new", width: 700, height: 400 }, .Vertical)?
+    live.layout.map_window(oid(3), wid(9), .FixedPx { px: 200 })?
+    let next = rebase_desk(saved, live)
+    assert desk_members(next) == desk_members(live)
+    assert !next.layout.outputs[0].connected && next.layout.outputs[2].connected
+    assert next.layout.compute_geometry(oid(3), 0)?.len() == 1
+}
+
+test "action catalog and canonical wire cover every bind spelling" {
+    let specs = bleed_action_specs()
+    assert specs.len() == 32
+    let names: Set<str> = Set.new()
+    for action in action_examples() {
+        let meta = action_spec(action)
+        assert names.insert(meta.name.clone())
+        let raw = std.json.encode(action)
+        assert raw.contains(meta.name) && std.json.decode<BleedAction>(raw)? == action
+        let arg = meta.args_schema.required.get_cloned(0) ?? ""
+        let value = match arg {
+            "actions" => "['focus-next']",
+            "decision" => "'resolve-permission deny'",
+            "argv" => "'spawn foot'",
+            "vt" | "factor" | "output_id" => "'${meta.bind} 2'",
+            "" => "'${meta.bind}'",
+            _ => "'${meta.bind} example'",
+        }
+        let cfg = parse_bleed_config("[binds]\nX = $value\n[submaps.example]")?
+        assert action_spec(cfg.binds[0].action).name == meta.name
+    }
+    let spawn = std.json.decode<BleedAction>(r#"{"Spawn":{"argv":["foot"]}}"#)?
+    assert spawn is .Spawn { world_id: 1, .. }
+}
+
+test "bounded undo evicts oldest snapshots and named scenes survive branching" {
+    let d = sample_desk()?
+    let ring = DeskUndoRing { capacity: 2 }
+    let start = d.clone()
+    let _ = apply_desk_action(mut d, mut ring, .SaveScene { name: "home" }, false)
+    for a in [BleedAction.ToggleColumnTabbed, .ConsumeIntoColumn, .ToggleFullscreen] {
+        assert apply_desk_action(mut d, mut ring, a, false).changed
+    }
+    assert ring.past.len() == 2 && ring.past[0] != start
+    let undo = apply_desk_action(mut d, mut ring, .LayoutUndo, true)
+    assert ring.future.is_empty() && ring.past.len() == 2
+    assert apply_desk_action(mut d, mut ring, .LayoutUndo, false).desk == undo.desk
+    assert apply_desk_action(mut d, mut ring, .RestoreScene { name: "home" }, false).desk == start
+    assert ring.future.is_empty() && ring.named_scenes.len() == 1
+    let cfg = default_bleed_config()
+    let machine = KeyMachine.new()
+    assert machine.on_key(cfg, ModMask { bits: MOD_SUPER }, "z", .Press) is .Consumed { actions, .. } && actions[0] is .LayoutUndo
+    assert machine.on_key(cfg, ModMask {}, "Z", .Release) is .SwallowedRelease
+    assert machine.on_key(cfg, ModMask { bits: MOD_SUPER | MOD_SHIFT }, "z", .Press) is .Consumed { actions, .. } && actions[0] is .LayoutRedo
+}

@@ -24,7 +24,8 @@ priv struct ControlShotParams {
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
 priv struct ControlActionParams {
-    action: ControlAction
+    action: BleedAction
+    dry_run: bool = false
 }
 
 
@@ -141,10 +142,10 @@ priv fn run_control_call(req: jsonrpc.Request, mut state: ControlSimState, mut o
             ControlBackend.send_input(mut state, control_params(req)?)?
             jsonrpc.encode_result_null_into(req.id, mut out)
         }
+        "actions" => jsonrpc.encode_result_into(req.id, bleed_action_specs(), mut out),
         "action" => {
             let p: ControlActionParams = control_params(req)?
-            ControlBackend.run_action(mut state, p.action)?
-            jsonrpc.encode_result_null_into(req.id, mut out)
+            jsonrpc.encode_result_into(req.id, ControlBackend.perform_action(mut state, p.action, p.dry_run)?, mut out)
         }
         "input_batch" => {
             jsonrpc.encode_result_into(req.id, ControlBackend.input_batch(mut state, control_params(req)?)?, mut out)
@@ -326,9 +327,13 @@ pub layer ControlBackend.Socket(socket_path: str): ControlBackend needs { std.sy
     fn send_input(mut state: ControlSimState, req: ControlInputRequest) fails { ControlError } {
         let _ = call_control_socket(socket_path, "input", .Some(std.json.encode(req)))?
     }
-    fn run_action(mut state: ControlSimState, action: ControlAction) fails { ControlError } {
+    fn run_action(mut state: ControlSimState, action: BleedAction) fails { ControlError } {
         let params = std.json.encode(ControlActionParams { action: action.clone() })
         let _ = call_control_socket(socket_path, "action", .Some(params))?
+    }
+    fn perform_action(mut state: ControlSimState, action: BleedAction, dry_run: bool) -> ControlActionResult fails { ControlError } {
+        let params = std.json.encode(ControlActionParams { action: action.clone(), dry_run })
+        ask_control_socket(socket_path, "action", .Some(params))?
     }
     fn drain_events(mut state: ControlSimState) -> Vec<ControlEvent> fails { ControlError } {
         let params = std.json.encode(RpcEvents { since_seq: .Some(state.cursor) })

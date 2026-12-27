@@ -102,22 +102,6 @@ pub enum ControlInputRequest {
     Text { world_id: u64, text: str }
 }
 
-@derive(std.Json, std.Show)
-@std.Json(deny_unknown_fields)
-pub enum ControlAction {
-    FocusNext
-    FocusPrev
-    WorkspaceNext
-    WorkspacePrev
-    ToggleOverview
-    ToggleFullscreen
-    ToggleFloating
-    TogglePinned
-    CloseWindow
-    ZoomSet { factor: f32 }
-    Spawn { world_id: u64, argv: Vec<str> }
-}
-
 @derive(Copy, std.Json, std.Eq, std.Show)
 @std.Json(deny_unknown_fields)
 pub enum ControlShotTarget {
@@ -141,6 +125,7 @@ pub struct ControlShotOutput {
 
 @derive(std.Json, std.Eq, std.Show)
 pub enum ControlEvent {
+    RouterSignal { name: str, pressed: bool }
     WindowMapped { win_id: u64, world_id: u64, app_id: str }
     WindowUnmapped { win_id: u64, world_id: u64 }
     FocusChanged { win_id: Option<u64>, world_id: u64 }
@@ -160,6 +145,67 @@ pub enum ControlError {
     BackendFailed { detail: str }
 }
 
+@derive(std.Json, std.Eq, std.Show)
+pub struct ControlActionResult {
+    pub ok: bool = true
+    pub dry_run: bool = false
+    pub changed: bool = false
+    pub focus: Option<u64> = .None
+    pub output: Option<u64> = .None
+    pub workspace: Option<u64> = .None
+    pub overview: bool = false
+    pub zoom: f32 = 1.0
+    pub tiles: Vec<ControlTile> = []
+    pub floats: Vec<u64> = []
+    pub pinned: Vec<u64> = []
+}
+
+@derive(Copy, std.Json, std.Eq, std.Show)
+pub struct ControlTile {
+    pub win_id: u64
+    pub output_id: u64
+    pub workspace_id: u64
+    pub column_id: u64
+    pub tabbed: bool
+    pub fullscreen: bool
+}
+
+priv fn preview_tiles(mut result: ControlActionResult, d: DeskSnapshot) {
+    result.focus = d.focus.map { move id => id.raw }
+    result.output = d.layout.focused_output.map { move id => id.raw }
+    if result.output.is_some() { result.workspace = .Some(active_ws(d.layout).raw) }
+    for o in d.layout.outputs {
+        for ws in o.workspaces {
+            for col in ws.columns {
+                for w in col.windows {
+                    result.tiles.push(ControlTile { win_id: w.win_id.raw, output_id: o.id.raw, workspace_id: ws.id.raw,
+                        column_id: col.id.raw, tabbed: col.tabbed, fullscreen: w.fullscreen })
+                }
+            }
+        }
+    }
+    for w in d.floats.windows {
+        result.floats.push(w.win_id.raw)
+        if w.pinned { result.pinned.push(w.win_id.raw) }
+    }
+}
+
+priv fn view_step(mut result: ControlActionResult, step: BleedAction) fails { ControlError } {
+    match step {
+        .ToggleOverview => result.overview = !result.overview,
+        .ZoomIn => result.zoom = std.num.min(result.zoom * 1.25f32, 8.0f32),
+        .ZoomOut => result.zoom = std.num.max(result.zoom / 1.25f32, 0.5f32),
+        .ZoomReset => result.zoom = 1.0,
+        .ZoomSet { factor } => {
+            if !(factor > 0.0 && factor <= 64.0) { fail .InvalidParams { detail: "invalid zoom factor" } }
+            result.zoom = factor
+        }
+        .Spawn { argv, .. } if argv.is_empty() || argv[0].is_empty() => fail .InvalidParams { detail: "empty argv" },
+        .SwitchVt { vt: 0 } => fail .InvalidParams { detail: "invalid VT" },
+        _ => (),
+    }
+}
+
 pub service ControlBackend {
     fn input_batch(mut state: ControlSimState, req: ControlBatchRequest) -> ControlBatchResult fails { ControlError }
     fn wait(mut state: ControlSimState, req: ControlWaitRequest) -> ControlWaitResult fails { ControlError }
@@ -175,7 +221,8 @@ pub service ControlBackend {
     fn list_windows(state: ControlSimState) -> Vec<ControlWindowInfo> fails { ControlError }
     fn shot(mut state: ControlSimState, target: ControlShotTarget, format: str) -> ControlShotOutput fails { ControlError }
     fn send_input(mut state: ControlSimState, req: ControlInputRequest) fails { ControlError }
-    fn run_action(mut state: ControlSimState, action: ControlAction) fails { ControlError }
+    fn run_action(mut state: ControlSimState, action: BleedAction) fails { ControlError }
+    fn perform_action(mut state: ControlSimState, action: BleedAction, dry_run: bool) -> ControlActionResult fails { ControlError }
     fn drain_events(mut state: ControlSimState) -> Vec<ControlEvent> fails { ControlError }
 }
 
@@ -188,7 +235,7 @@ pub struct ControlSimState {
     pub replies: Vec<(ControlShotTarget, ControlShotOutput)> = []
     pub shots: Vec<(ControlShotTarget, str)> = []
     pub inputs: Vec<ControlInputRequest> = []
-    pub actions: Vec<ControlAction> = []
+    pub actions: Vec<BleedAction> = []
     priv wm: AgentWmState = AgentWmState {}
     priv policy: AgentsConfig = AgentsConfig {}
     priv locked: bool = false
@@ -287,25 +334,11 @@ pub layer ControlBackend.Sim: ControlBackend {
         state.inputs.push(req.clone())
     }
 
-    fn run_action(mut state: ControlSimState, action: ControlAction) fails { ControlError } {
-        if state.failure is .Some(err) { fail err.clone() }
-        match action {
-            .ToggleOverview => {
-                state.status.overview_active = !state.status.overview_active
-                flush_events(mut state)
-                publish(mut state.ring, .OverviewToggled { active: state.status.overview_active })
-            },
-            .ZoomSet { factor } => {
-                if !(factor > 0.0 && factor <= std.f32.MAX) { fail .InvalidParams { detail: "invalid zoom factor" } }
-                state.status.zoom_factor = factor
-            },
-            .Spawn { world_id, argv } => {
-                require_control_world(state, world_id)?
-                if argv.is_empty() { fail .InvalidParams { detail: "empty argv" } }
-            },
-            _ => (),
-        }
-        state.actions.push(action.clone())
+    fn run_action(mut state: ControlSimState, action: BleedAction) fails { ControlError } {
+        let _ = sim_action(mut state, action, false)?
+    }
+    fn perform_action(mut state: ControlSimState, action: BleedAction, dry_run: bool) -> ControlActionResult fails { ControlError } {
+        sim_action(mut state, action, dry_run)?
     }
 
     fn drain_events(mut state: ControlSimState) -> Vec<ControlEvent> fails { ControlError } {
@@ -576,4 +609,26 @@ priv fn wait_timeout(req: ControlWaitRequest) -> u64 {
     match req {
         .WaitWindow { timeout_ms, .. } | .WaitDamage { timeout_ms, .. } | .WaitIdle { timeout_ms, .. } => timeout_ms,
     }
+}
+
+priv fn sim_action(mut state: ControlSimState, action: BleedAction, dry_run: bool) -> ControlActionResult fails { ControlError } {
+    if state.failure is .Some(err) { fail err.clone() }
+    let steps: Vec<BleedAction> = []
+    flatten_bind(action, mut steps)
+    let result = ControlActionResult { dry_run, overview: state.status.overview_active, zoom: state.status.zoom_factor }
+    for step in steps {
+        view_step(mut result, step)?
+        if step is .Spawn { world_id, .. } { require_control_world(state, world_id)? }
+    }
+    result.changed = state.status.overview_active != result.overview || state.status.zoom_factor != result.zoom
+    if !dry_run {
+        if state.status.overview_active != result.overview {
+            flush_events(mut state)
+            publish(mut state.ring, .OverviewToggled { active: result.overview })
+        }
+        state.status.overview_active = result.overview
+        state.status.zoom_factor = result.zoom
+        state.actions.push(action.clone())
+    }
+    result
 }

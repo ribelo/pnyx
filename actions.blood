@@ -1,0 +1,416 @@
+/// Plane A: one wire vocabulary, catalog and value reducer for every input path.
+namespace bleed
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(deny_unknown_fields)
+pub enum BleedAction {
+    FocusNext
+    FocusPrev
+    WorkspaceNext
+    WorkspacePrev
+    ConsumeIntoColumn
+    ExpelFromColumn
+    ToggleColumnTabbed
+    MoveColumnToOutput { output_id: u64 }
+    ToggleOverview
+    ToggleFullscreen
+    ToggleFloating
+    TogglePinned
+    ToggleScratch { name: str }
+    CloseWindow
+    LayoutUndo
+    LayoutRedo
+    SaveScene { name: str }
+    RestoreScene { name: str }
+    ZoomIn
+    ZoomOut
+    ZoomReset
+    ZoomSet { factor: f32 }
+    EnterSubmap { name: str }
+    ExitSubmap
+    Emit { name: str }
+    Takeover
+    Release
+    ResolvePermission { decision: PermissionReply }
+    Spawn { world_id: u64 = 1, argv: Vec<str> }
+    RunScript { source: str }
+    SwitchVt { vt: u32 }
+    Chain { actions: Vec<BleedAction> }
+}
+
+impl std.Json for PermissionReply {
+    fn to_json(v: Self, mut out: [u8], mut at: u64) { std.Json.to_json("$v", mut out, mut at) }
+    fn from_json(b: [u8], mut at: u64) -> Self fails { std.json.Bad } { std.Json.from_json_at(b, mut at, 0)? }
+    fn from_json_at(b: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let name: str = std.Json.from_json_at(b, mut at, depth)?
+        for reply in [PermissionReply.AllowOnce, .AllowSession, .AllowAlways, .Deny] {
+            if "$reply" == name { return reply }
+        }
+        fail std.json.Bad { at, expected: "PermissionReply", found: .Str }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail std.json.Bad { at: 0, expected: "PermissionReply", found: .Missing } }
+}
+
+@derive(std.Json)
+pub struct ActionSpec {
+    pub name: str
+    pub bind: str
+    pub category: str
+    pub undoable: bool
+    pub description: str
+    pub args_schema: ActionArgs
+}
+
+@derive(std.Json)
+pub struct ActionArgs {
+    @std.Json(rename: "type") pub kind: str = "object"
+    pub properties: Map<str, ActionArg> = Map.new()
+    pub required: Vec<str> = []
+    @std.Json(rename: "additionalProperties") pub additional: bool = false
+}
+
+@derive(std.Json)
+pub struct ActionArg {
+    @std.Json(rename: "type") pub kind: str
+    @std.Json(rename: "enum", omit_empty) pub values: Vec<str> = []
+    @std.Json(omit_empty) pub items: Option<Map<str, str>> = .None
+    @std.Json(rename: "minItems", omit_empty) pub min_items: Option<u64> = .None
+    @std.Json(omit_empty) pub minimum: Option<u64> = .None
+    @std.Json(omit_empty) pub maximum: Option<u64> = .None
+    @std.Json(rename: "exclusiveMinimum", omit_empty) pub above: Option<u64> = .None
+    @std.Json(rename: "default", omit_empty) pub fallback: Option<u64> = .None
+}
+
+priv fn spec(name: str, bind: str, category: str, undoable: bool, description: str, arg: str) -> ActionSpec {
+    let schema = ActionArgs {}
+    if !arg.is_empty() {
+        schema.required.push(arg.clone())
+        let field = match arg {
+            "argv" | "actions" => {
+                let items: Map<str, str> = Map.new()
+                if arg == "argv" {
+                    items.insert("type", "string")
+                    schema.properties.insert("world_id", ActionArg { kind: "integer", minimum: .Some(0), fallback: .Some(1) })
+                } else { items.insert(r"$ref", "#/properties/action") }
+                ActionArg { kind: "array", items: .Some(items), min_items: .Some(1) }
+            }
+            "decision" => ActionArg { kind: "string", values: ["AllowOnce", "AllowSession", "AllowAlways", "Deny"] },
+            "factor" => ActionArg { kind: "number", above: .Some(0), maximum: .Some(64) },
+            "vt" => ActionArg { kind: "integer", minimum: .Some(1), maximum: .Some(4294967295) },
+            "output_id" => ActionArg { kind: "integer", minimum: .Some(0) },
+            _ => ActionArg { kind: "string" },
+        }
+        schema.properties.insert(arg.clone(), move field)
+    }
+    ActionSpec { name: name.clone(), bind: bind.clone(), category: category.clone(), undoable, description: description.clone(), args_schema: schema }
+}
+
+priv fn action_spec(action: BleedAction) -> ActionSpec {
+    match action {
+        .FocusNext => spec("FocusNext", "focus-next", "layout", true, "Focus the next column.", ""),
+        .FocusPrev => spec("FocusPrev", "focus-prev", "layout", true, "Focus the previous column.", ""),
+        .WorkspaceNext => spec("WorkspaceNext", "workspace-next", "layout", true, "Show the next workspace.", ""),
+        .WorkspacePrev => spec("WorkspacePrev", "workspace-prev", "layout", true, "Show the previous workspace.", ""),
+        .ConsumeIntoColumn => spec("ConsumeIntoColumn", "consume-into-column", "layout", true, "Stack the next window in this column.", ""),
+        .ExpelFromColumn => spec("ExpelFromColumn", "expel-from-column", "layout", true, "Split the last window into its own column.", ""),
+        .ToggleColumnTabbed => spec("ToggleColumnTabbed", "toggle-column-tabbed", "layout", true, "Switch between tabs and a stack.", ""),
+        .MoveColumnToOutput { .. } => spec("MoveColumnToOutput", "move-column-to-output", "layout", true, "Move this column to another output.", "output_id"),
+        .ToggleOverview => spec("ToggleOverview", "toggle-overview", "view", false, "Toggle the overview.", ""),
+        .ToggleFullscreen => spec("ToggleFullscreen", "toggle-fullscreen", "layout", true, "Toggle fullscreen on the focused window.", ""),
+        .ToggleFloating => spec("ToggleFloating", "toggle-floating", "layout", true, "Move the focused window between tiles and floats.", ""),
+        .TogglePinned => spec("TogglePinned", "toggle-pinned", "layout", true, "Pin or unpin the focused window.", ""),
+        .ToggleScratch { .. } => spec("ToggleScratch", "toggle-scratch", "layout", true, "Show or hide a scratchpad.", "name"),
+        .CloseWindow => spec("CloseWindow", "close-window", "window", false, "Request close on the focused window.", ""),
+        .LayoutUndo => spec("LayoutUndo", "layout-undo", "history", false, "Undo a desk change.", ""),
+        .LayoutRedo => spec("LayoutRedo", "layout-redo", "history", false, "Redo a desk change.", ""),
+        .SaveScene { .. } => spec("SaveScene", "save-scene", "history", false, "Remember this desk by name.", "name"),
+        .RestoreScene { .. } => spec("RestoreScene", "restore-scene", "history", true, "Restore a named desk with live windows.", "name"),
+        .ZoomIn => spec("ZoomIn", "zoom-in", "view", false, "Increase magnification.", ""),
+        .ZoomOut => spec("ZoomOut", "zoom-out", "view", false, "Decrease magnification.", ""),
+        .ZoomReset => spec("ZoomReset", "zoom-reset", "view", false, "Reset magnification.", ""),
+        .ZoomSet { .. } => spec("ZoomSet", "zoom-set", "view", false, "Set magnification.", "factor"),
+        .EnterSubmap { .. } => spec("EnterSubmap", "enter-submap", "input", false, "Enter a modal keymap.", "name"),
+        .ExitSubmap => spec("ExitSubmap", "exit-submap", "input", false, "Leave the active keymap.", ""),
+        .Emit { .. } => spec("Emit", "emit", "input", false, "Signal a router while held, or pulse from RPC.", "name"),
+        .Takeover => spec("Takeover", "takeover", "agent", false, "Take control of the focused client.", ""),
+        .Release => spec("Release", "release", "agent", false, "Release the focused client.", ""),
+        .ResolvePermission { .. } => spec("ResolvePermission", "resolve-permission", "agent", false, "Answer the front permission prompt.", "decision"),
+        .Spawn { .. } => spec("Spawn", "spawn", "process", false, "Start a program in a world.", "argv"),
+        .RunScript { .. } => spec("RunScript", "run-script", "process", false, "Run a PsychoScript file in a child process.", "source"),
+        .SwitchVt { .. } => spec("SwitchVt", "switch-vt", "session", false, "Switch virtual terminal on the hardware seat.", "vt"),
+        .Chain { .. } => spec("Chain", "chain", "composition", true, "Run actions in order, grouping desk changes for undo.", "actions"),
+    }
+}
+
+priv fn action_examples() -> Vec<BleedAction> {
+    [
+        .FocusNext,
+        .FocusPrev,
+        .WorkspaceNext,
+        .WorkspacePrev,
+        .ConsumeIntoColumn,
+        .ExpelFromColumn,
+        .ToggleColumnTabbed,
+        .MoveColumnToOutput { output_id: 1 },
+        .ToggleOverview,
+        .ToggleFullscreen,
+        .ToggleFloating,
+        .TogglePinned,
+        .ToggleScratch { name: "example" },
+        .CloseWindow,
+        .LayoutUndo,
+        .LayoutRedo,
+        .SaveScene { name: "example" },
+        .RestoreScene { name: "example" },
+        .ZoomIn,
+        .ZoomOut,
+        .ZoomReset,
+        .ZoomSet { factor: 1.0 },
+        .EnterSubmap { name: "example" },
+        .ExitSubmap,
+        .Emit { name: "example" },
+        .Takeover,
+        .Release,
+        .ResolvePermission { decision: .Deny },
+        .Spawn { argv: ["foot"] },
+        .RunScript { source: "file" },
+        .SwitchVt { vt: 2 },
+        .Chain { actions: [.FocusNext] },
+    ]
+}
+
+pub fn bleed_action_specs() -> Vec<ActionSpec> { [action_spec(a) for a in action_examples()] }
+
+@derive(std.Eq)
+pub struct DeskSnapshot {
+    pub layout: LayoutState
+    pub floats: FloatingLayerState
+    pub focus: Option<WinId>
+}
+
+@derive(std.Eq)
+pub struct DeskUndoRing {
+    pub capacity: u64 = 64
+    pub past: Vec<DeskSnapshot> = []
+    pub future: Vec<DeskSnapshot> = []
+    pub named_scenes: Map<str, DeskSnapshot> = Map.new()
+}
+
+pub struct DeskActionOutcome {
+    pub desk: DeskSnapshot
+    pub changed: bool
+    pub error: Option<LayoutError> = .None
+}
+
+priv fn desk_members(d: DeskSnapshot) -> Set<WinId> {
+    let ids: Set<WinId> = Set.new()
+    for o in d.layout.outputs {
+        for ws in o.workspaces {
+            for col in ws.columns { for w in col.windows { let _ = ids.insert(w.win_id) } }
+        }
+    }
+    for w in d.floats.windows { let _ = ids.insert(w.win_id) }
+    for pad in d.floats.scratchpads { let _ = ids.insert(pad.win_id) }
+    ids
+}
+
+priv fn desk_focus(d: DeskSnapshot) -> Option<WinId> {
+    let tiled = d.layout.focused_window()
+    let .Ok(i) = try focused_output_index(d.layout) else { return tiled }
+    let o: view OutputState = d.layout.outputs[i]
+    let ws: view WorkspaceState = o.workspaces[o.active_workspace]
+    if tiled.is_some() && d.floats.focus_layer_for(ws.id) is .Tiled { return tiled }
+    let focus = tiled
+    for w in d.floats.visible_on(o.id, ws.id, scene_fullscreen(ws, .KeepPinned)) {
+        focus = .Some(w.win_id)
+        if focus == d.floats.focused_floating { break }
+    }
+    focus
+}
+
+/// The saved placement is authoritative, never its window inventory or hardware.
+/// Preserve exact IDs (including allocator state) when undo needs no reconciliation.
+pub fn rebase_desk(snapshot: DeskSnapshot, live: DeskSnapshot) -> DeskSnapshot {
+    if snapshot == live { return snapshot.clone() }
+    let d = snapshot.clone()
+    let ids = desk_members(live)
+    let old = desk_members(snapshot)
+    let topology = snapshot.layout.outputs.len() != live.layout.outputs.len()
+    for o in live.layout.outputs {
+        if !(snapshot.layout.outputs.any { saved => saved.id == o.id && saved.connected == o.connected && saved.name == o.name }) { topology = true }
+    }
+    if topology {
+        // Keep the live eviction records and connector order. Recover saved workspaces
+        // only on surviving heads. Missing tiles are inserted at their live homes below.
+        d.layout = live.layout.clone()
+        for o in mut d.layout.outputs {
+            if o.workspaces.is_empty() { continue }
+            if snapshot.layout.outputs.find({ saved => saved.id == o.id && saved.connected && o.connected }) is .Some(saved) {
+                o.workspaces = saved.workspaces.clone()
+                o.active_workspace = saved.active_workspace
+            } else {
+                for ws in mut o.workspaces { ws.columns.clear(); ws.focused_column = .None }
+            }
+        }
+    } else {
+        for o in mut d.layout.outputs {
+            let .Some(hw) = live.layout.outputs.find({ item => item.id == o.id }) else { continue }
+            o.width = hw.width
+            o.height = hw.height
+            o.scale_x120 = hw.scale_x120
+            o.axis = hw.axis
+            o.pending_disconnect_deadline_ms = hw.pending_disconnect_deadline_ms
+        }
+    }
+    if !topology && old == ids { return d }
+    d.layout.next_workspace = std.num.max(snapshot.layout.next_workspace, live.layout.next_workspace)
+    d.layout.next_column = std.num.max(snapshot.layout.next_column, live.layout.next_column)
+    for id in old.items_view() { if !ids.contains(id) { d.layout.unmap_window(id) ?? () } }
+    d.floats.windows.retain { w => ids.contains(w.win_id) }
+    d.floats.scratchpads.retain { pad => ids.contains(pad.win_id) }
+    for w in mut d.floats.windows { if w.parent_win is .Some(id) && !ids.contains(id) { w.parent_win = .None } }
+    let kept = desk_members(d)
+    for i in 0..live.layout.outputs.len() {
+        let o: view OutputState = live.layout.outputs[i]
+        if o.workspaces.is_empty() { continue }
+        let .Some(home) = d.layout.outputs.find_index({ dst => dst.id == o.id }) else { continue }
+        for ws in o.workspaces {
+            for col in ws.columns {
+                for w in col.windows {
+                    if kept.contains(w.win_id) { continue }
+                    let j = d.layout.outputs[home].workspaces.find_index { place => place.id == ws.id }
+                    if j.is_none() {
+                        j = .Some(d.layout.outputs[home].workspaces.len())
+                        let id = ws.id
+                        if workspace_home(d.layout, id).is_some() {
+                            id = WorkspaceId { raw: d.layout.next_workspace }
+                            d.layout.next_workspace += 1
+                        }
+                        d.layout.outputs[home].workspaces.push(WorkspaceState { id })
+                    }
+                    let at = j ?? 0
+                    let id = fresh_column(mut d.layout)
+                    let tile = w.clone()
+                    if tile.saved_placement is .Some(original) {
+                        let saved = original
+                        saved.workspace_id = d.layout.outputs[home].workspaces[at].id
+                        tile.saved_placement = .Some(saved)
+                    }
+                    d.layout.outputs[home].workspaces[at].columns.push(ColumnState { id, width_spec: col.width_spec, windows: [tile] })
+                    if d.layout.outputs[home].workspaces[at].focused_column.is_none() { d.layout.outputs[home].workspaces[at].focused_column = .Some(0) }
+                }
+            }
+        }
+        compact_workspaces(mut d.layout, home)
+    }
+    for w in live.floats.windows { if !kept.contains(w.win_id) { d.floats.windows.push(w.clone()) } }
+    for pad in live.floats.scratchpads { if !kept.contains(pad.win_id) { d.floats.scratchpads.push(pad.clone()) } }
+    d.floats.sync_with_layout(d.layout)
+    d.focus = desk_focus(d)
+    d
+}
+
+priv fn desk_float(mut d: DeskSnapshot, id: WinId) fails { LayoutError } {
+    if d.floats.windows.find({ w => w.win_id == id }) is .Some(w) {
+        d.floats.remove_floating(d.layout, id)?
+        d.floats.scratchpads.retain { pad => pad.win_id != id }
+        d.layout.map_window(w.output_id, id, .Proportion { ratio: 0.5 })?
+        d.floats.set_focus_layer(d.layout, active_ws(d.layout), .Tiled)?
+    } else {
+        let p = window_path(d.layout, id)?
+        let output = d.layout.outputs[p.output].id
+        let geometry = d.layout.compute_geometry(output, SCENE_GAP)?
+        let w = rule_float(d.layout.outputs[p.output], id, false)
+        for (win, rect) in geometry { if win == id { w.rect = rect } }
+        d.layout.unmap_window(id)?
+        w.workspace_id = .Some(output_workspace(d.layout, output))
+        d.floats.sync_with_layout(d.layout)
+        d.floats.add_floating(d.layout, move w)?
+    }
+}
+
+priv fn push_desk(mut entries: Vec<DeskSnapshot>, capacity: u64, desk: DeskSnapshot) {
+    if capacity == 0 { return }
+    if entries.len() >= capacity { entries.drop_front(entries.len() - capacity + 1) }
+    entries.push(desk.clone())
+}
+
+priv fn reduce_desk(mut d: DeskSnapshot, mut ring: DeskUndoRing, a: BleedAction) fails { LayoutError } {
+    match a {
+        .FocusNext | .FocusPrev => {
+            d.layout.focus_column_delta(if a is .FocusNext { 1 } else { -1 })?
+            d.floats.set_focus_layer(d.layout, active_ws(d.layout), .Tiled)?
+        }
+        .WorkspaceNext | .WorkspacePrev => d.layout.focus_workspace_delta(if a is .WorkspaceNext { 1 } else { -1 })?,
+        .ConsumeIntoColumn => d.layout.consume_into_column()?,
+        .ExpelFromColumn => d.layout.expel_from_column()?,
+        .ToggleColumnTabbed => d.layout.toggle_column_tabbed()?,
+        .MoveColumnToOutput { output_id } => {
+            if d.focus is .Some(id) { d.layout.move_column_to_output(id, OutputId { raw: output_id })? }
+        }
+        .ToggleFloating => { if d.focus is .Some(id) { desk_float(mut d, id)? } }
+        .TogglePinned => {
+            if d.focus is .Some(id) {
+                if floating_index(d.floats, id).is_none() { desk_float(mut d, id)? }
+                d.floats.toggle_pinned(d.layout, id, active_ws(d.layout))?
+            }
+        }
+        .ToggleFullscreen => {
+            if d.focus is .Some(id) {
+                if floating_index(d.floats, id).is_some() { desk_float(mut d, id)? }
+                d.layout.toggle_fullscreen(id)?
+            }
+        }
+        .ToggleScratch { name } => {
+            let _ = d.floats.toggle_scratchpad(d.layout, name, home_output(d.layout), active_ws(d.layout))?
+        }
+        .LayoutUndo => {
+            if (try ring.past.pop()) is .Ok(saved) {
+                push_desk(mut ring.future, ring.capacity, d)
+                d = rebase_desk(saved, d)
+            }
+            return
+        }
+        .LayoutRedo => {
+            if (try ring.future.pop()) is .Ok(saved) {
+                push_desk(mut ring.past, ring.capacity, d)
+                d = rebase_desk(saved, d)
+            }
+            return
+        }
+        .SaveScene { name } => { ring.named_scenes.insert(name.clone(), d.clone()); return }
+        .RestoreScene { name } => {
+            if ring.named_scenes.get_view(name) is .Some(saved) { d = rebase_desk(saved, d) }
+            return
+        }
+        .Chain { actions } => { for step in actions { reduce_desk(mut d, mut ring, step)? }; return }
+        .ToggleOverview | .CloseWindow | .ZoomIn | .ZoomOut | .ZoomReset | .ZoomSet { .. } |
+        .EnterSubmap { .. } | .ExitSubmap | .Emit { .. } | .Takeover | .Release | .ResolvePermission { .. } |
+        .Spawn { .. } | .RunScript { .. } | .SwitchVt { .. } => return,
+    }
+    d.floats.sync_with_layout(d.layout)
+    d.focus = desk_focus(d)
+}
+
+/// Preview and commit evaluate the same transition. Only chains can modify history
+/// before encountering a failing step; stage their history so failure is atomic.
+pub fn apply_desk_action(mut desk: DeskSnapshot, mut ring: DeskUndoRing, action: BleedAction, dry_run: bool) -> DeskActionOutcome {
+    let next = desk.clone()
+    let staged = dry_run || action is .Chain { .. }
+    let history = if staged { ring.clone() } else { DeskUndoRing {} }
+    try {
+        if staged { reduce_desk(mut next, mut history, action)? } else { reduce_desk(mut next, mut ring, action)? }
+    } catch { e => return DeskActionOutcome { desk: desk.clone(), changed: false, error: .Some(e) } }
+    let changed = next != desk
+    if !dry_run {
+        if staged { ring = move history }
+        if changed {
+            if !(action is .LayoutUndo || action is .LayoutRedo) {
+                push_desk(mut ring.past, ring.capacity, desk)
+                ring.future.clear()
+            }
+            desk = next.clone()
+        }
+    }
+    DeskActionOutcome { desk: next, changed }
+}

@@ -399,7 +399,7 @@ priv fn kms_power(mut k: KmsRuntime, mut layout: LayoutState, params: KmsPowerPa
 }
 
 priv fn kms_input_batch(mut k: KmsRuntime, mut r: BleedRuntime)
-    needs { Session, Input, BleedHw, bwl.SocketIo, std.sys.Env, std.sys.Process } fails { SessionError } {
+    needs { Session, Input, BleedHw, bwl.SocketIo, bwl.ScmSys, std.sys.Env, std.sys.Process } fails { SessionError } {
     let now = r.now / 1_000_000
     let time = runtime_ms(r)
     while kms_next_input(mut k, r.config.input, r.focus, now)? is .Some(event) {
@@ -437,7 +437,8 @@ priv fn kms_input_batch(mut k: KmsRuntime, mut r: BleedRuntime)
                     let direction = if kind is .Pinch3 | .Pinch4 { if k.scale < 1.0 { "in" } else { "out" } }
                         else if k.delta.x.abs() > k.delta.y.abs() { if k.delta.x < 0.0 { "left" } else { "right" } }
                         else if k.delta.y < 0.0 { "up" } else { "down" }
-                    for action in r.keys.on_gesture(r.config, kind, direction) { bound(mut r, action) }
+                    let steps = r.keys.on_gesture(r.config, kind, direction)
+                    bound_steps(mut r, move steps, false)
                 }
                 k.gesture = .None
             }
@@ -635,7 +636,7 @@ priv layer SeatDriver(node: DrmNode): DisplayDriver needs { Display, Session, In
         let changed = false
         while kms_dispatch(mut k, node, mut r.layout, mut r.floats, r.config.outputs, mut r.renderer, now)? {
             changed = true
-            if k.paused { r.mods = ModMask {}; r.keys = KeybindEngine.new(); r.keys.set_locked(!(r.c.session_lock(HUMAN) is .Unlocked)) }
+            if k.paused { r.mods = ModMask {}; r.keys.clear_transient(); flush_router(mut r); r.keys = KeyMachine.new(); r.keys.set_locked(!(r.c.session_lock(HUMAN) is .Unlocked)) }
         }
         if !k.paused && now >= k.next_probe_ms {
             if kms_probe(mut k, mut r.layout, mut r.floats, r.config.outputs, node.identity, now)? { changed = true }
@@ -643,6 +644,10 @@ priv layer SeatDriver(node: DrmNode): DisplayDriver needs { Display, Session, In
         if !k.paused && kms_hotplug(mut r.layout, mut r.floats, now) { changed = true }
         if changed && !k.paused { kms_adopt(mut r, k.heads)? }
         if !k.paused { kms_input_batch(mut k, mut r)? }
+        if !k.paused && r.pending_vt is .Some(vt) {
+            r.pending_vt = .None
+            if (try Session.switch_vt(mut k.seat, vt)).is_err() { r.config_error = .Some(config_banner("Cannot switch to VT $vt")); r.dirty = true }
+        }
         let wait_ns: u64 = if k.paused { 16_000_000 } else if r.dirty { 0 } else { 1_000_000 }
         wait_ns
     }

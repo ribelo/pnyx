@@ -33,22 +33,22 @@ pub struct KeyChord {
     pub key: str
 }
 
-pub struct BindEntry {
+pub struct KeybindEntry {
     pub chord: KeyChord
-    pub action: BindAction
-    pub allow_when_locked: bool = false
-    pub repeat: bool = true
+    pub action: BleedAction
+    pub trigger: BindTrigger = .Key
+    pub flags: BindFlags = BindFlags {}
 }
 
 pub struct SubmapConfig {
     pub name: str
-    pub binds: Vec<BindEntry> = []
+    pub binds: Vec<KeybindEntry> = []
 }
 
 pub struct GestureBind {
     pub kind: GestureKind
     pub direction: str = ""
-    pub action: BindAction
+    pub action: BleedAction
 }
 
 /// Paths to asynchronous PsychoScript clients of the Human control socket.
@@ -63,7 +63,7 @@ pub struct BleedConfig {
     pub outputs: Vec<OutputConfig> = []
     pub input: DeviceInputConfig = DeviceInputConfig {}
     pub window_rules: Vec<WindowRule> = []
-    pub binds: Vec<BindEntry> = []
+    pub binds: Vec<KeybindEntry> = []
     pub submaps: Vec<SubmapConfig> = []
     pub gestures: Vec<GestureBind> = []
     pub fullscreen_float_policy: FullscreenFloatPolicy = .KeepPinned
@@ -75,9 +75,9 @@ pub struct ConfigError {
     pub path: str = ""
 }
 
-priv fn super_bind(key: str, move action: BindAction, shift: bool) -> BindEntry {
+priv fn super_bind(key: str, move action: BleedAction, shift: bool) -> KeybindEntry {
     let bits = if shift { MOD_SUPER | MOD_SHIFT } else { MOD_SUPER }
-    BindEntry { chord: KeyChord { mods: ModMask { bits }, key: key.clone() }, action }
+    KeybindEntry { chord: KeyChord { mods: ModMask { bits }, key: key.clone() }, action }
 }
 
 /// The default keymap is used only when [binds] is absent. An explicit empty
@@ -97,6 +97,8 @@ pub fn default_bleed_config() -> BleedConfig {
         super_bind("equal", .ZoomIn, false),
         super_bind("minus", .ZoomOut, false),
         super_bind("0", .ZoomReset, false),
+        super_bind("Z", .LayoutUndo, false),
+        super_bind("Z", .LayoutRedo, true),
     ] }
 }
 
@@ -347,8 +349,24 @@ priv fn config_chord(text: str, path: str) -> KeyChord fails { ConfigError } {
     KeyChord { mods: ModMask { bits }, key }
 }
 
-priv fn config_command(tag: str, value: toml.Value, path: str) -> BindAction fails { ConfigError } {
+priv fn config_command(tag: str, value: toml.Value, path: str) -> BleedAction fails { ConfigError } {
     match tag.replace("_", "-") {
+        "emit" => .Emit { name: config_name(value, path)? },
+        "save-scene" => .SaveScene { name: config_name(value, path)? },
+        "restore-scene" => .RestoreScene { name: config_name(value, path)? },
+        "move-column-to-output" | "switch-vt" => {
+            let id = std.num.parse_u64(config_name(value, path)?) catch { _ => fail config_problem(path, "expected an integer") }
+            if tag.replace("_", "-") == "switch-vt" {
+                if id == 0 || id > 4294967295 { fail config_problem(path, "invalid VT") }
+                return .SwitchVt { vt: id.to_u32() }
+            }
+            .MoveColumnToOutput { output_id: id }
+        },
+        "zoom-set" => {
+            let factor = std.num.parse_f64(config_name(value, path)?) catch { _ => fail config_problem(path, "expected a number") }
+            if !(factor > 0.0 && factor <= 64.0) { fail config_problem(path, "invalid zoom factor") }
+            .ZoomSet { factor: factor.to_f32() }
+        },
         "enter-submap" => .EnterSubmap { name: config_name(value, path)? },
         "toggle-scratch" => .ToggleScratch { name: config_name(value, path)? },
         "run-script" => .RunScript { source: config_name(value, path)? },
@@ -376,11 +394,11 @@ priv fn config_command(tag: str, value: toml.Value, path: str) -> BindAction fai
     }
 }
 
-priv fn config_action(value: toml.Value, path: str) -> BindAction fails { ConfigError } {
+priv fn config_action(value: toml.Value, path: str) -> BleedAction fails { ConfigError } {
     match value {
         .Array(items) => {
             if items.is_empty() { fail config_problem(path, "expected at least one action") }
-            let actions: Vec<BindAction> = []
+            let actions: Vec<BleedAction> = []
             for item in items { actions.push(config_action(item, "$path[${actions.len()}]")?) }
             .Chain { actions }
         },
@@ -394,48 +412,45 @@ priv fn config_action(value: toml.Value, path: str) -> BindAction fails { Config
             if pair.before != v {
                 return config_command(pair.before, .Str(pair.after.trim()), path)?
             }
-            match v.replace("_", "-") {
-                "focus-next" => .FocusNext,
-                "focus-prev" => .FocusPrev,
-                "workspace-next" => .WorkspaceNext,
-                "workspace-prev" => .WorkspacePrev,
-                "toggle-overview" => .ToggleOverview,
-                "toggle-fullscreen" => .ToggleFullscreen,
-                "toggle-floating" => .ToggleFloating,
-                "toggle-pinned" => .TogglePinned,
-                "close-window" => .CloseWindow,
-                "zoom-in" => .ZoomIn,
-                "zoom-out" => .ZoomOut,
-                "zoom-reset" => .ZoomReset,
-                "exit-submap" => .ExitSubmap,
-                "takeover" => .Takeover,
-                "release" => .Release,
-                _ => fail config_problem(path, "unknown or incomplete action '$v'"),
+            let tag = v.replace("_", "-")
+            for example in action_examples() {
+                let meta = action_spec(example)
+                if meta.bind == tag && meta.args_schema.required.is_empty() { return example.clone() }
             }
+            fail config_problem(path, "unknown or incomplete action '$v'")
         },
         _ => fail config_problem(path, "expected an action string, argument table or chain"),
     }
 }
 
-priv fn config_bind(move chord: KeyChord, value: toml.Value, path: str) -> BindEntry fails { ConfigError } {
+priv fn config_bind(move chord: KeyChord, value: toml.Value, path: str) -> KeybindEntry fails { ConfigError } {
     if value.get("action") is .Some(action) {
-        let bind = BindEntry { chord, action: config_action(action, "$path.action")? }
+        let bind = KeybindEntry { chord, action: config_action(action, "$path.action")? }
         for e in config_table(value, path)? {
             let p = "$path.${e.key}"
             match e.key {
                 "action" => {},
-                "allow_when_locked" => bind.allow_when_locked = config_bool(e.value, p)?,
-                "repeat" => bind.repeat = config_bool(e.value, p)?,
+                "allow_when_locked" => bind.flags.allow_when_locked = config_bool(e.value, p)?,
+                "on_release" => bind.flags.on_release = config_bool(e.value, p)?,
+                "allow_inhibiting" => bind.flags.allow_inhibiting = config_bool(e.value, p)?,
+                "non_consuming" => bind.flags.non_consuming = config_bool(e.value, p)?,
+                "catchall" => bind.flags.catchall = config_bool(e.value, p)?,
+                "cooldown_ms" => bind.flags.cooldown_ms = config_uint(e.value, p, 0, std.u32.MAX)?,
+                "trigger" => bind.trigger = match config_name(e.value, p)? {
+                    "key" => .Key, "button" => .Button, "wheel" => .Wheel, "switch" => .Switch,
+                    _ => fail config_problem(p, "expected key, wheel, button or switch"),
+                },
+                "repeat" => bind.flags.repeat = config_bool(e.value, p)?,
                 _ => fail unknown_field(p),
             }
         }
         return bind
     }
-    BindEntry { chord, action: config_action(value, path)? }
+    KeybindEntry { chord, action: config_action(value, path)? }
 }
 
-priv fn config_binds(value: toml.Value, path: str) -> Vec<BindEntry> fails { ConfigError } {
-    let binds: Vec<BindEntry> = []
+priv fn config_binds(value: toml.Value, path: str) -> Vec<KeybindEntry> fails { ConfigError } {
+    let binds: Vec<KeybindEntry> = []
     for e in config_table(value, path)? {
         let p = "$path.${e.key}"
         let chord = config_chord(e.key, p)?
@@ -453,7 +468,7 @@ priv fn config_binds(value: toml.Value, path: str) -> Vec<BindEntry> fails { Con
 
 priv fn config_gesture(value: toml.Value, path: str) -> GestureBind fails { ConfigError } {
     let kind: Option<GestureKind> = .None
-    let action: Option<BindAction> = .None
+    let action: Option<BleedAction> = .None
     let direction: str = ""
     for e in config_table(value, path)? {
         let p = "$path.${e.key}"
@@ -480,7 +495,7 @@ priv fn config_gesture(value: toml.Value, path: str) -> GestureBind fails { Conf
     GestureBind { kind: k, direction, action: a }
 }
 
-priv fn validate_submap_refs(action: BindAction, maps: Vec<SubmapConfig>, path: str) fails { ConfigError } {
+priv fn validate_submap_refs(action: BleedAction, maps: Vec<SubmapConfig>, path: str) fails { ConfigError } {
     match action {
         .EnterSubmap { name } => {
             if !(maps.any { m => m.name == name }) { fail config_problem(path, "unknown submap '$name'") }

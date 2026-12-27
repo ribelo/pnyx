@@ -97,7 +97,10 @@ pub linear struct BleedRuntime {
     priv device_name: str
     priv layout: LayoutState
     priv floats: FloatingLayerState = FloatingLayerState.new()
-    priv keys: KeybindEngine = KeybindEngine.new()
+    priv undo: DeskUndoRing = DeskUndoRing {}
+    priv executable: str = "/proc/self/exe"
+    priv pending_vt: Option<u32> = .None
+    priv keys: KeyMachine = KeyMachine.new()
     priv cameras: Vec<(OutputId, SpringTrack)> = []
     priv zoom: CameraZoomTrack
     priv factor: f32 = 1.0
@@ -207,6 +210,8 @@ priv fn reflow(mut r: BleedRuntime) needs { bwl.SocketIo } fails { LayoutError }
         r.c.set_window_states(surface_of(w.id), bwl.WindowStates { activated: focused == .Some(w.id), fullscreen }) ?? ()
     }
     if focused != r.focus {
+        release_signals(mut r.keys, .None)
+        flush_router(mut r)
         r.focus = focused
         r.on_demand_layer = .None
         focus_keyboard(mut r)
@@ -432,69 +437,84 @@ priv fn BleedRuntime.toggle_float(mut r: BleedRuntime, id: WinId) needs { bwl.So
     if r.focus == .Some(id) { r.select_window(id)? } else { reflow(mut r)? }
 }
 
-priv fn BleedRuntime.manage(mut r: BleedRuntime, action: ControlAction) needs { bwl.SocketIo } fails { LayoutError } {
-    if agent_workspace(mut r, action) { return }
-    match action {
-        .FocusNext | .FocusPrev => {
-            r.layout.focus_column_delta(if action is .FocusNext { 1 } else { -1 })?
-            r.floats.set_focus_layer(r.layout, active_ws(r.layout), .Tiled)?
-        }
-        .WorkspaceNext | .WorkspacePrev => r.layout.focus_workspace_delta(if action is .WorkspaceNext { 1 } else { -1 })?
-        .ToggleOverview => {
-            r.overview = !r.overview
-            record_event(mut r, .OverviewToggled { active: r.overview })
-            r.zoom.retarget(r.now, if r.overview { 0.90 } else { r.factor })
-        }
-        .ZoomSet { factor } => {
-            r.factor = factor
-            r.zoom.retarget(r.now, factor)
-        }
-        _ => {
-            let .Some(id) = r.focus else { return }
-            match action {
-                .ToggleFloating => return r.toggle_float(id)?,
-                .TogglePinned => {
-                    if !r.is_float(id) { r.toggle_float(id)? }
-                    r.floats.toggle_pinned(r.layout, id, active_ws(r.layout))?
-                }
-                .ToggleFullscreen => {
-                    if r.is_float(id) { r.toggle_float(id)? }
-                    r.layout.toggle_fullscreen(id)?
-                }
-                .CloseWindow => r.c.close_window(surface_of(id)) ?? (),
-                _ => (),
+priv fn flush_router(mut r: BleedRuntime) {
+    for event in move r.keys.drain_signals() { record_event(mut r, move event) }
+}
+
+priv fn set_overview(mut r: BleedRuntime, active: bool) {
+    r.overview = active
+    r.dirty = true
+    record_event(mut r, .OverviewToggled { active })
+    r.zoom.retarget(r.now, if active { 0.90 } else { r.factor })
+}
+
+priv fn runtime_desk(mut r: BleedRuntime, action: BleedAction, dry_run: bool) -> DeskActionOutcome needs { bwl.SocketIo } {
+    let desk = DeskSnapshot { layout: r.layout.clone(), floats: r.floats.clone(), focus: r.focus }
+    let result = apply_desk_action(mut desk, mut r.undo, action, dry_run)
+    if !dry_run && result.changed {
+        r.layout = move desk.layout
+        r.floats = move desk.floats
+        for w in r.windows {
+            if find_window(r.layout, w.id) is .Some(p) {
+                r.layout.outputs[p.output].workspaces[p.workspace].columns[p.column].windows[p.slot].block_out = w.blocked.clone()
             }
         }
+        reflow(mut r) ?? ()
     }
-    reflow(mut r)?
+    result
 }
 
-priv fn BleedRuntime.action(mut r: BleedRuntime, action: ControlAction)
-    needs { bwl.SocketIo, std.sys.Env, std.sys.Process, BleedHw } fails { ControlError } {
-    if action is .Spawn { world_id, argv } { return r.spawn(world_id, argv)? }
-    if action is .ZoomSet { factor } && !(factor > 0.0 && factor <= 64.0) { fail .InvalidParams { detail: "invalid zoom factor" } }
-    r.manage(action) catch { e => fail .BackendFailed { detail: "$e" } }
-}
-
-priv fn bound(mut r: BleedRuntime, action: BindAction) needs { bwl.SocketIo, std.sys.Env, std.sys.Process, BleedHw } {
-    let control: ControlAction = match action {
-        .FocusNext => .FocusNext, .FocusPrev => .FocusPrev,
-        .WorkspaceNext => .WorkspaceNext, .WorkspacePrev => .WorkspacePrev,
-        .ToggleOverview => .ToggleOverview, .ToggleFullscreen => .ToggleFullscreen,
-        .ToggleFloating => .ToggleFloating, .TogglePinned => .TogglePinned,
-        .CloseWindow => .CloseWindow,
-        .ZoomIn => .ZoomSet { factor: std.num.min(r.factor * 1.25f32, 8.0f32) },
-        .ZoomOut => .ZoomSet { factor: std.num.max(r.factor / 1.25f32, 0.5f32) },
-        .ZoomReset => .ZoomSet { factor: 1.0f32 },
-        .RunScript { source } => return run_bound_script(mut r, source),
-        .Spawn { argv } => .Spawn { world_id: 1, argv: argv.clone() },
-        .ToggleScratch { name } => {
-            let _ = r.floats.toggle_scratchpad(r.layout, name, home_output(r.layout), active_ws(r.layout)) ?? false
-            return reflow(mut r) ?? ()
+priv fn BleedRuntime.action(mut r: BleedRuntime, action: BleedAction, dry_run: bool, key_owned: bool)
+    -> ControlActionResult needs { bwl.SocketIo, bwl.ScmSys, std.sys.Env, std.sys.Process, BleedHw } fails { ControlError } {
+    let result = ControlActionResult { dry_run, overview: r.overview, zoom: r.factor }
+    let steps: Vec<BleedAction> = []
+    flatten_bind(action, mut steps)
+    if steps.is_empty() { fail .InvalidParams { detail: "empty chain" } }
+    for step in steps {
+        view_step(mut result, step)?
+        if step is .Spawn { world_id, .. } && !(r.worlds.any { w => w.world_id == world_id }) { fail .UnknownWorld { world_id } }
+        if step is .SwitchVt { .. } && !r.kms_mode { fail .InvalidParams { detail: "no hardware seat" } }
+    }
+    if !dry_run && agent_workspace(mut r, action) { result.changed = true; return result }
+    let outcome = runtime_desk(mut r, action, dry_run)
+    if outcome.error is .Some(e) { fail .BackendFailed { detail: "$e" } }
+    result.changed = outcome.changed || result.overview != r.overview || result.zoom != r.factor
+    preview_tiles(mut result, outcome.desk)
+    if dry_run { return result }
+    if result.zoom != r.factor { r.factor = result.zoom; r.zoom.retarget(r.now, r.factor); r.dirty = true }
+    if result.overview != r.overview { set_overview(mut r, result.overview) }
+    for step in steps {
+        match step {
+            .Spawn { world_id, argv } => r.spawn(world_id, argv)?,
+            .RunScript { source } => run_bound_script(mut r, source),
+            .SwitchVt { vt } => r.pending_vt = .Some(vt),
+            .CloseWindow => if r.focus is .Some(id) { r.c.close_window(surface_of(id)) ?? () },
+            .ResolvePermission { decision } => if !r.keys.locked { let _ = resolve_front(mut r.agents.queue, decision); r.dirty = true },
+            .Takeover | .Release => if !r.keys.locked && r.focus is .Some(id) {
+                let _ = rehome_transition(mut r, id, .None, step is .Takeover)?
+            },
+            .EnterSubmap { name } => if !key_owned && !r.keys.locked && (r.config.submaps.any { m => m.name == name }) {
+                r.keys.active_submap = .Some(name.clone()); r.keys.repeating = .None; r.dirty = true
+            },
+            .ExitSubmap => if !key_owned { r.keys.active_submap = .None; r.keys.repeating = .None; r.dirty = true },
+            .Emit { name } => if !key_owned {
+                record_event(mut r, .RouterSignal { name: name.clone(), pressed: true })
+                record_event(mut r, .RouterSignal { name: name.clone(), pressed: false })
+            },
+            _ => (),
         }
-        _ => return,
     }
-    r.action(control) ?? ()
+    result
+}
+
+priv fn bound_steps(mut r: BleedRuntime, move actions: Vec<BleedAction>, key_owned: bool)
+    needs { bwl.SocketIo, bwl.ScmSys, std.sys.Env, std.sys.Process, BleedHw } {
+    if actions.is_empty() { return }
+    let action: BleedAction = if actions.len() == 1 { actions[0].clone() } else { .Chain { actions } }
+    if (try r.action(action, false, key_owned)) is .Err(err) {
+        r.config_error = .Some(config_banner(control_error_message(err)))
+        r.dirty = true
+    }
 }
 
 priv fn evdev_name(code: u32) -> str {
@@ -577,7 +597,7 @@ priv fn pointer_event(mut r: BleedRuntime, event: bwl.ClientEvent) needs { bwl.S
         .PointerButton { button, pressed, .. } => {
             if pressed {
                 r.select_window(id) ?? ()
-                if r.overview { r.manage(.ToggleOverview) ?? (); return }
+                if r.overview { set_overview(mut r, false); return }
             }
             r.c.inject_pointer_button(surface, time, button, pressed, x, y)?
         }
@@ -587,7 +607,7 @@ priv fn pointer_event(mut r: BleedRuntime, event: bwl.ClientEvent) needs { bwl.S
 }
 
 priv fn run_bound_script(mut r: BleedRuntime, path: str) needs { std.sys.Process } {
-    spawn_eval(mut r, ["/proc/self/exe", "eval", "--socket", r.control_path.clone(), "@$path"])
+    spawn_eval(mut r, [r.executable.clone(), "eval", "--socket", r.control_path.clone(), "@$path"])
 }
 
 priv fn launch_hooks(mut r: BleedRuntime) needs { std.sys.Process } {
@@ -747,9 +767,13 @@ priv fn output_config(configs: Vec<OutputConfig>, name: str) -> OutputConfig {
 }
 
 priv fn dispatch_key(mut r: BleedRuntime, key: u32, phase: KeyPhase)
-    needs { BleedHw, bwl.SocketIo, std.sys.Env, std.sys.Process } {
-    match runtime_key(mut r, key, phase) {
-        .Consumed { actions, .. } => { r.dirty = true; for action in actions { bound(mut r, action) } }
+    needs { BleedHw, bwl.SocketIo, bwl.ScmSys, std.sys.Env, std.sys.Process } {
+    let outcome = runtime_key(mut r, key, phase)
+    flush_router(mut r)
+    let extra = std.mem.take(mut r.keys.passthrough)
+    bound_steps(mut r, move extra, true)
+    match outcome {
+        .Consumed { actions, .. } => { r.dirty = true; bound_steps(mut r, actions.clone(), true) }
         .PassToClient => {
             // wl_keyboard clients repeat locally. Only compositor-owned chords
             // receive synthetic repeats, never duplicate physical down events.
@@ -764,7 +788,7 @@ priv fn dispatch_key(mut r: BleedRuntime, key: u32, phase: KeyPhase)
 }
 
 priv fn desktop_host_event(mut r: BleedRuntime, output_id: OutputId, event: bwl.ClientEvent)
-    needs { bwl.SocketIo, std.sys.Env, std.sys.Process, BleedHw } {
+    needs { bwl.SocketIo, bwl.ScmSys, std.sys.Env, std.sys.Process, BleedHw } {
     match event {
         .CloseRequested | .Disconnected => r.done = true,
         .FrameDone { .. } => r.blocked_hosts.retain { id => id != output_id },
@@ -791,6 +815,7 @@ priv fn desktop_host_event(mut r: BleedRuntime, output_id: OutputId, event: bwl.
             r.mods.bits = 0
             r.host_keys.clear()
             r.keys.clear_transient()
+            flush_router(mut r)
             if agent_keyboard(r) is .Some(id) { r.c.inject_modifiers(surface_of(id), bwl.ModifierState { depressed: 0, latched: 0, locked: 0, group: 0 }) ?? () }
         }
         .PointerEnter { sx, sy } | .PointerMotion { sx, sy, .. } => {
@@ -828,7 +853,7 @@ priv fn BleedRuntime.desktop_event(mut r: BleedRuntime, event: bwl.DesktopEvent,
             if r.is_float(id) && enabled { r.toggle_float(id) ?? () }
             if (try window_path(r.layout, id)) is .Ok(p) {
                 if r.layout.outputs[p.output].workspaces[p.workspace].columns[p.column].windows[p.slot].fullscreen != enabled {
-                    r.manage(.ToggleFullscreen) ?? ()
+                    let _ = runtime_desk(mut r, .ToggleFullscreen, false)
                 }
             }
         }
@@ -1136,10 +1161,10 @@ priv fn BleedRuntime.call(mut r: BleedRuntime, mut k: KmsRuntime, req: jsonrpc.R
             dispatch_input(mut r, control_params(req)?)?
             jsonrpc.encode_result_null_into(req.id, mut out)
         }
+        "actions" => jsonrpc.encode_result_into(req.id, bleed_action_specs(), mut out),
         "action" => {
             let p: ControlActionParams = control_params(req)?
-            r.action(p.action)?
-            jsonrpc.encode_result_null_into(req.id, mut out)
+            jsonrpc.encode_result_into(req.id, r.action(p.action, p.dry_run, false)?, mut out)
         }
         "dpms" => {
             kms_power(mut k, mut r.layout, control_params(req)?, r.now / 1_000_000)?

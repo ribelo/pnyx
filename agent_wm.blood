@@ -275,7 +275,7 @@ priv fn resolve_button(mut q: PermissionHudQueue, button: u64) -> Option<u64> {
 
 /// Resolve only on physical down. The engine owns the matching up even if the
 /// last request disappeared, the modifiers changed or a lock arrived meanwhile.
-priv fn resolve_input_precedence(locked: bool, has_pending_ask: bool, mut engine: KeybindEngine,
+priv fn resolve_input_precedence(locked: bool, has_pending_ask: bool, mut engine: KeyMachine,
     config: BleedConfig, mods: ModMask, key: str, phase: KeyPhase) -> KeyMatchOutcome {
     engine.set_locked(locked)
     if !locked && has_pending_ask && phase == .Press {
@@ -297,17 +297,8 @@ priv fn resolve_input_precedence(locked: bool, has_pending_ask: bool, mut engine
 priv fn runtime_key(mut r: BleedRuntime, key: u32, phase: KeyPhase) -> KeyMatchOutcome {
     let locked = r.keys.locked
     let pending = r.config.agents.enabled && !r.agents.queue.pending.is_empty()
-    let result = resolve_input_precedence(locked, pending, mut r.keys, r.config, r.mods, evdev_name(key), phase)
-    if pending && !locked && phase == .Press && result is .Consumed { actions, .. } {
-        for a in actions {
-            if a is .ResolvePermission { decision } {
-                let _ = resolve_front(mut r.agents.queue, decision)
-                r.dirty = true
-                break
-            }
-        }
-    }
-    result
+    r.keys.now_ms = r.now / 1_000_000
+    resolve_input_precedence(locked, pending, mut r.keys, r.config, r.mods, evdev_name(key), phase)
 }
 
 priv fn agent_context(wm: AgentWmState, cfg: AgentsConfig, world: u64, operation: str) -> AgentWorldCtx {
@@ -871,16 +862,20 @@ priv fn agent_call(mut r: BleedRuntime, req: jsonrpc.Request, mut out: std.bytes
             }
             "action" => {
                 let p: ControlActionParams = control_params(req)?
-                if p.action is .Spawn { world_id, .. } {
-                    if world_id != caller { fail .UnknownWorld { world_id } }
-                    gate_action(mut r, .Spawn, .None, std.json.encode(p.action))?
-                } else {
-                    let focus = r.focus
-                    gate_action(mut r, .ManageHumanWindow, focus, std.json.encode(p.action))?
+                let steps: Vec<BleedAction> = []
+                flatten_bind(p.action, mut steps)
+                for step in steps {
+                    if step is .Spawn { world_id, .. } {
+                        if world_id != caller { fail .UnknownWorld { world_id } }
+                        gate_action(mut r, .Spawn, .None, std.json.encode(step))?
+                    } else {
+                        let focus = r.focus
+                        gate_action(mut r, .ManageHumanWindow, focus, std.json.encode(step))?
+                    }
                 }
                 return false
             }
-            "windows" | "status" | "shot" => return false,
+            "windows" | "status" | "shot" | "actions" => return false,
             "rehome" => {
                 let p: AgentWindowParams = control_params(req)?
                 let id = WinId { raw: p.win_id }
@@ -1053,7 +1048,7 @@ priv fn sync_agent_worlds(mut r: BleedRuntime, cfg: RuntimeConfig, dir: str, mut
 
 /// Agent slots follow the last desktop workspace on the selected monitor.
 /// Keep desktop focus intact while peeking, including while typing.
-priv fn agent_workspace(mut r: BleedRuntime, action: ControlAction) -> bool {
+priv fn agent_workspace(mut r: BleedRuntime, action: BleedAction) -> bool {
     if !r.config.agents.enabled || r.keys.locked || r.agents.visuals.is_empty() { return false }
     if !(action is .WorkspacePrev || action is .WorkspaceNext) { return false }
     let output = home_output(r.layout)

@@ -13,11 +13,11 @@ priv fn mcp_failure(name: str, args: str, mut state: ControlSimState) -> str nee
 
 test "the MCP catalog names every tool once and announces the server" {
     let tools = bleed_mcp_tools()?
-    assert [t.name.clone() for t in tools] == ["bleed_status", "bleed_windows", "bleed_shot", "bleed_input", "bleed_action", "bleed_input_batch", "bleed_wait", "bleed_clipboard_get", "bleed_clipboard_set", "bleed_takeover", "bleed_permissions", "bleed_events"]
+    assert [t.name.clone() for t in tools] == ["bleed_status", "bleed_windows", "bleed_shot", "bleed_input", "bleed_action", "bleed_actions", "bleed_input_batch", "bleed_wait", "bleed_clipboard_get", "bleed_clipboard_set", "bleed_takeover", "bleed_permissions", "bleed_events"]
     for t in tools {
         assert t.description is .Some(_)
         assert t.input_schema.as_str().contains(r#""additionalProperties":false"#)
-        let read_only = t.name == "bleed_status" || t.name == "bleed_windows" || t.name == "bleed_shot" || t.name == "bleed_wait"
+        let read_only = t.name == "bleed_actions" || t.name == "bleed_status" || t.name == "bleed_windows" || t.name == "bleed_shot" || t.name == "bleed_wait"
         assert t.annotations is .Some(a) && a.read_only_hint == .Some(read_only)
     }
     let _ = mcp.Catalog.new(tools: move tools)?
@@ -73,7 +73,7 @@ test "MCP input and action reach the backend" {
         }
         assert state.inputs.len() == 4
         for args in [r#"{"action":"ToggleOverview"}"#, r#"{"action":{"ZoomSet":{"factor":2}}}"#, r#"{"action":{"Spawn":{"world_id":8,"argv":["foot"]}}}"#] {
-            assert check_mcp_json(handle_bleed_mcp_call("bleed_action", args, mut state)) == r#"{"ok":true}"#
+            assert check_mcp_json(handle_bleed_mcp_call("bleed_action", args, mut state)).contains(r#""ok":true"#)
         }
         assert state.actions.len() == 3
         assert state.status.zoom_factor == 2.0
@@ -150,7 +150,7 @@ test "the MCP stdio server drives a compositor over its control socket" {
         assert lines[1].contains(r#""name":"bleed_events""#)
         assert lines[2].contains(r#""device_name":"sim""#)
         assert lines[3].contains(r#""app_id":"foot""#)
-        assert lines[4].contains(r#""structuredContent":{"ok":true}"#)
+        assert lines[4].contains(r#""structuredContent":{"ok":true,"#)
         assert lines[5].contains("unknown world 2") && lines[5].contains(r#""isError":true"#)
         assert lines[6].contains(r#""isError":true"#)
         // The refused call before it took no events.
@@ -213,5 +213,16 @@ test "MCP gated tools report pending permission as structured errors" {
             let result = handle_bleed_mcp_call("bleed_$verb", args, mut state)
             assert result.is_error() && result.structured is .Some(data) && data.as_str().contains(r#""pending_req_id":52"#)
         }
+    }
+}
+
+test "MCP exposes the action catalog and previews chains without dispatch" {
+    provide { ControlBackend.Sim } {
+        let state = control_fixture()
+        let result = handle_bleed_mcp_call("bleed_actions", "{}", mut state)
+        assert std.json.decode<McpActions>(check_mcp_json(result))?.actions.len() == bleed_action_specs().len()
+        let args = r#"{"action":{"Chain":{"actions":["ToggleOverview","ZoomIn"]}},"dry_run":true}"#
+        let preview = handle_bleed_mcp_call("bleed_action", args, mut state)
+        assert std.json.decode<ControlActionResult>(check_mcp_json(preview))?.overview && state.actions.is_empty()
     }
 }

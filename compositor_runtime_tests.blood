@@ -893,7 +893,8 @@ test "Live DRM SyncAcquireWanted gates a DMA-BUF commit and SyncReleaseDue signa
     } }
 }
 
-test "Live runtime applies startup output settings, repeats held keys and tracks RunScript" {
+@timeout(secs: 120)
+test "Live runtime applies startup output settings, repeats held keys and survives failing RunScript bind" {
     provide { std.Unsafe } { provide { std.sys.Host, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
         let dir = service_dir()?
         defer { std.sys.Fs.remove_tree(dir) ?? () }
@@ -939,10 +940,18 @@ test "Live runtime applies startup output settings, repeats held keys and tracks
             for _ in 0..3 { desktop_host_event(mut r, DESKTOP, .Key { time_ms: 0, key: 17, pressed: true }) }
             assert r.factor == 1.25f32 * 1.25f32 * 1.25f32
             r.control_path = "$dir/ctl"
-            std.sys.write_text("$dir/test.ps", "return 1;")?
+            // A native test runner is not the compositor. Execute the real eval CLI.
+            let _ = std.sys.Process.run(std.sys.argv_command(["blood", "build", "--frozen", "--dev", "bleed.main", "-o", "$dir/bleed"]))?
+            r.executable = "$dir/bleed"
+            std.sys.write_text("$dir/test.ps", "throw new Error('test failure');")?
             assert r.children.is_empty()
             desktop_host_event(mut r, DESKTOP, .Key { time_ms: 18, key: 18, pressed: true })
             assert r.children.len() == 1
+            let child = r.children.pop_linear()?
+            assert std.sys.IoChild.wait(move child)? is .Code { code: 1 }
+            desktop_host_event(mut r, DESKTOP, .Key { time_ms: 19, key: 16, pressed: false })
+            desktop_host_event(mut r, DESKTOP, q)
+            assert !r.done && !r.overview && r.children.is_empty()
         }
     } }
 }
@@ -953,7 +962,7 @@ test "Live asynchronous OnWindowMap and OnFocusChange run bleed eval against the
         let dir = service_dir()?
         defer { std.sys.Fs.remove_tree(dir) ?? () }
         // /proc/self/exe must be the compositor, not the test runner.
-        let _ = std.sys.Process.run(std.sys.argv_command(["blood", "build", "--dev", "bleed.main", "-o", "$dir/bleed"]))?
+        let _ = std.sys.Process.run(std.sys.argv_command(["blood", "build", "--frozen", "--dev", "bleed.main", "-o", "$dir/bleed"]))?
         std.sys.write_text("$dir/config", "[hooks]\non_window_map='$dir/map.ps'\non_focus_change='$dir/focus.ps'\n")?
         std.sys.write_text("$dir/map.ps", r#"
             const m = event.OnWindowMap;
@@ -1005,6 +1014,14 @@ test "Live asynchronous OnWindowMap and OnFocusChange run bleed eval against the
             ControlBackend.run_action(mut local, .FocusPrev)?
             while ControlBackend.status(local)?.zoom_factor != 2.0 { assert std.sys.Clock.now() < until; second.step(mut poller, .Some(5_000_000), mut events)? }
             assert ControlBackend.list_windows(local)?[0].focused
+            let preview = ControlBackend.perform_action(mut local, .LayoutUndo, true)?
+            assert preview.dry_run && preview.changed && preview.focus == .Some(windows[1].win_id)
+            assert ControlBackend.list_windows(local)?[0].focused
+            let undo = handle_bleed_mcp_call("bleed_action", r#"{"action":"LayoutUndo"}"#, mut local)
+            let restored = std.json.decode<ControlActionResult>(check_mcp_json(undo))?
+            assert restored.focus == preview.focus && restored.tiles == preview.tiles
+            let redo = eval_script(mut local, "return bleed.action('LayoutRedo').changed;", 100_000, std.sync.Atomic.new(false))
+            assert redo.error.is_none() && redo.value_json == "true" && ControlBackend.list_windows(local)?[0].focused
         }
     } }
 }

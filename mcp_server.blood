@@ -39,11 +39,23 @@ priv const INPUT_SCHEMA: str = r#"{"type":"object","minProperties":1,"maxPropert
 "Text":{"type":"object","description":"Type text.","properties":{"world_id":{"type":"integer","minimum":0},"text":{"type":"string"}},"required":["world_id","text"],"additionalProperties":false}},
 "additionalProperties":false}"#
 
-priv const ACTION_SCHEMA: str = r#"{"type":"object","properties":{"action":{"oneOf":[
-{"type":"string","enum":["FocusNext","FocusPrev","WorkspaceNext","WorkspacePrev","ToggleOverview","ToggleFullscreen","ToggleFloating","TogglePinned","CloseWindow"]},
-{"type":"object","properties":{"ZoomSet":{"type":"object","properties":{"factor":{"type":"number","exclusiveMinimum":0}},"required":["factor"],"additionalProperties":false}},"required":["ZoomSet"],"additionalProperties":false},
-{"type":"object","properties":{"Spawn":{"type":"object","properties":{"world_id":{"type":"integer","minimum":0},"argv":{"type":"array","items":{"type":"string"},"minItems":1}},"required":["world_id","argv"],"additionalProperties":false}},"required":["Spawn"],"additionalProperties":false}]}},
-"required":["action"],"additionalProperties":false}"#
+@derive(std.Json)
+priv struct McpActions { priv actions: Vec<ActionSpec> }
+
+priv fn action_schema() -> str {
+    let choices: Vec<str> = []
+    for meta in bleed_action_specs() {
+        let name = std.json.encode(meta.name)
+        let args = std.json.encode(meta.args_schema)
+        if meta.args_schema.required.is_empty() {
+            choices.push("{\"type\":\"string\",\"const\":$name}")
+        } else {
+            choices.push("{\"type\":\"object\",\"properties\":{$name:$args},\"required\":[$name],\"additionalProperties\":false}")
+        }
+    }
+    let variants = std.text.join(choices, ",")
+    "{\"type\":\"object\",\"properties\":{\"action\":{\"oneOf\":[$variants]},\"dry_run\":{\"type\":\"boolean\",\"default\":false}},\"required\":[\"action\"],\"additionalProperties\":false}"
+}
 
 priv const PAUSE_SCHEMA: str = r#""Pause":{"type":"object","properties":{"world_id":{"type":"integer","minimum":0},"ns":{"type":"integer","minimum":0}},"required":["world_id","ns"],"additionalProperties":false},"#
 priv const INPUT_BATCH_SCHEMA: str = r#"{"type":"object","properties":{"world_id":{"type":"integer","minimum":0},"steps":{"type":"array","minItems":1,"items":"INPUT"},"expect_seq":{"type":"integer","minimum":0},"guard_win_id":{"type":"integer","minimum":0},"target_win_id":{"type":"integer","minimum":0},"guard_margin":{"type":"integer","minimum":0},"guard_ignore_rects":{"type":"array","items":{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"},"w":{"type":"integer","minimum":0},"h":{"type":"integer","minimum":0}},"required":["x","y","w","h"],"additionalProperties":false}},"guard_rect":{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"},"w":{"type":"integer","minimum":0},"h":{"type":"integer","minimum":0}},"required":["x","y","w","h"],"additionalProperties":false}},"required":["world_id","steps"],"additionalProperties":false}"#
@@ -77,7 +89,8 @@ pub fn bleed_mcp_tools() -> Vec<mcp.Tool> fails { mcp.Error } {
         bleed_tool("bleed_windows", "List the windows of every world, with their IDs and rectangles.", NO_ARGS_SCHEMA, true)?
         bleed_tool("bleed_shot", "Capture an output or a window.", shot_schema(), true)?
         bleed_tool("bleed_input", "Send one key, pointer or text input to a world.", INPUT_SCHEMA, false)?
-        bleed_tool("bleed_action", "Run a window manager action, or spawn a program in a world.", ACTION_SCHEMA, false)?
+        bleed_tool("bleed_action", "Run a window manager action, or spawn a program in a world.", action_schema(), false)?
+        bleed_tool("bleed_actions", "List action names, binds and argument schemas.", NO_ARGS_SCHEMA, true)?
         bleed_tool("bleed_input_batch", "Send steps to a World, optionally guarded by damage in a window-local rectangle.", INPUT_BATCH_SCHEMA.replace(r#""INPUT""#, INPUT_SCHEMA.replace(r#""Key":"#, "$PAUSE_SCHEMA\"Key\":")), false)?
         bleed_tool("bleed_wait", "Wait for window damage, a quiet interval, or a matching app.", WAIT_SCHEMA, true)?
         bleed_tool("bleed_clipboard_get", "Read this World clipboard, or request human clipboard access.", CLIPBOARD_GET_SCHEMA, false)?
@@ -139,10 +152,13 @@ priv fn call_bleed_tool(name: str, args_json: str, mut state: ControlSimState) -
             ControlBackend.send_input(mut state, decode_control_json(args_json)?)?
             structured_result(McpDone { ok: true })?
         }
+        "bleed_actions" => {
+            let _: McpNoArgs = decode_control_json(args_json)?
+            structured_result(McpActions { actions: bleed_action_specs() })?
+        }
         "bleed_action" => {
             let a: ControlActionParams = decode_control_json(args_json)?
-            ControlBackend.run_action(mut state, a.action)?
-            structured_result(McpDone { ok: true })?
+            structured_result(ControlBackend.perform_action(mut state, a.action, a.dry_run)?)?
         }
         "bleed_input_batch" => structured_result(ControlBackend.input_batch(mut state, decode_control_json(args_json)?)?)?,
         "bleed_wait" => structured_result(ControlBackend.wait(mut state, decode_control_json(args_json)?)?)?,
