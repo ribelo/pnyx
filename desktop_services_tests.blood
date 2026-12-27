@@ -1,0 +1,222 @@
+namespace bleed
+
+priv fn service_dir() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+    let token = std.sys.Clock.now()
+    let dir = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "m5-$token")
+    std.sys.Fs.create_dir(dir)?
+    dir
+}
+
+test "Linux inotify reopens atomic TOML symlink swaps and preserves binds and rules on errors" {
+    provide { std.sys.Host, BleedHw } {
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let path = "$dir/config.toml"
+        std.sys.write_text("$dir/old", "[binds]\na = 'focus-next'\n")?
+        std.sys.Fs.symlink("old", path)?
+        let active = parse_bleed_config(std.sys.Fs.read_text(path)?)?
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let cfg = watch_config(path, mut poller)?
+        defer unwatch_config(move cfg, mut poller)
+        let banner: Option<HudBannerSpec> = .None
+        assert cfg.watch.drain() == 0
+        std.sys.write_text("$dir/new", "[binds]\nb = 'focus-prev'\n[[window-rule]]\napp_id = 'term'\nblock_out = ['screencast']\n")?
+        assert cfg.watch.drain() > 0
+        std.sys.Fs.symlink("new", "$dir/next")?
+        std.sys.Fs.rename("$dir/next", path)?
+        let events: Vec<std.sys.PollEvent> = []
+        assert std.sys.Poll.wait(mut poller, mut events, .Some(100_000_000))? > 0
+        assert events[0].token == INOTIFY_TOKEN
+        assert reload_tick(mut cfg, 50, true, mut active, mut banner) is .Idle
+        assert reload_tick(mut cfg, 199, false, mut active, mut banner) is .Idle
+        assert active.binds[0].chord.key == "a"
+        assert reload_tick(mut cfg, 200, false, mut active, mut banner) is .Applied
+        assert active.binds[0].chord.key == "b" && active.window_rules.len() == 1 && banner.is_none()
+        std.sys.write_text("$dir/new", "[binds\n")?
+        assert reload_tick(mut cfg, 250, true, mut active, mut banner) is .Idle
+        assert reload_tick(mut cfg, 400, false, mut active, mut banner) is .Rejected
+        assert active.binds[0].chord.key == "b" && active.window_rules[0].block_out.contains(.Screencast)
+        assert banner is .Some(b) && b.text.contains("Config")
+        std.sys.write_text("$dir/new", "[binds]\n")?
+        assert reload_tick(mut cfg, 410, true, mut active, mut banner) is .Idle
+        assert reload_tick(mut cfg, 560, false, mut active, mut banner) is .Applied
+        assert active.binds.is_empty() && banner.is_none()
+    }
+}
+
+test "Satellite backoff saturates and resets after stable service" {
+    let s = SatelliteState {}
+    for i in 0..50 { satellite_failed(mut s, i) }
+    assert s.backoff_ms == 30_000 && s.retry_ms == .Some(30_049)
+    s.pid = .Some(8)
+    satellite_failed(mut s, 40_000)
+    assert s.retry_ms == .Some(40_250) && s.pid.is_none()
+}
+
+test "Live xwayland-satellite activation on an isolated filesystem socket, restart and teardown" {
+    provide { std.sys.Host, BleedHw, bwl.ScmSys, bwl.SocketIo.Live, bwl.DmabufBackend.Disabled } {
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let c = bwl.Compositor.new(bwl.CompositorConfig { socket_dir: dir.clone(), desktop_protocols: true })?
+        defer bwl.Compositor.close(move c, mut poller)
+        let path = "$dir/wayland"
+        c.add_world(mut poller, bwl.WorldConfig { id: HUMAN, kind: .Human, socket_name: path.clone(), seat_name: "seat0",
+            focus_policy: .SingleActive, hidden_pacing: .HiddenHuman {}, globals: bwl.GlobalScopePolicy.human(),
+            initial_outputs: [desktop_output(800, 600, 120)] })?
+        let info = ControlWorldInfo { world_id: 1, kind: "Human", socket_path: path, window_count: 0 }
+        let x = listen_x11(dir, info, mut poller)?
+        errdefer close_x11(move x, mut poller)
+        let socket = x.socket.clone()
+        let alias = x.alias.clone()
+        assert socket.starts_with("$dir/x11-world-1-") && std.sys.Fs.read_link(alias)? == socket
+        satellite_tick(mut x, 0, false, mut poller)
+        assert x.state.pid.is_none()
+        let client = std.sys.Unix.connect(alias)?
+        defer std.sys.Net.close_quiet(move client)
+        let setup: Vec<u8> = [108, 0, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        std.sys.Net.send(client, setup)?
+        let events: Vec<bwl.CompositorEvent> = []
+        let connected = false
+        let until = std.sys.Clock.now() + 3_000_000_000
+        while std.sys.Clock.now() < until && std.sys.Net.readable(client)? == 0 {
+            c.step(mut poller, .Some(10_000_000), 0, mut events)?
+            for e in events {
+                if e is .External { event } && event.token.raw == X11_TOKEN + 1 { satellite_tick(mut x, 0, true, mut poller) }
+                if e is .ClientConnected { .. } { connected = true }
+            }
+        }
+        assert connected
+        assert std.sys.Net.readable(client)? > 0
+        let reply = std.bytes.Bytes.new()
+        assert std.sys.Net.recv_upto(client, mut reply, 8)? > 0 && reply.view_of()[0] == 1
+        let pid = x.state.pid ?? 0
+        assert pid > 0
+        let _ = std.sys.Process.run(std.sys.argv_command(["kill", "-KILL", "--", "-$pid"]))?
+        let ended = std.sys.Clock.now() + 2_000_000_000
+        while x.state.pid.is_some() && std.sys.Clock.now() < ended {
+            c.step(mut poller, .Some(5_000_000), 1, mut events)?
+            satellite_tick(mut x, 10, false, mut poller)
+        }
+        assert x.state.pid.is_none() && x.state.retry_ms == .Some(260)
+        satellite_tick(mut x, 260, false, mut poller)
+        let next = x.state.pid ?? 0
+        assert next != 0 && next != pid
+        close_x11(move x, mut poller)
+assert !(std.sys.Fs.exists(socket) ?? true) && !(std.sys.Fs.exists("/proc/$next") ?? true)
+    }
+}
+
+// The embedded Vulkan fixture owns neither a hardware capability nor external desktop processes.
+priv layer DesktopServices.Embedded: DesktopServices {
+    fn watch(path: str, mut watchers: Vec<ConfigReloader>, mut poller: std.sys.Poller) fails { std.sys.IoError } { let _ = path; let _ = watchers; let _ = poller }
+    fn listen(worlds: Vec<ControlWorldInfo>, mut satellites: Vec<XwaylandSupervisor>, mut poller: std.sys.Poller) fails { std.sys.IoError } { let _ = worlds; let _ = satellites; let _ = poller }
+    fn tick(mut r: BleedRuntime, events: Vec<bwl.CompositorEvent>, mut poller: std.sys.Poller) -> bool { let _ = r; let _ = events; let _ = poller; false }
+    fn close(move watchers: Vec<ConfigReloader>, mut poller: std.sys.Poller) { let _ = poller; Vec.drain_with(move watchers) { move w => let ConfigReloader { watch, .. } = move w; InotifyFd.close_noop(move watch) } }
+}
+
+priv fn drive_runtime(cfg: RuntimeConfig, handle: RendererHandle, signals: std.sys.SignalWatcher, stop: std.sync.Atomic<bool>)
+    needs { std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Signals, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process,
+        bwl.ScmSys, bwl.SocketIo, bwl.DmabufBackend, Renderer, BleedVk }
+    fails { ConfigError, RendererError, std.sys.IoError, std.Malformed, bwl.CompositorError, bwl.ClientError, LayoutError } {
+    provide { DesktopServices.Embedded } { drive_desktop(cfg, handle, signals, stop)? }
+}
+
+test "Layer reservation and z ordering surround tiles and floating windows" {
+    let l = LayoutState.new()
+    l.add_output(DESKTOP, MonitorInfo { name: "nested", width: 800, height: 600 }, .Horizontal)?
+    l.map_window(DESKTOP, WinId { raw: 3 }, .FixedPx { px: 360 })?
+    let floats = FloatingLayerState.new()
+    let ws = active_ws(l)
+    floats.add_floating(l, FloatingWindow { win_id: WinId { raw: 4 }, output_id: DESKTOP, workspace_id: .Some(ws),
+        rect: PixelRect { x: 70, y: 80, w: 200, h: 150 } })?
+    let bar = bwl.LayerSurfaceState { surface: bwl.SurfaceId { raw: 5 }, level: .Top, width: 0, height: 30,
+        anchor: bwl.LayerAnchor { top: true, left: true, right: true }, exclusive_zone: 30 }
+    let area = physical(bwl.arrange_layers(800, 600, [bar]).usable, 120)
+    let rect = PixelRect { x: 0, y: 0, w: 800, h: 30 }
+    let planes: Vec<ShellQuad> = [ShellQuad { level: .Overlay, rect, buffer: 6 }, ShellQuad { level: .Bottom, rect, buffer: 2 },
+        ShellQuad { level: .Background, rect, buffer: 1 }, ShellQuad { level: .Top, rect, buffer: 5 }]
+    let input = SceneBuildInput { output_id: DESKTOP, windows: [
+        WindowRenderMeta { win_id: WinId { raw: 3 }, buffer_id: 3, world_id: WorldId { raw: 1 } },
+        WindowRenderMeta { win_id: WinId { raw: 4 }, buffer_id: 4, world_id: WorldId { raw: 1 } }] }
+    let scene = merge_desktop(l, floats, move input, area, planes)?
+    assert scene.draws.header.quad_count == 6 && area.y == 30
+    for i in 0..6 {
+        assert scene.draws.quads[i].buffer_id == i + 1
+        if i > 0 { assert scene.draws.quads[i - 1].z < scene.draws.quads[i].z }
+    }
+    let tiles = desktop_geometry(l, DESKTOP, area)?
+    assert scene.draws.quads[2].y == tiles[0].1.y && tiles[0].1.y >= 30
+}
+
+test "Locked display is black until a lock buffer arrives and modal bindings reset" {
+    let l = LayoutState.new()
+    l.add_output(DESKTOP, MonitorInfo { name: "test", width: 640, height: 480 }, .Horizontal)?
+    let blank = blank_scene(l.outputs[0], .None)?
+    assert blank.draws.rects[0].rgba8 == 0x000000ff && blank.draws.quads.is_empty() && blank.draws.glyphs.is_empty()
+    let lock = blank_scene(l.outputs[0], .Some(70))?
+    assert lock.draws.quads.len() == 1 && lock.draws.quads[0].buffer_id == 70
+    let keys = KeybindEngine.new()
+    let cfg = parse_bleed_config("[binds]\nM = { action = 'spawn mute', allow_when_locked = true }\nF = 'focus-next'\n")?
+    keys.active_submap = .Some("resize")
+    keys.set_locked(true)
+    assert keys.active_submap.is_none()
+    assert keys.on_key(cfg, ModMask {}, "M", .Press) is .Consumed { .. }
+    assert keys.on_key(cfg, ModMask {}, "F", .Press) is .PassToClient
+    keys.set_locked(false)
+    assert keys.on_key(cfg, ModMask {}, "F", .Press) is .Consumed { .. }
+}
+
+test "Portal selection and screencast second render omit protected buffers" {
+    assert bleed_portals_conf() == "[preferred]\ndefault=gtk\norg.freedesktop.impl.portal.ScreenCast=wlr\norg.freedesktop.impl.portal.Screenshot=wlr\n"
+    let l = LayoutState.new()
+    l.add_output(DESKTOP, MonitorInfo { name: "nested", width: 800, height: 600 }, .Horizontal)?
+    l.map_window(DESKTOP, WinId { raw: 1 }, .FixedPx { px: 360 })?
+    let target: ControlShotTarget = .Output { output_id: 1, redaction: .Some(.Screencast) }
+    assert portal_capture(target)
+    let input = SceneBuildInput { output_id: DESKTOP, windows: [WindowRenderMeta { win_id: WinId { raw: 1 },
+        buffer_id: 55, world_id: WorldId { raw: 1 }, block_out: [.Screencast] }], redaction: capture_filter(target) }
+    let scene = merge_desktop(l, FloatingLayerState.new(), move input, PixelRect { x: 0, y: 0, w: 800, h: 600 }, [])?
+    assert scene.draws.quads.is_empty() && (scene.draws.rects.any { r => r.rgba8 == BLOCKED_RGBA })
+}
+
+test "Live desktop poller reloads TOML, owns two X11 endpoints and blanks on lock events" {
+    provide { std.sys.Host, BleedHw, BleedVk, bwl.ScmSys, bwl.SocketIo.Live } {
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let path = "$dir/config.toml"
+        std.sys.write_text(path, "[binds]\n")?
+        let cfg = RuntimeConfig { nested: false, config_path: .Some(path.clone()), agent_socket: .Some("agent"), width: 400, height: 300 }
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop } {
+            let r = start_runtime(cfg, handle, mut poller, dir)?
+            defer close_runtime(move r, mut poller)
+            assert r.satellites.len() == 2 && r.watchers.len() == 1
+            let displays: Vec<str> = []
+            for x in r.satellites { displays.push(x.display.clone()) }
+            assert displays[0] != displays[1]
+            std.sys.write_text(path, "[binds]\nM = { action = 'spawn mute', allow_when_locked = true }\nF = 'focus-next'\n")?
+            let events: Vec<bwl.CompositorEvent> = []
+            r.c.step(mut poller, .Some(100_000_000), 0, mut events)?
+            assert !DesktopServices.tick(mut r, events, mut poller)
+            r.now = 150_000_000
+            assert DesktopServices.tick(mut r, [], mut poller)
+            assert r.config.binds.len() == 2
+            r.keys.active_submap = .Some("resize")
+            let _ = shell_event(mut r, .SessionLockRequested { world: HUMAN, client: bwl.ClientId { raw: 20 } })
+            assert r.lock_pending && r.keys.locked && r.keys.active_submap.is_none()
+            assert r.keys.on_key(r.config, ModMask {}, "M", .Press) is .Consumed { .. }
+            assert r.keys.on_key(r.config, ModMask {}, "F", .Press) is .PassToClient
+            let _ = shell_event(mut r, .SessionLockOrphaned { world: HUMAN })
+            let scene = desktop_scene(r, SceneBuildInput { output_id: DESKTOP })?
+            assert scene.draws.quads.is_empty() && scene.draws.rects[0].rgba8 == 0x000000ff
+            let _ = shell_event(mut r, .SessionUnlocked { world: HUMAN })
+            assert !r.keys.locked
+        }
+    }
+}

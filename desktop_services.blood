@@ -1,0 +1,459 @@
+/// Linux desktop services share bwl's poller. No worker owns compositor state.
+namespace bleed
+
+pub fn bleed_portals_conf() -> str {
+    "[preferred]\ndefault=gtk\norg.freedesktop.impl.portal.ScreenCast=wlr\norg.freedesktop.impl.portal.Screenshot=wlr\n"
+}
+
+/// A capture is a second render. Never apply the capture filter to the
+/// physical screen, and never reuse a scanout buffer for a protected frame.
+priv fn portal_capture(target: ControlShotTarget) -> bool {
+    match target {
+        .Window { redaction, .. } | .Output { redaction, .. } => redaction == .Some(.Screencast),
+    }
+}
+
+priv fn capture_filter(target: ControlShotTarget) -> Option<BlockOut> {
+    if portal_capture(target) { return .Some(.Screencast) }
+    match target {
+        .Window { redaction, .. } | .Output { redaction, .. } => redaction,
+    }
+}
+
+priv const INOTIFY_TOKEN: std.sys.Token = std.sys.Token { raw: 0x7400_0000_0000_0003 }
+priv const X11_TOKEN: u64 = 0x7500_0000_0000_0000
+
+priv linear struct ConfigReloader {
+    priv watch: InotifyFd
+    priv path: str
+    priv due_ms: Option<u64> = .None
+}
+
+priv fn watch_config(path: str, mut poller: std.sys.Poller) -> ConfigReloader
+    needs { BleedHw, std.sys.Poll } fails { std.sys.IoError } {
+    let watch = InotifyFd.watch_parent_dir(path)?
+    errdefer InotifyFd.close_live(move watch)
+    std.sys.Poll.register(mut poller, watch.raw(), INOTIFY_TOKEN, std.sys.Interest.of(.Readable))?
+    ConfigReloader { watch, path: path.clone() }
+}
+
+priv fn unwatch_config(move reloader: ConfigReloader, mut poller: std.sys.Poller) needs { BleedHw, std.sys.Poll } {
+    let ConfigReloader { watch, .. } = move reloader
+    std.sys.Poll.deregister(mut poller, watch.raw()) ?? ()
+    InotifyFd.close_live(move watch)
+}
+
+priv fn config_banner(move text: str) -> HudBannerSpec {
+    HudBannerSpec { text, bg_rgba8: 0x672b36ff, fg_rgba8: 0xffffffff }
+}
+
+@derive(Copy)
+priv enum Reload { Idle, Rejected, Applied }
+
+/// Reopen by name only after the last event. Never cache the symlink target.
+priv fn reload_tick(mut cfg: ConfigReloader, now_ms: u64, readable: bool, mut active: BleedConfig,
+    mut banner: Option<HudBannerSpec>) -> Reload needs { BleedHw, std.sys.Fs } {
+    if readable {
+        let count = cfg.watch.drain()
+        if count < 0 { banner = .Some(config_banner("Config watch failed")); return .Rejected }
+        if count > 0 { cfg.due_ms = .Some(now_ms.saturating_add(150)) }
+    }
+    let .Some(due) = cfg.due_ms else { return .Idle }
+    if now_ms < due { return .Idle }
+    cfg.due_ms = .None
+    let text = std.sys.Fs.read_text(cfg.path) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => { banner = .Some(config_banner("Config: cannot read UTF-8 TOML")); return .Rejected }
+    }
+    let (next, error) = reload_bleed_config(active, text)
+    if error is .Some(message) { banner = .Some(config_banner(message.clone())); return .Rejected }
+    active = move next
+    banner = .None
+    .Applied
+}
+
+@derive(Copy)
+priv struct SatelliteState {
+    priv pid: Option<u32> = .None
+    priv started_ms: u64 = 0
+    priv retry_ms: Option<u64> = .None
+    priv backoff_ms: u64 = 250
+}
+
+priv fn satellite_failed(mut state: SatelliteState, now_ms: u64) {
+    if state.pid.is_some() && now_ms >= state.started_ms.saturating_add(30_000) { state.backoff_ms = 250 }
+    state.pid = .None
+    state.retry_ms = .Some(now_ms.saturating_add(state.backoff_ms))
+    state.backoff_ms = std.num.min(30_000, state.backoff_ms * 2)
+}
+
+priv linear struct XwaylandSupervisor {
+    priv world: u64
+    priv socket: str
+    priv wayland: str
+    priv display: str
+    priv alias: str
+    priv listener: std.os.Fd
+    priv child: Vec<std.sys.IoChild>
+    priv state: SatelliteState = SatelliteState {}
+}
+
+/// DISPLAY clients use the conventional filesystem name. Atomically claim it
+/// with a symlink, never bind an abstract socket or replace a competing server.
+priv fn listen_x11(dir: str, world: ControlWorldInfo, mut poller: std.sys.Poller) -> XwaylandSupervisor
+    needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll } fails { std.sys.IoError } {
+    let id = world.world_id
+    let seed = std.sys.Clock.now()
+    let socket = std.path.join(dir, "x11-world-$id-$seed.sock")
+    let listener = std.sys.Unix.listen(socket, 128)?
+    errdefer { std.sys.Net.close_quiet(move listener); std.sys.Fs.remove(socket) ?? () }
+    std.sys.Fs.make_dir_all("/tmp/.X11-unix")?
+    for i in 0..128 {
+        let number = 1000 + (seed % 5000 + i) % 5000
+        let alias = "/tmp/.X11-unix/X$number"
+        if (try std.sys.Fs.symlink(socket, alias)).is_err() { continue }
+        errdefer { std.sys.Fs.remove(alias) ?? () }
+        std.sys.Poll.register(mut poller, listener.borrow().raw_fd(), std.sys.Token { raw: X11_TOKEN + id }, std.sys.Interest.of(.Readable))?
+        return XwaylandSupervisor { world: id, socket, alias, display: ":$number", wayland: world.socket_path.clone(),
+            listener, child: Vec.new_linear<std.sys.IoChild>() }
+    }
+    fail std.sys.io_of(std.os.EADDRINUSE, socket)
+}
+
+priv fn desktop_env(path: str, display: str) -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = ["WAYLAND_DISPLAY=$path", "XDG_CURRENT_DESKTOP=bleed"]
+    if !display.is_empty() { env.push("DISPLAY=$display") }
+    for (key, value) in std.sys.Env.vars() {
+        if key != "WAYLAND_DISPLAY" && key != "WAYLAND_SOCKET" && key != "DISPLAY" && key != "XDG_CURRENT_DESKTOP" {
+            env.push("$key=$value")
+        }
+    }
+    env
+}
+
+priv fn start_satellite(x: XwaylandSupervisor) -> std.sys.IoChild
+    needs { BleedHw, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let fd = BleedHw.listener_dup(x.listener.borrow().raw_fd())
+    if fd < 0 { fail std.sys.io_of(std.os.EIO, x.socket) }
+    defer BleedHw.listener_close(fd)
+    let command = std.sys.argv_command(["xwayland-satellite", x.display.clone(), "-listenfd", "$fd"])
+    let env = desktop_env(x.wayland, "")
+    let dir = std.path.parent(x.socket) ?? "/tmp"
+    env.retain { v => !v.starts_with("XDG_RUNTIME_DIR=") }
+    env.push("XDG_RUNTIME_DIR=$dir")
+    command.env = .Some(move env)
+    std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Inherit, own_group: true, reset_sigpipe: true })?
+}
+
+priv fn satellite_tick(mut x: XwaylandSupervisor, now_ms: u64, demand: bool, mut poller: std.sys.Poller)
+    needs { BleedHw, std.sys.Process, std.sys.Env, std.sys.Poll } {
+    if (try x.child.pop_linear()) is .Ok(child) {
+        if (child.try_wait() ?? .None).is_none() { x.child.push_linear(move child); return }
+        std.sys.IoChild.abort(move child)
+        satellite_failed(mut x.state, now_ms)
+    }
+    if x.state.retry_ms is .Some(deadline) {
+        if now_ms < deadline { return }
+    } else {
+        if !demand { return }
+        std.sys.Poll.deregister(mut poller, x.listener.borrow().raw_fd()) ?? ()
+    }
+    let child = start_satellite(x) catch {
+        std.sys.IoError { .. } => { satellite_failed(mut x.state, now_ms); return }
+    }
+    x.state.pid = .Some(child.pid())
+    x.state.started_ms = now_ms
+    x.state.retry_ms = .None
+    x.child.push_linear(move child)
+}
+
+priv fn close_x11(move x: XwaylandSupervisor, mut poller: std.sys.Poller)
+    needs { std.sys.Process, std.sys.Net, std.sys.Fs, std.sys.Poll } {
+    let XwaylandSupervisor { child, listener, socket, alias, state, .. } = move x
+    Vec.drain_with(move child) { move c => std.sys.IoChild.abort(move c) }
+    if state.pid.is_none() && state.retry_ms.is_none() { std.sys.Poll.deregister(mut poller, listener.borrow().raw_fd()) ?? () }
+    std.sys.Net.close_quiet(move listener)
+    if (std.sys.Fs.read_link(alias) ?? "") == socket { std.sys.Fs.remove(alias) ?? () }
+    std.sys.Fs.remove(socket) ?? ()
+}
+
+priv fn config_file(cfg: RuntimeConfig) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if cfg.config_path.is_some() { return cfg.config_path.clone() }
+    let root = std.sys.Env.var("XDG_CONFIG_HOME") ?? std.path.join(std.sys.Env.var("HOME") ?? "", ".config")
+    let dir = std.path.join(root, "bleed")
+    if std.sys.Fs.exists(dir) ?? false { .Some(std.path.join(dir, "config.toml")) } else { .None }
+}
+
+priv fn service_tick(mut r: BleedRuntime, events: Vec<bwl.CompositorEvent>, mut poller: std.sys.Poller) -> bool
+    needs { BleedHw, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Poll, bwl.SocketIo } {
+    let now = r.now / 1_000_000
+    let applied = false
+    let sockets = std.mem.replace(mut r.satellites, Vec.new_linear<XwaylandSupervisor>())
+    for x in move sockets {
+        let token = X11_TOKEN + x.world
+        let demand = events.any { e => e is .External { event } && event.token.raw == token }
+        satellite_tick(mut x, now, demand, mut poller)
+        r.satellites.push_linear(move x)
+    }
+    let readable = events.any { e => e is .External { event } && event.token == INOTIFY_TOKEN }
+    let watches = std.mem.replace(mut r.watchers, Vec.new_linear<ConfigReloader>())
+    for cfg in move watches {
+        match reload_tick(mut cfg, now, readable, mut r.config, mut r.config_error) {
+            .Idle => (),
+            .Rejected => r.dirty = true,
+            .Applied => { r.dirty = true; applied = true }
+        }
+        r.watchers.push_linear(move cfg)
+    }
+    if !applied { return false }
+    if r.keys.active_submap is .Some(name) && !(r.config.submaps.any { m => m.name == name }) { r.keys.active_submap = .None }
+    for o in mut r.layout.outputs {
+        for cfg in r.config.outputs {
+            if cfg.name != o.name { continue }
+            o.axis = cfg.axis ?? o.axis
+            o.scale_x120 = cfg.scale_x120 ?? o.scale_x120
+            if o.name == "BLEED-1" {
+                r.c.apply_output_change(HUMAN, .Updated { output: desktop_output(o.width, o.height, o.scale_x120) }) ?? ()
+            }
+        }
+    }
+    for w in mut r.windows {
+        let .Some(snapshot) = r.c.window_snapshot(surface_of(w.id)) else { continue }
+        let loc = find_window(r.layout, w.id)
+        let name = if w.world != 1 { "AGENT-1" } else if loc is .Some(p) { r.layout.outputs[p.output].name.clone() } else { "BLEED-1" }
+        let info = WindowMatchInfo { app_id: snapshot.app_id, title: snapshot.title, output_name: name }
+        w.blocked.clear()
+        for rule in r.config.window_rules {
+            if !rule.matcher.matches(info) { continue }
+            for kind in rule.block_out { if !w.blocked.contains(kind) { w.blocked.push(kind) } }
+        }
+        if loc is .Some(p) { r.layout.outputs[p.output].workspaces[p.workspace].columns[p.column].windows[p.slot].block_out = w.blocked.clone() }
+    }
+    true
+}
+
+priv service DesktopServices {
+    fn watch(path: str, mut watchers: Vec<ConfigReloader>, mut poller: std.sys.Poller) fails { std.sys.IoError };
+    fn listen(worlds: Vec<ControlWorldInfo>, mut satellites: Vec<XwaylandSupervisor>, mut poller: std.sys.Poller) fails { std.sys.IoError };
+    fn tick(mut r: BleedRuntime, events: Vec<bwl.CompositorEvent>, mut poller: std.sys.Poller) -> bool;
+    fn close(move watchers: Vec<ConfigReloader>, mut poller: std.sys.Poller);
+}
+
+priv layer LiveDesktop: DesktopServices needs { BleedHw, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Poll, bwl.SocketIo } {
+    fn watch(path: str, mut watchers: Vec<ConfigReloader>, mut poller: std.sys.Poller) fails { std.sys.IoError } { watchers.push_linear(watch_config(path, mut poller)?) }
+    fn listen(worlds: Vec<ControlWorldInfo>, mut satellites: Vec<XwaylandSupervisor>, mut poller: std.sys.Poller) fails { std.sys.IoError } {
+        for world in worlds {
+            let parent = std.path.parent(world.socket_path) ?? "/tmp"
+            satellites.push_linear(listen_x11(parent, world, mut poller)?)
+        }
+    }
+    fn tick(mut r: BleedRuntime, events: Vec<bwl.CompositorEvent>, mut poller: std.sys.Poller) -> bool { service_tick(mut r, events, mut poller) }
+    fn close(move watchers: Vec<ConfigReloader>, mut poller: std.sys.Poller) { Vec.drain_with(move watchers) { move w => unwatch_config(move w, mut poller) } }
+}
+
+@derive(Copy)
+priv struct ShellQuad {
+    priv level: bwl.LayerLevel
+    priv buffer: u64
+    priv rect: PixelRect
+}
+
+priv fn scale_coord(x: i32, scale: u32) -> i32 { layout_px(x.to_i64() * scale.to_i64() / 120) }
+
+priv fn physical(rect: bwl.Rect, scale: u32) -> PixelRect {
+    PixelRect { x: scale_coord(rect.x, scale), y: scale_coord(rect.y, scale),
+        w: std.num.max(1, scale_coord(rect.width, scale)).to_u32(), h: std.num.max(1, scale_coord(rect.height, scale)).to_u32() }
+}
+
+priv fn usable(c: bwl.Compositor, o: OutputState) -> PixelRect {
+    let full = PixelRect { x: 0, y: 0, w: o.width, h: o.height }
+    let .Some(rect) = c.usable_area(HUMAN, o.id.raw.to_u32()) else { return full }
+    let area = physical(rect, o.scale_x120)
+    // Avoid losing a fractional-scale edge pixel on an unreserved axis.
+    if rect.x == 0 && rect.width.to_i64() == o.width.to_i64() * 120 / o.scale_x120.to_i64() { area.w = o.width }
+    if rect.y == 0 && rect.height.to_i64() == o.height.to_i64() * 120 / o.scale_x120.to_i64() { area.h = o.height }
+    area
+}
+
+priv fn desktop_geometry(layout: LayoutState, output: OutputId, area: PixelRect) -> Vec<(WinId, PixelRect)> fails { LayoutError } {
+    let i = holding_output(layout, output)?
+    let o: view OutputState = layout.outputs[i]
+    if area.w == o.width && area.h == o.height { return layout.compute_geometry(output, SCENE_GAP)? }
+    let adjusted = layout.clone()
+    adjusted.outputs[i].width = area.w
+    adjusted.outputs[i].height = area.h
+    let tiles = adjusted.compute_geometry(output, SCENE_GAP)?
+    for (_, rect) in mut tiles { rect.x = rect.x.saturating_add(area.x); rect.y = rect.y.saturating_add(area.y) }
+    tiles
+}
+
+priv fn append_shell(mut draws: OutputDrawList, q: ShellQuad) {
+    let z = (draws.quads.len() + draws.rects.len() + draws.glyphs.len()).to_u32()
+    draws.quads.push(DrawQuad { x: q.rect.x, y: q.rect.y, width: q.rect.w, height: q.rect.h, buffer_id: q.buffer, opacity: 255, z })
+}
+
+/// The renderer merges three independently sorted ABI arrays by z. Insert the
+/// lower shell planes after the clear, then windows, upper planes and the HUD.
+priv fn merge_desktop(layout: LayoutState, floats: FloatingLayerState, move input: SceneBuildInput,
+    area: PixelRect, shell: Vec<ShellQuad>) -> BuiltScene fails { LayoutError } {
+    let i = holding_output(layout, input.output_id)?
+    let o: view OutputState = layout.outputs[i]
+    let banners = std.mem.take(mut input.hud_banners)
+    let scene = if o.width == area.w && o.height == area.h {
+        build_output_scene(layout, floats, input)?
+    } else {
+        let adjusted = layout.clone()
+        adjusted.outputs[i].width = area.w
+        adjusted.outputs[i].height = area.h
+        build_output_scene(adjusted, floats, input)?
+    }
+    scene.draws.header.width = o.width
+    scene.draws.header.height = o.height
+    let windows = std.mem.take(mut scene.draws.quads)
+    // z=0 is always the opaque desktop clear.
+    for level in [bwl.LayerLevel.Background, bwl.LayerLevel.Bottom] {
+        for q in shell { if q.level == level { append_shell(mut scene.draws, q) } }
+    }
+    let lower = scene.draws.quads.len().to_u32()
+    let z: u32 = 1
+    for q in mut scene.draws.quads { q.z = z; z += 1 }
+    for rect in mut scene.draws.rects {
+        if rect.z == 0 { rect.width = o.width; rect.height = o.height; continue }
+        rect.z += lower
+        rect.x = rect.x.saturating_add(area.x)
+        rect.y = rect.y.saturating_add(area.y)
+    }
+    for q in windows {
+        scene.draws.quads.push(DrawQuad { z: q.z + lower, x: q.x.saturating_add(area.x), y: q.y.saturating_add(area.y), ..q })
+    }
+    for level in [bwl.LayerLevel.Top, bwl.LayerLevel.Overlay] {
+        for q in shell { if q.level == level { append_shell(mut scene.draws, q) } }
+    }
+    draw_hud(mut scene, banners)
+    scene.draws.header.rect_count = scene.draws.rects.len().to_u32()
+    scene.draws.header.quad_count = scene.draws.quads.len().to_u32()
+    scene.draws.header.glyph_count = scene.draws.glyphs.len().to_u32()
+    scene
+}
+
+priv fn blank_scene(o: OutputState, buffer: Option<u64>) -> BuiltScene fails { LayoutError } {
+    let draws = new_draws(o.id, o.width, o.height)?
+    draws.rects.push(DrawRect { x: 0, y: 0, width: o.width, height: o.height, rgba8: 0x000000ff, z: 0 })
+    draws.header.rect_count = 1
+    if buffer is .Some(id) {
+        append_shell(mut draws, ShellQuad { level: .Overlay, buffer: id, rect: PixelRect { x: 0, y: 0, w: o.width, h: o.height } })
+        draws.header.quad_count = 1
+    }
+    BuiltScene { draws }
+}
+
+priv fn lock_surfaces(c: bwl.Compositor) -> Vec<bwl.LockSurface> {
+    match c.session_lock(HUMAN) {
+        .Locking { lock_surfaces, .. } | .Locked { lock_surfaces, .. } => lock_surfaces.clone(),
+        _ => [],
+    }
+}
+
+priv fn desktop_scene(r: BleedRuntime, move input: SceneBuildInput) -> BuiltScene fails { LayoutError } {
+    let o: view OutputState = r.layout.outputs[holding_output(r.layout, input.output_id)?]
+    if r.keys.locked {
+        if input.redaction.is_none() {
+            for lock in lock_surfaces(r.c) {
+                if lock.output.to_u64() == o.id.raw && r.c.surface_buffer(lock.surface) is .Some(.Gpu { handle, .. }) {
+                    return blank_scene(o, .Some(handle.raw))?
+                }
+            }
+        }
+        return blank_scene(o, .None)?
+    }
+    let shell: Vec<ShellQuad> = []
+    for layer in r.c.layer_surfaces(HUMAN) {
+        if layer.output.to_u64() != o.id.raw { continue }
+        if r.c.surface_buffer(layer.state.surface) is .Some(.Gpu { handle, .. }) {
+            shell.push(ShellQuad { level: layer.state.level, buffer: handle.raw, rect: physical(layer.rect, o.scale_x120) })
+        }
+    }
+    merge_desktop(r.layout, r.floats, move input, usable(r.c, o), shell)?
+}
+
+priv fn desktop_keyboard(r: BleedRuntime) -> Option<WinId> {
+    if r.keys.locked {
+        for lock in lock_surfaces(r.c) {
+            if r.c.surface_buffer(lock.surface).is_some() { return .Some(WinId { raw: lock.surface.raw }) }
+        }
+        return .None
+    }
+    for l in r.c.layer_surfaces(HUMAN) {
+        if l.state.keyboard == .Exclusive { return .Some(WinId { raw: l.state.surface.raw }) }
+    }
+    r.focus
+}
+
+priv fn shell_event(mut r: BleedRuntime, event: bwl.DesktopEvent) -> bool {
+    match event {
+        .SessionLockRequested { world, .. } if world == HUMAN => {
+            r.keys.set_locked(true)
+            r.lock_pending = true
+            r.hits.clear()
+            r.hud.clear()
+            r.drag = .None
+        }
+        .SessionUnlocked { world } if world == HUMAN => { r.keys.set_locked(false); r.lock_pending = false }
+        .SessionLockOrphaned { world } if world == HUMAN => {
+            r.keys.set_locked(true)
+            r.lock_pending = false
+            r.c.allow_lock_recovery(world)
+        }
+        .UsableAreaChanged { world, .. } if world == HUMAN => { r.dirty = true; return true }
+        .LayerMapped { .. } | .LayerUnmapped { .. } | .LayerConfigured { .. } | .ShellDamaged { .. } | .SessionLockSurfaceMapped { .. } => (),
+        _ => return false,
+    }
+    r.dirty = true
+    false
+}
+
+priv fn confirm_blank(mut r: BleedRuntime) needs { bwl.SocketIo } {
+    if r.lock_pending && r.keys.locked { r.lock_pending = !r.c.confirm_session_lock(HUMAN) }
+}
+
+/// Test shell planes in reverse paint order, giving ordinary windows first
+/// refusal over the background and bottom planes. Coordinates are output-local.
+priv fn shell_pointer(mut r: BleedRuntime, event: bwl.ClientEvent, window_hit: bool, time: u32) -> bool
+    needs { bwl.SocketIo } fails { bwl.CompositorError } {
+    let target: Option<(bwl.SurfaceId, PixelRect, u32)> = .None
+    let origin: i32 = 0
+    for o in r.layout.outputs {
+        if !o.connected { continue }
+        let edge = origin.saturating_add(layout_px(o.width.to_i64()))
+        if r.pointer.x >= origin.to_f64() && r.pointer.x < edge.to_f64() {
+            if r.keys.locked {
+                for l in lock_surfaces(r.c) {
+                    if l.output.to_u64() == o.id.raw {
+                        target = .Some((l.surface, PixelRect { x: origin, y: 0, w: o.width, h: o.height }, o.scale_x120))
+                    }
+                }
+            } else {
+                let layers = r.c.layer_surfaces(HUMAN)
+                for level in [bwl.LayerLevel.Background, bwl.LayerLevel.Bottom, bwl.LayerLevel.Top, bwl.LayerLevel.Overlay] {
+                    if window_hit && (level == .Background || level == .Bottom) { continue }
+                    for l in layers {
+                        if l.output.to_u64() != o.id.raw || l.state.level != level { continue }
+                        let rect = physical(l.rect, o.scale_x120)
+                        rect.x = rect.x.saturating_add(origin)
+                        if contains_point(rect, r.pointer) { target = .Some((l.state.surface, rect, o.scale_x120)) }
+                    }
+                }
+            }
+            break
+        }
+        origin = edge
+    }
+    let .Some((surface, rect, scale)) = target else { return r.keys.locked }
+    let x = bwl.Fixed.from_f64((r.pointer.x - rect.x.to_f64()) * 120.0 / scale.to_f64())
+    let y = bwl.Fixed.from_f64((r.pointer.y - rect.y.to_f64()) * 120.0 / scale.to_f64())
+    match event {
+        .PointerButton { button, pressed, .. } => r.c.inject_pointer_button(surface, time, button, pressed, x, y)?,
+        .PointerScroll { dx, dy, .. } => r.c.inject_pointer_scroll(surface, time, dx, dy, x, y)?,
+        _ => r.c.inject_pointer_move(surface, time, x, y)?,
+    }
+    true
+}

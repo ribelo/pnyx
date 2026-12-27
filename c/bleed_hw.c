@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/inotify.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
@@ -1006,3 +1007,38 @@ int64_t bleed_hw_xkb_keymap(const uint8_t *layout, size_t n, const uint8_t *vari
     free(keymap);
     return (int64_t)len;
 }
+
+int bleed_hw_inotify_open(const uint8_t *parent, size_t len) {
+    char *dir = text(parent, len);
+    if (!dir) return -1;
+    int fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (fd >= 0 && inotify_add_watch(fd, dir, IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE |
+                                     IN_DELETE | IN_ATTRIB | IN_ONLYDIR) < 0) {
+        close(fd);
+        fd = -1;
+    }
+    free(dir);
+    return fd;
+}
+
+int bleed_hw_inotify_drain(int fd) {
+    _Alignas(struct inotify_event) unsigned char buf[4096];
+    int count = 0;
+    for (;;) {
+        ssize_t n = read(fd, buf, sizeof(buf));
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && errno == EAGAIN) return count;
+        if (n <= 0) return -1;
+        for (size_t i = 0; i < (size_t)n;) {
+            const struct inotify_event *ev = (const void *)(buf + i);
+            if (count < INT_MAX) count++;
+            i += sizeof(*ev) + ev->len;
+        }
+    }
+}
+
+void bleed_hw_inotify_close(int fd) { if (fd >= 0) close(fd); }
+
+// Only the listener copy passed to -listenfd may survive exec.
+int bleed_hw_listener_dup(int fd) { return fcntl(fd, F_DUPFD, 3); }
+void bleed_hw_listener_close(int fd) { if (fd >= 0) close(fd); }
