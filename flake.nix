@@ -4,9 +4,9 @@
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     blood-nix.url = "github:sakompella/blood.nix";
-    blood-nix.inputs.blood-nightly.url = "github:anomalyco/blood/v0.0.23";
+    blood-nix.inputs.blood-nightly.url = "github:anomalyco/blood/dev";
     blood-src = {
-      url = "github:anomalyco/blood/v0.0.23";
+      url = "github:anomalyco/blood/v0.0.24";
       flake = false;
     };
     bwl-src = {
