@@ -267,3 +267,161 @@ fn noise(seed: u32) -> f32 {
     return vec4<f32>(rgb+vec3<f32>(dither),pixel.a);
 }
 """
+
+// Straight alpha, authored in sRGB. Frozen LayerTex samples are already
+// premultiplied by the capture pass. The HDR branch shades in paper whites.
+priv const VK_BLOOD_WGSL: str = """
+struct Push {
+    bounds: vec4<f32>, uv: vec4<f32>, tint: vec4<f32>,
+    effect: vec4<f32>, extent: vec4<f32>,
+}
+var<immediate> p: Push;
+@group(0) @binding(0) var image: texture_2d<f32>;
+@group(0) @binding(1) var filtering: sampler;
+fn hash(x: f32) -> f32 {
+    let a = fract(x * 0.1031);
+    let b = a * (a + 33.33);
+    return fract(b * (b + b));
+}
+fn noise(q: vec2<f32>) -> f32 {
+    let f = fract(q);
+    let u = f*f*(3.0-2.0*f);
+    let n = dot(floor(q),vec2<f32>(1.0,57.0));
+    return mix(mix(hash(n),hash(n+1.0),u.x),mix(hash(n+57.0),hash(n+58.0),u.x),u.y);
+}
+fn fbm(q: vec2<f32>) -> f32 {
+    let a = q + vec2<f32>(noise(q*0.64),noise(q.yx*0.75+11.0))*1.6;
+    return 0.54*noise(a)+0.26*noise(a*2.08+5.0)+0.13*noise(a*4.29)+0.07*noise(a*8.6+7.0);
+}
+// Signed distance in physical pixels: negative behind the advancing front.
+fn front(pt: vec2<f32>) -> f32 {
+    let wh = p.extent.xy;
+    let t = p.effect.x;
+    let center = pt - wh*0.5;
+    let span = min(wh.x,wh.y);
+    var d = pt.y - wh.y*(1.4*t-0.2);
+    if p.effect.y == 1.0 { d = length(center)-length(wh)*(0.78*t-0.14); }
+    if p.effect.z < 2.0 { return d; }
+    if abs(d) > 0.15*span+60.0 { return d; }
+    let q = pt / span * vec2<f32>(7.5,3.8) + vec2<f32>(p.effect.w,-2.0*t);
+    return d + (fbm(q)-0.5)*span*0.28;
+}
+// A column falls as y = a*t^2/(1+b*t). Acceleration at release is 2a,
+// terminal speed a/b. The positive quadratic root is the local passage time.
+fn drip(pt: vec2<f32>) -> f32 {
+    let h = p.extent.y;
+    let pitch = clamp(h*0.078,24.0,88.0);
+    let cell = floor(pt.x/pitch);
+    let n = hash(cell+p.effect.w);
+    let release = hash(cell+8.0+p.effect.w);
+    let x = pt.x - pitch*(cell+0.19+0.62*hash(cell+17.0+p.effect.w));
+    let r = pitch*(0.028+0.119*n);
+    let t = max(0.0,p.effect.x-0.29*release);
+    let a = 1.4+5.5*hash(cell+23.0+p.effect.w);
+    let y = max(0.0,pt.y/h);
+    let head = a*t*t/(1.0+2.6*t);
+    let u = 1.3*y/a;
+    let passTime = u+sqrt(u*u+y/a);
+    let trail = exp(-max(0.0,t-passTime)/0.24);
+    let dx = x+0.38*r*sin(20.0*y+8.0*n)+0.04*pitch*sin(9.0*y+release*11.0);
+    let dy = (y-head)*h;
+    let stalk = max(abs(dx)-r*(0.3+0.34*n)*trail,dy);
+    let bulb = length(vec2<f32>(dx,dy*0.77))-r;
+    let m = max(0.0,0.84*r-abs(stalk-bulb));
+    let cutoff = (t-passTime-0.17-0.42*n)*h;
+    let column = max(cutoff,min(stalk,bulb)-0.25*m*m/r);
+    // Secondary drops break off below the window, with independent lateral velocity.
+    let flight = max(0.0,t-0.09-0.32*release);
+    let drop = vec2<f32>(x+(n-0.5)*pitch*flight, pt.y-h*(1.0+flight*flight*(0.44+0.62*n)));
+    let bead = length(drop)-r*(0.26+0.42*n);
+    let fleck = length(drop*vec2<f32>(1.0,0.8)+r*vec2<f32>(1.4,2.7))-0.21*r;
+    let age = max(0.0,t-0.13);
+    let fall = h*(0.22+1.6*n)*age*age/(1.0+2.6*age);
+    let lower = pt.y-h;
+    let neck = max(abs(dx)-r*(0.18+0.38*release)*exp(-2.2*age),lower-fall);
+    let pendant = length(vec2<f32>(dx,(lower-fall)*0.71))-r;
+    let fringe = max(max(min(neck,pendant),-lower-r*0.5),(0.14-t)*h);
+    return min(column,min(fringe,max(min(bead,fleck),(0.01-flight)*h)));
+}
+fn height(d: f32, radius: f32) -> f32 {
+    let u = clamp(1.0+d/radius,0.0,1.0);
+    return radius*sqrt(max(0.0,1.0-u*u));
+}
+fn wet(ds: vec3<f32>, radius: f32) -> vec3<f32> {
+    let z = height(ds.x,radius);
+    let normal = normalize(vec3<f32>(z-height(ds.y,radius),z-height(ds.z,radius),0.72));
+    let halfLight = normalize(vec3<f32>(-0.37,-0.46,1.0));
+    let spec = pow(max(dot(normal,halfLight),0.0),48.0);
+    let fresnel = pow(1.0-normal.z,3.0);
+    let thickness = 0.52+2.4*z/radius+0.7*clamp(-ds.x/radius-1.0,0.0,1.0);
+    let trans = exp(-thickness*vec3<f32>(0.35,3.8,4.4));
+    let pigment = trans*vec3<f32>(1.0,0.13,0.24)+vec3<f32>(0.047,0.009,0.019);
+    return min(vec3<f32>(1.0),pigment+vec3<f32>(0.32,0.12,0.09)*fresnel+vec3<f32>(0.95,0.84,0.76)*spec);
+}
+fn outputColor(c: vec4<f32>) -> vec4<f32> {
+    if p.extent.z == 0.0 { return c; }
+    let rgb = select(c.rgb/12.92,pow((c.rgb+0.055)/1.055,vec3<f32>(2.4)),c.rgb>vec3<f32>(0.04045));
+    return vec4<f32>(dot(rgb,vec3<f32>(0.627404,0.329283,0.043313)),
+        dot(rgb,vec3<f32>(0.069097,0.919540,0.011362)),dot(rgb,vec3<f32>(0.016391,0.088013,0.895595)),c.a);
+}
+@fragment fn fragment(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+    let t = p.effect.x;
+    let kind = p.effect.y;
+    let level = p.effect.z;
+    let wh = p.extent.xy;
+    let pt = uv*wh;
+    let clear = vec4<f32>(0.0);
+    let tex = textureSample(image,filtering,uv);
+    var src = vec4<f32>(min(tex.rgb/max(tex.a,0.00001),vec3<f32>(1.0)),tex.a);
+    if uv.y >= 1.0 || kind >= 2.0 { src = clear; }
+    if level == 0.0 || (kind == 0.0 && t <= 0.0) || (kind == 1.0 && t >= 1.0) { return outputColor(src); }
+    if t >= 1.0 || (kind != 0.0 && t <= 0.0) { return clear; }
+    let fade = smoothstep(0.0,0.08,t)*(1.0-smoothstep(0.77,1.0,t));
+    let ex = vec2<f32>(1.0,0.0);
+    let ey = vec2<f32>(0.0,1.0);
+    let side = min(pt,wh-pt);
+    let edge = min(side.x,side.y);
+    if kind >= 2.0 {
+        let width = select(level,7.0,level>2.0);
+        let envelope = fade*(1.0-t*t);
+        if kind == 3.0 {
+            if level < 3.0 || (pt.y>wh.y*0.24 && edge>24.0) { return clear; }
+            let veins = fbm(pt/wh*vec2<f32>(28.0,3.0)+vec2<f32>(p.effect.w,-t));
+            let capillary = exp(-abs(veins-0.48)*36.0)*exp(-pt.y*20.0/wh.y);
+            let mist = exp(-edge*0.16);
+            return outputColor(vec4<f32>(0.33,0.012,0.028,envelope*(0.5*capillary+0.21*mist)));
+        }
+        if edge>width*6.0 { return clear; }
+        let dist = edge-width;
+        let grad = select(vec2<f32>(0.0,1.0),vec2<f32>(1.0,0.0),side.x<side.y)*sign(wh*0.5-pt);
+        let color = wet(vec3<f32>(dist,dist+grad),width);
+        let opacity = 0.8*(1.0-smoothstep(-0.5,0.5,dist))+0.2*exp(-edge/width);
+        return outputColor(vec4<f32>(color,envelope*opacity));
+    }
+    let surge = kind == 1.0;
+    var width = 3.0;
+    if level >= 2.0 {
+        let pool = noise(vec2<f32>(pt.x*9.0/wh.y+p.effect.w,3.0*t));
+        width = clamp(wh.y*(0.012+0.048*pool),5.0,58.0);
+    }
+    let d = front(pt);
+    let retained = select(d,-d,surge);
+    var base = src;
+    base.a = src.a*smoothstep(-1.0,1.0,retained);
+    let film = abs(d)-width;
+    let viscous = !surge && level>2.0;
+    var column = 100000.0;
+    if viscous { column = drip(pt); }
+    if min(film,column) > 0.8 { return outputColor(base); }
+    var normalD = vec3<f32>(film,abs(front(pt+ex))-width,abs(front(pt+ey))-width);
+    var radius = max(2.0,width*0.72);
+    if column < film {
+        normalD = vec3<f32>(column,drip(pt+ex),drip(pt+ey));
+        radius = clamp(wh.y*0.007,2.0,8.0);
+    }
+    let ink = wet(normalD,radius);
+    let opacity = fade*(1.0-smoothstep(-0.8,0.8,normalD.x));
+    let a = opacity+base.a*(1.0-opacity);
+    return outputColor(vec4<f32>(mix(base.rgb*base.a,ink,opacity)/max(a,0.00001),a));
+}
+"""

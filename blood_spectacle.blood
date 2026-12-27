@@ -1,0 +1,123 @@
+namespace bleed
+
+@derive(Copy, std.Eq, std.Show)
+pub enum BloodPreset { Off, Subtle, Crimson, Visceral }
+@derive(Copy, std.Eq, std.Show)
+pub enum BloodEffectKind { CloseDissolve, MapSurge, CrimsonPulse, OverviewVeil }
+
+pub const BLOOD_TTL_NS: u64 = 1_200_000_000
+pub const BLOOD_MAX_BYTES: u64 = 64*1024*1024
+pub const BLOOD_GHOST_CAP: u64 = 4
+
+priv fn blood_duration_ns(preset: BloodPreset) -> u64 {
+    match preset { .Off => 0, .Subtle => 250_000_000, .Crimson => 450_000_000, .Visceral => 900_000_000 }
+}
+
+/// Frozen RGBA8 LayerTex. No live surface or buffer key crosses this boundary.
+pub struct BloodGhost {
+    pub image: ResId
+    pub rect: PixelRect
+    pub z: u32
+    pub block_out: Vec<BlockOut> = []
+    pub kind: BloodEffectKind = .CloseDissolve
+    pub preset: BloodPreset = .Crimson
+    pub t0_ns: u64
+    pub duration_ns: u64
+    pub seed: u32
+}
+@derive(Copy)
+pub struct BloodPulse {
+    pub rect: PixelRect
+    pub z: u32 = 0xfffffffe
+    pub kind: BloodEffectKind = .CrimsonPulse
+    pub t0_ns: u64
+    pub seed: u32
+}
+pub struct BloodSpectacleState {
+    priv ghosts: Vec<BloodGhost> = []
+    priv pulse: Option<BloodPulse> = .None
+    priv preset: BloodPreset = .Crimson
+}
+@derive(std.Eq, std.Show)
+pub struct SpectacleDraw {
+    pub image: Option<ResId> = .None
+    pub rect: PixelRect
+    pub z: u32
+    pub block_out: Vec<BlockOut> = []
+    pub kind: BloodEffectKind
+    pub preset: BloodPreset
+    pub t: f32
+    pub seed: u32
+}
+
+priv fn spectacle_active(s: BloodSpectacleState) -> bool { !s.ghosts.is_empty() || s.pulse.is_some() }
+
+priv fn blood_progress(now: u64, start: u64, duration: u64) -> f32 {
+    let period = std.num.min(duration,BLOOD_TTL_NS)
+    let elapsed = std.num.max(start,now)-start
+    if elapsed >= period { return 1.0 }
+    std.num.min(0.99999994f32,elapsed.to_f32()/period.to_f32())
+}
+
+priv fn blood_can_snapshot(preset: BloodPreset, rect: PixelRect) -> bool {
+    preset != .Off && rect.w > 0 && rect.h > 0 && rect.w.to_u64()*rect.h.to_u64() <= BLOOD_MAX_BYTES/4
+}
+priv fn ghost_bytes(g: BloodGhost) -> u64 { g.rect.w.to_u64()*g.rect.h.to_u64()*4 }
+
+/// Keep insertion order for equal timestamps. The renderer reconciles the
+/// returned pin delta before publishing the next state.
+priv fn blood_insert(mut s: BloodSpectacleState, move g: BloodGhost) -> Vec<ResId> {
+    let bytes = ghost_bytes(g)
+    for old in s.ghosts { bytes += ghost_bytes(old) }
+    let dropped: Vec<ResId> = []
+    for old in s.ghosts {
+        if s.ghosts.len()-dropped.len() < BLOOD_GHOST_CAP && bytes <= BLOOD_MAX_BYTES { break }
+        bytes -= ghost_bytes(old)
+        dropped.push(old.image)
+    }
+    s.ghosts.retain { old => !dropped.contains(old.image) }
+    s.ghosts.push(move g)
+    move dropped
+}
+priv fn blood_expire(mut s: BloodSpectacleState, now: u64, preset: BloodPreset) -> Vec<ResId> {
+    s.preset = preset
+    let dropped: Vec<ResId> = []
+    for g in s.ghosts {
+        if preset == .Off || blood_progress(now,g.t0_ns,g.duration_ns) >= 1.0 { dropped.push(g.image) }
+    }
+    s.ghosts.retain { g => !dropped.contains(g.image) }
+    if s.pulse is .Some(pulse) && (blood_progress(now,pulse.t0_ns,blood_duration_ns(preset)) >= 1.0 ||
+        (pulse.kind == .OverviewVeil && preset != .Visceral)) { s.pulse = .None }
+    move dropped
+}
+priv fn blood_pulse(mut s: BloodSpectacleState, move pulse: BloodPulse) {
+    if s.preset == .Off || !(pulse.kind == .CrimsonPulse || (pulse.kind == .OverviewVeil && s.preset == .Visceral)) { return }
+    s.pulse = .Some(move pulse)
+}
+priv fn blood_draws(s: BloodSpectacleState, now: u64) -> Vec<SpectacleDraw> {
+    let items: Vec<SpectacleDraw> = []
+    for g in s.ghosts {
+        let t = blood_progress(now,g.t0_ns,g.duration_ns)
+        if t < 1.0 { items.push(SpectacleDraw { image: .Some(g.image),rect: g.rect,z: g.z,block_out: g.block_out.clone(),
+            kind: g.kind,preset: g.preset,t,seed: g.seed }) }
+    }
+    if s.pulse is .Some(pulse) {
+        let t = blood_progress(now,pulse.t0_ns,blood_duration_ns(s.preset))
+        if t < 1.0 { items.push(SpectacleDraw { rect: pulse.rect,z: pulse.z,kind: pulse.kind,preset: s.preset,t,seed: pulse.seed }) }
+    }
+    move items
+}
+
+// Push words 12..31 follow the existing quad bounds, UV and tint.
+priv fn blood_params(item: SpectacleDraw, linear: bool) -> [f32;20] {
+    let params: [f32;20] = [0.0;20]
+    params[0] = std.num.clamp(item.t,0.0,1.0)
+    params[1] = match item.kind { .CloseDissolve => 0.0, .MapSurge => 1.0, .CrimsonPulse => 2.0, .OverviewVeil => 3.0 }
+    params[2] = match item.preset { .Off => 0.0, .Subtle => 1.0, .Crimson => 2.0, .Visceral => 3.0 }
+    let seed = item.seed ^ (item.seed >> 16)
+    params[3] = (seed & 65535).to_f32()/256.0
+    params[4] = item.rect.w.to_f32()
+    params[5] = item.rect.h.to_f32()
+    params[6] = if linear { 1.0 } else { 0.0 }
+    params
+}

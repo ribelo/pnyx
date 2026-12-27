@@ -820,3 +820,199 @@ test "M24 DeviceLost keeps every unretired graveyard ID for retry" {
         }
     } }
 }
+
+priv fn blood_snapshot(handle: RendererHandle, draws: OutputDrawList) -> ResId needs { BleedVk } fails { RendererError } {
+    let key = LayerTexKey { source: .Window(4),width: draws.header.width,height: draws.header.height }
+    let style = SdfDecorStyle { corner_radius_px: 14.0,border_width_px: 2.0,border_color_a: 0x858995ff,border_color_b: 0x45495bff }
+    let graph = plan_frame(FramePlanInput { layer: .Some(key),decor: .Some(style),decor_z: 0 })
+    handle.execute_graph(graph,draws)?.levels[0]
+}
+
+test "M13 RTX 4K full close pass GPU timestamps" {
+    provide { std.Unsafe } { provide { std.sys.Host,bgpu_vk.Driver,BleedHw,std.sys.Threads.Live,BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let name = handle.device_name()?
+        if !name.contains("5070 Ti") { return }
+        let image_id = blood_snapshot(handle,graph_solid(3840,2160,0x353942ff))?
+        let scene = graph_solid(3840,2160,0x101010ff)
+        pin_target(handle,image_id)?
+        for preset in [BloodPreset.Crimson,.Visceral] {
+            let item = SpectacleDraw { rect: vk_full(3840,2160),image: .Some(image_id),kind: .CloseDissolve,z: 1,t: 0.5,preset,seed: 9281 }
+            let graph = plan_frame(FramePlanInput { spectacle_items: [item] })
+            graph.measure_spectacle = true
+            let samples: Vec<u64> = []
+            for i in 0..32 {
+                let result = handle.execute_graph(graph,scene)?
+                BleedVk.close_fd(result.sync_fd)
+                if i >= 11 { samples.push(result.spectacle_ns) }
+            }
+            samples.sort()
+            let median = samples[10]
+            std.sys.Stdio.eprintln("M13 $name $preset 3840x2160 ns (21 warmed) $samples median=$median")
+            let budget: u64 = if preset == .Crimson { 600_000 } else { 1_200_000 }
+            assert median > 0 && median <= budget
+        }
+        unpin_target(handle,image_id)?
+    } }
+}
+
+priv fn proof_text(mut panel: OutputDrawList, x: i32, y: i32, text: str, color: u32) {
+    for i in 0..text.len() {
+        panel.glyphs.push(HudGlyphQuad { x: x+12*i.to_i32(),y,width: 14,height: 16,
+            glyph_index: text.byte(i).to_u32(),rgba8: color,z: 2 })
+    }
+}
+priv fn proof_window() -> OutputDrawList {
+    let panel = graph_solid(1280,800,0x191c24ff)
+    panel.rects.push(DrawRect { x: 2,y: 48,width: 1276,height: 1,rgba8: 0x484c58ff,z: 1 })
+    panel.rects.push(DrawRect { x: 2,y: 49,width: 208,height: 710,rgba8: 0x20232bff,z: 1 })
+    panel.rects.push(DrawRect { x: 2,y: 115,width: 208,height: 32,rgba8: 0x363b45ff,z: 1 })
+    panel.rects.push(DrawRect { x: 210,y: 426,width: 1068,height: 32,rgba8: 0x242830ff,z: 1 })
+    panel.rects.push(DrawRect { x: 2,y: 759,width: 1276,height: 23,rgba8: 0x242831ff,z: 1 })
+    proof_text(mut panel,28,18,"bleed  /  renderer                                      render_graph.blood",0xc9ccd6ff)
+    proof_text(mut panel,22,76,"src",0x9ca5b4ff)
+    proof_text(mut panel,28,124,"render_graph",0xe7eaf0ff)
+    proof_text(mut panel,28,162,"vulkan_backend",0x9ca5b4ff)
+    proof_text(mut panel,28,200,"color_pipeline",0x9ca5b4ff)
+    proof_text(mut panel,28,238,"scene",0x9ca5b4ff)
+    proof_text(mut panel,28,276,"layout",0x9ca5b4ff)
+    proof_text(mut panel,28,762,"main             12:28                                                 UTF-8   Blood",0x9ca5b4ff)
+    let lines = ["namespace bleed","","pub fn plan_frame(input: FramePlanInput) -> FrameGraph {",
+        "    let layer = input.layer","    let canonical = input.tap == .Canonical",
+        "    let sink = if canonical { ColorDesc {} } else { input.sink_color.clone() }",
+        "    let blur = if canonical { KawaseBlurParams {} } else { input.blur }",
+        "    blur.passes = std.num.clamp(blur.passes, 1, 8)","",
+        "    // A canonical capture never inherits presentation effects.",
+        "    let items: Vec<SpectacleDraw> = []","    if !canonical {",
+        "        for item in input.spectacle_items {","            items.push(item.clone())","        }","    }","",
+        "    let user = !canonical && input.user","    let linear = input.blend == .Linear",
+        "    let composed = blur.enabled || user || linear","    let tier = if !items.is_empty() { .Tier3Spectacle }",
+        "        else if composed { .Tier2Composed }","        else { .Tier1Flat }"]
+    for i in 0..lines.len() {
+        let y = 76+30*i.to_i32()
+        let n = i+1
+        proof_text(mut panel,232,y,"$n",0x70798bff)
+        proof_text(mut panel,280,y,lines[i],if i == 9 { 0x7b998dff } else if i == 2 || i == 0 { 0x99b3ceff } else { 0xc3c6ceff })
+    }
+    panel.header.rect_count = panel.rects.len().to_u32()
+    panel.header.glyph_count = panel.glyphs.len().to_u32()
+    move panel
+}
+
+priv fn check_blood_pixels(pixels: [u8], w: u32, h: u32, bottom: u32) needs { std.sys.Stdio } {
+    let dark: u64 = 0
+    let bright: u64 = 0
+    let glint: u64 = 0
+    let drops: u64 = 0
+    for i in 0..w.to_u64()*h.to_u64() {
+        let r = pixels[i*4].to_u32()
+        let g = pixels[i*4+1].to_u32()
+        let b = pixels[i*4+2].to_u32()
+        if r > 55 && r > 4*g && r > 4*b {
+            if r < 108 { dark += 1 }
+            if r > 142 { bright += 1 }
+            if i >= w.to_u64()*(bottom+10).to_u64() { drops += 1 }
+        }
+        if r >= 235 && g > 95 && b > 80 && r > g+35 { glint += 1 }
+    }
+    std.sys.Stdio.eprintln("M13 dark=$dark bright=$bright glint=$glint below=$drops")
+    assert dark > 1000 && bright > 150 && glint > 25 && drops > 25
+}
+
+priv fn proof_dissolve(software: bool) needs { BleedVk,std.sys.Host } fails { RendererError,std.Malformed,image.Error,std.sys.IoError } {
+    let handle = RendererHandle.open_vulkan(software)?
+    defer RendererHandle.close_vulkan(move handle)
+    let name = handle.device_name()?
+    std.sys.Stdio.eprintln("M13 progression $name")
+    let baseline = vk_counts(handle)
+    let state = BloodSpectacleState {}
+    let snapshot = blood_snapshot(handle,proof_window())?
+    let rect = PixelRect { x: 100,y: 80,w: 1280,h: 800 }
+    let duration = blood_duration_ns(.Visceral)
+    let ghost = BloodGhost { image: snapshot,rect,z: 1,preset: .Visceral,t0_ns: 0,duration_ns: duration,seed: 9281,block_out: [.Agent] }
+    blood_pin(handle,mut state,ghost.clone())?
+    let scene = graph_solid(1480,1040,0x0b0e14ff)
+    let w = scene.header.width
+    let h = scene.header.height
+    let layer = LayerTexKey { source: .Output(7),width: w,height: h }
+    let plan = FramePlanInput { layer: .Some(layer) }
+    let flat = graph_present(handle,plan,scene)?
+    let original = graph_read(handle,snapshot,1280,800)?
+    let frame_names = ["t00","t25","t50","t75","t100"]
+    for i in 0..5u64 {
+        // Force even t=1 through the GPU, independently of lifecycle expiry.
+        let item = blood_draws(state,0)[0].clone()
+        item.t = i.to_f32()/4.0
+        plan.spectacle_items = [item.clone()]
+        let pixels = graph_present(handle,plan,scene)?
+        if !software && std.sys.Env.var("BLEED_M13_PROOF") is .Some(folder) {
+            let file = std.path.join(folder,frame_names[i])
+            std.sys.Fs.write("$file.png",image.png_encode(image.Image { w,h,pixels: pixels.clone() })?)?
+        }
+        if i == 0 {
+            let delta: i32 = 0
+            for y in 0..800u64 { for x in 0..1280u64 {
+                let a = 4*(y*1280+x)
+                let dst = 4*((y+80)*w.to_u64()+x+100)
+                for c in 0..3u64 {
+                    let expected = original[a+c].to_i32()+(flat[dst+c].to_i32()*(255-original[a+3].to_i32())+127)/255
+                    let diff = pixels[dst+c].to_i32()-expected
+                    delta = std.num.max(delta,std.num.max(diff,-diff))
+                }
+            } }
+            std.sys.Stdio.eprintln("M13 start max channel delta=$delta")
+            assert delta <= 1
+        }
+        if i == 2 {
+            check_blood_pixels(pixels,w,h,880)
+            plan.tap = .Canonical
+            let clean = graph_present(handle,plan,scene)?
+            plan.spectacle_items[0].preset = .Off
+            assert graph_present(handle,plan,scene)? == clean && clean == flat
+            plan.tap = .Presented
+            plan.redaction = .Some(.Agent)
+            plan.spectacle_items = [item.clone()]
+            assert graph_present(handle,plan,scene)? == flat
+            plan.redaction = .None
+            plan.blend = .Linear
+            check_blood_pixels(graph_present(handle,plan,scene)?,w,h,880)
+            plan.blend = .Legacy
+        }
+        if i == 4 { assert pixels == flat }
+        plan.spectacle_items[0].kind = .MapSurge
+        let surge = graph_present(handle,plan,scene)?
+        if i == 0 { assert surge == flat }
+        if i == 2 { assert surge != flat && surge != pixels }
+        if i == 4 {
+            plan.spectacle_items[0].kind = .CloseDissolve
+            plan.spectacle_items[0].t = 0.0
+            assert surge == graph_present(handle,plan,scene)?
+        }
+    }
+    for kind in [BloodEffectKind.CrimsonPulse,.OverviewVeil] {
+        plan.spectacle_items = [SpectacleDraw { rect: vk_full(w,h),z: 4,kind,preset: .Visceral,seed: 4,t: 0.4 }]
+        assert graph_present(handle,plan,scene)? != flat
+        plan.spectacle_items[0].t = 1.0
+        assert graph_present(handle,plan,scene)? == flat
+    }
+    blood_tick(handle,mut state,duration,.Visceral)?
+    assert !spectacle_active(state)
+    blood_pin(handle,mut state,ghost.clone())?
+    blood_tick(handle,mut state,10,.Off)?
+    assert !spectacle_active(state)
+    blood_pin(handle,mut state,move ghost)?
+    handle.inject_device_lost()
+    assert (try handle.execute_graph(plan_frame(plan),scene)).is_err()
+    vk_status(vk_reset(handle))?
+    blood_tick(handle,mut state,20,.Visceral)?
+    assert !spectacle_active(state)
+    assert vk_counts(handle) == RendererCounters { device_gen: 2,..baseline }
+}
+
+test "M13 Visceral stepped dissolve, map, pulse, veil and pinned loss on hardware and Lavapipe" {
+    provide { std.Unsafe } { provide { std.sys.Host,bgpu_vk.Driver,BleedHw,std.sys.Threads.Live,BleedVk.Pure } {
+        proof_dissolve(false)?
+        proof_dissolve(true)?
+    } }
+}

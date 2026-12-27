@@ -79,6 +79,8 @@ priv struct VkDevice {
     priv blur_fp: bgpu_vk.Pipeline = bgpu_vk.Pipeline {}
     priv user_fp: bgpu_vk.Pipeline = bgpu_vk.Pipeline {}
     priv sdf_straight: bgpu_vk.Pipeline = bgpu_vk.Pipeline {}
+    priv blood: bgpu_vk.Pipeline = bgpu_vk.Pipeline {}
+    priv blood_fp: bgpu_vk.Pipeline = bgpu_vk.Pipeline {}
     priv sdf: bgpu_vk.Pipeline = bgpu_vk.Pipeline {}
     priv kawase: bgpu_vk.Pipeline = bgpu_vk.Pipeline {}
     priv user: bgpu_vk.Pipeline = bgpu_vk.Pipeline {}
@@ -559,6 +561,8 @@ priv fn vk_setup(mut v: VkDevice) needs { bgpu_vk.Driver, BleedHw } fails { bgpu
     v.pass_ten = vk_pipeline(v,module,ten,module)?
     v.blur_fp = vk_fragment(v,module,VK_KAWASE_SPV,fp)?
     v.sdf_straight = vk_fragment(v,module,VK_SDF_SPV,rgba,false)?
+    v.blood = vk_fragment(v,module,VK_BLOOD_SPV)?
+    v.blood_fp = vk_fragment(v,module,VK_BLOOD_SPV,fp)?
     v.sdf = vk_fragment(v, module, VK_SDF_SPV)?
     v.kawase = vk_fragment(v, module, VK_KAWASE_SPV)?
     v.atlas = vk_image(v, VkSpec { w: 128, h: 64, format: bgpu_vk.Format.R8_UNORM }, v.nearest)?
@@ -953,7 +957,7 @@ priv fn vk_shutdown(mut s: VkSession) needs { bgpu_vk.Driver } {
     }
     vk_drop_image(v, v.atlas)
     if !v.queries.is_null() { v.d.destroy_query_pool(v.queries) }
-    for pipe in [v.decode, v.encode, v.encode_bgra, v.encode_ten, v.encode_fp, v.pass_fp, v.pass_ten, v.blur_fp, v.user_fp] {
+    for pipe in [v.decode, v.encode, v.encode_bgra, v.encode_ten, v.encode_fp, v.pass_fp, v.pass_ten, v.blur_fp, v.user_fp, v.blood, v.blood_fp] {
         if !pipe.is_null() { v.d.destroy_pipeline(pipe) }
     }
     if !v.sdf_straight.is_null() { v.d.destroy_pipeline(v.sdf_straight) }
@@ -1289,7 +1293,24 @@ priv fn vk_graph_scene(mut r: VkGpu, graph: FrameGraph, draws: OutputDrawList, m
         }
         items.push(move draw)
     }
-    if !views.is_empty() { items.sort_by { a,b => if a.rect.z == b.rect.z { a.order.cmp(b.order) } else { a.rect.z.cmp(b.rect.z) } } }
+    for fx in graph.spectacle_items {
+        let a = fx.rect
+        if a.w == 0 || a.h == 0 { continue }
+        let set = r.device.atlas.set
+        if fx.kind is .CloseDissolve | .MapSurge {
+            let .Some(id) = fx.image else { fail VkFault { code: 4 } }
+            if id.device_gen != r.generation { continue }
+            set = vk_resolve(mut r,id)?.gpu.set
+        }
+        let extra: u32 = if fx.kind == .CloseDissolve && fx.preset == .Visceral { a.h/4 } else { 0 }
+        if a.h > std.u32.MAX-extra { fail VkFault { code: 4 } }
+        let rect = DrawRect { x: a.x,y: a.y,width: a.w,height: a.h+extra,z: fx.z,rgba8: 0xffffffff }
+        let linear = graph.blend == .Linear
+        items.push(VkDraw { rect,set,mode: 1,order: std.u64.MAX,
+            uv_override: .Some([0.0,0.0,1.0,rect.height.to_f32()/a.h.to_f32()]),
+            pipeline: if linear { r.device.blood_fp } else { r.device.blood },params: blood_params(fx,linear) })
+    }
+    if !views.is_empty() || !graph.spectacle_items.is_empty() { items.sort_by { a,b => if a.rect.z == b.rect.z { a.order.cmp(b.order) } else { a.rect.z.cmp(b.rect.z) } } }
     move items
 }
 priv fn vk_pyramid(mut r: VkGpu, graph: FrameGraph, w: u32, h: u32, items: [VkDraw]) -> VkOutput
@@ -1374,17 +1395,17 @@ priv fn vk_elapsed(r: VkGpu) -> u64 needs { bgpu_vk.Driver } fails { bgpu_vk.Err
     let ticks = if b >= a { b-a } else { mask-a+b+1 }
     (ticks.to_f64()*r.period.to_f64()).to_u64()
 }
-priv fn vk_finish_graph(mut r: VkGpu, measured: bool) -> u64 needs { bgpu_vk.Driver, VkDisk } fails { bgpu_vk.Error, VkFault } {
+priv fn vk_finish_graph(mut r: VkGpu, measured: bool, builtin: bool = false) -> u64 needs { bgpu_vk.Driver, VkDisk } fails { bgpu_vk.Error, VkFault } {
     let _ = vk_queue(r.device,mut r.graph_batch,false)?
     if !measured { return 0 }
     let rc = r.device.d.wait_for_fences([r.graph_batch.fence],1,2_000_000_000)?
     if rc != bgpu_vk.VkResult.SUCCESS {
-        VkDisk.quarantine(r.shader_path)
+        if !builtin { VkDisk.quarantine(r.shader_path) }
         fail VkFault { code: VK_LOST }
     }
     r.graph_batch.pending = false
     let ns = vk_elapsed(r)?
-    if ns > r.shader_budget_ns {
+    if !builtin && ns > r.shader_budget_ns {
         VkDisk.quarantine(r.shader_path)
         r.device.d.destroy_pipeline(r.device.user_fp)
         r.device.user_fp = bgpu_vk.Pipeline {}
@@ -1459,6 +1480,7 @@ priv fn vk_decode_scene(mut r: VkGpu, graph: FrameGraph, mut items: Vec<VkDraw>)
     let white = vk_paper_white(graph.sink)
     let peak: f32 = 0.0
     for item in mut items {
+        if item.pipeline == r.device.blood_fp { peak = peak.max(white); continue }
         let c = vk_surface(graph,item.rect.z)
         if item.pipeline == r.device.sdf {
             // Keep the clipped client content in its native transfer. Shadow,
@@ -1514,7 +1536,7 @@ priv fn vk_execute(mut r: VkGpu, graph: FrameGraph, draws: OutputDrawList, mut r
     let h = draws.header
     if !r.extent(h.width,h.height) || h.rect_count.to_u64() != draws.rects.len() || h.quad_count.to_u64() != draws.quads.len() || h.glyph_count.to_u64() != draws.glyphs.len() { fail VkFault { code: 4 } }
     if graph.user && r.device.user.is_null() { fail VkFault { code: 4 } }
-    if graph.tap == .Canonical && (graph.blur.enabled || !graph.views.is_empty() || !graph.decor_items.is_empty() || graph.view.is_some() || graph.user || graph.decor.is_some()) { fail VkFault { code: 4 } }
+    if graph.tap == .Canonical && (!graph.spectacle_items.is_empty() || graph.blur.enabled || !graph.views.is_empty() || !graph.decor_items.is_empty() || graph.view.is_some() || graph.user || graph.decor.is_some()) { fail VkFault { code: 4 } }
     if graph.redact.is_empty() && graph.tap == .Presented && graph.layer.is_none() && graph.tier is .Tier0DirectScanout | .Tier1Flat {
         vk_submit(mut r,h,draws.rects,draws.quads,draws.glyphs,mut result.sync_fd)?
         return
@@ -1543,7 +1565,15 @@ priv fn vk_execute(mut r: VkGpu, graph: FrameGraph, draws: OutputDrawList, mut r
     if graph.blur.enabled { vk_blur(mut r,graph,h.width,h.height,mut items)? }
     let kind: TargetClass = if graph.layer.is_some() { .Layer } else { .Intermediate }
     let current = vk_acquire(mut r,if graph.user || linear { .Intermediate } else { kind },h.width,h.height,graph.tap,if graph.user || linear { .None } else { graph.layer },0,vk_work_format(graph))?
+    // Tests opt into a fence and two whole-pass timestamps. Normal presentation
+    // stays asynchronous and never competes with the user shader query pair.
+    if graph.measure_spectacle {
+        if graph.user || r.timestamp_bits == 0 || graph.spectacle_items.is_empty() { fail VkFault { code: 4 } }
+        r.device.d.cmd_reset_query_pool(cmd,r.device.queries,0,2)
+        r.device.d.cmd_write_timestamp2(cmd,bgpu_vk.PipelineStageFlags2.ALL_COMMANDS,r.device.queries,0)
+    }
     vk_pass(r.device,cmd,current,items)
+    if graph.measure_spectacle { r.device.d.cmd_write_timestamp2(cmd,bgpu_vk.PipelineStageFlags2.ALL_COMMANDS,r.device.queries,1) }
     for image in foreign { vk_transition(r.device.d,cmd,image,sampled,general,r.family,bgpu_vk.QUEUE_FAMILY_FOREIGN_EXT) }
     if graph.user {
         let dst = vk_acquire(mut r,kind,h.width,h.height,graph.tap,graph.layer,0,vk_work_format(graph))?
@@ -1582,7 +1612,8 @@ priv fn vk_execute(mut r: VkGpu, graph: FrameGraph, draws: OutputDrawList, mut r
             result.levels.push(ResId { device_gen: r.generation, serial: current.id })
         }
     }
-    result.user_ns = vk_finish_graph(mut r,graph.user)?
+    if graph.measure_spectacle { result.spectacle_ns = vk_finish_graph(mut r,true,true)? }
+    else { result.user_ns = vk_finish_graph(mut r,graph.user)? }
     for target in mut r.resources.targets {
         let .Some(level) = result.levels.find_index({ id => id.serial == target.out.id }) else { continue }
         target.out.ready = true
@@ -1622,6 +1653,7 @@ priv fn vk_replay(mut s: VkSession, output: u64) needs { bgpu_vk.Driver,BleedHw,
     }
     vk_restart(mut s)?
     graph.views.clear()
+    graph.spectacle_items.clear()
     graph.pins.clear()
     graph.user = false
     for (layer,key,pixels,level) in sources {

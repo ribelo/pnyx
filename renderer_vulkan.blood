@@ -20,7 +20,7 @@ pub service BleedVk {
     priv fn import_shm(raw: u64, id: u64, width: u32, height: u32, pixels: [u8]) -> i32
     fn import_dmabuf(raw: u64, id: u64, width: u32, height: u32, fourcc: u32, modifier: u64,
         usage: u32, fd: i32, stride: u32, offset: u32, allocation_bytes: u64) -> i32
-    fn pin_target(raw: u64, id: ResId, pinned: bool) -> i32
+    fn pin_target(raw: u64, id: ResId, pinned: bool, snapshot: Option<PixelRect>) -> i32
     fn begin_frame_graveyard(raw: u64) -> i32
     fn flush_graveyard(raw: u64) -> i32
     fn release_client(raw: u64, id: u64) -> i32
@@ -237,12 +237,17 @@ priv layer BleedVk.Driver: BleedVk needs { VkDisk, bgpu_vk.Driver, BleedHw, std.
             }
         }
     }
-    fn pin_target(raw: u64, id: ResId, pinned: bool) -> i32 {
+    fn pin_target(raw: u64, id: ResId, pinned: bool, snapshot: Option<PixelRect>) -> i32 {
         vk_use(table,raw) { mut s =>
             if s.r.lost { return VK_LOST }
             if s.r.generation != id.device_gen { return 4 }
             for t in mut s.r.resources.targets {
-                if t.out.id == id.serial && t.out.ready { t.pinned = pinned; return 0 }
+                if t.out.id == id.serial && t.out.ready {
+                    if snapshot is .Some(rect) && (t.pinned || t.kind != .Layer || t.out.spec.w != rect.w || t.out.spec.h != rect.h ||
+                        t.out.spec.format != bgpu_vk.Format.R8G8B8A8_UNORM) { return 4 }
+                    t.pinned = pinned
+                    return 0
+                }
             }
             4i32
         }
@@ -663,11 +668,11 @@ pub fn RendererHandle.admit_shader(handle: RendererHandle, def: EffectDef, budge
     ns
 }
 
-priv fn pin_target(handle: RendererHandle, id: ResId) needs { BleedVk } fails { RendererError } {
-    vk_status(BleedVk.pin_target(handle.raw(),id,true))?
+priv fn pin_target(handle: RendererHandle, id: ResId, snapshot: Option<PixelRect> = .None) needs { BleedVk } fails { RendererError } {
+    vk_status(BleedVk.pin_target(handle.raw(),id,true,snapshot))?
 }
 priv fn unpin_target(handle: RendererHandle, id: ResId) needs { BleedVk } fails { RendererError } {
-    vk_status(BleedVk.pin_target(handle.raw(),id,false))?
+    vk_status(BleedVk.pin_target(handle.raw(),id,false,.None))?
 }
 priv fn begin_frame_graveyard(handle: RendererHandle) needs { BleedVk } fails { RendererError } {
     vk_status(BleedVk.begin_frame_graveyard(handle.raw()))?
@@ -745,4 +750,27 @@ priv fn dvr_purge_capture(handle: RendererHandle, mut c: DvrCapture) needs { Ble
 priv fn retire_sampled_client(mut r: VkGpu,id: u64) needs { bgpu_vk.Driver,BleedHw } fails { bgpu_vk.Error,VkFault } {
     vk_wait(r.device.d,mut r.graph_batch)?
     vk_retire(mut r,id)?
+}
+
+/// Tick before planning, including on preset change or after device recovery.
+/// Old generation targets have already been destroyed, never unpin by serial.
+priv fn blood_tick(handle: RendererHandle, mut s: BloodSpectacleState, now: u64, preset: BloodPreset)
+    needs { BleedVk } fails { RendererError } {
+    if !s.ghosts.is_empty() && s.ghosts[0].image.device_gen != vk_counts(handle).device_gen {
+        s = BloodSpectacleState { preset }
+        return
+    }
+    for id in blood_expire(mut s,now,preset) { unpin_target(handle,id)? }
+}
+
+/// Only an unshared, same-size RGBA8 LayerTex is admissible. Check before
+/// snapshotting with blood_can_snapshot so Off never enters the graveyard.
+priv fn blood_pin(handle: RendererHandle, mut s: BloodSpectacleState, move ghost: BloodGhost)
+    needs { BleedVk } fails { RendererError } {
+    if !blood_can_snapshot(ghost.preset,ghost.rect) || ghost.duration_ns == 0 || !(ghost.kind is .CloseDissolve | .MapSurge) {
+        fail .InvalidDescriptor
+    }
+    blood_tick(handle,mut s,ghost.t0_ns,ghost.preset)?
+    pin_target(handle,ghost.image,.Some(ghost.rect))?
+    for id in blood_insert(mut s,move ghost) { unpin_target(handle,id)? }
 }

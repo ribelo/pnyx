@@ -1,0 +1,60 @@
+namespace bleed
+
+priv fn ghost_fixture(serial: u64, size: u32) -> BloodGhost {
+    BloodGhost { image: ResId { device_gen: 1,serial },rect: vk_full(size,size),z: 7,t0_ns: 55,
+        duration_ns: std.u64.MAX,block_out: [.Agent],seed: 9281 }
+}
+
+test "M13 four ghosts, exact 64 MiB ceiling and hard TTL independent of style duration" {
+    let state = BloodSpectacleState {}
+    assert !blood_can_snapshot(.Off,vk_full(1,1))
+    assert !blood_can_snapshot(.Crimson,vk_full(std.u32.MAX,std.u32.MAX))
+    assert blood_can_snapshot(.Visceral,vk_full(4096,4096))
+    for i in 1..=4u64 { assert blood_insert(mut state,ghost_fixture(i,2048)).is_empty() }
+    let evicted = blood_insert(mut state,ghost_fixture(5,128))
+    assert evicted == [ResId { device_gen: 1,serial: 1 }]
+    assert state.ghosts.len() == 4
+    assert blood_insert(mut state,ghost_fixture(6,4096)).len() == 4
+    assert blood_draws(state,0)[0].t == 0.0
+    assert blood_draws(state,54+BLOOD_TTL_NS)[0].t < 1.0
+    assert blood_expire(mut state,55+BLOOD_TTL_NS,.Crimson).len() == 1
+    assert !spectacle_active(state)
+}
+
+test "M13 stepped seed, redaction and canonical isolation, direct and flat collapse" {
+    for preset in [BloodPreset.Subtle,.Crimson,.Visceral] {
+        let state = BloodSpectacleState { preset }
+        let ghost = ghost_fixture(3,128)
+        ghost.preset = preset
+        ghost.duration_ns = blood_duration_ns(preset)
+        let _ = blood_insert(mut state,move ghost)
+        let now = 55+blood_duration_ns(preset)/2
+        let items = blood_draws(state,now)
+        assert items.len() == 1 && items[0].t == 0.5
+        let params = blood_params(items[0],false)
+        assert params == blood_params(blood_draws(state,now)[0],false)
+        items[0].seed += 1
+        assert params[3] != blood_params(items[0],false)[3]
+        let input = FramePlanInput { surfaces: 1,opaque_fullscreen: true,spectacle_items: items }
+        assert plan_frame(input).tier == .Tier3Spectacle
+        input.redaction = .Some(.Agent)
+        assert plan_frame(input).spectacle_items.is_empty()
+        input.redaction = .Some(.Screencast)
+        assert plan_frame(input).spectacle_items.len() == 1
+        input.tap = .Canonical
+        assert plan_frame(input).spectacle_items.is_empty()
+        let _ = blood_expire(mut state,55+blood_duration_ns(preset),preset)
+        assert !spectacle_active(state)
+        input.tap = .Presented
+        input.redaction = .None
+        for i in 0..120u64 {
+            input.spectacle_items = blood_draws(state,1_000_000_000+i*8_333_333)
+            input.opaque_fullscreen = i%2 == 0
+            assert plan_frame(input).tier == (if input.opaque_fullscreen { RenderTier.Tier0DirectScanout } else { RenderTier.Tier1Flat })
+        }
+        blood_pulse(mut state,BloodPulse { rect: vk_full(100,50),seed: 2,t0_ns: 0 })
+        assert spectacle_active(state)
+        let _ = blood_expire(mut state,1,.Off)
+        assert !spectacle_active(state)
+    }
+}
