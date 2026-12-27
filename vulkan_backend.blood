@@ -1474,6 +1474,13 @@ priv fn vk_execute(mut r: VkGpu, graph: FrameGraph, draws: OutputDrawList, mut r
     // Resolve every sampled view and pin earlier captures before trimming.
     for id in graph.pins { let _ = vk_resolve(mut r,id)? }
     let items = vk_graph_scene(mut r,graph,draws,mut foreign)?
+    // KMS reserves the top band for pre-encoded software cursor rectangles.
+    // Composite after tone mapping, ICC and dithering, just like a DRM plane.
+    let cursor: Vec<VkDraw> = []
+    if graph.sink.transfer == .Pq && graph.tap == .Presented && graph.layer.is_none() {
+        for item in items { if item.rect.z == std.u32.MAX && item.mode == 0 { cursor.push(item.clone()) } }
+        items.retain { item => item.rect.z != std.u32.MAX || item.mode != 0 }
+    }
     vk_trim(mut r,r.resources.budget)?
     vk_begin(r.device,mut r.graph_batch)?
     let cmd = r.graph_batch.cmd
@@ -1536,7 +1543,9 @@ priv fn vk_execute(mut r: VkGpu, graph: FrameGraph, draws: OutputDrawList, mut r
         if linear && graph.sink.bit_depth > 8 && format != vk_sink_format(graph.sink) { fail VkFault { code: 4 } }
         let draw = if linear { vk_encode_draw(r.device,working,graph.sink,peak,format,false)? }
             else { vk_texture(base,vk_full(h.width,h.height),0) }
-        result.sync_fd = vk_frame(r.device,mut r.frames[r.frame],r.outputs[index],[draw],[])?
+        let scanout: Vec<VkDraw> = [draw]
+        for item in move cursor { scanout.push(move item) }
+        result.sync_fd = vk_frame(r.device,mut r.frames[r.frame],r.outputs[index],scanout,[])?
         r.frame = (r.frame+1)%3
         r.outputs[index].ready = true
         if linear || !r.outputs[index].spec.scanout { r.recipes.insert(h.output_id,(graph.clone(),draws.clone())) }

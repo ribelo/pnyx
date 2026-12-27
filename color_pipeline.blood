@@ -336,3 +336,44 @@ priv fn parse_icc_profile(bytes: [u8]) -> IccProfile fails { ColorError } {
     if (xyz != 3 || trc != 3) && p.a2b.is_none() && p.b2a.is_none() { fail .InvalidProfile }
     p
 }
+
+/// The encode pass accepts a shared power curve. Fit the three device
+/// transfer curves at mid grey, in log space, after validating all channels.
+@derive(Copy)
+priv struct OutputProfile {
+    priv matrix: [f32; 9]
+    priv gamma: f32
+}
+
+priv fn load_output_profile(path: str) -> OutputProfile needs { std.sys.Fs } fails { ColorError } {
+    let bytes = bounded_blob(path, 4194304) ?? fail .InvalidProfile
+    let profile = parse_icc_profile(bytes)?
+    let gamma = 0.0f64
+    for curve in profile.trc {
+        if curve.len() != 1024 || !(curve[512] > 0.0 && curve[512] < 1.0) { fail .InvalidProfile }
+        gamma += curve[512].to_f64().ln() / (512.0f64 / 1023.0).ln()
+    }
+    // ICC colorants map device RGB -> D50 PCS. Undo adaptation before
+    // converting from the display's nominal sRGB coordinates to device RGB.
+    let (xyz, _) = rgb_xyz(.Srgb)?
+    let matrix = color_mul(color_inverse(profile.matrix)?, color_mul(profile.chad, xyz))
+    OutputProfile { matrix, gamma: (gamma / 3.0).to_f32() }
+}
+
+priv fn resolve_color(cfg: OutputConfig, caps: ConnectorColorCaps, hdr: bool, kelvin: u32) -> ColorDesc {
+    if !hdr {
+        return ColorDesc { bit_depth: cfg.bit_depth, sdr_white_nits: 80.0,
+            night_light_kelvin: if caps.gamma_lut_size > 0 { 6500 } else { kelvin } }
+    }
+    let peak = if caps.edid_max_nits > 0 { caps.edid_max_nits.to_f32() } else { 400.0f32 }
+    let floor = if caps.edid_min_nits_x10000 > 0 { caps.edid_min_nits_x10000.to_f32() / 10000.0 } else { 0.08f32 }
+    ColorDesc { primaries: .Bt2020, transfer: .Pq, bit_depth: if cfg.bit_depth == 16 { 16 } else { 10 },
+        max_nits: cfg.max_nits ?? peak, min_nits: floor, ref_nits: cfg.sdr_white_nits,
+        sdr_white_nits: cfg.sdr_white_nits, night_light_kelvin: kelvin }
+}
+
+priv fn to_bwl_color_desc(c: ColorDesc) -> bwl.SurfaceColorDesc {
+    bwl.SurfaceColorDesc { primaries: if c.primaries == .Bt2020 { .Bt2020 } else { .Srgb },
+        transfer: if c.transfer == .Pq { .St2084Pq } else { .Srgb }, min_lum: (c.min_nits * 10000.0).to_u32(),
+        max_lum: c.max_nits.to_u32(), ref_lum: c.ref_nits.to_u32() }
+}

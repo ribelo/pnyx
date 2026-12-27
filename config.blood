@@ -11,7 +11,18 @@ pub struct AgentsConfig {
     pub policy_table: PolicyTable = PolicyTable {}
 }
 
+@derive(Copy, std.Eq, std.Show)
+pub enum VrrMode { Off, On, Demand }
+
 pub struct OutputConfig {
+    pub hdr: bool = false
+    pub bit_depth: u8 = 8
+    pub blend_space: BlendSpace = .Legacy
+    pub sdr_white_nits: f32 = 203.0
+    pub max_nits: Option<f32> = .None
+    pub vrr: VrrMode = .Off
+    pub icc_profile: Option<str> = .None
+    pub night_light_kelvin: u32 = 6500
     pub name: str
     pub scale_x120: Option<u32> = .None
     pub axis: Option<ScrollAxis> = .None
@@ -359,6 +370,32 @@ priv fn config_output(value: toml.Value, path: str, name: Option<str>, mut outpu
         let p = "$path.${e.key}"
         match e.key {
             "name" if name.is_none() => out.name = config_name(e.value, p)?,
+            "hdr" => out.hdr = config_bool(e.value, p)?,
+            "bit_depth" => {
+                let bits = config_uint(e.value, p, 8, 16)?
+                if bits != 8 && bits != 10 && bits != 16 { fail config_problem(p, "expected 8, 10 or 16") }
+                out.bit_depth = bits.to_u8()
+            }
+            "blend_space" => out.blend_space = match config_name(e.value, p)? {
+                "legacy" => .Legacy, "linear" => .Linear,
+                _ => fail config_problem(p, "expected legacy or linear"),
+            },
+            "sdr_white_nits" => {
+                let n = config_number(e.value, p)?
+                if !(n >= 40.0 && n <= 500.0) { fail config_problem(p, "expected 40..500 nits") }
+                out.sdr_white_nits = n.to_f32()
+            }
+            "max_nits" => {
+                let n = config_number(e.value, p)?
+                if !(n >= 80.0 && n <= 10000.0) { fail config_problem(p, "expected 80..10000 nits") }
+                out.max_nits = .Some(n.to_f32())
+            }
+            "vrr" => out.vrr = match config_name(e.value, p)? {
+                "off" => .Off, "on" => .On, "demand" => .Demand,
+                _ => fail config_problem(p, "expected off, on or demand"),
+            },
+            "icc_profile" => out.icc_profile = .Some(config_name(e.value, p)?),
+            "night_light_kelvin" => out.night_light_kelvin = config_uint(e.value, p, 2000, 10000)?,
             "width" => out.width = .Some(config_uint(e.value, p, 1, MAX_OUTPUT_PX)?),
             "height" => out.height = .Some(config_uint(e.value, p, 1, MAX_OUTPUT_PX)?),
             "scale_x120" => out.scale_x120 = .Some(config_uint(e.value, p, 1, 7680)?),
@@ -371,6 +408,7 @@ priv fn config_output(value: toml.Value, path: str, name: Option<str>, mut outpu
             _ => fail unknown_field(p),
         }
     }
+    if out.hdr { out.blend_space = .Linear }
     if out.name.trim().is_empty() || out.name.contains("\0") { fail config_problem(path, "expected a non-empty output name") }
     if (outputs.any { other => other.name == out.name }) { fail config_problem(path, "duplicate output '${out.name}'") }
     outputs.push(move out)
@@ -528,6 +566,12 @@ priv fn config_command(tag: str, value: toml.Value, path: str) -> BleedAction fa
         return .PinPortal { world_id,win_id,max_fps }
     }
     if value is .Table(entries) {
+        if command == "set-output-hdr" {
+            if entries.len() != 2 { fail config_problem(path, "expected output_id and enabled") }
+            let .Some(id) = value.get("output_id") else { fail config_problem(path, "missing output_id") }
+            let .Some(enabled) = value.get("enabled") else { fail config_problem(path, "missing enabled") }
+            return .SetOutputHdr { output_id: action_id(id, path)?, enabled: config_bool(enabled, path)? }
+        }
         if command == "swallow-window" {
             if entries.len() != 2 { fail config_problem(path, "expected parent_win_id and child_win_id") }
             let .Some(parent) = value.get("parent_win_id") else { fail config_problem(path, "missing parent_win_id") }
@@ -550,6 +594,7 @@ priv fn config_command(tag: str, value: toml.Value, path: str) -> BleedAction fa
         let field = match command {
             "move-column-to-output" => "output_id",
             "switch-vt" => "vt",
+            "set-night-light" => "kelvin",
             "set-workspace-layout" => "layout",
             "focus-direction" | "move-direction" => "dir",
             "inc-master-count" | "group-cycle" => "delta",
@@ -564,6 +609,11 @@ priv fn config_command(tag: str, value: toml.Value, path: str) -> BleedAction fa
         "emit" => .Emit { name: config_name(value, path)? },
         "save-scene" => .SaveScene { name: config_name(value, path)? },
         "restore-scene" => .RestoreScene { name: config_name(value, path)? },
+        "set-night-light" => {
+            let k = action_id(value, path)?
+            if k < 2000 || k > 10000 { fail config_problem(path, "expected 2000..10000 K") }
+            .SetNightLight { kelvin: k.to_u32() }
+        }
         "move-column-to-output" | "switch-vt" => {
             let id = action_id(value, path)?
             if command == "switch-vt" {
@@ -782,6 +832,7 @@ pub fn parse_bleed_config(toml_text: str) -> BleedConfig fails { ConfigError } {
             }
             "agents" => cfg.agents = config_agents(e.value)?,
             "input" => cfg.input = config_input(e.value)?,
+            "output" if e.value is .Table(_) => config_output(e.value, e.key, .None, mut cfg.outputs)?,
             "output" => {
                 let items = config_array(e.value, e.key)?
                 for i in 0..items.len() { config_output(items[i], "output[$i]", .None, mut cfg.outputs)? }

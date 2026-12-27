@@ -15,7 +15,9 @@ pub fn plan_frame(input: FramePlanInput) -> FrameGraph {
     let user = !canonical && input.user
     let view_item: Option<LayerView> = if canonical { .None } else { input.view }
     let spectacle = !canonical && (input.transform_3d || input.warp || input.screen_post)
-    let linear = input.blend == .Linear || !input.surface_colors.is_empty() || input.source_color != ColorDesc {} || sink != ColorDesc {}
+    // SDR reference white is implicit in the legacy UNORM path.
+    let plain = sink == ColorDesc {} || sink == ColorDesc { sdr_white_nits: 80.0 }
+    let linear = input.blend == .Linear || !input.surface_colors.is_empty() || input.source_color != ColorDesc {} || !plain
     let composed = blur.enabled || (!canonical && input.backdrop) || user || decor.is_some() || layer.is_some() ||
         !views.is_empty() || !decor_items.is_empty() || view_item.is_some() || linear
     let tier: RenderTier = if spectacle { .Tier3Spectacle } else if composed { .Tier2Composed }
@@ -90,6 +92,14 @@ priv fn plan_surface_color(c: bwl.Compositor, surface: bwl.SurfaceId, z: u32, mu
 priv fn build_frame_plan(r: BleedRuntime, scene: BuiltScene, tap: CaptureTap, redaction: Option<BlockOut>, move views: Vec<LayerView>) -> FramePlanInput {
     let d: view DecorationConfig = r.config.decoration
     let plan = FramePlanInput { tap, redaction, surfaces: scene.draws.header.quad_count, hud: scene.hud || !scene.portals.is_empty(), views, blur: d.blur }
+    if tap == .Presented {
+        let id = OutputId { raw: scene.draws.header.output_id }
+        if r.output_colors.get_view(id) is .Some(color) {
+            plan.sink_color = color.to_owned()
+            if color.transfer == .Pq { plan.blend = .Linear }
+            else if output_name(r.layout, id) is .Some(name) { plan.blend = output_config(r.config.outputs, name).blend_space }
+        }
+    }
     plan.blur.enabled = false
     for w in scene.windows {
         if w.redacted { plan.block_out.push(w.z); continue }

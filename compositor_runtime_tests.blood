@@ -523,6 +523,7 @@ priv fn wire_peer(dir: str, script: str, socket: str = "human") -> std.sys.IoChi
             rights = [] if fd is None else [(socket.SOL_SOCKET,socket.SCM_RIGHTS,array.array('i',[fd]))]
             sock.sendmsg([words(obj,op | ((len(data)+8)<<16)),data],rights)
         globals_by_name = {}
+        outputs = []
         log = []
         def last(obj, op):
             return next(b for w,e,b in reversed(log) if (w,e)==(obj,op))
@@ -537,6 +538,7 @@ priv fn wire_peer(dir: str, script: str, socket: str = "human") -> std.sys.IoChi
                 if (who,event)==(2,0):
                     name,n = struct.unpack_from('<II',body)
                     globals_by_name[body[8:7+n].decode()] = name
+                    if body[8:7+n].decode()=="wl_output": outputs.append(name)
                 if (who,event)==(obj,op): return body
         def bind(name, obj, version=1):
             send(2,0,globals_by_name[name],text(name),version,obj)
@@ -1534,6 +1536,117 @@ test "M14 live layout TOML preserves overrides and resets springs on transfer" {
             reflow(mut rig.r)?
             let moved = sample_tile_rects(rig.r, oid(9))?.get(id)?
             assert moved != target && moved == rig.r.windows[0].rect
+        }
+    } }
+}
+
+test "M12 live HDR feedback, mixed encode, ICC reload and invariant Agent shots" {
+    provide { std.Unsafe } { provide { std.sys.Host, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Cached } {
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop } {
+            let path = "$dir/config"
+            let settings = """
+                [agents]
+                enabled=true
+                worlds=['robot']
+                [[output]]
+                name='BLEED-1'
+                max_nits=418
+                sdr_white_nits=203
+                night_light_kelvin=4000
+                icc_profile='$dir/display.icc'
+                [[output]]
+                name='BLEED-2'
+                """
+            std.sys.Fs.write("$dir/display.icc", matrix_icc())?
+            std.sys.write_text(path, settings)?
+            let cfg = RuntimeConfig { nested: false, outputs: 2, width: 320, height: 240, human_socket: "human", config_path: .Some(path.clone()) }
+            let r = start_runtime(cfg, handle, mut poller, dir)?
+            defer close_runtime(move r, mut poller)
+            let human = wire_peer(dir, """
+                window()
+                assert len(outputs)==2
+                send(2,0,outputs[0],text('wl_output'),2,35)
+                bind('wp_color_manager_v1',40)
+                send(40,1,41,35)
+                send(40,3,42,10)
+                send(40,2,43,10)
+                send(40,5,44)
+                send(44,1,11)
+                send(44,3,6)
+                send(44,0,45)
+                expect(45,1)
+                send(43,1,45,0)
+                f=shm(20,21,0xff808080)
+                attach(10,21)
+                stage('pq')
+                for name in ['hdr','sdr']:
+                    sync()
+                    assert any((w,e)==(41,0) for w,e,b in log),log
+                    assert any((w,e)==(42,0) for w,e,b in log),log
+                    log.clear()
+                    stage(name)
+                """)?
+            defer std.sys.IoChild.abort(move human)
+            let agent = wire_peer(dir, """
+                window()
+                f=shm(20,21,0xff236ab5)
+                attach(10,21)
+                stage('agent')
+                """, "robot")?
+            defer std.sys.IoChild.abort(move agent)
+            wire_stage(mut r, mut poller, handle.raw(), "$dir/pq")?
+            wire_stage(mut r, mut poller, handle.raw(), "$dir/agent")?
+            let .Some(win) = r.windows.find({ w => w.world == 2 }) else { assert false; return }
+            let window = ControlShotTarget.Window { win_id: win.id.raw }
+            let desktop = ControlShotTarget.Output { output_id: desktop_agent_output(r, 2) }
+            let a = runtime_shot(mut r, window, "rgba8")?.blake3_hex
+            let b = runtime_shot(mut r, desktop, "rgba8")?.blake3_hex
+            assert r.color_error.is_none()
+            assert (try runtime_action(mut r, .SetOutputHdr { output_id: 0, enabled: true }, false, false)).is_err()
+            assert (try runtime_action(mut r, .SetNightLight { kelvin: 1999 }, false, false)).is_err()
+            assert (try runtime_action(mut r, .SetNightLight { kelvin: 10001 }, false, false)).is_err()
+            let toggle = BleedAction.SetOutputHdr { output_id: 1, enabled: true }
+            let _ = runtime_action(mut r, toggle, true, false)?
+            assert r.c.output_color_desc(HUMAN, 1).transfer == .Srgb
+            let _ = runtime_action(mut r, toggle, false, false)?
+            std.sys.write_text("$dir/pq.ok", "")?
+            wire_stage(mut r, mut poller, handle.raw(), "$dir/hdr")?
+            assert r.c.output_color_desc(HUMAN, 1).transfer == .St2084Pq
+            assert r.c.output_color_desc(HUMAN, 2).transfer == .Srgb
+            assert r.c.output_color_desc(bwl.WorldId { raw: 2 }, 2).transfer == .Srgb
+            for id in [1u64, 2] {
+                let scene = frame_scene(mut r, OutputId { raw: id })?
+                let graph = desktop_graph(mut r, scene, .None)?
+                if id == 1 {
+                    assert graph.sink.transfer == .Pq && graph.blend == .Linear && graph.sink.bit_depth == 10
+                    assert graph.sink.max_nits == 418.0 && graph.sink.sdr_white_nits == 203.0 && graph.sink.night_light_kelvin == 4000
+                    assert graph.sink.icc_gamma > 1.99 && graph.sink.icc_gamma < 2.01 && graph.sink.icc_matrix != IDENTITY_RGB
+                    assert graph.surface_colors.any { pair => pair.1.transfer == .Pq }
+                } else { assert graph.sink.transfer == .Srgb && graph.sink.bit_depth == 8 && graph.blend == .Legacy }
+                let sub = execute_frame_graph(mut r, scene)?
+                BleedVk.close_fd(sub.sync_fd)
+            }
+            assert a == runtime_shot(mut r, window, "rgba8")?.blake3_hex && b == runtime_shot(mut r, desktop, "rgba8")?.blake3_hex
+            let gpu = handle.device_name()?
+            std.sys.Stdio.eprintln("M12 GPU=$gpu Agent window=$a output=$b")
+            let _ = runtime_action(mut r, .SetOutputHdr { output_id: 1, enabled: false }, false, false)?
+            std.sys.write_text("$dir/hdr.ok", "")?
+            wire_stage(mut r, mut poller, handle.raw(), "$dir/sdr")?
+            let _ = runtime_action(mut r, .SetNightLight { kelvin: 2500 }, false, false)?
+            assert r.output_colors.get(DESKTOP)?.night_light_kelvin == 2500
+            std.sys.write_text(path, settings.replace("display.icc", "missing.icc").replace("4000", "3000"))?
+            let until = std.sys.Clock.now() + 3_000_000_000
+            while r.color_error.is_none() { assert std.sys.Clock.now() < until; let _ = desktop_pump(mut r, mut poller, handle.raw())? }
+            assert r.output_colors.get(DESKTOP)?.night_light_kelvin == 3000 && r.output_colors.get(DESKTOP)?.icc_gamma > 1.99
+            std.sys.write_text("$dir/missing.icc", "not ICC")?
+            reload_colors(mut r)
+            assert r.color_error.is_some() && b == runtime_shot(mut r, desktop, "rgba8")?.blake3_hex
         }
     } }
 }

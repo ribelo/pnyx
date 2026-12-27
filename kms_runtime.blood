@@ -18,6 +18,12 @@ priv struct KmsHead {
     priv screencast: bool = false
     priv dirty: bool = true
     priv modeset: bool = true
+    priv color: ColorDesc = ColorDesc {}
+    priv vrr: bool = false
+    priv fallback: bool = false
+    priv rejected: bool = false
+    priv gamma_kelvin: u32 = 0
+    priv cursor_disabled: bool = false
     priv async_capable: bool = false
     priv hardware_cursor: bool = false
     priv cursor: Option<CursorCommit> = .None
@@ -65,14 +71,14 @@ priv fn kms_target(raw: u64, fd: i32, id: u64, width: u32, height: u32, fourcc: 
     let stride: u32 = 0
     let offset: u32 = 0
     let dma: i32 = -1
-    vk_status(BleedVk.scanout_fd(raw, id, width, height, modifier, mut stride, mut offset, mut dma))?
+    vk_status(BleedVk.scanout_format(raw, id, width, height, modifier, mut stride, mut offset, mut dma, fourcc))?
     defer BleedVk.close_fd(dma)
     let fb: u32 = 0
     drm_status(BleedHw.drm_add_fb2(fd, width, height, fourcc, modifier, dma, stride, offset, mut fb))?
     fb
 }
 
-priv layer KmsIo.Live(input: InputHandle, raw: u64, timeout: u32, mods: Vec<u64>): KmsIo needs { BleedHw, BleedVk, Display } {
+priv layer KmsIo.Live(input: InputHandle, raw: u64, timeout: u32, formats: Vec<bwl.DmabufFormat>): KmsIo needs { BleedHw, BleedVk, Display } {
     fn arm(fd: i32, restarting: bool) fails { SessionError, InputError } {
         if restarting && BleedHw.watchdog_start(timeout, -1) != 0 { fail .OpenFailed }
         BleedHw.watchdog_set_drm_fd(fd)
@@ -86,6 +92,7 @@ priv layer KmsIo.Live(input: InputHandle, raw: u64, timeout: u32, mods: Vec<u64>
     }
     fn async_capable(fd: i32) -> bool { BleedHw.drm_has_cap(fd, 0x15) == 1 }
     fn target(fd: i32, id: u64, mode: DisplayMode, connector: ConnectorState) -> u32 fails { DisplayError, RendererError } {
+        let mods = [f.modifier for f in formats if f.format == connector.fourcc]
         for modifier in Display.negotiate_modifiers(connector.scanout_modifiers, mods) {
             return kms_target(raw, fd, id, mode.width, mode.height, connector.fourcc, modifier) catch {
                 RendererError.UnsupportedModifier | RendererError.InvalidDescriptor | DisplayError.InvalidArgument => continue,
@@ -183,7 +190,8 @@ priv fn kms_probe(mut k: KmsRuntime, mut layout: LayoutState, mut floats: Floati
             let h: view KmsHead = k.heads[i]
             if h.mode == mode && h.clock.crtc_id == c.crtc_id && h.connector.connector_id == c.connector_id
                 && h.connector.primary_plane_id == c.primary_plane_id && h.connector.cursor_plane_id == c.cursor_plane_id
-                && h.connector.scanout_modifiers == c.scanout_modifiers { continue }
+                && h.connector.scanout_modifiers == c.scanout_modifiers && h.connector.color_caps == c.color_caps
+                && h.connector.format_modifiers == c.format_modifiers { continue }
             kms_dispose(card.fd, h)
             let _ = k.heads.try_remove(i)
         }
@@ -328,10 +336,14 @@ priv fn kms_frame(mut h: KmsHead, card: SeatDevice, mut renderer: RendererState,
     let software = plan.software_cursor || (scene.cursor is .Some(c) && c.fb_id == 0)
     if software && scene.cursor is .Some(c) {
         draw_cursor(mut scene.draws, c.x, c.y)
+        if h.color.transfer == .Pq {
+            let white = plane_white(h.color)?
+            for rect in mut scene.draws.rects { if rect.z == std.u32.MAX { rect.rgba8 = white } }
+        }
         scene.candidate.overlays = true
     }
     let fb: u32 = 0
-    if scene.graph.tier == .Tier0DirectScanout && scene.window.is_some() && can_direct_scanout(scene.candidate, h.connector, h.mode) {
+    if !h.fallback && h.color.bit_depth == 8 && scene.graph.tier == .Tier0DirectScanout && scene.window.is_some() && can_direct_scanout(scene.candidate, h.connector, h.mode) {
         fb = KmsIo.client(card.fd, scene.buffer, scene.candidate)
     }
     let direct = fb != 0
@@ -342,11 +354,32 @@ priv fn kms_frame(mut h: KmsHead, card: SeatDevice, mut renderer: RendererState,
     if !direct {
         let id = kms_slot(h) + h.slot
         scene.draws.header.output_id = id
-        fb = KmsIo.target(card.fd, id, h.mode, h.connector)?
+        fb = kms_color_target(h, card.fd, id) catch {
+            RendererError.UnsupportedModifier | RendererError.InvalidDescriptor | DisplayError.InvalidArgument if h.color.bit_depth > 8 => {
+                h.rejected = true
+                return .None
+            }
+            e => fail e,
+        }
         fence = Renderer.submit_output(mut renderer,scene.draws)?.sync_fd
     }
     let commit = ScanoutCommit { crtc_id: h.clock.crtc_id, mode: if h.modeset { .Some(h.mode) } else { .None },
         fb_id: fb, cursor: if software { .None } else { plan.hardware_cursor }, async_flip: plan.async_flip, in_fence_fd: fence }
+    if h.modeset {
+        kms_properties(h, mut commit)
+        if h.color.bit_depth > 8 || h.vrr || h.fallback || h.connector.color_caps.has_hdr_metadata || h.connector.color_caps.has_vrr_enabled {
+            commit.test_only = true
+            let _ = Display.commit_crtc(device, commit) catch {
+                DisplayError.Busy => return .None,
+                e => {
+                    if h.fallback || (h.color.bit_depth == 8 && !h.vrr) { fail e }
+                    h.rejected = true
+                    return .None
+                }
+            }
+            commit.test_only = false
+        }
+    }
     let result = Display.commit_crtc(device, commit) catch {
         DisplayError.Busy => return .None,
         DisplayError.AsyncFlipUnsupported => { h.async_capable = false; return .None }
@@ -364,6 +397,7 @@ h.retiring_direct = h.direct
     h.dirty = scene.tearing && h.async_capable && !commit.async_flip
     h.capture = false
     h.modeset = false
+    h.fallback = false
     h.hardware_cursor = commit.cursor.is_some()
     if h.fence < 0 {
         h.clock.presented(commit.crtc_id, now)
@@ -481,11 +515,14 @@ priv fn kms_adopt(mut r: BleedRuntime, heads: Vec<KmsHead>) needs { bwl.SocketIo
     r.hud.retain { hit => keep.contains(hit.output) }
     r.connectors = [h.connector.clone() for h in heads]
     kms_publish(mut r, heads)?
+    let stale = [id for id in r.output_colors.keys_view() if !keep.contains(id)]
+    for id in stale { let _ = r.output_colors.remove(id); let _ = r.rejected_modes.remove(id) }
+    refresh_colors(mut r)
 }
 
 priv fn kms_cursor(mut h: KmsHead, raw: u64, fd: i32, mut renderer: RendererState)
     needs { BleedHw, BleedVk, Renderer } fails { DisplayError, RendererError } {
-    if h.cursor.is_some() || h.connector.cursor_plane_id == 0 { return }
+    if h.cursor_disabled || h.cursor.is_some() || h.connector.cursor_plane_id == 0 { return }
     let w: u32 = 0
     let height: u32 = 0
     drm_status(BleedHw.drm_cursor_caps(fd, mut w, mut height))?
@@ -493,7 +530,7 @@ priv fn kms_cursor(mut h: KmsHead, raw: u64, fd: i32, mut renderer: RendererStat
     let fb = kms_target(raw, fd, id, w, height, bwl.DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_LINEAR)?
     errdefer { let _ = BleedHw.drm_rm_fb(fd, fb) }
     let draws = OutputDrawList { header: OutputDrawHeader { output_id: id, width: w, height, rect_count: 0, quad_count: 0, glyph_count: 0 } }
-    draw_cursor(mut draws, 0, 0)
+    draw_plane_cursor(mut draws, h.color)?
     let sub = Renderer.submit_output(mut renderer, draws)?
     defer BleedVk.close_fd(sub.sync_fd)
     if sub.sync_fd >= 0 && !BleedVk.poll(sub.sync_fd, 1000) { fail .SubmitFailed }
@@ -592,8 +629,27 @@ priv fn kms_human_visibility(mut r: BleedRuntime, output: OutputId, awake: bool)
     }
 }
 
+priv service KmsColorIo {
+    fn set_gamma_lut(fd: i32, crtc: u32, entries: [GammaLutEntry]) fails { DisplayError }
+    fn cursor(mut h: KmsHead, raw: u64, fd: i32, mut renderer: RendererState) fails { DisplayError, RendererError }
+}
+
+priv layer KmsColorIo.Live: KmsColorIo needs { BleedHw, BleedVk, Renderer } {
+    fn set_gamma_lut(fd: i32, crtc: u32, entries: [GammaLutEntry]) fails { DisplayError } {
+        drm_status(BleedHw.drm_set_gamma_lut(fd, crtc, entries))?
+    }
+    fn cursor(mut h: KmsHead, raw: u64, fd: i32, mut renderer: RendererState) fails { DisplayError, RendererError } {
+        kms_cursor(mut h, raw, fd, mut renderer)?
+    }
+}
+
 priv fn kms_redraw(mut k: KmsRuntime, mut r: BleedRuntime, raw: u64)
     needs { Renderer, Display, KmsIo, BleedVk, BleedHw, bwl.SocketIo } fails { RendererError, DisplayError, LayoutError } {
+    provide { KmsColorIo.Live } { kms_redraw_heads(mut k, mut r, raw)? }
+}
+
+priv fn kms_redraw_heads(mut k: KmsRuntime, mut r: BleedRuntime, raw: u64)
+    needs { Renderer, Display, KmsIo, BleedVk, KmsColorIo, bwl.SocketIo } fails { RendererError, DisplayError, LayoutError } {
     let .Some(card) = k.card else { return }
     if r.config.agents.enabled {
         let display = r.agents.output ?? home_output(r.layout)
@@ -615,11 +671,18 @@ priv fn kms_redraw(mut k: KmsRuntime, mut r: BleedRuntime, raw: u64)
         kms_screencast(mut h, cast_active(r.casts, h.id.raw, r.now))
         h.dirty = h.dirty || damage
         if h.sleeping || !h.dirty || !h.clock.due(r.now) { continue }
+        kms_configure_color(mut h, r, card.fd)
         if h.modeset {
-            kms_cursor(mut h, raw, card.fd, mut r.renderer) catch {
-                RendererError.UnsupportedModifier | RendererError.InvalidDescriptor | DisplayError.InvalidArgument => h.connector.cursor_plane_id = 0,
+            KmsColorIo.cursor(mut h, raw, card.fd, mut r.renderer) catch {
+                RendererError.UnsupportedModifier | RendererError.InvalidDescriptor | DisplayError.InvalidArgument => h.cursor_disabled = true,
                 e => fail e,
             }
+        }
+        let gamma = kms_gamma(h, r)
+        if gamma != h.gamma_kelvin && h.connector.color_caps.gamma_lut_size > 0 {
+            let entries = kms_lut(h.connector.color_caps, gamma)
+            KmsColorIo.set_gamma_lut(card.fd, h.clock.crtc_id, entries)?
+            h.gamma_kelvin = gamma
         }
         let scene = kms_build(mut r, h)?
         kms_human_visibility(mut r, h.id, true)
@@ -633,6 +696,7 @@ priv fn kms_redraw(mut k: KmsRuntime, mut r: BleedRuntime, raw: u64)
         let committed = provide { Renderer.Scanout(raw,graph) } {
             kms_frame(mut h, card, mut r.renderer, move scene, r.now)?.is_some()
         }
+        if h.rejected { kms_degrade(mut h, mut r); continue }
         if committed {
             h.presentations = move shown
             cast_touch(mut r.casts, h.id.raw)
@@ -733,8 +797,7 @@ priv fn run_kms(cfg: KmsConfig)
     defer InputHandle.close_live(move input)
     provide { bwl.SocketIo.Live, Session.Libseat(seat), Input.Libinput(input), Display.Drm,
         Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle) } {
-        let mods: Vec<u64> = []
-        for f in bwl.DmabufBackend.supported_formats() { if f.format == bwl.DRM_FORMAT_XRGB8888 { mods.push(f.modifier) } }
+        let mods = bwl.DmabufBackend.supported_formats()
         provide { LiveDesktop, KmsIo.Live(input, handle.raw(), cfg.watchdog_ms, mods) } {
             provide { SeatDriver(node) } { drive_desktop(cfg.desktop, handle, signals, std.sync.Atomic.new(false))? }
         }
@@ -750,4 +813,92 @@ priv layer Renderer.Scanout(raw: u64, graph: FrameGraph): Renderer needs { Rende
         RenderSubmission { sync_fd: result.sync_fd,device_gen: result.device_gen }
     }
 ..
+}
+
+priv fn build_hdr_static_metadata(c: ColorDesc) -> HdrStaticMetadata {
+    // CTA-861 type 1, BT.2020/D65 xy in units of 0.00002.
+    HdrStaticMetadata { rx: 35400, ry: 14600, gx: 8500, gy: 39850, bx: 6550, by: 2300, wx: 15635, wy: 16450,
+        max_luminance: c.max_nits.to_u16(), min_luminance: (c.min_nits * 10000.0).clamp(0.0,65535.0).to_u16(),
+        max_cll: c.max_nits.to_u16(), max_fall: c.sdr_white_nits.min(c.max_nits).to_u16() }
+}
+
+priv fn kms_properties(h: KmsHead, mut commit: ScanoutCommit) {
+    let caps = h.connector.color_caps
+    if h.color.transfer == .Pq {
+        commit.hdr_metadata = .Some(build_hdr_static_metadata(h.color))
+        commit.colorspace = .Some(caps.bt2020_rgb_enum)
+    } else {
+        commit.clear_hdr = caps.has_hdr_metadata
+        if caps.has_colorspace { commit.colorspace = .Some(0) }
+    }
+    if caps.has_max_bpc { commit.max_bpc = .Some(h.color.bit_depth.to_u32()) }
+    if caps.has_vrr_enabled && caps.vrr_capable { commit.vrr_enabled = .Some(h.vrr) }
+}
+
+priv fn kms_color_target(h: KmsHead, fd: i32, id: u64) -> u32 needs { KmsIo } fails { DisplayError, RendererError } {
+    if h.color.bit_depth == 8 { return KmsIo.target(fd, id, h.mode, h.connector)? }
+    let caps = h.connector.color_caps
+    if h.color.transfer == .Pq && !(caps.hdr_capable && caps.has_hdr_metadata && caps.has_colorspace) { fail .UnsupportedModifier }
+    let fmt = if h.color.bit_depth == 16 { AB4H } else { AB30 }
+    for f in h.connector.format_modifiers {
+        if f.fourcc != fmt || f.modifiers.is_empty() { continue }
+        let target = h.connector.clone()
+        target.fourcc = fmt
+        target.scanout_modifiers = f.modifiers.clone()
+        return KmsIo.target(fd, id, h.mode, target)?
+    }
+    fail .UnsupportedModifier
+}
+
+priv fn kms_gamma(h: KmsHead, r: BleedRuntime) -> u32 {
+    if h.color.transfer == .Pq { return 6500 }
+    r.night_override ?? output_config(r.config.outputs, h.connector.name).night_light_kelvin
+}
+
+priv fn kms_lut(caps: ConnectorColorCaps, kelvin: u32) -> Vec<GammaLutEntry> {
+    if kelvin == 6500 { return [] }
+    night_lut(kelvin, caps.gamma_lut_size)
+}
+
+priv fn kms_configure_color(mut h: KmsHead, r: BleedRuntime, fd: i32) needs { KmsIo } {
+    let .Some(desc) = r.output_colors.get_view(h.id) else { return }
+    let caps = h.connector.color_caps
+    let policy = output_config(r.config.outputs, h.connector.name).vrr
+    let demand = policy == .Demand && r.layout.outputs.any({ o => o.id == h.id && !o.workspaces.is_empty() &&
+        o.workspaces[o.active_workspace].columns.any({ c => c.windows.any({ w => w.fullscreen }) }) })
+    let vrr = caps.vrr_capable && caps.has_vrr_enabled && (policy == .On || demand) && !r.rejected_modes.contains(h.id)
+    if h.color == desc && h.vrr == vrr { return }
+    if (h.color.transfer != desc.transfer || h.color.sdr_white_nits != desc.sdr_white_nits) && h.cursor is .Some(c) {
+        KmsIo.retire(fd, c.fb_id)
+        h.cursor = .None
+    }
+    h.color = desc.to_owned()
+    h.vrr = vrr
+    h.modeset = true
+}
+
+priv fn kms_degrade(mut h: KmsHead, mut r: BleedRuntime) needs { bwl.SocketIo } {
+    let cfg = output_config(r.config.outputs, h.connector.name)
+    let sdr = resolve_color(cfg, h.connector.color_caps, false, r.night_override ?? cfg.night_light_kelvin)
+    sdr.bit_depth = 8
+    h.rejected = false
+    h.fallback = true
+    h.dirty = true
+    let _ = r.rejected_modes.insert(h.id)
+    publish_color(mut r, h.id, move sdr)
+    let name = h.connector.name.clone()
+    r.color_error = .Some(config_banner("$name: using SDR XR24, requested mode rejected"))
+    r.dirty = true
+}
+
+priv fn draw_plane_cursor(mut draws: OutputDrawList, desc: ColorDesc) fails { RendererError } {
+    draw_cursor(mut draws, 0, 0)
+    if desc.transfer != .Pq { return }
+    let rgba = plane_white(desc)?
+    for rect in mut draws.rects { rect.rgba8 = rgba }
+}
+
+priv fn plane_white(desc: ColorDesc) -> u32 fails { RendererError } {
+    let white = encode_hdr_cursor_rgba8([255,255,255,255], desc.sdr_white_nits, desc) ?? fail .InvalidDescriptor
+    white[0].to_u32() << 24 | white[1].to_u32() << 16 | white[2].to_u32() << 8 | 255
 }

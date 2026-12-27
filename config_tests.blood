@@ -334,3 +334,39 @@ test "layout reload updates defaults on dormant heads without manufacturing work
     assert o.workspaces.is_empty() && o.default_layout == .Master && o.workspace_policy == .Static && o.orientation == .Right
     assert l.outputs[0].workspaces.len() == 3
 }
+
+test "M12 output color policy, ranges and reload" {
+    let base = parse_bleed_config("[output]\nname='DP-4'")?
+    let o = base.outputs[0]
+    assert !o.hdr && o.bit_depth == 8 && o.blend_space == .Legacy && o.vrr == .Off && o.icc_profile.is_none()
+    assert o.night_light_kelvin == 6500 && o.max_nits.is_none() && o.sdr_white_nits == 203.0
+    let (fresh, err) = reload_bleed_config(base, """
+        [[output]]
+        name='DP-4'
+        hdr=true
+        bit_depth=16
+        blend_space='legacy'
+        sdr_white_nits=240
+        max_nits=418.5
+        night_light_kelvin=4000
+        icc_profile='/profiles/benq.icc'
+        vrr='demand'
+        [[output]]
+        name='HDMI-A-2'
+        blend_space='linear'
+        bit_depth=10
+        vrr='on'
+        """)
+    assert err.is_none()
+    let dp = fresh.outputs[0]
+    assert dp.hdr && dp.bit_depth == 16 && dp.blend_space == .Linear && dp.vrr == .Demand
+    assert dp.max_nits == .Some(418.5) && dp.sdr_white_nits == 240.0 && dp.night_light_kelvin == 4000
+    assert dp.icc_profile == .Some("/profiles/benq.icc") && fresh.outputs[1].vrr == .On
+    for bad in ["bit_depth=9", "bit_depth=17", "hdr=1", "blend_space='srgb'", "sdr_white_nits=39", "sdr_white_nits=501",
+        "max_nits=79", "max_nits=10001", "vrr='auto'", "icc_profile=''", "night_light_kelvin=1999", "night_light_kelvin=10001"] {
+        assert config_rejected("[output]\nname='a'\n$bad", "output")
+    }
+    for bad in ["{ set-output-hdr={output_id=0,enabled=true} }", "'set-night-light 1999'", "'set-night-light 10001'"] {
+        assert config_rejected("[binds]\nX=$bad", "binds.X")
+    }
+}

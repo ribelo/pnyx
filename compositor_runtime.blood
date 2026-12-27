@@ -78,6 +78,12 @@ pub linear struct BleedRuntime {
     priv gpu_raw: u64 = 0
     priv shader_gen: Option<u64> = .None
     priv shader_error: Option<HudBannerSpec> = .None
+    priv color_error: Option<HudBannerSpec> = .None
+    priv output_colors: Map<OutputId, ColorDesc> = Map.new()
+    priv output_profiles: Map<str, OutputProfile> = Map.new()
+    priv rejected_modes: Set<OutputId> = Set.new()
+    priv hdr_overrides: Map<OutputId, bool> = Map.new()
+    priv night_override: Option<u32> = .None
     priv config_error: Option<HudBannerSpec> = .None
     priv kms_mode: bool = false
     /// Fixed for the session, even as physical connectors disappear and reappear.
@@ -544,7 +550,7 @@ priv fn runtime_desk(mut r: BleedRuntime, action: BleedAction, dry_run: bool) ->
     result
 }
 
-priv fn BleedRuntime.action(mut r: BleedRuntime, action: BleedAction, dry_run: bool, key_owned: bool)
+priv fn runtime_action(mut r: BleedRuntime, action: BleedAction, dry_run: bool, key_owned: bool)
     -> ControlActionResult needs { bwl.SocketIo, bwl.ScmSys, std.sys.Env, std.sys.Process, BleedHw } fails { ControlError } {
     let result = ControlActionResult { dry_run, overview: r.overview, zoom: r.factor }
     let steps: Vec<BleedAction> = []
@@ -573,6 +579,8 @@ priv fn BleedRuntime.action(mut r: BleedRuntime, action: BleedAction, dry_run: b
     if steps.is_empty() { fail .InvalidParams { detail: "empty chain" } }
     for step in steps {
         view_step(mut result, step)?
+        if step is .SetOutputHdr { output_id, .. } && !(r.layout.outputs.any { o => o.connected && o.id.raw == output_id }) { fail .UnknownOutput { output_id } }
+        if step is .SetOutputHdr { .. } | .SetNightLight { .. } { result.changed = true }
         if step is .Spawn { world_id, .. } && !(r.worlds.any { w => w.world_id == world_id }) { fail .UnknownWorld { world_id } }
         if step is .SwitchVt { .. } && !r.kms_mode { fail .InvalidParams { detail: "no hardware seat" } }
     }
@@ -583,7 +591,7 @@ priv fn BleedRuntime.action(mut r: BleedRuntime, action: BleedAction, dry_run: b
     }
     let outcome = runtime_desk(mut r, action, dry_run)
     if outcome.error is .Some(e) { fail .BackendFailed { detail: "$e" } }
-    result.changed = changed || outcome.changed || result.overview != r.overview || result.zoom != r.factor
+    result.changed = result.changed || changed || outcome.changed || result.overview != r.overview || result.zoom != r.factor
     preview_tiles(mut result, outcome.desk)
     let mode = r.keys.active_submap.clone()
     let takeover: Option<bool> = .None
@@ -613,6 +621,16 @@ priv fn BleedRuntime.action(mut r: BleedRuntime, action: BleedAction, dry_run: b
         match step {
             .Spawn { world_id, argv } => r.spawn(world_id, argv)?,
             .RunScript { source } => run_bound_script(mut r, source),
+            .SetOutputHdr { output_id, enabled } => {
+                let id = OutputId { raw: output_id }
+                let _ = r.rejected_modes.remove(id)
+                r.hdr_overrides.insert(id, enabled)
+                refresh_output_color(mut r, id)
+            }
+            .SetNightLight { kelvin } => {
+                r.night_override = .Some(kelvin)
+                refresh_colors(mut r)
+            }
             .SwitchVt { vt } => r.pending_vt = .Some(vt),
             .CloseWindow => if r.focus is .Some(id) { r.c.close_window(surface_of(id)) ?? () },
             .ResolvePermission { decision } => if !r.keys.locked { let _ = resolve_front(mut r.agents.queue, decision); r.dirty = true },
@@ -634,7 +652,7 @@ priv fn bound_steps(mut r: BleedRuntime, move actions: Vec<BleedAction>, key_own
     needs { bwl.SocketIo, bwl.ScmSys, std.sys.Env, std.sys.Process, BleedHw } {
     if actions.is_empty() { return }
     let action: BleedAction = if actions.len() == 1 { actions[0].clone() } else { .Chain { actions } }
-    if (try r.action(action, false, key_owned)) is .Err(err) {
+    if (try runtime_action(mut r, action, false, key_owned)) is .Err(err) {
         r.config_error = .Some(config_banner(control_error_message(err)))
         r.dirty = true
     }
@@ -1041,7 +1059,7 @@ priv fn pump_events(mut r: BleedRuntime, mut k: KmsRuntime, mut poller: std.sys.
     let damaged: Map<bwl.SurfaceId, Vec<PixelRect>> = Map.new()
     client_events(mut r, mut k, events, mut damaged)?
     let changed = DesktopServices.tick(mut r, events, mut poller)
-    if changed { apply_layout_config(mut r.layout, r.config.layout)?; reflow(mut r)? }
+    if changed { apply_layout_config(mut r.layout, r.config.layout)?; reload_colors(mut r); reflow(mut r)? }
     for event in r.c.take_desktop_events() { r.desktop_event(event, mut poller, raw) }
     for surface in damaged.keys_view() {
         if damaged.get_view(surface) is .Some(rects) { upload_damage(mut r, surface, rects.view_of())? }
@@ -1071,6 +1089,7 @@ priv fn virtual_scene(r: BleedRuntime, output_id: OutputId, redaction: Option<Bl
         windows.push(WindowRenderMeta { win_id: w.id, world_id: WorldId { raw: 1 }, buffer_id: w.buffer, block_out: w.blocked.clone() })
     }
     let hud_banners: Vec<HudBannerSpec> = []
+    if r.color_error is .Some(err) { hud_banners.push(err.clone()) }
     if r.shader_error is .Some(err) { hud_banners.push(err.clone()) }
     if r.config_error is .Some(banner) { hud_banners.push(banner.clone()) }
     if r.keys.active_submap is .Some(name) {
@@ -1281,7 +1300,7 @@ priv fn capture_draws(r: BleedRuntime, target: ControlShotTarget) -> OutputDrawL
     }
 }
 
-priv fn BleedRuntime.shot(mut r: BleedRuntime, target: ControlShotTarget, format: str) -> ControlShotOutput
+priv fn runtime_shot(mut r: BleedRuntime, target: ControlShotTarget, format: str) -> ControlShotOutput
     needs { Renderer, BleedVk } fails { ControlError } {
     if format != "png" && format != "rgba8" { fail .InvalidParams { detail: "expected png or rgba8" } }
     let draws = capture_draws(r, target)?
@@ -1319,7 +1338,7 @@ priv fn BleedRuntime.call(mut r: BleedRuntime, mut k: KmsRuntime, req: jsonrpc.R
         "actions" => jsonrpc.encode_result_into(req.id, bleed_action_specs(), mut out),
         "action" => {
             let p: ControlActionParams = control_params(req)?
-            jsonrpc.encode_result_into(req.id, r.action(p.action, p.dry_run, false)?, mut out)
+            jsonrpc.encode_result_into(req.id, runtime_action(mut r, p.action, p.dry_run, false)?, mut out)
         }
         "dpms" => {
             kms_power(mut k, mut r.layout, control_params(req)?, r.now / 1_000_000)?
@@ -1329,7 +1348,7 @@ priv fn BleedRuntime.call(mut r: BleedRuntime, mut k: KmsRuntime, req: jsonrpc.R
             let p: ControlShotParams = control_params(req)?
             p.target = agent_capture(mut r, p.target)?
             kms_require_composition(mut k)
-            jsonrpc.encode_result_into(req.id, r.shot(p.target, p.format)?, mut out)
+            jsonrpc.encode_result_into(req.id, runtime_shot(mut r, p.target, p.format)?, mut out)
         }
         _ => jsonrpc.encode_error_into(req.id, jsonrpc.RpcError.method_not_found_name(req.method), mut out),
     }
@@ -1492,8 +1511,10 @@ priv fn start_runtime(cfg: RuntimeConfig, handle: RendererHandle, mut poller: st
     let satellites = Vec.new_linear<XwaylandSupervisor>()
     errdefer Vec.drain_with(move satellites) { move x => close_x11(move x, mut poller) }
     DesktopServices.listen(worlds, mut satellites, mut poller)?
-    BleedRuntime { gpu_raw: handle.raw(), c, watchers, agents, agent_base: cfg.outputs.to_u64() + 1, satellites, children: Vec.new_linear<std.sys.IoChild>(), worlds, config, renderer, layout, device_name,
+    let r = BleedRuntime { gpu_raw: handle.raw(), c, watchers, agents, agent_base: cfg.outputs.to_u64() + 1, satellites, children: Vec.new_linear<std.sys.IoChild>(), worlds, config, renderer, layout, device_name,
         zoom: CameraZoomTrack.at_rest(spring, 1.0) }
+    reload_colors(mut r)
+    move r
 }
 
 /// Display owns the CRTC operations. These hooks supply the seat, clock and
@@ -2012,4 +2033,55 @@ priv fn portal_ticks(mut r: BleedRuntime) needs { bwl.SocketIo } {
         r.c.notify_vblank(bwl.WorldId { raw: p.world_id },time)
         if portal_window(r,p) is .Some(w) && (p.cached_id.is_none() || w.damage_seq != p.cached_seq || p.cached_window != .Some(w.id)) { r.dirty = true }
     }
+}
+
+priv fn output_name(layout: LayoutState, id: OutputId) -> Option<str> {
+    for o in layout.outputs { if o.id == id { return .Some(o.name.clone()) } }
+    .None
+}
+
+priv fn publish_color(mut r: BleedRuntime, id: OutputId, move desc: ColorDesc) needs { bwl.SocketIo } {
+    if r.output_colors.get_view(id) is .Some(previous) && previous == desc { return }
+    r.c.set_output_color_desc(HUMAN, id.raw.to_u32(), to_bwl_color_desc(desc))
+    r.output_colors.insert(id, move desc)
+    r.dirty = true
+}
+
+priv fn refresh_output_color(mut r: BleedRuntime, id: OutputId) needs { bwl.SocketIo } {
+    let .Some(name) = output_name(r.layout, id) else { return }
+    let cfg = output_config(r.config.outputs, name)
+    let caps = ConnectorColorCaps {}
+    for c in r.connectors { if c.name == name { caps = c.color_caps } }
+    let hdr = !r.rejected_modes.contains(id) && (r.hdr_overrides.lookup(id) ?? cfg.hdr)
+    let desc = resolve_color(cfg, caps, hdr, r.night_override ?? cfg.night_light_kelvin)
+    if r.rejected_modes.contains(id) { desc.bit_depth = 8 }
+    if r.output_profiles.get_view(name) is .Some(profile) {
+        desc.icc_matrix = profile.matrix
+        desc.icc_gamma = profile.gamma
+    }
+    publish_color(mut r, id, move desc)
+    r.dirty = true
+}
+
+priv fn refresh_colors(mut r: BleedRuntime) needs { bwl.SocketIo } {
+    let ids = [o.id for o in r.layout.outputs if o.connected]
+    for id in ids { refresh_output_color(mut r, id) }
+}
+
+priv fn reload_colors(mut r: BleedRuntime) needs { bwl.SocketIo, std.sys.Fs } {
+    r.color_error = .None
+    r.rejected_modes = Set.new()
+    r.hdr_overrides = Map.new()
+    r.night_override = .None
+    let profiles: Map<str, OutputProfile> = Map.new()
+    for cfg in r.config.outputs {
+        let .Some(path) = cfg.icc_profile else { continue }
+        if (try load_output_profile(path)) is .Ok(profile) { profiles.insert(cfg.name.clone(), profile) }
+        else {
+            r.color_error = .Some(config_banner("Cannot load ICC profile: $path"))
+            if r.output_profiles.get_view(cfg.name) is .Some(previous) { profiles.insert(cfg.name.clone(), previous.to_owned()) }
+        }
+    }
+    r.output_profiles = move profiles
+    refresh_colors(mut r)
 }

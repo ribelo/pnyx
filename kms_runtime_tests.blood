@@ -637,3 +637,115 @@ test "M14 KMS suspended and discarded feedback for a minimized Human client" {
         }
     } }
 }
+
+// Keep the runtime and Vulkan submission real, replacing only the DRM leaves.
+// A framebuffer id records its fourcc; a real commit must consume the exact
+// format checked by the previous TEST_ONLY on that CRTC.
+priv layer Display.MixedRig(reject: bool): Display needs { Display } {
+    let tested: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    fn enumerate_connectors(device: DrmDevice, gpu_id: GpuIdentity) -> Vec<ConnectorState> {
+        let dp = kms_test_monitor(true)
+        dp.color_caps = ConnectorColorCaps { hdr_capable: true, has_hdr_metadata: true, has_colorspace: true,
+            pq_capable: true, bt2020_capable: true, bt2020_rgb_enum: 9, edid_max_nits: 418, edid_min_nits_x10000: 800,
+            gamma_lut_size: 1024, vrr_capable: true, has_vrr_enabled: true }
+        dp.format_modifiers = [FormatModifiers { fourcc: AB30, modifiers: [22] }, FormatModifiers { fourcc: AB4H, modifiers: [23] }]
+        let hdmi = kms_test_monitor(false)
+        hdmi.color_caps = ConnectorColorCaps { gamma_lut_size: 1024 }
+        [dp, hdmi]
+    }
+    fn commit_crtc(device: DrmDevice, commit: ScanoutCommit) -> CommitOutcome fails { DisplayError } {
+        if commit.crtc_id == 83 && commit.mode.is_some() {
+            if commit.hdr_metadata is .Some(m) {
+                assert commit.fb_id == AB30 || commit.fb_id == AB4H
+                assert m.eotf == 2 && m.max_luminance == 418 && m.min_luminance == 800 && m.max_fall == 203
+                assert commit.colorspace == .Some(9) && commit.vrr_enabled == .Some(true) && !commit.clear_hdr
+                if reject { assert commit.test_only; tested.store(1, .Release); fail .ModesetFailed }
+            } else {
+                assert commit.fb_id == bwl.DRM_FORMAT_XRGB8888 && commit.clear_hdr && commit.colorspace == .Some(0)
+                if reject { assert commit.vrr_enabled == .Some(false) && tested.load(.Acquire) != 0 }
+            }
+            if commit.test_only { tested.store(commit.fb_id.to_u64(), .Release) }
+            else { assert tested.load(.Acquire) == commit.fb_id.to_u64(); tested.store(2, .Release) }
+        }
+        if commit.crtc_id == 64 { assert commit.fb_id == bwl.DRM_FORMAT_XRGB8888 && commit.hdr_metadata.is_none() }
+        CommitOutcome { out_fence_fd: -1, pageflip_seq: 1 }
+    }
+    ..
+}
+
+priv layer KmsIo.MixedRig: KmsIo needs { KmsIo, BleedVk } {
+    fn target(fd: i32, id: u64, mode: DisplayMode, connector: ConnectorState) -> u32 {
+        if connector.fourcc == AB30 { assert connector.scanout_modifiers == [22] }
+        if connector.fourcc == AB4H { assert connector.scanout_modifiers == [23] }
+        connector.fourcc
+    }
+    fn close(fd: i32) { if fd >= 0 { BleedVk.close_fd(fd) } }
+    ..
+}
+
+priv layer KmsColorIo.MixedRig: KmsColorIo {
+    fn set_gamma_lut(fd: i32, crtc: u32, entries: [GammaLutEntry]) {
+        if entries.is_empty() { assert crtc == 83 }
+        else { assert entries.len() == 1024 && entries[1023].blue < entries[1023].red }
+    }
+    fn cursor(mut h: KmsHead, raw: u64, fd: i32, mut renderer: RendererState) fails { RendererError } {
+        let draws = kms_test_scene(h.mode).draws
+        draw_plane_cursor(mut draws, h.color)?
+        let code = draws.rects[0].rgba8 >> 24
+        if h.color.transfer == .Pq {
+            let nits = eotf(.Pq, code.to_f64() / 255.0) * 10000.0
+            assert nits > 190.0 && nits <= h.color.sdr_white_nits.to_f64()
+        } else { assert code == 255 }
+        h.cursor = .Some(CursorCommit { fb_id: code, x: 0, y: 0, width: 256, height: 256 })
+    }
+}
+
+@timeout(secs: 60)
+test "M12 dual KMS TEST_ONLY, AB30 and AB4H, PQ cursor and validated XR24 recovery" {
+    provide { std.Unsafe } { provide { std.sys.Host, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Cached } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+            for reject in [false, true] {
+                provide { Display.MixedRig(reject), KmsIo.MixedRig, KmsColorIo.MixedRig } {
+                    let dir = service_dir()?
+                    defer { std.sys.Fs.remove_tree(dir) ?? () }
+                    let rig = open_rig(handle, dir, """
+                        [[output]]
+                        name='DP-4'
+                        hdr=true
+                        vrr='on'
+                        night_light_kelvin=4000
+                        [[output]]
+                        name='HDMI-A-2'
+                        night_light_kelvin=4000
+                        """, true)?
+                    defer close_rig(move rig)
+                    kms_redraw_heads(mut rig.k, mut rig.r, rig.raw)?
+                    assert rig.k.heads[1].front == bwl.DRM_FORMAT_XRGB8888 && rig.k.heads[1].gamma_kelvin == 4000
+                    assert rig.k.heads[1].color.night_light_kelvin == 6500
+                    if reject {
+                        assert rig.k.heads[0].front == 0 && rig.r.color_error.is_some()
+                        assert rig.r.c.output_color_desc(HUMAN, 1).transfer == .Srgb
+                        assert rig.r.output_colors.get(DESKTOP)?.bit_depth == 8
+                    } else {
+                        assert rig.k.heads[0].front == AB30
+                        assert rig.k.heads[0].gamma_kelvin == 6500 && rig.k.heads[0].color.night_light_kelvin == 4000
+                        assert rig.r.c.output_color_desc(HUMAN, 1).transfer == .St2084Pq
+                        rig.r.config.outputs[0].bit_depth = 16
+                        refresh_colors(mut rig.r)
+                        rig.r.now += 30_000_000
+                        kms_redraw_heads(mut rig.k, mut rig.r, rig.raw)?
+                        assert rig.k.heads[0].front == AB4H
+                        rig.r.config.outputs[0].bit_depth = 8
+                        let _ = runtime_action(mut rig.r, .SetOutputHdr { output_id: 1, enabled: false }, false, false)?
+                    }
+                    rig.r.now += 30_000_000
+                    kms_redraw_heads(mut rig.k, mut rig.r, rig.raw)?
+                    assert rig.k.heads[0].front == bwl.DRM_FORMAT_XRGB8888
+                    assert rig.k.heads[0].gamma_kelvin == 4000 && rig.k.heads[0].cursor is .Some(c) && c.fb_id == 255
+                }
+            }
+        }
+    } }
+}
