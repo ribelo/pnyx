@@ -716,6 +716,16 @@ priv fn check_float_rehome(handle: RendererHandle, kms: bool, robot_floats: bool
         select_human(mut rig.r, secret)?
         assert rig.r.focus == .Some(secret) && (try window_path(rig.r.layout, shown)).is_ok()
 
+        let .Some(owner) = agent_client(rig.r, secret) else { assert false; return }
+        for step in [BleedAction.Takeover, .Release] {
+            let held = rig.r.agents.controller.state.is_client_locked(owner)
+            let preview = rig.ask("action", std.json.encode(ControlActionParams { action: step.clone(), dry_run: true }))?
+            assert rig.r.agents.controller.state.is_client_locked(owner) == held && preview.contains(r#""changed":true"#)
+            let committed = rig.ask("action", std.json.encode(ControlActionParams { action: step.clone() }))?
+            assert preview.replace(r#""dry_run":true"#, r#""dry_run":false"#) == committed
+            assert rig.r.agents.controller.state.is_client_locked(owner) != held
+        }
+
         // An Agent window visits. The focus goes back to the float, not to the tile.
         let _ = rehome_transition(mut rig.r, robot, .Some(1), false)?
         assert rig.r.focus == .Some(robot) && floats_now(rig.r, robot) == robot_floats
@@ -818,8 +828,8 @@ test "Live TOML reload adds and removes Agent Worlds while agents stay enabled" 
             defer std.sys.Net.close_quiet(move fd)
             assert rig.listen(fd, 200)?.contains("\"principal_world_id\":2")
             // Both Worlds are a step away on the workspace strip.
-            for world in [2u64, 3u64] { assert agent_workspace(mut rig.r, .WorkspaceNext) && rig.r.agents.peek == .Some(world) }
-            assert agent_workspace(mut rig.r, .WorkspacePrev) && rig.r.agents.peek == .Some(2)
+            for world in [2u64, 3u64] { assert agent_workspace(mut rig.r, .WorkspaceNext, false) == .Some(true) && rig.r.agents.peek == .Some(world) }
+            assert agent_workspace(mut rig.r, .WorkspacePrev, false) == .Some(true) && rig.r.agents.peek == .Some(2)
 
             // A World that comes back finds its durable approval.
             rig.r.agents.queue.changed = true
@@ -855,6 +865,65 @@ test "startup refuses the host session's socket among TOML agent worlds" {
             }
             close_rig(move rig)
             assert false
+        }
+    } }
+}
+
+@timeout(secs: 60)
+test "live agent actions preflight human verbs before grants and never ask on preview" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+            let dir = service_dir()?
+            defer { std.sys.Fs.remove_tree(dir) ?? () }
+            let rig = open_rig(handle, dir, "[agents]\nenabled = true\nworlds = ['a']\ndefault_policy = 'allow'\n[submaps.resize]\nH = 'focus-next'\n", false)?
+            defer close_rig(move rig)
+            let forbidden: Vec<BleedAction> = [.RunScript { source: "unused" }, .ResolvePermission { decision: .AllowAlways },
+                .Takeover, .Release, .SwitchVt { vt: 2 }, .EnterSubmap { name: "resize" }, .ExitSubmap]
+            for verb in forbidden {
+                for action in [verb.clone(), .Chain { actions: [.ToggleOverview, .Chain { actions: [verb.clone()] }] }] {
+                    let fd = control_send("$dir/a.ctl", "action", std.json.encode(ControlActionParams { action: action.clone() }))?
+                    defer std.sys.Net.close_quiet(move fd)
+                    assert rig.listen(fd, 200)?.contains("human control required")
+                }
+            }
+            assert rig.r.agents.queue.pending.is_empty() && !rig.r.overview && rig.r.pending_vt.is_none()
+            rig.r.config.agents.policy_table.human_mutation = .Ask
+            let start = rig.r.agents.queue.next
+            for dry_run in [true, false] {
+                let fd = control_send("$dir/a.ctl", "action", std.json.encode(ControlActionParams { action: .ToggleOverview, dry_run }))?
+                defer std.sys.Net.close_quiet(move fd)
+                let reply = rig.listen(fd, 200)?
+                if dry_run {
+                    assert reply.contains("permission required") && rig.r.agents.queue.pending.is_empty() && rig.r.agents.queue.next == start
+                } else { assert rig.r.agents.queue.pending.len() == 1 }
+            }
+            let mixed: BleedAction = .Chain { actions: [.ZoomIn, .Chain { actions: [.Takeover] }] }
+            let mixed_fd = control_send("$dir/a.ctl", "action", std.json.encode(ControlActionParams { action: mixed }))?
+            defer std.sys.Net.close_quiet(move mixed_fd)
+            assert rig.listen(mixed_fd, 200)?.contains("human control required") && rig.r.agents.queue.pending.len() == 1
+            let grant = rig.r.agents.queue.pending[0].request.clone()
+            rig.r.agents.queue.grants.push(grant)
+            let resolve = control_send("$dir/a.ctl", "action", std.json.encode(ControlActionParams { action: .ResolvePermission { decision: .AllowAlways } }))?
+            defer std.sys.Net.close_quiet(move resolve)
+            assert rig.listen(resolve, 200)?.contains("human control required") && rig.r.agents.queue.pending.len() == 1
+            for action in [BleedAction.ToggleOverview, .Spawn { world_id: 2, argv: ["foot"] }, .ResolvePermission { decision: .AllowAlways }] {
+                let fd = control_send("$dir/a.ctl", "action", std.json.encode(ControlActionParams { action: action.clone(), dry_run: true }))?
+                defer std.sys.Net.close_quiet(move fd)
+                let reply = rig.listen(fd, 200)?
+                if action is .ResolvePermission { .. } { assert reply.contains("human control required") }
+                else { assert reply.contains(r#""dry_run":true"#) }
+                assert rig.r.agents.queue.pending.len() == 1 && !rig.r.overview
+            }
+            for step in [BleedAction.EnterSubmap { name: "resize" }, .ExitSubmap, .WorkspaceNext, .WorkspacePrev] {
+                let peek = rig.r.agents.peek
+                let mode = rig.r.keys.active_submap.clone()
+                let preview = rig.ask("action", std.json.encode(ControlActionParams { action: step.clone(), dry_run: true }))?
+                assert peek == rig.r.agents.peek && mode == rig.r.keys.active_submap && preview.contains(r#""changed":true"#)
+                let committed = rig.ask("action", std.json.encode(ControlActionParams { action: step.clone() }))?
+                assert preview.replace(r#""dry_run":true"#, r#""dry_run":false"#) == committed
+            }
         }
     } }
 }

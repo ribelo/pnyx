@@ -38,13 +38,22 @@ pub enum BleedAction {
     Chain { actions: Vec<BleedAction> }
 }
 
+priv fn permission_wire_name(reply: PermissionReply) -> str {
+    match reply {
+        .AllowOnce => "AllowOnce",
+        .AllowSession => "AllowSession",
+        .AllowAlways => "AllowAlways",
+        .Deny => "Deny",
+    }
+}
+
 impl std.Json for PermissionReply {
-    fn to_json(v: Self, mut out: [u8], mut at: u64) { std.Json.to_json("$v", mut out, mut at) }
+    fn to_json(v: Self, mut out: [u8], mut at: u64) { std.Json.to_json(permission_wire_name(v), mut out, mut at) }
     fn from_json(b: [u8], mut at: u64) -> Self fails { std.json.Bad } { std.Json.from_json_at(b, mut at, 0)? }
     fn from_json_at(b: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
         let name: str = std.Json.from_json_at(b, mut at, depth)?
         for reply in [PermissionReply.AllowOnce, .AllowSession, .AllowAlways, .Deny] {
-            if "$reply" == name { return reply }
+            if permission_wire_name(reply) == name { return reply }
         }
         fail std.json.Bad { at, expected: "PermissionReply", found: .Str }
     }
@@ -69,11 +78,30 @@ pub struct ActionArgs {
     @std.Json(rename: "additionalProperties") pub additional: bool = false
 }
 
+/// A named anchor lets the same recursive choice stand alone in Chain.args_schema
+/// or live under the MCP envelope without a path back to a particular parent.
+@derive(std.Json)
+pub struct ActionItems {
+    @std.Json(rename: "type", omit_empty) pub kind: Option<str> = .None
+    @std.Json(rename: r"$ref", omit_empty) pub reference: Option<str> = .None
+    @std.Json(rename: r"$anchor", omit_empty) pub anchor: Option<str> = .None
+    @std.Json(rename: "oneOf", omit_empty) pub choices: Vec<ActionChoice> = []
+}
+
+@derive(std.Json)
+pub struct ActionChoice {
+    @std.Json(rename: "type") pub kind: str
+    @std.Json(rename: "const", omit_empty) pub literal: Option<str> = .None
+    @std.Json(omit_empty) pub properties: Map<str, ActionArgs> = Map.new()
+    @std.Json(omit_empty) pub required: Vec<str> = []
+    @std.Json(rename: "additionalProperties", omit_empty) pub additional: Option<bool> = .None
+}
+
 @derive(std.Json)
 pub struct ActionArg {
     @std.Json(rename: "type") pub kind: str
     @std.Json(rename: "enum", omit_empty) pub values: Vec<str> = []
-    @std.Json(omit_empty) pub items: Option<Map<str, str>> = .None
+    @std.Json(omit_empty) pub items: Option<ActionItems> = .None
     @std.Json(rename: "minItems", omit_empty) pub min_items: Option<u64> = .None
     @std.Json(omit_empty) pub minimum: Option<u64> = .None
     @std.Json(omit_empty) pub maximum: Option<u64> = .None
@@ -87,17 +115,17 @@ priv fn spec(name: str, bind: str, category: str, undoable: bool, description: s
         schema.required.push(arg.clone())
         let field = match arg {
             "argv" | "actions" => {
-                let items: Map<str, str> = Map.new()
+                let items = ActionItems {}
                 if arg == "argv" {
-                    items.insert("type", "string")
-                    schema.properties.insert("world_id", ActionArg { kind: "integer", minimum: .Some(0), fallback: .Some(1) })
-                } else { items.insert(r"$ref", "#/properties/action") }
+                    items.kind = .Some("string")
+                    schema.properties.insert("world_id", ActionArg { kind: "integer", minimum: .Some(1), fallback: .Some(1) })
+                } else { items.reference = .Some("#bleedAction") }
                 ActionArg { kind: "array", items: .Some(items), min_items: .Some(1) }
             }
             "decision" => ActionArg { kind: "string", values: ["AllowOnce", "AllowSession", "AllowAlways", "Deny"] },
             "factor" => ActionArg { kind: "number", above: .Some(0), maximum: .Some(64) },
             "vt" => ActionArg { kind: "integer", minimum: .Some(1), maximum: .Some(4294967295) },
-            "output_id" => ActionArg { kind: "integer", minimum: .Some(0) },
+            "output_id" => ActionArg { kind: "integer", minimum: .Some(1) },
             _ => ActionArg { kind: "string" },
         }
         schema.properties.insert(arg.clone(), move field)
@@ -179,7 +207,30 @@ priv fn action_examples() -> Vec<BleedAction> {
     ]
 }
 
-pub fn bleed_action_specs() -> Vec<ActionSpec> { [action_spec(a) for a in action_examples()] }
+priv fn action_items() -> ActionItems {
+    let items = ActionItems { anchor: .Some("bleedAction") }
+    for action in action_examples() {
+        let meta = action_spec(action)
+        if meta.args_schema.required.is_empty() {
+            items.choices.push(ActionChoice { kind: "string", literal: .Some(meta.name.clone()) })
+        } else {
+            let choice = ActionChoice { kind: "object", required: [meta.name.clone()], additional: .Some(false) }
+            choice.properties.insert(meta.name.clone(), meta.args_schema.clone())
+            items.choices.push(move choice)
+        }
+    }
+    items
+}
+
+pub fn bleed_action_specs() -> Vec<ActionSpec> {
+    let specs = [action_spec(a) for a in action_examples()]
+    for meta in mut specs {
+        if meta.name == "Chain" {
+            meta.args_schema.properties.insert("actions", ActionArg { kind: "array", items: .Some(action_items()), min_items: .Some(1) })
+        }
+    }
+    specs
+}
 
 @derive(std.Eq)
 pub struct DeskSnapshot {
@@ -248,6 +299,11 @@ pub fn rebase_desk(snapshot: DeskSnapshot, live: DeskSnapshot) -> DeskSnapshot {
             if snapshot.layout.outputs.find({ saved => saved.id == o.id && saved.connected && o.connected }) is .Some(saved) {
                 o.workspaces = saved.workspaces.clone()
                 o.active_workspace = saved.active_workspace
+                // A lent workspace may already have returned to its original output.
+                let output = o.id
+                o.workspaces.retain { ws => !(live.layout.outputs.any { other => other.id != output && workspace_index(other, ws.id).is_some() }) }
+                if o.workspaces.is_empty() { o.active_workspace = 0 }
+                else { o.active_workspace = std.num.min(o.active_workspace, o.workspaces.len() - 1) }
             } else {
                 for ws in mut o.workspaces { ws.columns.clear(); ws.focused_column = .None }
             }
@@ -275,30 +331,34 @@ pub fn rebase_desk(snapshot: DeskSnapshot, live: DeskSnapshot) -> DeskSnapshot {
         if o.workspaces.is_empty() { continue }
         let .Some(home) = d.layout.outputs.find_index({ dst => dst.id == o.id }) else { continue }
         for ws in o.workspaces {
-            for col in ws.columns {
-                for w in col.windows {
-                    if kept.contains(w.win_id) { continue }
-                    let j = d.layout.outputs[home].workspaces.find_index { place => place.id == ws.id }
-                    if j.is_none() {
-                        j = .Some(d.layout.outputs[home].workspaces.len())
-                        let id = ws.id
-                        if workspace_home(d.layout, id).is_some() {
-                            id = WorkspaceId { raw: d.layout.next_workspace }
-                            d.layout.next_workspace += 1
-                        }
-                        d.layout.outputs[home].workspaces.push(WorkspaceState { id })
-                    }
-                    let at = j ?? 0
-                    let id = fresh_column(mut d.layout)
-                    let tile = w.clone()
-                    if tile.saved_placement is .Some(original) {
-                        let saved = original
-                        saved.workspace_id = d.layout.outputs[home].workspaces[at].id
-                        tile.saved_placement = .Some(saved)
-                    }
-                    d.layout.outputs[home].workspaces[at].columns.push(ColumnState { id, width_spec: col.width_spec, windows: [tile] })
-                    if d.layout.outputs[home].workspaces[at].focused_column.is_none() { d.layout.outputs[home].workspaces[at].focused_column = .Some(0) }
+            let dest = workspace_index(d.layout.outputs[home], ws.id)
+            let inserted = false
+            for index in 0..ws.columns.len() {
+                let col: view ColumnState = ws.columns[index]
+                if !(col.windows.any { tile => !kept.contains(tile.win_id) }) { continue }
+                if dest.is_none() {
+                    dest = .Some(d.layout.outputs[home].workspaces.len())
+                    d.layout.outputs[home].workspaces.push(WorkspaceState { id: ws.id, camera_main_px: ws.camera_main_px })
                 }
+                let at = dest ?? 0
+                let group = col.to_owned()
+                group.windows.retain { tile => !kept.contains(tile.win_id) }
+                let before = 0u64
+                for slot in 0..col.focused_slot { if !kept.contains(col.windows[slot].win_id) { before += 1 } }
+                group.focused_slot = std.num.min(before, group.windows.len() - 1)
+                if d.layout.outputs.any({ head => head.workspaces.any { place => place.columns.any { c => c.id == col.id } } }) {
+                    group.id = fresh_column(mut d.layout)
+                }
+                let pos = std.num.min(index, d.layout.outputs[home].workspaces[at].columns.len())
+                layout_insert_at(mut d.layout.outputs[home].workspaces[at].columns, pos, move group)
+                inserted = true
+            }
+            if inserted && dest is .Some(at) {
+                let focus = ws.focused_column ?? 0
+                let columns: view Vec<ColumnState> = d.layout.outputs[home].workspaces[at].columns
+                let target = ws.columns[focus].windows[ws.columns[focus].focused_slot].win_id
+                let mapped = columns.find_index { c => c.windows.any { tile => tile.win_id == target } }
+                d.layout.outputs[home].workspaces[at].focused_column = .Some(mapped ?? std.num.min(focus, columns.len() - 1))
             }
         }
         compact_workspaces(mut d.layout, home)
@@ -333,6 +393,12 @@ priv fn push_desk(mut entries: Vec<DeskSnapshot>, capacity: u64, desk: DeskSnaps
     if capacity == 0 { return }
     if entries.len() >= capacity { entries.drop_front(entries.len() - capacity + 1) }
     entries.push(desk.clone())
+}
+
+priv fn record_desk_group(mut ring: DeskUndoRing, start: DeskSnapshot, end: DeskSnapshot) {
+    if start == end { return }
+    push_desk(mut ring.past, ring.capacity, start)
+    ring.future.clear()
 }
 
 priv fn reduce_desk(mut d: DeskSnapshot, mut ring: DeskUndoRing, a: BleedAction) fails { LayoutError } {
@@ -383,7 +449,21 @@ priv fn reduce_desk(mut d: DeskSnapshot, mut ring: DeskUndoRing, a: BleedAction)
             if ring.named_scenes.get_view(name) is .Some(saved) { d = rebase_desk(saved, d) }
             return
         }
-        .Chain { actions } => { for step in actions { reduce_desk(mut d, mut ring, step)? }; return }
+        .Chain { actions } => {
+            // A history operation closes the preceding group and starts a fresh branch point.
+            let steps: Vec<BleedAction> = []
+            for item in actions { flatten_bind(item, mut steps) }
+            let start = d.clone()
+            for step in steps {
+                if step is .LayoutUndo || step is .LayoutRedo {
+                    record_desk_group(mut ring, start, d)
+                    reduce_desk(mut d, mut ring, step)?
+                    start = d.clone()
+                } else { reduce_desk(mut d, mut ring, step)? }
+            }
+            record_desk_group(mut ring, start, d)
+            return
+        }
         .ToggleOverview | .CloseWindow | .ZoomIn | .ZoomOut | .ZoomReset | .ZoomSet { .. } |
         .EnterSubmap { .. } | .ExitSubmap | .Emit { .. } | .Takeover | .Release | .ResolvePermission { .. } |
         .Spawn { .. } | .RunScript { .. } | .SwitchVt { .. } => return,
@@ -405,7 +485,7 @@ pub fn apply_desk_action(mut desk: DeskSnapshot, mut ring: DeskUndoRing, action:
     if !dry_run {
         if staged { ring = move history }
         if changed {
-            if !(action is .LayoutUndo || action is .LayoutRedo) {
+            if !(action is .LayoutUndo || action is .LayoutRedo || action is .Chain { .. }) {
                 push_desk(mut ring.past, ring.capacity, desk)
                 ring.future.clear()
             }

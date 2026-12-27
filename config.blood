@@ -349,21 +349,54 @@ priv fn config_chord(text: str, path: str) -> KeyChord fails { ConfigError } {
     KeyChord { mods: ModMask { bits }, key }
 }
 
+priv fn action_id(value: toml.Value, path: str) -> u64 fails { ConfigError } {
+    if value is .Int(v) && v > 0 { return v.to_u64() }
+    if value is .Str(raw) { let id = std.num.parse_u64(raw.trim()) ?? 0; if id > 0 { return id } }
+    fail config_problem(path, "expected a positive integer")
+}
+
 priv fn config_command(tag: str, value: toml.Value, path: str) -> BleedAction fails { ConfigError } {
-    match tag.replace("_", "-") {
+    let command = tag.replace("_", "-")
+    if value is .Table(entries) {
+        if command == "spawn" {
+            let world_id = 1u64
+            for e in entries {
+                match e.key {
+                    "world_id" => world_id = action_id(e.value, path)?,
+                    "argv" => (),
+                    _ => fail unknown_field(path),
+                }
+            }
+            let .Some(args) = value.get("argv") else { fail config_problem(path, "spawn needs argv") }
+            let .Spawn { argv, .. } = config_command("spawn", args, path)? else { fail config_problem(path, "invalid argv") }
+            return .Spawn { world_id, argv }
+        }
+        let field = match command {
+            "move-column-to-output" => "output_id",
+            "switch-vt" => "vt",
+            "zoom-set" => "factor",
+            "resolve-permission" => "decision",
+            _ => fail config_problem(path, "unexpected argument table"),
+        }
+        if entries.len() != 1 || entries[0].key != field { fail config_problem(path, "expected $field") }
+        return config_command(command, entries[0].value, path)?
+    }
+    match command {
         "emit" => .Emit { name: config_name(value, path)? },
         "save-scene" => .SaveScene { name: config_name(value, path)? },
         "restore-scene" => .RestoreScene { name: config_name(value, path)? },
         "move-column-to-output" | "switch-vt" => {
-            let id = std.num.parse_u64(config_name(value, path)?) catch { _ => fail config_problem(path, "expected an integer") }
-            if tag.replace("_", "-") == "switch-vt" {
-                if id == 0 || id > 4294967295 { fail config_problem(path, "invalid VT") }
+            let id = action_id(value, path)?
+            if command == "switch-vt" {
+                if id > 4294967295 { fail config_problem(path, "invalid VT") }
                 return .SwitchVt { vt: id.to_u32() }
             }
             .MoveColumnToOutput { output_id: id }
         },
         "zoom-set" => {
-            let factor = std.num.parse_f64(config_name(value, path)?) catch { _ => fail config_problem(path, "expected a number") }
+            let factor = if value is .Str(raw) {
+                std.num.parse_f64(raw.trim()) catch { _ => fail config_problem(path, "expected a number") }
+            } else { config_number(value, path)? }
             if !(factor > 0.0 && factor <= 64.0) { fail config_problem(path, "invalid zoom factor") }
             .ZoomSet { factor: factor.to_f32() }
         },
@@ -382,10 +415,10 @@ priv fn config_command(tag: str, value: toml.Value, path: str) -> BleedAction fa
         },
         "resolve-permission" => {
             let decision: PermissionReply = match config_name(value, path)?.replace("_", "-") {
-                "allow-once" => .AllowOnce,
-                "allow-session" => .AllowSession,
-                "allow-always" => .AllowAlways,
-                "deny" => .Deny,
+                "allow-once" | "AllowOnce" => .AllowOnce,
+                "allow-session" | "AllowSession" => .AllowSession,
+                "allow-always" | "AllowAlways" => .AllowAlways,
+                "deny" | "Deny" => .Deny,
                 _ => fail config_problem(path, "expected allow-once, allow-session, allow-always or deny"),
             }
             .ResolvePermission { decision }

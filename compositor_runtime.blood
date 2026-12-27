@@ -212,6 +212,7 @@ priv fn reflow(mut r: BleedRuntime) needs { bwl.SocketIo } fails { LayoutError }
     if focused != r.focus {
         release_signals(mut r.keys, .None)
         flush_router(mut r)
+        r.keys.focus_changed(focused)
         r.focus = focused
         r.on_demand_layer = .None
         focus_keyboard(mut r)
@@ -469,18 +470,39 @@ priv fn BleedRuntime.action(mut r: BleedRuntime, action: BleedAction, dry_run: b
     let result = ControlActionResult { dry_run, overview: r.overview, zoom: r.factor }
     let steps: Vec<BleedAction> = []
     flatten_bind(action, mut steps)
+    check_action_principal(r.agents.caller, steps)?
     if steps.is_empty() { fail .InvalidParams { detail: "empty chain" } }
     for step in steps {
         view_step(mut result, step)?
         if step is .Spawn { world_id, .. } && !(r.worlds.any { w => w.world_id == world_id }) { fail .UnknownWorld { world_id } }
         if step is .SwitchVt { .. } && !r.kms_mode { fail .InvalidParams { detail: "no hardware seat" } }
     }
-    if !dry_run && agent_workspace(mut r, action) { result.changed = true; return result }
+    if agent_workspace(mut r, action, dry_run) is .Some(changed) {
+        result.changed = changed
+        preview_tiles(mut result, DeskSnapshot { layout: r.layout.clone(), floats: r.floats.clone(), focus: r.focus })
+        return result
+    }
     let outcome = runtime_desk(mut r, action, dry_run)
     if outcome.error is .Some(e) { fail .BackendFailed { detail: "$e" } }
     result.changed = outcome.changed || result.overview != r.overview || result.zoom != r.factor
     preview_tiles(mut result, outcome.desk)
+    let mode = r.keys.active_submap.clone()
+    let takeover: Option<bool> = .None
+    for step in steps {
+        match step {
+            .Takeover | .Release if !r.keys.locked && outcome.desk.focus.is_some() => takeover = .Some(step is .Takeover),
+            .EnterSubmap { name } => if !key_owned && !r.keys.locked && (r.config.submaps.any { m => m.name == name }) { mode = .Some(name.clone()) },
+            .ExitSubmap if !key_owned => mode = .None,
+            _ => (),
+        }
+    }
+    if takeover is .Some(human) && outcome.desk.focus is .Some(id) {
+        let .Some(client) = agent_client(r, id) else { fail .UnknownWindow { win_id: id.raw } }
+        if r.agents.controller.state.is_client_locked(client) != human { result.changed = true }
+    }
+    if mode != r.keys.active_submap { result.changed = true }
     if dry_run { return result }
+    if mode != r.keys.active_submap { r.keys.active_submap = move mode; r.keys.repeating = .None; r.dirty = true }
     if result.zoom != r.factor { r.factor = result.zoom; r.zoom.retarget(r.now, r.factor); r.dirty = true }
     if result.overview != r.overview { set_overview(mut r, result.overview) }
     for step in steps {
@@ -493,10 +515,6 @@ priv fn BleedRuntime.action(mut r: BleedRuntime, action: BleedAction, dry_run: b
             .Takeover | .Release => if !r.keys.locked && r.focus is .Some(id) {
                 let _ = rehome_transition(mut r, id, .None, step is .Takeover)?
             },
-            .EnterSubmap { name } => if !key_owned && !r.keys.locked && (r.config.submaps.any { m => m.name == name }) {
-                r.keys.active_submap = .Some(name.clone()); r.keys.repeating = .None; r.dirty = true
-            },
-            .ExitSubmap => if !key_owned { r.keys.active_submap = .None; r.keys.repeating = .None; r.dirty = true },
             .Emit { name } => if !key_owned {
                 record_event(mut r, .RouterSignal { name: name.clone(), pressed: true })
                 record_event(mut r, .RouterSignal { name: name.clone(), pressed: false })
@@ -768,6 +786,8 @@ priv fn output_config(configs: Vec<OutputConfig>, name: str) -> OutputConfig {
 
 priv fn dispatch_key(mut r: BleedRuntime, key: u32, phase: KeyPhase)
     needs { BleedHw, bwl.SocketIo, bwl.ScmSys, std.sys.Env, std.sys.Process } {
+    let target = agent_keyboard(r)
+    r.keys.focus_changed(target)
     let outcome = runtime_key(mut r, key, phase)
     flush_router(mut r)
     let extra = std.mem.take(mut r.keys.passthrough)

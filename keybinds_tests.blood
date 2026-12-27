@@ -175,3 +175,38 @@ test "holding a mode trigger cannot fire its namesake inside the mode or on the 
     assert engine.on_key(cfg, plain, "R", .Release) is .SwallowedRelease
     assert engine.on_key(cfg, plain, "M", .Press) is .Consumed { .. }
 }
+
+test "shared Emit signals release on the last key or a single reset" {
+    let cfg = parse_bleed_config("[binds]\nA = 'emit talk'\nB = 'emit talk'")?
+    let keys = KeyMachine.new()
+    for reset in [false, true] {
+        for key in ["A", "B"] { assert keys.on_key(cfg, ModMask {}, key, .Press) is .Consumed { .. } }
+        assert keys.drain_signals() == [ControlEvent.RouterSignal { name: "talk", pressed: true }]
+        if reset { keys.clear_transient() } else {
+            assert keys.on_key(cfg, ModMask {}, "A", .Release) is .SwallowedRelease && keys.drain_signals().is_empty()
+            assert keys.on_key(cfg, ModMask {}, "B", .Release) is .SwallowedRelease
+        }
+        assert keys.drain_signals() == [ControlEvent.RouterSignal { name: "talk", pressed: false }]
+    }
+}
+
+test "catchall repeats the physical key and cooldown swallows both edges" {
+    let cfg = parse_bleed_config("[binds]\nX = {action='focus-next', catchall=true, cooldown_ms=10}")?
+    let keys = KeyMachine.new()
+    assert keys.on_key(cfg, ModMask {}, "j", .Press) is .Consumed { .. }
+    keys.now_ms = 10
+    assert keys.on_key(cfg, ModMask {}, "j", .Repeat) is .Consumed { .. }
+    assert keys.on_key(cfg, ModMask {}, "J", .Release) is .SwallowedRelease && keys.repeating.is_none()
+    assert keys.on_key(cfg, ModMask {}, "j", .Press) is .SwallowedRelease
+    assert keys.on_key(cfg, ModMask {}, "j", .Release) is .SwallowedRelease
+    keys.now_ms = 20
+    assert keys.on_key(cfg, ModMask {}, "j", .Press) is .Consumed { .. }
+}
+
+test "forwarded releases cannot follow a change of keyboard target" {
+    let keys = KeyMachine.new()
+    keys.focus_changed(.Some(wid(1)))
+    assert keys.on_key(BleedConfig {}, ModMask {}, "Q", .Press) is .PassToClient
+    keys.focus_changed(.Some(wid(2)))
+    assert keys.on_key(BleedConfig {}, ModMask {}, "Q", .Release) is .SwallowedRelease
+}

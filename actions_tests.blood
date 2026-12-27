@@ -68,7 +68,7 @@ priv fn key_law(boundary: u64, fault: str) -> str {
     if boundary == 2 { keys.clear_transient() }
     let up = keys.on_key(cfg, ModMask { bits: MOD_SUPER }, "P", .Release)
     if !(up is .SwallowedRelease) || fault == "leak" { return "leak" }
-    if !(keys.on_key(cfg, plain, "q", .Release) is .PassToClient) { return "forward" }
+    if (keys.on_key(cfg, plain, "q", .Release) is .PassToClient) != (boundary == 0) { return "forward" }
     if keys.on_key(cfg, plain, "q", .Release) is .PassToClient || fault == "forward" { return "forward" }
     keys.clear_transient()
     let signals = keys.drain_signals()
@@ -182,4 +182,67 @@ test "bounded undo evicts oldest snapshots and named scenes survive branching" {
     assert machine.on_key(cfg, ModMask { bits: MOD_SUPER }, "z", .Press) is .Consumed { actions, .. } && actions[0] is .LayoutUndo
     assert machine.on_key(cfg, ModMask {}, "Z", .Release) is .SwallowedRelease
     assert machine.on_key(cfg, ModMask { bits: MOD_SUPER | MOD_SHIFT }, "z", .Press) is .Consumed { actions, .. } && actions[0] is .LayoutRedo
+}
+
+test "nested chains delimit undo groups and preserve redo branches" {
+    let d = sample_desk()?
+    let start = d.clone()
+    let ring = DeskUndoRing {}
+    let next = apply_desk_action(mut d, mut ring, .FocusNext, true).desk
+    let cancel: BleedAction = .Chain { actions: [.FocusNext, .LayoutUndo] }
+    let _ = apply_desk_action(mut d, mut ring, cancel, false)
+    assert d == start && ring.past.is_empty() && ring.future == [next.clone()]
+    let _ = apply_desk_action(mut d, mut ring, .LayoutRedo, false)
+    assert d == next && ring.past == [start.clone()] && ring.future.is_empty()
+    let pair: BleedAction = .Chain { actions: [.LayoutUndo, .LayoutRedo] }
+    let _ = apply_desk_action(mut d, mut ring, pair, false)
+    assert d == next && ring.past == [start.clone()] && ring.future.is_empty()
+    let nested: BleedAction = .Chain { actions: [pair, .Chain { actions: [.LayoutUndo] }] }
+    let history = ring.clone()
+    assert apply_desk_action(mut d, mut ring, nested, true).desk == start && history == ring && d == next
+    assert apply_desk_action(mut d, mut ring, nested, false).desk == start
+    assert ring.past.is_empty() && ring.future == [next.clone()]
+    let branch: BleedAction = .Chain { actions: [.Chain { actions: [.LayoutRedo, .FocusPrev] }, .ToggleColumnTabbed] }
+    let end = apply_desk_action(mut d, mut ring, branch, false).desk
+    assert ring.past == [start.clone(), next.clone()] && ring.future.is_empty()
+    assert apply_desk_action(mut d, mut ring, .LayoutUndo, false).desk == next
+    assert ring.past == [start.clone()] && ring.future == [end.clone()]
+    assert apply_desk_action(mut d, mut ring, .LayoutRedo, false).desk == end && ring.future.is_empty()
+}
+
+test "rebase keeps live tab stacks order slot and focus through mapping unplug and reconnect" {
+    let saved = sample_desk()?
+    let live = saved.clone()
+    for id in 5..=7 { live.layout.map_window(oid(1), wid(id), .FixedPx { px: 170 })? }
+    live.layout.focus_column_delta(-2)?
+    live.layout.consume_into_column()?
+    live.layout.toggle_column_tabbed()?
+    let at = window_path(live.layout, wid(5))?
+    assert at.column > 0
+    live.layout.outputs[0].workspaces[0].columns[at.column].focused_slot = 1
+    let expected = live.layout.outputs[0].workspaces[0].clone()
+    assert expected.columns[at.column].tabbed && expected.columns[at.column].windows.len() == 2
+    let mapped = rebase_desk(saved, live)
+    assert mapped.layout.outputs[0].workspaces[0] == expected && mapped.focus == .Some(wid(6))
+    live.layout.disconnect_output(oid(1))?
+    let lent = rebase_desk(saved, live)
+    assert lent.layout.outputs[1].workspaces.any({ ws => ws == expected })
+    let returned = lent.clone()
+    let _ = returned.layout.reconnect_output(MonitorInfo { name: "screen-1", width: 900, height: 600 })?
+    let rebased = rebase_desk(lent, returned)
+    assert rebased.layout.outputs[0].workspaces[0] == expected
+    assert !(rebased.layout.outputs[1].workspaces.any { ws => ws.id == expected.id })
+    assert desk_members(rebased) == desk_members(live)
+}
+
+test "catalog action IDs start at one and Chain owns its recursive schema" {
+    let specs = bleed_action_specs()
+    let .Some(spawn) = specs.find({ meta => meta.name == "Spawn" }) else { assert false; return }
+    let .Some(output) = specs.find({ meta => meta.name == "MoveColumnToOutput" }) else { assert false; return }
+    let .Some(chain) = specs.find({ meta => meta.name == "Chain" }) else { assert false; return }
+    assert spawn.args_schema.properties.get("world_id")?.minimum == .Some(1)
+    assert output.args_schema.properties.get("output_id")?.minimum == .Some(1)
+    let json = std.json.encode(chain.args_schema)
+    assert json.contains(r#""$anchor":"bleedAction""#) && json.contains(r##""$ref":"#bleedAction""##)
+    assert !json.contains("#/properties/action") && json.contains("FocusNext") && json.contains("Spawn")
 }

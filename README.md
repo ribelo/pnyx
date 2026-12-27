@@ -17,7 +17,7 @@ Wayland compositors were designed around one human seat, forcing AI desktop agen
 - **Human-first scrollable tiling:** Dynamic workspaces, horizontal/vertical strips per output, sticky floating windows, scratchpads, modal dialogs, live GPU Overview + logarithmic zoom, `pkg/motion` springs, TOML configuration (`~/.config/bleed/config.toml`) with `inotify` parent-directory watch + atomic symlink-swap live reload + HUD error rollback, modal binding submaps, synchronous multi-action chains, gesture binds, `wlr-layer-shell`, and `ext-session-lock-v1`.
 - **Orthogonal Agent Worlds (`agents.enabled = true | false`):** Strictly compiled-in but disabled until enabled. Each Agent World gets its own Wayland socket, synthetic output, clipboard, focus state, and control socket (identity = socket; zero `bwrap` cages). Project any Agent World onto a real monitor in read-only `PEEK` mode with a live cyan ghost cursor and click ripples, take over or release client connections cleanly mid-drag, or re-home clients between Human and Agent Worlds.
 - **Built-in Vulkan HUD `allow / ask / deny`:** Verbs that disturb the human (human clipboard read/write, human window mutations, re-homing) return `Pending(req_id)` immediately without blocking the event loop and surface a clickable Vulkan HUD banner (`Allow once` / `Session` / `Always` / `Deny`) plus focus-free Mod-chords. `block-out-from: agent` and `block-out-from: screencast` hide sensitive windows from captures and agent listings.
-- **Native JSON-RPC, 12-tool `bleed mcp`, and embedded PsychoScript:** Control socket serves sealed `SCM_RIGHTS` memfd captures, `damage_seq`/`damage_rects`, rect-scoped `input_batch`, `wait`, clipboard gates, takeover/rehome, and bounded event subscriptions. `bleed mcp` exposes 12 stdio MCP tools (`pkg/mcp.stdio`) with socket-derived World principal; `bleed eval` runs confined in-process [PsychoScript](https://github.com/anomalyco/psychoscript) TypeScript automations with fuel budgets and structured journals.
+- **Native JSON-RPC, 13-tool `bleed mcp`, and embedded PsychoScript:** Control socket serves sealed `SCM_RIGHTS` memfd captures, `damage_seq`/`damage_rects`, rect-scoped `input_batch`, `wait`, clipboard gates, takeover/rehome, and bounded event subscriptions. `bleed mcp` exposes 13 stdio MCP tools including `bleed_actions` (`pkg/mcp.stdio`) with socket-derived World principal; `bleed eval` runs confined in-process [PsychoScript](https://github.com/anomalyco/psychoscript) TypeScript automations with fuel budgets and structured journals.
 - **Native `skybleed` integration:** `skybleed --backend bleed --bleed-socket <agent.ctl>` connects directly to an Agent World's control socket with zero focus theft and zero host desktop interference.
 
 ## Architecture
@@ -31,7 +31,7 @@ Every subsystem sits behind a narrow Blood `service` boundary with deterministic
 | `renderer_types.blood`, `renderer_vulkan.blood`, `vulkan_backend.blood`, `vulkan_shaders.blood`, `dmabuf_vulkan.blood` | `service Renderer`: pure-Blood Vulkan 1.3 dynamic rendering via [`bgpu-vk`](https://github.com/Joseluk/bgpu) + WGSL shaders compiled at runtime via [`bnaga`](https://github.com/Joseluk/bgpu), built-in 8x8 bitmap HUD glyph atlas, DMA-BUF + binary `SYNC_FD` release fences, sealed memfd capture, persistent capture worker, live `VK_ERROR_DEVICE_LOST` recovery |
 | `display_types.blood`, `session_types.blood`, `input_types.blood`, `hw_backends.blood`, `kms_runtime.blood`, `c/bleed_hw.c` | Bare-metal atomic DRM/KMS (`--kms`), per-CRTC page-flip scheduling, direct scanout, `libseat` (`logind`/`seatd`), `libinput` per-device config/gestures, `drmDropMaster` watchdog |
 | `config.blood`, `keybinds.blood`, `desktop_services.blood` | Ordered `pkg/toml` config, `inotify` live reload, modal submaps, `xwayland-satellite` supervisor, `wlr-layer-shell` + `ext-session-lock-v1`, `portals-conf` |
-| `control_types.blood`, `control_rpc.blood`, `mcp_server.blood`, `psychoscript_eval.blood` | Native JSON-RPC + `SCM_RIGHTS` capture, 12-tool `bleed mcp` stdio server, embedded PsychoScript VM (`bleed eval`) |
+| `control_types.blood`, `control_rpc.blood`, `mcp_server.blood`, `psychoscript_eval.blood` | Native JSON-RPC + `SCM_RIGHTS` capture, 13-tool `bleed mcp` stdio server, embedded PsychoScript VM (`bleed eval`) |
 
 ## Install / Build
 
@@ -75,7 +75,7 @@ bleed --kms --config ~/.config/bleed/config.toml
 # Print xdg-desktop-portal configuration for XDG_CURRENT_DESKTOP=bleed
 bleed portals-conf
 
-# Run the 12-tool stdio MCP server against a Human or Agent World control socket
+# Run the 13-tool stdio MCP server against a Human or Agent World control socket
 bleed mcp --socket "$XDG_RUNTIME_DIR/bleed-agent-1.ctl"
 
 # Run an embedded PsychoScript automation directly against a World control socket
