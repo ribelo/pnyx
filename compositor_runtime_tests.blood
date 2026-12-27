@@ -1398,6 +1398,11 @@ test "M11 live desktop: client blur, shader reload, pinned seat, evidence and re
             let hud = proof_render(mut r,ask)?
             assert proof_pixel(hud,slot.x+10,slot.y+10) == [231,182,98,255]
             proof_file("agent-pip-evidence",hud)?
+            handle.pool_budget(1)?
+            let degraded = proof_render(mut r,ask)?
+            assert degraded == rendered(mut r,ask.draws)? && Renderer.counters(r.renderer).pool_targets == 0
+            handle.pool_budget(268435456)?
+            assert proof_render(mut r,ask)? == hud
             load_user_shader(mut r,handle,exe,"$dir/cache")
             let _ = proof_render(mut r,ask)?
             handle.inject_device_lost()
@@ -1411,10 +1416,24 @@ test "M11 live desktop: client blur, shader reload, pinned seat, evidence and re
             let failed = virtual_scene(r,DESKTOP,.None)?
             assert failed.hud
             let _ = proof_render(mut r,failed)?
-            handle.pool_budget(0)?
+            // The shader generation can become stale between the scene
+            // build and graph planning. No input or animation can rescue it.
+            r.shader_error = .None
+            r.shader_gen = .Some(0)
+            r.dirty = true
+            r.now += 5000000000
+            assert !animating(r)
+            let first_idle = desktop_render(mut r,mut poller,handle.raw(),true)?
+            assert first_idle.len() == 1 && r.shader_error.is_some() && r.dirty
+            desktop_host_event(mut r,DESKTOP,.FrameDone { time_ms: 1 })
+            let banner = desktop_render(mut r,mut poller,handle.raw(),true)?
+            assert banner.len() == 1 && !r.dirty
+            assert first_idle[0].1.rgba.slice(0,4) != banner[0].1.rgba.slice(0,4)
+            assert banner[0].1.rgba.slice(0,4) == [103,43,54,255]
+            for _ in 0..61 { BleedVk.close_fd(Renderer.submit_output(mut r.renderer,before.draws)?.sync_fd) }
             let end = Renderer.counters(r.renderer)
             assert end.live_fds == baseline.live_fds && end.live_syncobjs == baseline.live_syncobjs && end.live_staging == baseline.live_staging
-            assert end.pool_targets == 0 && end.live_bytes == baseline.live_bytes
+            assert end == RendererCounters { device_gen: baseline.device_gen+1,..baseline }
         }
     } }
 }

@@ -27,10 +27,11 @@ pub service BleedVk {
     priv fn execute(raw: u64, graph: FrameGraph, draws: OutputDrawList, mut result: GraphResult) -> i32
     priv fn clear_user(raw: u64) -> i32
     priv fn has_layer(raw: u64, id: ResId) -> bool
-    priv fn trial(raw: u64, words: [u32], slot: EffectSlot, path: str, budget: u64, mut ns: u64) -> i32
+    priv fn trial(raw: u64, words: [u32], slot: EffectSlot, path: str, budget: u64, mut ns: u64, mut started: bool) -> i32
     priv fn layer_read(raw: u64, id: ResId, w: u32, h: u32, mut event: i32, mut memfd: i32) -> i32
     priv fn pool_budget(raw: u64, bytes: u64) -> i32
     priv fn reset(raw: u64) -> i32
+    priv fn replay(raw: u64, output: u64) -> i32
     priv fn counters(raw: u64) -> RendererCounters
     priv fn inject(raw: u64)
     /// Stop tracking an exported descriptor when ownership passes to another subsystem.
@@ -261,7 +262,7 @@ priv layer BleedVk.Driver: BleedVk needs { VkDisk, bgpu_vk.Driver, BleedHw, std.
         vk_use(table,raw) { mut s =>
             if s.r.lost { return VK_LOST }
             // Every user pass waits for its timestamp before returning.
-            s.r.device.d.destroy_pipeline(s.r.device.user)
+            if !s.r.device.user.is_null() { s.r.device.d.destroy_pipeline(s.r.device.user) }
             s.r.device.user = bgpu_vk.Pipeline {}
             s.r.shader_path = ""
             0i32
@@ -274,10 +275,10 @@ priv layer BleedVk.Driver: BleedVk needs { VkDisk, bgpu_vk.Driver, BleedHw, std.
         }
         rc == 0
     }
-    fn trial(raw: u64, words: [u32], slot: EffectSlot, path: str, budget: u64, mut ns: u64) -> i32 {
+    fn trial(raw: u64, words: [u32], slot: EffectSlot, path: str, budget: u64, mut ns: u64, mut started: bool) -> i32 {
         vk_use(table,raw) { mut s =>
             try {
-                ns = vk_trial(mut s.r,words,slot,path,budget)?
+                ns = vk_trial(mut s.r,words,slot,path,budget,mut started)?
                 0i32
             } catch {
                 VkFault { code } => code,
@@ -304,6 +305,14 @@ priv layer BleedVk.Driver: BleedVk needs { VkDisk, bgpu_vk.Driver, BleedHw, std.
                 s.r.resources.budget = bytes
                 0i32
             } catch {
+                bgpu_vk.Error { result } => vk_code(result),
+            }
+        }
+    }
+    fn replay(raw: u64, output: u64) -> i32 {
+        vk_use(table,raw) { mut s =>
+            try { vk_replay(mut s,output)?; 0i32 } catch {
+                VkFault { code } => code,
                 bgpu_vk.Error { result } => vk_code(result),
             }
         }
@@ -350,6 +359,9 @@ priv layer BleedVk.Driver: BleedVk needs { VkDisk, bgpu_vk.Driver, BleedHw, std.
     }
     fn inject(raw: u64) {
         let _ = vk_use(table, raw) { mut s =>
+            // The test device is healthy, unlike a real lost device. Drain
+            // outstanding work before simulating loss without an idle wait.
+            if !s.r.lost { s.r.device.d.queue_wait_idle(s.r.device.queue) ?? () }
             s.r.lost = true
             0i32
         }
@@ -471,8 +483,15 @@ pub layer Renderer.Vulkan(handle: RendererHandle): Renderer needs { BleedVk } {
         let .Some(stride) = rows.aligned_bpr_u32() else { fail .ReadbackFailed }
         let event: i32 = -1
         let memfd: i32 = -1
-        vk_status(BleedVk.capture(handle.raw(), request.output.raw, crop.x0(), crop.y0(), crop.width(), crop.height(),
-            mut event, mut memfd))?
+        let rc = BleedVk.capture(handle.raw(), request.output.raw, crop.x0(), crop.y0(), crop.width(), crop.height(),mut event,mut memfd)
+        if rc == VK_LOST {
+            // Flat outputs have no recipe and propagate DeviceLost to capture_frame.
+            vk_status(BleedVk.replay(handle.raw(),request.output.raw))?
+            vk_status(BleedVk.capture(handle.raw(),request.output.raw,crop.x0(),crop.y0(),crop.width(),crop.height(),mut event,mut memfd)) catch {
+                RendererError.DeviceLost => fail .ReadbackFailed,
+                e => fail e,
+            }
+        } else { vk_status(rc)? }
         CaptureResult { fence_fd: event, memfd, stride, byte_len: rows.total_bytes() }
     }
 
@@ -512,8 +531,10 @@ pub fn RendererHandle.admit_shader(handle: RendererHandle, def: EffectDef, budge
     let q = shader_quarantine(dir,shader_key(def.wgsl_source,def.slot))
     trial_start(q) ?? fail .InvalidDescriptor
     let ns: u64 = 0
-    let status = BleedVk.trial(handle.raw(),words,def.slot,q.path,budget_ns,mut ns)
-    if status != 0 { trial_reject(q) ?? (); vk_status(status)? }
+    let started = false
+    let status = BleedVk.trial(handle.raw(),words,def.slot,q.path,budget_ns,mut ns,mut started)
+    if started && (status == VK_LOST || status == 4 || status == 5) { trial_reject(q) ?? fail .InvalidDescriptor }
     trial_accept(q) ?? fail .InvalidDescriptor
+    vk_status(status)?
     ns
 }

@@ -593,10 +593,12 @@ priv fn kms_redraw(mut k: KmsRuntime, mut r: BleedRuntime, raw: u64)
         }
     }
     if k.paused { return }
+    let damage = r.dirty
+    r.dirty = false
     for h in mut k.heads {
         if kms_complete(mut h, card.fd, r.now) { kms_present(mut h, mut r) }
         kms_screencast(mut h, cast_active(r.casts, h.id.raw, r.now))
-        h.dirty = h.dirty || r.dirty
+        h.dirty = h.dirty || damage
         if h.sleeping || !h.dirty || !h.clock.due(r.now) { continue }
         if h.modeset {
             kms_cursor(mut h, raw, card.fd, mut r.renderer) catch {
@@ -622,7 +624,8 @@ priv fn kms_redraw(mut k: KmsRuntime, mut r: BleedRuntime, raw: u64)
         }
     }
     if !(k.heads.any { h => !h.sleeping && (h.dirty || h.clock.pending) }) { confirm_blank(mut r) }
-    r.dirty = animating(r)
+    if r.dirty { for h in mut k.heads { h.dirty = true } }
+    r.dirty = r.dirty || animating(r)
 }
 
 priv layer SeatDriver(node: DrmNode): DisplayDriver needs { Display, Session, Input, Renderer, KmsIo, BleedHw, BleedVk,
@@ -727,7 +730,7 @@ priv fn run_kms(cfg: KmsConfig)
 priv layer Renderer.Scanout(raw: u64, graph: FrameGraph): Renderer needs { Renderer,BleedVk } {
     fn submit_output(mut state: RendererState, draws: OutputDrawList) -> RenderSubmission fails { RendererError } {
         if graph.tier is .Tier0DirectScanout | .Tier1Flat { return Renderer.submit_output(mut state,draws)? }
-        let result = execute_gpu(raw,graph,draws)?
+        let result = submit_graph(mut state,raw,graph,draws)?
         RenderSubmission { sync_fd: result.sync_fd,device_gen: result.device_gen }
     }
 ..

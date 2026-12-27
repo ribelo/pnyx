@@ -404,6 +404,14 @@ priv fn abandon_client(mut r: BleedRuntime, client: ClientId) {
 /// Follow a closed window: held input moves to another window of its client,
 /// where its release can still be delivered. The last window ends the takeover.
 priv fn agent_window_closed(mut r: BleedRuntime, client: ClientId, id: WinId) {
+    r.agents.portals.retain { p => p.win_id != .Some(id.raw) }
+    if r.agents.portal_target == .Some(id) {
+        // The surface is already gone, so rehome_transition cannot find
+        // it. Release by client even when sibling windows remain.
+        clear_portal(mut r)
+        abandon_client(mut r,client)
+        return
+    }
     let left: Option<WinId> = .None
     for w in r.windows { if agent_client(r, w.id) == .Some(client) { left = .Some(w.id) } }
     let .Some(next) = left else { return abandon_client(mut r, client) }
@@ -1210,13 +1218,15 @@ priv fn portal_pointer(mut r: BleedRuntime, event: bwl.ClientEvent) -> bool need
     if r.agents.portals.is_empty() || r.overview || r.agents.peek.is_some() { return false }
     let output = home_output(r.layout)
     let .Some(o) = r.layout.outputs.find({ item => item.id == output }) else { return false }
+    let dragging = r.agents.portal_target is .Some(target) && agent_client(r,target) is .Some(owner) &&
+        r.agents.controller.held.any({ h => h.client == owner && !h.buttons.is_empty() })
     for i in 0..r.agents.portals.len() {
         let p = r.agents.portals[i].clone()
         let rect = portal_rect(o,i,r.agents.portals.len())
         let slot = PixelRect { x: rect.x.saturating_add(output_origin(r.layout,output)), ..rect }
         let .Some(win) = portal_window(r,p) else { continue }
         let .Some(client) = agent_client(r,win.id) else { continue }
-        let dragging = r.agents.portal_target == .Some(win.id) && r.agents.controller.held.any({ h => h.client == client && !h.buttons.is_empty() })
+        if dragging && r.agents.portal_target != .Some(win.id) { continue }
         if !dragging && !contains_point(slot,r.pointer) { continue }
         if r.agents.portal_target != .Some(win.id) {
             if !(event is .PointerButton { pressed: true,.. }) { return true }

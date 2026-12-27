@@ -289,6 +289,9 @@ priv fn graph_fx(software: bool) needs { BleedVk,std.sys.Stdio } fails { Rendere
         assert border[0] > 245 && border[2] < 32 && vk_pixel(sdf,17,40)[0] > 240
         assert vk_pixel(sdf,18,40) == [255,255,255,255] && vk_pixel(sdf,63,40)[2] > 245
         assert near[0] > 0 && far[0] > near[0] && far[0] < 128
+        let uncut = SdfDecorStyle { clip_to_geometry: false,focus_ring_width_px: 2.0,focus_ring_color: 0x00ff00ff,..style }
+        let square = graph_present(handle,FramePlanInput { decor: .Some(uncut) },scene)?
+        assert vk_pixel(square,16,16) == [255,255,255,255] && vk_pixel(square,15,40) == [0,255,0,255]
         Renderer.import_buffer(mut state,99,checkerboard())?
         let checker = graph_solid(80,80,0x000000ff)
         checker.quads.push(DrawQuad { x: 8,y: 8,width: 64,height: 64,z: 1,buffer_id: 99,opacity: 255 })
@@ -303,6 +306,16 @@ priv fn graph_fx(software: bool) needs { BleedVk,std.sys.Stdio } fails { Rendere
         std.sys.Stdio.eprintln("$name blur center=$center outside=$outside")
         assert center[0] > 80 && center[1] > 80 && center[0] < 210 && center[1] < 210
         assert outside == [255,0,0,255]
+        input.redaction = .Some(.Screencast)
+        let redacted = graph_present(handle,input,checker)?
+        assert plan_frame(input).blur.enabled && plan_frame(input).redact == [1]
+        // Every pixel, including the halo outside the panel, must equal a
+        // reference scene in which the checker never entered the graph.
+        let reference = checker.clone()
+        reference.quads.clear()
+        reference.header.quad_count = 0
+        assert redacted == graph_present(handle,input,reference)?
+        assert redacted != blur
         input.tap = .Canonical
         let clean = graph_present(handle,input,checker)?
         for i in 0..6400u64 { assert clean[4*i] == clean[4*i+1] && clean[4*i] == clean[4*i+2] }
@@ -324,7 +337,7 @@ priv fn graph_fx(software: bool) needs { BleedVk,std.sys.Stdio } fails { Rendere
         }
         let pool = Renderer.counters(state)
         std.sys.Stdio.eprintln("$name 1280x720 to 320x180 pool=$pool")
-        assert pool.layer_targets == 3 && pool.blur_targets == 7
+        assert pool.layer_targets == 3 && pool.blur_targets == 4
         handle.pool_budget(0)?
         assert Renderer.counters(state).pool_targets == 0
         assert (try handle.capture_layer(id,320,180)).is_err()
@@ -360,6 +373,15 @@ test "M11 isolated Post trial, timestamp, budget and device loss quarantine" {
             provide { Renderer.Vulkan(handle) } {
                 let base = Renderer.counters(state)
                 let def = EffectDef { id: "invert",slot: .Post,wgsl_source: INVERT_WGSL }
+                let hash = shader_key(INVERT_WGSL,.Post)
+                handle.inject_device_lost()
+                assert (try handle.admit_shader(def,500_000_000,exe,cache)) is .Err(.DeviceLost)
+                assert !std.sys.Fs.exists("$cache/$hash.quarantined")? && !std.sys.Fs.exists("$cache/$hash.trial-pending")?
+                Renderer.reset_device(mut state)?
+                handle.pool_budget(0)?
+                assert (try handle.admit_shader(def,500_000_000,exe,cache)) is .Err(.OutOfMemory)
+                assert !std.sys.Fs.exists("$cache/$hash.quarantined")? && !std.sys.Fs.exists("$cache/$hash.trial-pending")?
+                handle.pool_budget(268435456)?
                 let trial = handle.admit_shader(def,500_000_000,exe,cache)?
                 let g = plan_frame(FramePlanInput { user: true })
                 let result = handle.execute_graph(g,graph_solid(80,80,0x112233ff))?
@@ -369,15 +391,18 @@ test "M11 isolated Post trial, timestamp, budget and device loss quarantine" {
                 let elapsed = result.user_ns
                 std.sys.Stdio.eprintln("$name 64x64 trial_ns=$trial post_ns=$elapsed inverted=$pixel")
                 assert pixel == [238,221,204,255] && trial > 0 && elapsed > 0
+                for _ in 0..70 {
+                    let sub = handle.execute_graph(g,graph_solid(80,80,0x112233ff))?
+                    BleedVk.close_fd(sub.sync_fd)
+                }
                 handle.inject_device_lost()
                 Renderer.reset_device(mut state)?
                 assert (try handle.capture_layer(result.levels[0],80,80)).is_err()
                 assert (try handle.admit_shader(def,500_000_000,exe,cache)).is_err()
-                let hash = shader_key(INVERT_WGSL,.Post)
                 assert std.sys.Fs.exists("$cache/$hash.quarantined")?
                 let reset = Renderer.counters(state)
                 std.sys.Stdio.eprintln("$name reset=$reset")
-                assert reset == RendererCounters { device_gen: 2,..base }
+                assert reset == RendererCounters { device_gen: 3,..base }
                 def.slot = .Decoration
                 let _ = handle.admit_shader(def,500_000_000,exe,cache)?
                 let window = graph_solid(80,80,0x112233ff)
@@ -390,5 +415,60 @@ test "M11 isolated Post trial, timestamp, budget and device loss quarantine" {
             }
         }
         assert std.sys.Clock.now() - start < 30_000_000_000
+    } }
+}
+
+test "M11 three 4K blur bands, pinned layer pressure and natural flat expiry" {
+    provide { std.Unsafe } { provide { std.sys.Host,bgpu_vk.Driver,BleedHw,std.sys.Threads.Live,BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let state = RendererState.new([])?
+        provide { Renderer.Vulkan(handle) } {
+            let base = Renderer.counters(state)
+            let draws = graph_solid(3840,2160,0x112233ff)
+            let area = vk_full(3840,2160)
+            let plan = plan_frame(FramePlanInput { blur_rects: [(1,area),(2,area),(3,area)] })
+            let result = handle.execute_graph(plan,draws)?
+            BleedVk.close_fd(result.sync_fd)
+            let high = Renderer.counters(state)
+            std.sys.Stdio.eprintln("4K three-band pool=$high")
+            assert high.blur_targets == 6 && high.blur_bytes + high.intermediate_bytes <= 268435456
+            handle.inject_device_lost()
+            Renderer.reset_device(mut state)?
+            assert Renderer.counters(state) == RendererCounters { device_gen: 2,..base }
+            let flat = graph_solid(128,128,0x000000ff)
+            BleedVk.close_fd(Renderer.submit_output(mut state,flat)?.sync_fd)
+            let baseline = Renderer.counters(state)
+            let key = LayerTexKey { source: .Window(1),width: 128,height: 128,max_fps: 0,redaction: .None }
+            let layer = plan_frame(FramePlanInput { layer: .Some(key) })
+            let red = handle.execute_graph(layer,graph_solid(128,128,0xff0000ff))?.levels[0]
+            let size = Renderer.counters(state).layer_bytes
+            handle.pool_budget(size*3)?
+            for i in 2..68u64 {
+                layer.pins = [red]
+                layer.layer = .Some(LayerTexKey { source: .Window(i),..key })
+                let _ = handle.execute_graph(layer,flat)?
+            }
+            let green = handle.execute_graph(layer,graph_solid(128,128,0x00ff00ff))?.levels[0]
+            // Exactly 60 intervening flat frames: the pre-resolve trim on
+            // frame 61 would otherwise delete both live inputs.
+            for _ in 0..60 { BleedVk.close_fd(Renderer.submit_output(mut state,flat)?.sync_fd) }
+            let left = LayerView { image: red,z: 1,rect: vk_full(64,128) }
+            let right = LayerView { image: green,z: 2,rect: PixelRect { x: 64,y: 0,w: 64,h: 128 } }
+            let pixels = graph_present(handle,FramePlanInput { view: .Some(left),views: [right] },flat)?
+            assert pixels[0] == 255 && pixels[1] == 0 && pixels[256] == 0 && pixels[257] == 255
+            handle.inject_device_lost()
+            assert read_frame(mut state,flat)? == pixels
+            for _ in 0..61 { BleedVk.close_fd(Renderer.submit_output(mut state,flat)?.sync_fd) }
+            assert Renderer.counters(state) == RendererCounters { device_gen: 3,..baseline }
+            handle.pool_budget(1)?
+            handle.inject_device_lost()
+            Renderer.reset_device(mut state)?
+            assert (try handle.execute_graph(plan,flat)) is .Err(.OutOfMemory)
+            let degraded = submit_graph(mut state,handle.raw(),plan,flat)?
+            BleedVk.close_fd(degraded.sync_fd)
+            assert read_frame(mut state,flat)?[3] == 255
+            assert Renderer.counters(state) == RendererCounters { device_gen: 4,..baseline }
+        }
     } }
 }

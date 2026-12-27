@@ -136,11 +136,12 @@ priv fn reset_graph(mut r: BleedRuntime) needs { Renderer,BleedVk } fails { Rend
     r.dirty = true
 }
 
-priv fn layer_source(mut r: BleedRuntime, w: LiveWindow, source: LayerTexSource, redaction: Option<BlockOut>, fps: u32, mip_levels: u32)
+priv fn layer_source(mut r: BleedRuntime, w: LiveWindow, source: LayerTexSource, redaction: Option<BlockOut>, fps: u32, mip_levels: u32, views: [LayerView])
     -> GraphResult needs { BleedVk } fails { RendererError } {
     let draws = build_window_offscreen_scene(OutputId { raw: READBACK_OUTPUT },w.id,w.width,w.height,w.buffer,false) ?? fail .InvalidDescriptor
     let key = LayerTexKey { source,width: w.width,height: w.height,max_fps: fps,redaction }
     let graph = plan_frame(FramePlanInput { layer: .Some(key),mip_levels })
+    graph.pins = [v.image for v in views]
     execute_gpu(r.gpu_raw,graph,draws)?
 }
 
@@ -161,7 +162,10 @@ priv fn live_views(mut r: BleedRuntime, scene: BuiltScene, redaction: Option<Blo
         if !valid || p.cached_window != .Some(w.id) || p.cached_size != (w.width,w.height) || p.cached_redaction != redaction ||
             rect != p.rect || (p.cached_seq != w.damage_seq && due) {
             let source: LayerTexSource = if p.win_id.is_some() { .Window(w.id.raw) } else { .World(world) }
-            let out = layer_source(mut r,w,source,redaction,p.max_fps,3)?
+            let out = layer_source(mut r,w,source,redaction,p.max_fps,3,views) catch {
+                RendererError.OutOfMemory => continue,
+                e => fail e,
+            }
             let width = w.width
             let height = w.height
             p.cached_id = out.levels.get_cloned(0)
@@ -182,7 +186,10 @@ priv fn live_views(mut r: BleedRuntime, scene: BuiltScene, redaction: Option<Blo
         if p.cached_id is .Some(image) { views.push(LayerView { image,rect,z }) }
     }
     if scene.evidence_slot is .Some((ev,rect,z)) && r.windows.find({ w => w.id.raw == ev.win_id && w.buffer != 0 }) is .Some(w) && !layer_hidden(r,w,redaction) {
-        let out = layer_source(mut r,w,.Window(w.id.raw),redaction,0,0)?
+        let out = layer_source(mut r,w,.Window(w.id.raw),redaction,0,0,views) catch {
+            RendererError.OutOfMemory => return views,
+            e => fail e,
+        }
         if out.levels.get_cloned(0) is .Some(image) { views.push(LayerView { image,rect,z,src_rect: .Some(ev.rect) }) }
     }
     views
@@ -195,17 +202,42 @@ priv fn desktop_graph(mut r: BleedRuntime, scene: BuiltScene, redaction: Option<
     plan_frame(build_frame_plan(r,scene,.Presented,redaction,move views))
 }
 
+// Optional effects never spend the last frame. Preserve protected bands
+// even if no intermediate image fits (including during a screencast).
+priv fn submit_graph(mut state: RendererState, raw: u64, graph: FrameGraph, draws: OutputDrawList) -> GraphResult
+    needs { Renderer,BleedVk } fails { RendererError } {
+    execute_gpu(raw,graph,draws) catch {
+        RendererError.OutOfMemory => {
+            let flat = draws.clone()
+            for item in mut flat.rects { if graph.redact.contains(item.z) { item.rgba8 = BLOCKED_RGBA } }
+            for q in flat.quads {
+                if graph.redact.contains(q.z) {
+                    flat.rects.push(DrawRect { x: q.x,y: q.y,width: q.width,height: q.height,z: q.z,rgba8: BLOCKED_RGBA })
+                }
+            }
+            flat.quads.retain { q => !graph.redact.contains(q.z) }
+            flat.glyphs.retain { g => !graph.redact.contains(g.z) }
+            flat.header.rect_count = flat.rects.len().to_u32()
+            flat.header.quad_count = flat.quads.len().to_u32()
+            flat.header.glyph_count = flat.glyphs.len().to_u32()
+            let sub = Renderer.submit_output(mut state,flat)?
+            GraphResult { sync_fd: sub.sync_fd,device_gen: sub.device_gen }
+        }
+        e => fail e,
+    }
+}
+
 priv fn present_scene(mut r: BleedRuntime, scene: BuiltScene, redaction: Option<BlockOut> = .None) -> GraphResult
     needs { Renderer,BleedVk } fails { RendererError } {
     let graph = desktop_graph(mut r,scene,redaction)?
     if graph.tier is .Tier0DirectScanout | .Tier1Flat && graph.redact.is_empty() {
         return GraphResult { sync_fd: Renderer.submit_output(mut r.renderer,scene.draws)?.sync_fd }
     }
-    execute_gpu(r.gpu_raw,graph,scene.draws) catch {
+    submit_graph(mut r.renderer,r.gpu_raw,graph,scene.draws) catch {
         RendererError.SubmitFailed if graph.user => {
             shader_failed(mut r)
             graph.user = false
-            execute_gpu(r.gpu_raw,graph,scene.draws)?
+            submit_graph(mut r.renderer,r.gpu_raw,graph,scene.draws)?
         }
         e => fail e,
     }
