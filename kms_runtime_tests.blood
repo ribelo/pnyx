@@ -539,7 +539,7 @@ priv layer DesktopServices.CaptureTick(dir: str, fd: i32, until: u64): DesktopSe
             r.children.push_linear(move peer)
         } else if std.sys.Fs.exists("$dir/captured") ?? false {
             assert log[0].header.output_id >= 16
-            let .Some(at) = log.find_index({ d => d.header.output_id == 4 }) else { assert false; return false }
+            let .Some(at) = log.find_index({ d => d.header.output_id == SHOT_OUTPUT }) else { assert false; return false }
             assert log[at + 1].header.output_id == 5
             r.done = true
         }
@@ -689,6 +689,7 @@ priv layer KmsColorIo.MixedRig: KmsColorIo {
         else { assert entries.len() == 1024 && entries[1023].blue < entries[1023].red }
     }
     fn cursor(mut h: KmsHead, raw: u64, fd: i32, mut renderer: RendererState) fails { RendererError } {
+        assert h.cursor.is_none()
         let draws = kms_test_scene(h.mode).draws
         draw_plane_cursor(mut draws, h.color)?
         let code = draws.rects[0].rgba8 >> 24
@@ -721,6 +722,9 @@ test "M12 dual KMS TEST_ONLY, AB30 and AB4H, PQ cursor and validated XR24 recove
                         night_light_kelvin=4000
                         """, true)?
                     defer close_rig(move rig)
+                    let profile = icc_device_profile(calibrated_icc())?
+                    rig.r.output_profiles.insert("DP-4",profile)
+                    refresh_colors(mut rig.r)
                     kms_redraw_heads(mut rig.k, mut rig.r, rig.raw)?
                     assert rig.k.heads[1].front == bwl.DRM_FORMAT_XRGB8888 && rig.k.heads[1].gamma_kelvin == 4000
                     assert rig.k.heads[1].color.night_light_kelvin == 6500
@@ -728,6 +732,8 @@ test "M12 dual KMS TEST_ONLY, AB30 and AB4H, PQ cursor and validated XR24 recove
                         assert rig.k.heads[0].front == 0 && rig.r.color_error.is_some()
                         assert rig.r.c.output_color_desc(HUMAN, 1).transfer == .Srgb
                         assert rig.r.output_colors.get(DESKTOP)?.bit_depth == 8
+                        assert rig.r.output_colors.get(DESKTOP)?.icc_matrix == profile.matrix
+                        assert rig.r.output_colors.get(DESKTOP)?.icc_gamma == profile.gamma
                     } else {
                         assert rig.k.heads[0].front == AB30
                         assert rig.k.heads[0].gamma_kelvin == 6500 && rig.k.heads[0].color.night_light_kelvin == 4000
@@ -737,15 +743,68 @@ test "M12 dual KMS TEST_ONLY, AB30 and AB4H, PQ cursor and validated XR24 recove
                         rig.r.now += 30_000_000
                         kms_redraw_heads(mut rig.k, mut rig.r, rig.raw)?
                         assert rig.k.heads[0].front == AB4H
+                        assert rig.k.heads[0].cursor is .Some(c) && c.fb_id < 255
+                        rig.r.color_rejection = .Some(DESKTOP)
+                        rig.r.color_error = .Some(config_banner("rejected"))
                         rig.r.config.outputs[0].bit_depth = 8
                         let _ = runtime_action(mut rig.r, .SetOutputHdr { output_id: 1, enabled: false }, false, false)?
+                        assert rig.r.color_error.is_none()
                     }
                     rig.r.now += 30_000_000
                     kms_redraw_heads(mut rig.k, mut rig.r, rig.raw)?
                     assert rig.k.heads[0].front == bwl.DRM_FORMAT_XRGB8888
+                    assert rig.r.color_error.is_none()
                     assert rig.k.heads[0].gamma_kelvin == 4000 && rig.k.heads[0].cursor is .Some(c) && c.fb_id == 255
                 }
             }
         }
     } }
+}
+
+test "M12 HLG-only and missing BT2020_RGB connectors stay on XR24" {
+    provide { KmsIo.Scripted } {
+        let cfg = OutputConfig { name: "DP-4", hdr: true, bit_depth: 10 }
+        let valid = ConnectorColorCaps { hdr_capable: true,pq_capable: true,bt2020_capable: true,has_hdr_metadata: true,has_colorspace: true,bt2020_rgb_enum: 9 }
+        let dp = kms_test_monitor(true)
+        dp.format_modifiers = [FormatModifiers { fourcc: AB30,modifiers: [22] }]
+        let h = KmsHead { id: DESKTOP,connector: dp.clone(),mode: dp.modes[0],clock: CrtcFrameClock { crtc_id: 83,refresh_mhz: 60000 } }
+        for caps in [ConnectorColorCaps { pq_capable: false,hlg_capable: true,..valid },ConnectorColorCaps { bt2020_rgb_enum: 0,..valid },
+            ConnectorColorCaps { bt2020_capable: false,..valid },ConnectorColorCaps { has_colorspace: false,..valid },ConnectorColorCaps { has_hdr_metadata: false,..valid }] {
+            h.connector.color_caps = caps
+            h.color = resolve_color(cfg,valid,true,6500)
+            let rejected = kms_color_target(h,101,17) catch { RendererError.UnsupportedModifier => 0, e => fail e }
+            assert rejected == 0
+            h.color = resolve_color(cfg,caps,true,6500)
+            assert h.color.transfer == .Srgb && h.color.bit_depth == 8 && h.connector.fourcc == bwl.DRM_FORMAT_XRGB8888
+            assert kms_color_target(h,101,17)? == 17
+        }
+    }
+}
+
+test "M12 missing cursor plane composites a PQ software cursor at paper white" {
+    provide { Session.Mock,Input.Scripted,Display.KmsTest(false),Renderer.Sim,KmsIo.Scripted } {
+        let k = KmsRuntime { seat: SessionState { poll_descriptor: 4,events: [.Enable] } }
+        let state = RendererState.new([])?
+        let l = LayoutState.new()
+        let f = FloatingLayerState.new()
+        assert kms_dispatch(mut k,kms_test_node(),mut l,mut f,[],mut state,0)?
+        let .Some(card) = k.card else { assert false; return }
+        for h in mut k.heads {
+            h.connector.cursor_plane_id = 0
+            assert !needs_cursor(h)
+            h.connector.color_caps = ConnectorColorCaps { pq_capable: true,bt2020_capable: true,has_hdr_metadata: true,has_colorspace: true,bt2020_rgb_enum: 9 }
+            h.connector.format_modifiers = [FormatModifiers { fourcc: AB30,modifiers: [22] }]
+            h.color = resolve_color(OutputConfig { name: "DP-4" },h.connector.color_caps,true,6500)
+            let scene = kms_test_scene(h.mode)
+            scene.cursor = .Some(CursorCommit { fb_id: 0,x: 13,y: 41,width: 12,height: 12 })
+            let .Some(commit) = kms_frame(mut h,card,mut state,move scene,0)? else { assert false; return }
+            assert commit.cursor.is_none() && commit.hdr_metadata.is_some()
+        }
+        assert state.sim.submitted.len() == 1 && state.sim.submitted[0].rects.len() == 2
+        for rect in state.sim.submitted[0].rects {
+            assert rect.z == std.u32.MAX && rect.x == 13 && rect.y == 41
+            let nits = eotf(.Pq,(rect.rgba8 >> 24).to_f64()/255.0)*10000.0
+            assert nits > 190.0 && nits <= 203.0
+        }
+    }
 }

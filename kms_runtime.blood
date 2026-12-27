@@ -520,9 +520,12 @@ priv fn kms_adopt(mut r: BleedRuntime, heads: Vec<KmsHead>) needs { bwl.SocketIo
     refresh_colors(mut r)
 }
 
+priv fn needs_cursor(h: KmsHead) -> bool {
+    !h.cursor_disabled && h.cursor.is_none() && h.connector.cursor_plane_id != 0
+}
 priv fn kms_cursor(mut h: KmsHead, raw: u64, fd: i32, mut renderer: RendererState)
     needs { BleedHw, BleedVk, Renderer } fails { DisplayError, RendererError } {
-    if h.cursor_disabled || h.cursor.is_some() || h.connector.cursor_plane_id == 0 { return }
+    if !needs_cursor(h) { return }
     let w: u32 = 0
     let height: u32 = 0
     drm_status(BleedHw.drm_cursor_caps(fd, mut w, mut height))?
@@ -672,7 +675,7 @@ priv fn kms_redraw_heads(mut k: KmsRuntime, mut r: BleedRuntime, raw: u64)
         h.dirty = h.dirty || damage
         if h.sleeping || !h.dirty || !h.clock.due(r.now) { continue }
         kms_configure_color(mut h, r, card.fd)
-        if h.modeset {
+        if h.modeset && needs_cursor(h) {
             KmsColorIo.cursor(mut h, raw, card.fd, mut r.renderer) catch {
                 RendererError.UnsupportedModifier | RendererError.InvalidDescriptor | DisplayError.InvalidArgument => h.cursor_disabled = true,
                 e => fail e,
@@ -698,6 +701,11 @@ priv fn kms_redraw_heads(mut k: KmsRuntime, mut r: BleedRuntime, raw: u64)
         }
         if h.rejected { kms_degrade(mut h, mut r); continue }
         if committed {
+            if r.color_rejection == .Some(h.id) {
+                r.color_rejection = .None
+                r.color_error = .None
+                r.dirty = true
+            }
             h.presentations = move shown
             cast_touch(mut r.casts, h.id.raw)
             if h.fence < 0 { kms_present(mut h, mut r) }
@@ -836,9 +844,8 @@ priv fn kms_properties(h: KmsHead, mut commit: ScanoutCommit) {
 }
 
 priv fn kms_color_target(h: KmsHead, fd: i32, id: u64) -> u32 needs { KmsIo } fails { DisplayError, RendererError } {
+    if h.color.transfer == .Pq && !supports_pq(h.connector.color_caps) { fail .UnsupportedModifier }
     if h.color.bit_depth == 8 { return KmsIo.target(fd, id, h.mode, h.connector)? }
-    let caps = h.connector.color_caps
-    if h.color.transfer == .Pq && !(caps.hdr_capable && caps.has_hdr_metadata && caps.has_colorspace) { fail .UnsupportedModifier }
     let fmt = if h.color.bit_depth == 16 { AB4H } else { AB30 }
     for f in h.connector.format_modifiers {
         if f.fourcc != fmt || f.modifiers.is_empty() { continue }
@@ -881,12 +888,17 @@ priv fn kms_degrade(mut h: KmsHead, mut r: BleedRuntime) needs { bwl.SocketIo } 
     let cfg = output_config(r.config.outputs, h.connector.name)
     let sdr = resolve_color(cfg, h.connector.color_caps, false, r.night_override ?? cfg.night_light_kelvin)
     sdr.bit_depth = 8
+    if r.output_profiles.get_view(h.connector.name) is .Some(profile) {
+        sdr.icc_matrix = profile.matrix
+        sdr.icc_gamma = profile.gamma
+    }
     h.rejected = false
     h.fallback = true
     h.dirty = true
     let _ = r.rejected_modes.insert(h.id)
     publish_color(mut r, h.id, move sdr)
     let name = h.connector.name.clone()
+    r.color_rejection = .Some(h.id)
     r.color_error = .Some(config_banner("$name: using SDR XR24, requested mode rejected"))
     r.dirty = true
 }

@@ -3,7 +3,8 @@
 namespace bleed
 
 priv const GPU_BASE: u64 = 0x4000_0000_0000_0000
-priv const READBACK_OUTPUT: u64 = 3
+priv const READBACK_OUTPUT: u64 = 0x8000_0000_0000_0000
+priv const SHOT_OUTPUT: u64 = 0x8000_0000_0000_0001
 
 priv fn submit_frame(mut state: RendererState, draws: OutputDrawList) -> RenderSubmission
     needs { Renderer } fails { RendererError } {
@@ -254,14 +255,30 @@ priv fn execute_frame_graph(mut r: BleedRuntime, scene: BuiltScene, redaction: O
     }
 }
 
-// The shot scene already substitutes protected bands at construction. The
-// canonical plan collapses to a flat output submission. Verify the bands
-// before submitting, including on capture_frame's device-loss retry.
+// A canonical graph is offscreen. On loss, rebuild the graph and its layer
+// together; a flat resubmission would silently reinterpret HDR as sRGB.
+priv fn color_shot(raw: u64, graph: FrameGraph, draws: OutputDrawList) -> CaptureResult needs { BleedVk } fails { RendererError } {
+    let result = execute_gpu(raw,graph,draws)?
+    let h = draws.header
+    capture_gpu_layer(raw,result.levels[0],h.width,h.height)?
+}
 priv fn canonical_capture(mut r: BleedRuntime, draws: OutputDrawList) -> CaptureResult needs { Renderer,BleedVk } fails { ControlError } {
-    let block_out = [item.z for item in draws.rects if item.rgba8 == BLOCKED_RGBA]
-    let graph = plan_frame(FramePlanInput { tap: .Canonical,block_out })
-    if graph.tier != .Tier1Flat || draws.quads.any({ q => graph.redact.contains(q.z) }) {
-        fail .CaptureFailed { detail: "invalid canonical scene" }
+    let input = FramePlanInput { tap: .Canonical,block_out: [item.z for item in draws.rects if item.rgba8 == BLOCKED_RGBA] }
+    for q in draws.quads {
+        if input.block_out.contains(q.z) { fail .CaptureFailed { detail: "invalid canonical scene" } }
+        if r.windows.find({ w => w.buffer == q.buffer_id }) is .Some(w) {
+            plan_surface_color(r.c,surface_of(w.id),q.z,mut input)
+        }
+    }
+    if !input.surface_colors.is_empty() {
+        let graph = plan_frame(input)
+        return color_shot(r.gpu_raw,graph,draws) catch {
+            RendererError.DeviceLost => {
+                Renderer.reset_device(mut r.renderer) ?? fail .CaptureFailed { detail: "reset" }
+                color_shot(r.gpu_raw,graph,draws) ?? fail .CaptureFailed { detail: "color capture retry" }
+            }
+            e => fail .CaptureFailed { detail: "color capture: $e" }
+        }
     }
     let sub = submit_frame(mut r.renderer,draws) catch { e => fail .CaptureFailed { detail: "submit: $e" } }
     BleedVk.close_fd(sub.sync_fd)

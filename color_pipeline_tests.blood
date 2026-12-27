@@ -109,8 +109,18 @@ priv fn lut_icc(sig: str, size: u64) -> Vec<u8> {
         }
     } else {
         b[154] = 0
-        icc_put(mut b,156,32)
-        for i in 0..3 { icc_sig(mut b,176+12*i,"curv") }
+        // B curves, matrix + offsets, M curves, A curves and a 2^3 CLUT.
+        for (i,off) in [(0u64,32u64),(1,68),(2,116),(3,188),(4,152)] {
+            icc_put(mut b,156+4*i,off)
+            if i == 1 {
+                for j in 0..3 { icc_put(mut b,144+off+16*j,65536) }
+                icc_put(mut b,144+off+36,32768)
+            } else if i == 3 {
+                icc_put(mut b,144+off,0x02020200)
+                b[144+off+16] = 1
+                b[144+off+43] = 255
+            } else { for j in 0..3 { icc_sig(mut b,144+off+12*j,"curv") } }
+        }
     }
     b
 }
@@ -126,13 +136,32 @@ test "ICC matrix and curve profiles, v2/v4 LUT8 LUT16 mAB mBA" {
     assert a.clut.len() == 24 && a.grid == [2,2,2] && a.clut[23] > 0.90
     assert a.input[0][255] == 1.0 && a.output[2][0] == 0.0
     assert parse_icc_profile(lut_icc("mft2",124))?.a2b.is_some()
-    assert parse_icc_profile(lut_icc("mAB ",68))?.a2b.is_some()
-    assert parse_icc_profile(lut_icc("mBA ",68))?.b2a.is_some()
+    let .Some(ab) = parse_icc_profile(lut_icc("mAB ",232))?.a2b else { assert false; return }
+    let .Some(ba) = parse_icc_profile(lut_icc("mBA ",232))?.b2a else { assert false; return }
+    for t in [ab,ba] {
+        assert t.input.len() == 3 && t.middle[2][1023] == 1.0 && t.output.len() == 3
+        assert t.clut.len() == 24 && t.clut[23] == 1.0 && t.bias[0] == 0.5
+    }
 }
 
 test "ICC rejects truncated and overflowing tag tables, curves and CLUTs" {
     let b = matrix_icc()
-    for i in 0..b.len() { assert (try parse_icc_profile(b[0..i])).is_err() }
+    for i in 0..b.len() {
+        let short = b.slice(0,i)
+        if i >= 4 { icc_put(mut short,0,i) }
+        assert (try parse_icc_profile(short)).is_err()
+    }
+    for i in [13u64,15] {
+        let short = b.clone()
+        icc_put(mut short,140+12*(if i == 13 { 4 } else { 6 }),i)
+        assert (try parse_icc_profile(short)).is_err()
+    }
+    for sig in ["mAB ","mBA "] {
+        let short = lut_icc(sig,232).slice(0,375)
+        icc_put(mut short,0,375)
+        icc_put(mut short,140,231)
+        assert (try parse_icc_profile(short)).is_err()
+    }
     for at in [0u64,36,128,136,140,316] {
         let bad = b.clone()
         icc_put(mut bad,at,0xffffffff)
@@ -141,7 +170,60 @@ test "ICC rejects truncated and overflowing tag tables, curves and CLUTs" {
     let bad = lut_icc("mft1",1608)
     bad[154] = 255
     assert (try parse_icc_profile(bad)).is_err()
-    let ab = lut_icc("mAB ",68)
+    let ab = lut_icc("mAB ",232)
     icc_put(mut ab,156,0xfffffff0)
     assert (try parse_icc_profile(ab)).is_err()
+}
+
+// sRGB D50 PCS colorants and Bradford D65 -> D50, s15Fixed16.
+priv fn calibrated_icc() -> Vec<u8> {
+    let b = matrix_icc()
+    let columns: Vec<u64> = [28579,14582,913,25236,46981,6364,9377,3973,46797,63190,65536,54061]
+    for i in 0..12 { icc_put(mut b,236+20*(i/3)+4*(i%3),columns[i]) }
+    let chad: Vec<u64> = [68675,1502,4294964008,1939,64911,4294966179,4294966690,986,49279]
+    for i in 0..9 { icc_put(mut b,376+i*4,chad[i]) }
+    b
+}
+
+test "ICC runtime matrix TRC loader, Bradford v2 and non-D65 media white" {
+    provide { std.sys.Host } {
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let path = "$dir/device.icc"
+        let b = calibrated_icc()
+        std.sys.Fs.write(path,b)?
+        let v4 = load_output_profile(path)?
+        assert (v4.gamma-2.0).abs() < 0.001
+        let expected = primaries_matrix(.Bt2020,.Srgb)?
+        for i in 0..9 { assert (v4.matrix[i]-expected[i]).abs() < 0.002 }
+        b[8] = 2
+        icc_put(mut b,128,7)
+        assert !parse_icc_profile(b)?.has_chad
+        std.sys.Fs.write(path,b)?
+        let v2 = load_output_profile(path)?
+        let client = icc_surface_profile(b)?
+        let back = color_mul(v2.matrix,client.icc_matrix)
+        for i in 0..9 {
+            assert (v2.matrix[i]-expected[i]).abs() < 0.002
+            assert (back[i]-IDENTITY_RGB[i]).abs() < 0.0001
+        }
+        icc_put(mut b,296,65536)
+        icc_put(mut b,304,65536)
+        let alt = icc_device_profile(b)?
+        assert (alt.matrix[8]-v2.matrix[8]).abs() > 0.04
+        let lut = lut_icc("mAB ",232)
+        std.sys.Fs.write(path,lut)?
+        assert (try load_output_profile(path)) is .Err(.InvalidProfile)
+        // A valid LUT plus all TRCs but no usable RGB colorants.
+        let mixed = calibrated_icc()
+        icc_sig(mut mixed,132,"A2B0")
+        icc_put(mut mixed,136,412)
+        icc_put(mut mixed,140,232)
+        for i in 144..lut.len() { mixed.push(lut[i]) }
+        icc_put(mut mixed,0,mixed.len())
+        assert !parse_icc_profile(mixed)?.has_xyz
+        std.sys.Fs.write(path,mixed)?
+        assert (try load_output_profile(path)) is .Err(.InvalidProfile)
+        assert (try icc_surface_profile(mixed)) is .Err(.InvalidProfile)
+    }
 }

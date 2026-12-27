@@ -269,10 +269,21 @@ test "M12 empty lease and missing CRTC fail without mutating a display" {
         assert (try kms_create_lease(device,[])) is .Err(.InvalidArgument)
         assert (try kms_revoke_lease(device,0)) is .Err(.InvalidArgument)
         assert (try kms_set_gamma_lut(device,0,night_lut(6500,1024))) is .Err(.InvalidArgument)
-        let commit = ScanoutCommit { crtc_id: 0,fb_id: 0,in_fence_fd: -1,test_only: true, colorspace: .Some(9),
+        let lessee: u32 = 123
+        assert BleedHw.drm_create_lease(device.raw().to_i32(),[],mut lessee) == -22 && lessee == 0
+        assert (try kms_create_lease(device,[std.u32.MAX])) is .Err(.ModesetFailed)
+        assert (try kms_revoke_lease(device,std.u32.MAX)).is_err()
+        let connectors = Display.enumerate_connectors(device,node.identity)?
+        let .Some(dp) = connectors.find({ c => c.connected && c.color_caps.gamma_lut_size > 1 }) else { assert false; return }
+        assert (try kms_set_gamma_lut(device,dp.crtc_id,night_lut(4000,dp.color_caps.gamma_lut_size-1))) is .Err(.InvalidArgument)
+        let commit = ScanoutCommit { crtc_id: std.u32.MAX,fb_id: 1,in_fence_fd: -1,test_only: true, colorspace: .Some(9),
             vrr_enabled: .Some(false),hdr_metadata: .Some(HdrStaticMetadata { max_luminance: 418,max_cll: 1000 }) }
         let c = atomic_color(commit)
         assert c.test_only == 1 && c.set_vrr == 1 && c.vrr == 0 && c.set_hdr == 1 && c.max_cll == 1000 && c.colorspace == 9
         assert (try Display.commit_crtc(device,commit)) is .Err(.InvalidArgument)
+        commit.crtc_id = dp.crtc_id
+        commit.mode = .Some(dp.modes[0])
+        commit.fb_id = std.u32.MAX
+        assert (try Display.commit_crtc(device,commit)).is_err()
     }
 }

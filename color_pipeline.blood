@@ -54,17 +54,21 @@ priv fn rgb_xyz(p: ColorPrimaries) -> ([f32; 9],[f32; 3]) fails { ColorError } {
     for i in 0..9 { m[i] *= scale[i%3] }
     (m,w)
 }
+priv fn adapt_white(src: [f32; 3], dst: [f32; 3]) -> [f32; 9] fails { ColorError } {
+    let bradford: [f32; 9] = [0.8951,0.2664,-0.1614,-0.7502,1.7135,0.0367,0.0389,-0.0685,1.0296]
+    let a = color_apply(bradford,src)
+    let b = color_apply(bradford,dst)
+    let diagonal = IDENTITY_RGB
+    for i in 0..3 {
+        if a[i] <= 0.0 || b[i] <= 0.0 { fail .InvalidPrimaries }
+        diagonal[i*4] = b[i]/a[i]
+    }
+    color_mul(color_inverse(bradford)?,color_mul(diagonal,bradford))
+}
 priv fn primaries_matrix(src: ColorPrimaries, dst: ColorPrimaries) -> [f32; 9] fails { ColorError } {
     let (a,wa) = rgb_xyz(src)?
     let (b,wb) = rgb_xyz(dst)?
-    let bradford: [f32; 9] = [0.8951,0.2664,-0.1614,-0.7502,1.7135,0.0367,0.0389,-0.0685,1.0296]
-    if wa != wb {
-        let sa = color_apply(bradford,wa)
-        let sb = color_apply(bradford,wb)
-        let diagonal = IDENTITY_RGB
-        for i in 0..3 { diagonal[i*4] = sb[i]/sa[i] }
-        a = color_mul(color_inverse(bradford)?, color_mul(diagonal,color_mul(bradford,a)))
-    }
+    if wa != wb { a = color_mul(adapt_white(wa,wb)?,a) }
     let m = color_mul(color_inverse(b)?,a)
     for i in 0..9 { if !m[i].is_finite() { fail .InvalidPrimaries } }
     m
@@ -169,6 +173,8 @@ priv struct IccTransform {
     priv clut: Vec<f32> = []
 }
 priv struct IccProfile {
+    priv has_xyz: bool = false
+    priv has_chad: bool = false
     priv matrix: [f32; 9] = IDENTITY_RGB
     priv white: [f32; 3] = [0.9642,1.0,0.8249]
     priv chad: [f32; 9] = IDENTITY_RGB
@@ -326,6 +332,7 @@ priv fn parse_icc_profile(bytes: [u8]) -> IccProfile fails { ColorError } {
             if channel < 3 { xyz += 1 }
         } else if icc_is(bytes,base,"chad") {
             if size < 44 || !icc_is(tag,0,"sf32") { fail .InvalidProfile }
+            p.has_chad = true
             for k in 0..9 { p.chad[k] = fixed16(tag,8+4*k).to_f32() }
         } else if icc_is(bytes,base,"rTRC") || icc_is(bytes,base,"gTRC") || icc_is(bytes,base,"bTRC") {
             let _ = icc_curve(tag,mut p.trc[channel])?
@@ -333,6 +340,7 @@ priv fn parse_icc_profile(bytes: [u8]) -> IccProfile fails { ColorError } {
         } else if icc_is(bytes,base,"A2B0") { p.a2b = .Some(icc_transform(tag,true)?) }
         else if icc_is(bytes,base,"B2A0") { p.b2a = .Some(icc_transform(tag,false)?) }
     }
+    p.has_xyz = xyz == 3
     if (xyz != 3 || trc != 3) && p.a2b.is_none() && p.b2a.is_none() { fail .InvalidProfile }
     p
 }
@@ -347,22 +355,47 @@ priv struct OutputProfile {
 
 priv fn load_output_profile(path: str) -> OutputProfile needs { std.sys.Fs } fails { ColorError } {
     let bytes = bounded_blob(path, 4194304) ?? fail .InvalidProfile
+    icc_device_profile(bytes)?
+}
+
+/// Runtime support is RGB/XYZ matrix + three TRCs, not LUT rendering.
+/// The parser also validates optional LUTs, never as substitute colorants.
+priv fn icc_device_profile(bytes: [u8]) -> OutputProfile fails { ColorError } {
     let profile = parse_icc_profile(bytes)?
+    if !profile.has_xyz || !icc_is(bytes,16,"RGB ") || !icc_is(bytes,20,"XYZ ") { fail .InvalidProfile }
     let gamma = 0.0f64
     for curve in profile.trc {
         if curve.len() != 1024 || !(curve[512] > 0.0 && curve[512] < 1.0) { fail .InvalidProfile }
         gamma += curve[512].to_f64().ln() / (512.0f64 / 1023.0).ln()
     }
-    // ICC colorants map device RGB -> D50 PCS. Undo adaptation before
-    // converting from the display's nominal sRGB coordinates to device RGB.
-    let (xyz, _) = rgb_xyz(.Srgb)?
-    let matrix = color_mul(color_inverse(profile.matrix)?, color_mul(profile.chad, xyz))
+    // Linear BT.2020 -> D50 PCS -> linear device RGB. For v2 profiles
+    // without chad, wtpt can be the native white rather than the PCS white.
+    let (xyz,d65) = rgb_xyz(.Bt2020)?
+    let d50: [f32; 3] = [0.9642,1.0,0.8249]
+    let adaptation = profile.chad
+    if !profile.has_chad {
+        let w = profile.white
+        let pcs = (w[0]-d50[0]).abs() < 0.001 && (w[1]-1.0).abs() < 0.001 && (w[2]-d50[2]).abs() < 0.001
+        adaptation = adapt_white(if pcs { d65 } else { w },d50) ?? fail .InvalidProfile
+    }
+    let inverse = color_inverse(profile.matrix) ?? fail .InvalidProfile
+    let matrix = color_mul(inverse,color_mul(adaptation,xyz))
+    let _ = color_inverse(matrix) ?? fail .InvalidProfile
     OutputProfile { matrix, gamma: (gamma / 3.0).to_f32() }
 }
 
+priv fn icc_surface_profile(bytes: [u8]) -> ColorDesc fails { ColorError } {
+    let profile = icc_device_profile(bytes)?
+    let matrix = color_inverse(profile.matrix) ?? fail .InvalidProfile
+    ColorDesc { transfer: .Power(profile.gamma), icc_matrix: matrix, icc_gamma: profile.gamma }
+}
+
+priv fn supports_pq(caps: ConnectorColorCaps) -> bool {
+    caps.pq_capable && caps.bt2020_capable && caps.has_hdr_metadata && caps.has_colorspace && caps.bt2020_rgb_enum != 0
+}
 priv fn resolve_color(cfg: OutputConfig, caps: ConnectorColorCaps, hdr: bool, kelvin: u32) -> ColorDesc {
-    if !hdr {
-        return ColorDesc { bit_depth: cfg.bit_depth, sdr_white_nits: 80.0,
+    if !hdr || !supports_pq(caps) {
+        return ColorDesc { bit_depth: if hdr { 8 } else { cfg.bit_depth }, sdr_white_nits: 80.0,
             night_light_kelvin: if caps.gamma_lut_size > 0 { 6500 } else { kelvin } }
     }
     let peak = if caps.edid_max_nits > 0 { caps.edid_max_nits.to_f32() } else { 400.0f32 }

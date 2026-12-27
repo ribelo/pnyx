@@ -1565,12 +1565,16 @@ test "M12 live HDR feedback, mixed encode, ICC reload and invariant Agent shots"
                 """
             std.sys.Fs.write("$dir/display.icc", matrix_icc())?
             std.sys.write_text(path, settings)?
-            let cfg = RuntimeConfig { nested: false, outputs: 2, width: 320, height: 240, human_socket: "human", config_path: .Some(path.clone()) }
+            let cfg = RuntimeConfig { nested: false, outputs: 4, width: 320, height: 240, human_socket: "human", config_path: .Some(path.clone()) }
             let r = start_runtime(cfg, handle, mut poller, dir)?
             defer close_runtime(move r, mut poller)
+            let dp = kms_test_monitor(true)
+            dp.name = "BLEED-1"
+            dp.color_caps = ConnectorColorCaps { pq_capable: true,bt2020_capable: true,has_hdr_metadata: true,has_colorspace: true,bt2020_rgb_enum: 9 }
+            r.connectors = [dp]
             let human = wire_peer(dir, """
                 window()
-                assert len(outputs)==2
+                assert len(outputs)==4
                 send(2,0,outputs[0],text('wl_output'),2,35)
                 bind('wp_color_manager_v1',40)
                 send(40,1,41,35)
@@ -1585,12 +1589,22 @@ test "M12 live HDR feedback, mixed encode, ICC reload and invariant Agent shots"
                 f=shm(20,21,0xff808080)
                 attach(10,21)
                 stage('pq')
-                for name in ['hdr','sdr']:
+                for name in ['hdr','night','sdr']:
                     sync()
-                    assert any((w,e)==(41,0) for w,e,b in log),log
-                    assert any((w,e)==(42,0) for w,e,b in log),log
+                    assert any((w,e)==(41,0) for w,e,b in log)==(name!='night'),log
+                    assert any((w,e)==(42,0) for w,e,b in log)==(name!='night'),log
                     log.clear()
                     stage(name)
+                data=(root/'client.icc').read_bytes()
+                icc=os.memfd_create('profile')
+                os.write(icc,data)
+                send(40,4,46)
+                send(46,1,0,len(data),fd=icc)
+                send(46,0,47)
+                expect(47,1)
+                send(43,1,47,0)
+                attach(10,21)
+                stage('icc')
                 """)?
             defer std.sys.IoChild.abort(move human)
             let agent = wire_peer(dir, """
@@ -1635,9 +1649,34 @@ test "M12 live HDR feedback, mixed encode, ICC reload and invariant Agent shots"
             assert a == runtime_shot(mut r, window, "rgba8")?.blake3_hex && b == runtime_shot(mut r, desktop, "rgba8")?.blake3_hex
             let gpu = handle.device_name()?
             std.sys.Stdio.eprintln("M12 GPU=$gpu Agent window=$a output=$b")
-            let _ = runtime_action(mut r, .SetOutputHdr { output_id: 1, enabled: false }, false, false)?
+            let .Some(human_win) = r.windows.find({ w => w.world == 1 }) else { assert false; return }
+            let target = ControlShotTarget.Window { win_id: human_win.id.raw }
+            let window_draws = capture_draws(r,target)?
+            let output_draws = capture_draws(r,.Output { output_id: 4 })?
+            assert window_draws.header.output_id == READBACK_OUTPUT && output_draws.header.output_id == SHOT_OUTPUT
+            assert READBACK_OUTPUT != SHOT_OUTPUT && !r.output_colors.contains(OutputId { raw: READBACK_OUTPUT })
+            assert !r.output_colors.contains(OutputId { raw: SHOT_OUTPUT }) && r.output_colors.contains(OutputId { raw: 4 })
+            let pq = canonical_capture(mut r,window_draws)?
+            defer pq.close_fds()
+            assert BleedVk.poll(pq.fence_fd,5000)
+            let pq_bytes = pq.read_rgba8()?
+            assert pq_bytes[0] > 170 && pq_bytes[0] < 255
+            assert runtime_shot(mut r,target,"rgba8")?.blake3_hex == std.enc.hex_str(std.hash.blake3(pq_bytes))
+            let _ = runtime_action(mut r, .SetNightLight { kelvin: 3500 }, false, false)?
             std.sys.write_text("$dir/hdr.ok", "")?
+            wire_stage(mut r, mut poller, handle.raw(), "$dir/night")?
+            let _ = runtime_action(mut r, .SetOutputHdr { output_id: 1, enabled: false }, false, false)?
+            std.sys.write_text("$dir/night.ok", "")?
             wire_stage(mut r, mut poller, handle.raw(), "$dir/sdr")?
+            std.sys.Fs.write("$dir/client.icc",calibrated_icc())?
+            std.sys.write_text("$dir/sdr.ok", "")?
+            wire_stage(mut r, mut poller, handle.raw(), "$dir/icc")?
+            let icc = canonical_capture(mut r,capture_draws(r,target)?)?
+            defer icc.close_fds()
+            assert BleedVk.poll(icc.fence_fd,5000)
+            let bytes = icc.read_rgba8()?
+            // sRGB OETF((128/255)^2) = 137, not the untagged value of 128.
+            for i in 0..3 { assert bytes[i] >= 136 && bytes[i] <= 138 }
             let _ = runtime_action(mut r, .SetNightLight { kelvin: 2500 }, false, false)?
             assert r.output_colors.get(DESKTOP)?.night_light_kelvin == 2500
             std.sys.write_text(path, settings.replace("display.icc", "missing.icc").replace("4000", "3000"))?

@@ -82,6 +82,7 @@ pub linear struct BleedRuntime {
     priv ordinal: u64 = 0
     priv shader_gen: Option<u64> = .None
     priv shader_error: Option<HudBannerSpec> = .None
+    priv color_rejection: Option<OutputId> = .None
     priv color_error: Option<HudBannerSpec> = .None
     priv output_colors: Map<OutputId, ColorDesc> = Map.new()
     priv output_profiles: Map<str, OutputProfile> = Map.new()
@@ -649,6 +650,10 @@ priv fn runtime_action(mut r: BleedRuntime, action: BleedAction, dry_run: bool, 
             .SetOutputHdr { output_id, enabled } => {
                 let id = OutputId { raw: output_id }
                 let _ = r.rejected_modes.remove(id)
+                if !enabled && r.color_rejection == .Some(id) {
+                    r.color_rejection = .None
+                    r.color_error = .None
+                }
                 r.hdr_overrides.insert(id, enabled)
                 refresh_output_color(mut r, id)
             }
@@ -1304,7 +1309,7 @@ priv fn capture_draws(r: BleedRuntime, target: ControlShotTarget) -> OutputDrawL
         .Output { output_id, .. } => {
             if (r.layout.outputs.any { o => o.connected && o.id.raw == output_id }) {
                 let scene = virtual_scene(r, OutputId { raw: output_id }, if r.keys.locked { .Some(.Agent) } else { redaction }) catch { _ => fail .CaptureFailed { detail: "invalid output scene" } }
-                scene.draws.header.output_id = 4
+                scene.draws.header.output_id = SHOT_OUTPUT
                 return scene.draws
             }
             let world = output_id.saturating_sub(r.agent_base).saturating_add(2)
@@ -2097,7 +2102,11 @@ priv fn output_name(layout: LayoutState, id: OutputId) -> Option<str> {
 
 priv fn publish_color(mut r: BleedRuntime, id: OutputId, move desc: ColorDesc) needs { bwl.SocketIo } {
     if r.output_colors.get_view(id) is .Some(previous) && previous == desc { return }
-    r.c.set_output_color_desc(HUMAN, id.raw.to_u32(), to_bwl_color_desc(desc))
+    let published = to_bwl_color_desc(desc)
+    let changed = if r.output_colors.get_view(id) is .Some(old) { to_bwl_color_desc(old) != published } else { true }
+    if changed {
+        r.c.set_output_color_desc(HUMAN, id.raw.to_u32(), published)
+    }
     r.output_colors.insert(id, move desc)
     r.dirty = true
 }
@@ -2125,6 +2134,7 @@ priv fn refresh_colors(mut r: BleedRuntime) needs { bwl.SocketIo } {
 
 priv fn reload_colors(mut r: BleedRuntime) needs { bwl.SocketIo, std.sys.Fs } {
     r.color_error = .None
+    r.color_rejection = .None
     r.rejected_modes = Set.new()
     r.hdr_overrides = Map.new()
     r.night_override = .None

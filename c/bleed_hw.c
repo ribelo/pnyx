@@ -537,7 +537,6 @@ static void parse_edid(const uint8_t *p, size_t n, HwColorC *c) {
                 continue;
             c->pq_capable |= !!(db[1] & 4);
             c->hlg_capable |= !!(db[1] & 8);
-            c->hdr_capable = c->pq_capable || c->hlg_capable;
             if (len >= 4 && db[3]) {
                 double max = 50;
                 for (unsigned i = 0; i < db[3]; i++)
@@ -576,6 +575,7 @@ void bleed_hw_drm_color_caps(int fd, uint32_t id, uint32_t crtc, HwColorC *c) {
                 c->bt2020_rgb_enum = space->enums[i].value;
         drmModeFreeProperty(space);
     }
+    c->hdr_capable = c->pq_capable && c->bt2020_capable && c->has_hdr_metadata && c->has_colorspace && c->bt2020_rgb_enum;
 }
 static bool plane_used(struct card *c, uint32_t id) {
     for (unsigned i = 0; i < c->n; i++)

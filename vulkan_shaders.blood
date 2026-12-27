@@ -115,7 +115,7 @@ fn distance_to_edge(pt: vec2<f32>) -> f32 {
     let local = pt / p.geometry.zw;
     let tex = textureSample(image,filtering,local);
     let d = distance_to_edge(pt);
-    if p.settings.w > 0.5 {
+    if p.settings.w == 1.0 {
         let s = rgba(p.colors.w);
         let dist = max(0.0, distance_to_edge(pt - p.shade.xy)) / max(p.shade.z, 0.001);
         return vec4<f32>(s.rgb, s.a * exp(-4.0 * dist * dist));
@@ -123,6 +123,9 @@ fn distance_to_edge(pt: vec2<f32>) -> f32 {
     let mask = clamp(0.5 - d, 0.0, 1.0);
     let base = select(p.tint,tex * p.tint,p.settings.z > 0.5);
     let unclipped = p.settings.y < 0.5 && all(pt >= vec2<f32>(0.0)) && all(pt < p.geometry.zw);
+    // Linear passes keep the client and sRGB decoration in separate draws.
+    let content = (d > 0.0 && unclipped) || (d <= 0.0 && (p.shape.z <= 0.0 || d < -p.shape.z));
+    if (p.settings.w == 2.0 && !content) || (p.settings.w == 3.0 && content) { return vec4<f32>(0.0); }
     if d > 0.0 && unclipped {
         return vec4<f32>(base.rgb * (1.0 - p.settings.x), base.a);
     }
@@ -249,12 +252,16 @@ fn noise(seed: u32) -> f32 {
 }
 @fragment fn fragment(@location(0) uv: vec2<f32>, @builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let pixel = textureSample(image,filtering,uv);
-    let light = pixel.rgb/max(pixel.a,0.00001);
+    let light = pixel.rgb*p.row0.w/max(pixel.a,0.00001);
     let peak = max(0.00001,max(light.r,max(light.g,light.b)));
     let mapped = light*(eetf(peak)/peak);
-    var linear = convert(mapped)/p.curve.z;
-    if p.curve.w > 0.0 { linear = pow(max(linear,vec3<f32>(0.0)),vec3<f32>(1.0/p.curve.w)); }
-    let rgb = vec3<f32>(encode(linear.r),encode(linear.g),encode(linear.b));
+    let linear = convert(mapped)/p.curve.z;
+    var rgb: vec3<f32>;
+    if p.curve.w > 0.0 && p.curve.x == 0.0 {
+        rgb = pow(max(linear,vec3<f32>(0.0)),vec3<f32>(1.0/p.curve.w));
+    } else {
+        rgb = vec3<f32>(encode(linear.r),encode(linear.g),encode(linear.b));
+    }
     let seed = u32(pos.x)+65536u*u32(pos.y);
     let dither = (noise(seed)-noise(seed ^ 3812015801u))*p.tone.w;
     return vec4<f32>(rgb+vec3<f32>(dither),pixel.a);

@@ -391,6 +391,18 @@ test "M11 isolated Post trial, timestamp, budget and device loss quarantine" {
                 let elapsed = result.user_ns
                 std.sys.Stdio.eprintln("$name 64x64 trial_ns=$trial post_ns=$elapsed inverted=$pixel")
                 assert pixel == [238,221,204,255] && trial > 0 && elapsed > 0
+                for pq in [false,true] {
+                    let sink = if pq { ColorDesc { transfer: .Pq, primaries: .Bt2020, bit_depth: 10, max_nits: 418.0 } } else { ColorDesc {} }
+                    let fx = FramePlanInput { user: true,blend: .Linear,sink_color: sink.clone(),blur_z: 1,
+                        blur: KawaseBlurParams { enabled: true,contrast: 0.5 } }
+                    let blurred = graph_present(handle,fx,graph_solid(80,80,0xffffffff))?
+                    // Contrast 0.5 maps 1 -> .75; Post inverts to .25.
+                    let expected = if pq { 208 } else { 137 }
+                    assert (blurred[0].to_i32()-expected).abs() <= 2
+                    fx.blur.contrast = 1.0
+                    let black = graph_present(handle,fx,graph_solid(80,80,0xffffffff))?
+                    assert black[0] <= 2 && black[1] <= 2 && black[2] <= 2
+                }
                 for _ in 0..70 {
                     let sub = handle.execute_graph(g,graph_solid(80,80,0x112233ff))?
                     BleedVk.close_fd(sub.sync_fd)
@@ -512,7 +524,7 @@ priv fn color_gpu(software: bool) needs { BleedVk, std.sys.Stdio } fails { Rende
         assert warm[0] > warm[1] && warm[1] > warm[2]
         let icc = ColorDesc { icc_matrix: [0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,1.0],icc_gamma: 2.0 }
         let corrected = graph_present(handle,FramePlanInput { sink_color: icc.clone() },patch)?
-        assert corrected[0] <= 1 && corrected[1] > 180
+        assert corrected[0] <= 1 && corrected[1] >= 142 && corrected[1] <= 146
         handle.inject_device_lost()
         assert (try handle.execute_graph(plan_frame(input),patch)) is .Err(.DeviceLost)
         Renderer.reset_device(mut state)?
@@ -551,7 +563,11 @@ test "M12 RTX wide DMA-BUF modifier roundtrips and PQ scanout pixels" {
                     let patch = graph_solid(64,64,0xbfbfbfff)
                     let plan = FramePlanInput { source_color: src.clone(),sink_color: sink.clone() }
                     for warm in [false,true] {
-                        if warm { plan.sink_color.night_light_kelvin = 2500; plan.sink_color.icc_matrix[0] = 0.0 }
+                        if warm {
+                            plan.sink_color.night_light_kelvin = 2500
+                            plan.sink_color.icc_gamma = 2.0
+                            plan.sink_color.icc_matrix[0] = 0.0
+                        }
                         let sent = handle.execute_graph(plan_frame(plan),patch)?
                         if sent.sync_fd >= 0 { assert BleedVk.poll(sent.sync_fd,5000); BleedVk.close_fd(sent.sync_fd) }
                         let id = bwl.DmabufBackend.import_buffer(bwl.DmabufSpec { width: 64,height: 64,format: fourcc,flags: 0,
@@ -578,6 +594,20 @@ test "M12 RTX wide DMA-BUF modifier roundtrips and PQ scanout pixels" {
                         if warm { assert out[0] < 2 && out[1] > out[2] && out[2] > 0 }
                         else if ten { assert out[0] >= 165 && out[0] <= 168 && out[1] == out[0] && out[2] == out[0] }
                         else { assert out[0] >= 253 && out[1] == out[0] && out[2] == out[0] }
+                    }
+                    if ten && tested == 0 {
+                        // A D50 PCS sRGB display maps a red sRGB patch back to
+                        // device red from BT.2020. Preserve PQ, not profile gamma.
+                        let profile = icc_device_profile(calibrated_icc())?
+                        let calibrated = ColorDesc { icc_gamma: profile.gamma,icc_matrix: profile.matrix,..sink }
+                        let p = plan_frame(FramePlanInput { sink_color: calibrated })
+                        let red = handle.execute_graph(p,graph_solid(64,64,0xff0000ff))?
+                        if red.sync_fd >= 0 { assert BleedVk.poll(red.sync_fd,5000); BleedVk.close_fd(red.sync_fd) }
+                        let id = bwl.DmabufBackend.import_buffer(bwl.DmabufSpec { width: 64,height: 64,format: fourcc,flags: 0,
+                            planes: [bwl.DmabufPlane { plane_idx: 0,fd,stride,offset,modifier: f.modifier }] })?
+                        defer bwl.DmabufBackend.release_buffer(id)
+                        let out = bwl.DmabufBackend.readback_rgba(id,64,64)?
+                        assert out[0] >= 146 && out[0] <= 150 && out[1] < 20 && out[2] < 20
                     }
                     tested += 1
                 }
@@ -632,63 +662,123 @@ priv fn dvr_rss() -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malfo
     std.num.parse_u64(parts[1])?*4096
 }
 
-test "M24 1000 continuous dual slot DVR captures per GPU, flat live allocations and exact scrubbing" {
-    provide { std.Unsafe } { provide { std.sys.Host,bgpu_vk.Driver,BleedHw,std.sys.Threads.Live,BleedVk.Pure } {
-        for software in [false,true] {
-            let handle = RendererHandle.open_vulkan(software)?
-            defer RendererHandle.close_vulkan(move handle)
-            let name = handle.device_name()?
-            let base = vk_counts(handle)
-            let spec = DvrFormat { width: 1280,height: 800 }
-            let a = graph_solid(1280,800,0x112233ff)
-            let draws = a.clone()
-            draws.rects.push(DrawRect { x: 1278,y: 798,width: 2,height: 2,rgba8: 0xff0000ff,z: 1 })
-            draws.header.rect_count = 2
-            let c = dvr_enable(handle,dvr_new(7,32)?)?
-            let warm = vk_counts(handle)
-            assert warm.live_staging == 2 && warm.dvr_thumbnails == 48
-            assert warm.pool_targets == 0 && warm.live_images == base.live_images + 50
-            let rss: u64 = 0
-            let decoded = Vec.with_capacity<u8>(4096000)
-            let t0 = std.sys.Clock.now()
-            for pair in 0..564 {
-                if pair == 64 { rss = dvr_rss()? }
-                assert dvr_submit(handle,mut c,a,dvr_mark(pair*2))?
-                assert dvr_submit(handle,mut c,draws,dvr_mark(pair*2+1))?
-                assert !dvr_submit(handle,mut c,draws,dvr_mark(0))?
-                for j in 0..2 {
-                    let start = std.sys.Clock.now()
-                    let seq = loop {
-                        if dvr_collect(handle,mut c)? is .Some(n) { break n }
-                        assert std.sys.Clock.now()-start < 5_000_000_000
-                    }
-                    assert seq == pair*2+j+1
-                    assert c.pixels[4095996] == (if j == 0 { 17 } else { 255 })
-                    if pair%64 == 0 {
-                        assert dvr_decode_frame(mut c.ring,seq,mut decoded)? == spec
-                        assert decoded == c.pixels
-                    }
-                    assert vk_counts(handle) == warm
-                }
+priv fn run_dvr_endurance(software: bool) needs { std.sys.Host, bgpu_vk.Driver, BleedHw, BleedVk } fails { RendererError, DvrError, std.Malformed, std.Overflow, std.sys.IoError } {
+    let handle = RendererHandle.open_vulkan(software)?
+    defer RendererHandle.close_vulkan(move handle)
+    let name = handle.device_name()?
+    let base = vk_counts(handle)
+    let spec = DvrFormat { width: 1280,height: 800 }
+    let a = graph_solid(1280,800,0x112233ff)
+    let draws = a.clone()
+    draws.rects.push(DrawRect { x: 1278,y: 798,width: 2,height: 2,rgba8: 0xff0000ff,z: 1 })
+    draws.header.rect_count = 2
+    let c = dvr_enable(handle,dvr_new(7,32)?)?
+    let warm = vk_counts(handle)
+    assert warm.live_staging == 2 && warm.dvr_thumbnails == 48
+    assert warm.pool_targets == 0 && warm.live_images == base.live_images + 50
+    let rss: u64 = 0
+    let decoded = Vec.with_capacity<u8>(4096000)
+    let t0 = std.sys.Clock.now()
+    for pair in 0..564 {
+        if pair == 64 { rss = dvr_rss()? }
+        assert dvr_submit(handle,mut c,a,dvr_mark(pair*2))?
+        assert dvr_submit(handle,mut c,draws,dvr_mark(pair*2+1))?
+        assert !dvr_submit(handle,mut c,draws,dvr_mark(0))?
+        for j in 0..2 {
+            let start = std.sys.Clock.now()
+            let seq = loop {
+                if dvr_collect(handle,mut c)? is .Some(n) { break n }
+                assert std.sys.Clock.now()-start < 5_000_000_000
             }
-            std.sys.Stdio.eprintln("$name 1128 captures ns=${std.sys.Clock.now()-t0}"); let after = dvr_rss()?
-            let delta = after.to_i64()-rss.to_i64()
-            std.sys.Stdio.eprintln("DVR $name captures=1000 rss_before=$rss rss_after=$after delta=$delta counters=$warm")
-            assert c.hot.len() == 48 && c.ring.stats.count == 1128
-            let (_,thumb) = c.hot[47]
-            let cap = handle.capture_layer(thumb,640,400)?
-            assert BleedVk.poll(cap.fence_fd,5000)
-            assert cap.read_rgba8()?[0] == 17
-            cap.close_fds()
-            assert dvr_submit(handle,mut c,a,dvr_mark(1128))?
-            handle.inject_device_lost()
-            vk_status(vk_reset(handle))?
-            assert vk_counts(handle) == RendererCounters { device_gen: 2,..base }
-            assert dvr_decode_frame(mut c.ring,1128,mut decoded)? == spec && decoded[4095996] == 255
-            assert dvr_submit(handle,mut c,draws,dvr_mark(1129))?
-            assert c.pending.len() == 1 && c.hot.is_empty() && vk_counts(handle).dvr_thumbnails == 48
-            dvr_purge_capture(handle,mut c)?
-            assert c.ring.stats.count == 0 && c.pending.is_empty() && vk_counts(handle).dvr_thumbnails == 0
+            assert seq == pair*2+j+1
+            assert c.pixels[4095996] == (if j == 0 { 17 } else { 255 })
+            if pair%64 == 0 {
+                assert dvr_decode_frame(mut c.ring,seq,mut decoded)? == spec
+                assert decoded == c.pixels
+            }
+            assert vk_counts(handle) == warm
+        }
+    }
+    std.sys.Stdio.eprintln("$name 1128 captures ns=${std.sys.Clock.now()-t0}"); let after = dvr_rss()?
+    let delta = after.to_i64()-rss.to_i64()
+    std.sys.Stdio.eprintln("DVR $name captures=1000 rss_before=$rss rss_after=$after delta=$delta counters=$warm")
+    assert c.hot.len() == 48 && c.ring.stats.count == 1128
+    let (_,thumb) = c.hot[47]
+    let cap = handle.capture_layer(thumb,640,400)?
+    assert BleedVk.poll(cap.fence_fd,5000)
+    assert cap.read_rgba8()?[0] == 17
+    cap.close_fds()
+    assert dvr_submit(handle,mut c,a,dvr_mark(1128))?
+    handle.inject_device_lost()
+    vk_status(vk_reset(handle))?
+    assert vk_counts(handle) == RendererCounters { device_gen: 2,..base }
+    assert dvr_decode_frame(mut c.ring,1128,mut decoded)? == spec && decoded[4095996] == 255
+    assert dvr_submit(handle,mut c,draws,dvr_mark(1129))?
+    assert c.pending.len() == 1 && c.hot.is_empty() && vk_counts(handle).dvr_thumbnails == 48
+    dvr_purge_capture(handle,mut c)?
+    assert c.ring.stats.count == 0 && c.pending.is_empty() && vk_counts(handle).dvr_thumbnails == 0
+}
+
+test "M24 1000 continuous dual slot DVR captures on hardware GPU, flat live allocations and exact scrubbing" {
+    provide { std.Unsafe } { provide { std.sys.Host,bgpu_vk.Driver,BleedHw,std.sys.Threads.Live,BleedVk.Pure } {
+        run_dvr_endurance(false)?
+    } }
+}
+
+test "M24 1000 continuous dual slot DVR captures on Lavapipe, flat live allocations and exact scrubbing" {
+    provide { std.Unsafe } { provide { std.sys.Host,bgpu_vk.Driver,BleedHw,std.sys.Threads.Live,BleedVk.Pure } {
+        run_dvr_endurance(true)?
+    } }
+}
+
+test "M12 Linear SDF clips PQ content and blends off-origin sRGB ring and border once" {
+    provide { std.Unsafe } { provide { std.sys.Host,bgpu_vk.Driver,BleedHw,std.sys.Threads.Live,BleedVk.Cached } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let scene = graph_solid(80,80,0x000000ff)
+        scene.rects.push(DrawRect { x: 21,y: 14,width: 40,height: 40,rgba8: 0x808080ff,z: 1 })
+        scene.header.rect_count = 2
+        let style = SdfDecorStyle { border_width_px: 3.0,border_color_a: 0xff000080,border_color_b: 0xff000080,
+            focus_ring_width_px: 3.0,focus_ring_color: 0x00ff0080,shadow_color: 0x00000080,shadow_radius_px: 4.0 }
+        let src = ColorDesc { primaries: .Bt2020,transfer: .Pq,max_nits: 80.0 }
+        let plan = FramePlanInput { surface_colors: [(1,src.clone())],decor_items: [(1,style)] }
+        let pixels = graph_present(handle,plan,scene)?
+        let border = vk_pixel(pixels,22,32)
+        let ring = vk_pixel(pixels,19,32)
+        assert border[0] >= 186 && border[0] <= 190 && border[1] <= 1 && border[2] <= 1 && border[3] == 255
+        assert ring[1] >= 186 && ring[1] <= 190 && ring[0] <= 1 && ring[2] <= 1 && ring[3] == 255
+        assert vk_pixel(pixels,17,32)[1] <= 1 && vk_pixel(pixels,37,32)[1] >= 254
+    } }
+}
+
+test "M12 Linear BGRA scanout and nested capture stay neutral through Legacy Tier2 transition" {
+    provide { std.Unsafe } { provide { std.sys.Host,bgpu_vk.Driver,BleedHw,std.sys.Threads.Live,BleedVk.Cached } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let state = RendererState.new([])?
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle) } {
+            let scene = graph_solid(64,64,0x999999ff)
+            let input = FramePlanInput { sink_color: ColorDesc { night_light_kelvin: 2500 } }
+            for scanout in [false,true] {
+                let fd: i32 = -1
+                defer BleedVk.close_fd(fd)
+                if scanout {
+                    let stride: u32 = 0
+                    let offset: u32 = 0
+                    let .Some(f) = bwl.DmabufBackend.supported_formats().find({ f => f.format == bwl.DRM_FORMAT_XRGB8888 }) else { assert false; return }
+                    vk_status(BleedVk.scanout_format(handle.raw(),7,64,64,f.modifier,mut stride,mut offset,mut fd,f.format))?
+                }
+                let sent = handle.execute_graph(plan_frame(input),scene)?
+                BleedVk.close_fd(sent.sync_fd)
+                let captured = read_frame(mut state,scene)?
+                assert captured.slice(0,4) == [153,153,153,255]
+                let green = graph_solid(64,64,0x00ff00ff)
+                let legacy = plan_frame(FramePlanInput { blur: KawaseBlurParams { enabled: true },blur_z: 1 })
+                let sub = handle.execute_graph(legacy,green)?
+                BleedVk.close_fd(sub.sync_fd)
+                if scanout { assert (try read_frame(mut state,green)).is_err() }
+                else { assert read_frame(mut state,green)?.slice(0,4) == [0,255,0,255] }
+            }
         }
     } }
 }
