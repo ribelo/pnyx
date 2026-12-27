@@ -578,6 +578,7 @@ pub fn overview_move_column(
     let to = workspace_index(layout.outputs[target], target_workspace) ?? 0
     if target == p.output && to == p.workspace {
         reorder_column(mut layout.outputs[target].workspaces[to], p.column, target_index)
+        sync_columns(mut layout.outputs[target], to)
         floats.sync_with_layout(layout)
         return
     }
@@ -600,6 +601,8 @@ pub fn overview_move_column(
     } else {
         at
     })
+    sync_columns(mut layout.outputs[p.output], p.workspace)
+    sync_columns(mut layout.outputs[target], to)
     compact_workspaces(mut layout, p.output)
     compact_workspaces(mut layout, target)
     if had_focus {
@@ -653,6 +656,8 @@ pub fn overview_move_workspace(
     if turned { ws.camera_main_px = 0 }
     let at = std.num.min(target_index, layout.outputs[target].workspaces.len() - 1)
     layout_insert_at(mut layout.outputs[target].workspaces, at, move ws)
+    refresh_view(mut layout.outputs[target], at)
+    if layout.outputs[source].workspaces.is_empty() { append_workspace(mut layout, source) }
     // Only a filled workspace moved, so both outputs still end in their empty one. The index stays
     // when the shown workspace left, so the one that takes its place is shown.
     show_workspace(mut layout.outputs[source], source_shows)
@@ -803,3 +808,37 @@ pub fn CameraZoomTrack.sample(track: CameraZoomTrack, now_ns: u64) -> f32 {
 }
 
 pub fn CameraZoomTrack.is_active(track: CameraZoomTrack, now_ns: u64) -> bool { track.zoom.is_active(now_ns) }
+
+/// Four independent pixel tracks share a timestamp. Preserve the integer
+/// target even for coordinates beyond the precision of the motion library.
+pub struct RectSpringTrack {
+    priv x: SpringTrack
+    priv y: SpringTrack
+    priv w: SpringTrack
+    priv h: SpringTrack
+    priv target: PixelRect
+}
+
+pub fn RectSpringTrack.at_rest(spring: motion.Spring, rect: PixelRect) -> RectSpringTrack {
+    RectSpringTrack { target: rect, x: SpringTrack.at_rest(spring, rect.x.to_f32()), y: SpringTrack.at_rest(spring, rect.y.to_f32()),
+        w: SpringTrack.at_rest(spring, rect.w.to_f32()), h: SpringTrack.at_rest(spring, rect.h.to_f32()) }
+}
+
+pub fn RectSpringTrack.retarget(mut t: RectSpringTrack, now_ns: u64, rect: PixelRect) {
+    if rect == t.target { return }
+    if rect.x != t.target.x { t.x.retarget(now_ns, rect.x.to_f32()) }
+    if rect.y != t.target.y { t.y.retarget(now_ns, rect.y.to_f32()) }
+    if rect.w != t.target.w { t.w.retarget(now_ns, rect.w.to_f32()) }
+    if rect.h != t.target.h { t.h.retarget(now_ns, rect.h.to_f32()) }
+    t.target = rect
+}
+
+pub fn RectSpringTrack.is_active(t: RectSpringTrack, now_ns: u64) -> bool {
+    t.x.is_active(now_ns) || t.y.is_active(now_ns) || t.w.is_active(now_ns) || t.h.is_active(now_ns)
+}
+
+pub fn RectSpringTrack.sample(t: RectSpringTrack, now_ns: u64) -> PixelRect {
+    if !t.is_active(now_ns) { return t.target }
+    PixelRect { x: t.x.sample_px(now_ns), y: t.y.sample_px(now_ns), w: std.num.max(1, t.w.sample_px(now_ns)).to_u32(),
+        h: std.num.max(1, t.h.sample_px(now_ns)).to_u32() }
+}

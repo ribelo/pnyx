@@ -25,6 +25,7 @@ priv const HOST_TOKEN_LIMIT: u64 = 0x7600_0000_0000_1000
 priv const HUMAN: bwl.WorldId = bwl.WorldId { raw: 1 }
 
 priv struct LiveWindow {
+    priv presented: bool = false
     priv id: WinId
     priv world: u64
     priv buffer: u64 = 0
@@ -81,7 +82,7 @@ pub linear struct BleedRuntime {
     priv kms_mode: bool = false
     /// Fixed for the session, even as physical connectors disappear and reappear.
     priv agent_base: u64 = GPU_BASE
-    priv pending_tokens: Vec<(u64, str, u64)> = []
+    priv pending_tokens: Vec<(u64, str, u64, Option<WinId>)> = []
     priv shell_textures: Vec<ShellTexture> = []
     priv lock_pending: bool = false
     /// The on-demand layer surface the human clicked last, if nothing since.
@@ -104,6 +105,7 @@ pub linear struct BleedRuntime {
     priv executable: str = "/proc/self/exe"
     priv pending_vt: Option<u32> = .None
     priv keys: KeyMachine = KeyMachine.new()
+    priv tile_springs: Map<TileId, RectSpringTrack> = Map.new()
     priv cameras: Vec<(OutputId, SpringTrack)> = []
     priv zoom: CameraZoomTrack
     priv factor: f32 = 1.0
@@ -175,6 +177,58 @@ priv fn BleedRuntime.is_float(r: BleedRuntime, id: WinId) -> bool {
     r.floats.windows.any { w => w.win_id == id }
 }
 
+priv fn apply_layout_config(mut layout: LayoutState, config: LayoutConfig) fails { LayoutError } {
+    layout.pseudo_width = config.default_pseudotile_width
+    layout.pseudo_height = config.default_pseudotile_height
+    for i in 0..layout.outputs.len() {
+        if layout.outputs[i].workspaces.is_empty() { continue }
+        let output = layout.outputs[i].id
+        let change_default = layout.outputs[i].default_layout != config.default_layout
+        layout.outputs[i].default_layout = config.default_layout
+        layout.outputs[i].orientation = config.master_orientation
+        if config.workspace_policy == .Static { layout.ensure_static_workspaces(output, 1)? }
+        else { layout.set_workspace_policy(output, .Dynamic)? }
+        for w in 0..layout.outputs[i].workspaces.len() {
+            if change_default { switch_layout(mut layout, i, w, config.default_layout) }
+            layout.outputs[i].workspaces[w].layout.set_master_orientation(config.master_orientation)
+        }
+        refresh_output(mut layout.outputs[i])
+    }
+}
+
+/// Rectangles are output-local. The desktop shell translates by its usable
+/// area's origin after the scene has sampled the tracks.
+priv fn sync_tile_springs(mut r: BleedRuntime) {
+    let tracks: Map<TileId, RectSpringTrack> = Map.new()
+    let spring = motion.Spring { duration: 0.26, bounce: 0.0 }
+    for o in r.layout.outputs {
+        if !o.connected { continue }
+        let area = usable(r.c, o)
+        let rect = PixelRect { x: 0, y: 0, w: area.w, h: area.h }
+        for p in o.workspaces[o.active_workspace].layout.arrange(rect, SCENE_GAP) {
+            // Layer-shell reservations can change between the initial configure
+            // and first draw. Never animate from a provisional, unseen size.
+            let shown = r.windows.any { w => w.id == p.win_id && w.presented }
+            let track = if shown { r.tile_springs.remove(p.tile_id) ?? RectSpringTrack.at_rest(spring, p.rect) }
+                else { RectSpringTrack.at_rest(spring, p.rect) }
+            track.retarget(r.now, p.rect)
+            tracks.insert(p.tile_id, move track)
+        }
+    }
+    r.tile_springs = move tracks
+}
+
+priv fn sample_tile_rects(r: BleedRuntime, output: OutputId) -> Map<WinId, PixelRect> fails { LayoutError } {
+    let rects: Map<WinId, PixelRect> = Map.new()
+    let o: view OutputState = r.layout.outputs[holding_output(r.layout, output)?]
+    for col in o.workspaces[o.active_workspace].columns {
+        for w in col.windows {
+            if r.tile_springs.get_view(w.tile.id) is .Some(track) { rects.insert(w.win_id, track.sample(r.now)) }
+        }
+    }
+    rects
+}
+
 priv fn reflow(mut r: BleedRuntime) needs { bwl.SocketIo } fails { LayoutError } {
     r.dirty = true
     r.floats.sync_with_layout(r.layout)
@@ -204,6 +258,7 @@ priv fn reflow(mut r: BleedRuntime) needs { bwl.SocketIo } fails { LayoutError }
             r.windows[j].rect = rect
         }
     }
+    sync_tile_springs(mut r)
     for w in r.windows {
         if w.world != 1 { continue }
         let fullscreen = false
@@ -236,17 +291,18 @@ priv fn BleedRuntime.select_window(mut r: BleedRuntime, id: WinId) needs { bwl.S
         r.layout.outputs[p.output].active_workspace = p.workspace
         r.layout.outputs[p.output].workspaces[p.workspace].focused_column = .Some(p.column)
         r.layout.outputs[p.output].workspaces[p.workspace].columns[p.column].focused_slot = p.slot
+        sync_columns(mut r.layout.outputs[p.output], p.workspace)
         r.floats.set_focus_layer(r.layout, active_ws(r.layout), .Tiled)?
     }
     reflow(mut r)?
 }
 
 // Match launches in order within a World, never across seats or beyond token expiry.
-priv fn pending_token(mut r: BleedRuntime, world: u64) -> str {
+priv fn pending_token(mut r: BleedRuntime, world: u64) -> (str, Option<WinId>) {
     let now = r.now
     r.pending_tokens.retain { t => t.2 > now }
-    let .Some(i) = r.pending_tokens.find_index({ t => t.0 == world }) else { return "" }
-    let token = r.pending_tokens[i].1.clone()
+    let .Some(i) = r.pending_tokens.find_index({ t => t.0 == world }) else { return ("", .None) }
+    let token = (r.pending_tokens[i].1.clone(), r.pending_tokens[i].3)
     r.pending_tokens.try_remove(i)
     token
 }
@@ -289,7 +345,10 @@ priv fn human_output_name(r: BleedRuntime, id: WinId) -> Option<str> {
 priv fn sync_block_out(mut r: BleedRuntime, id: WinId) {
     let .Some(p) = find_window(r.layout, id) else { return }
     for w in r.windows {
-        if w.id == id { r.layout.outputs[p.output].workspaces[p.workspace].columns[p.column].windows[p.slot].block_out = w.blocked.clone() }
+        if w.id == id && r.layout.outputs[p.output].workspaces[p.workspace].columns[p.column].windows[p.slot].win_id == id {
+            r.layout.outputs[p.output].workspaces[p.workspace].columns[p.column].windows[p.slot].block_out = w.blocked.clone()
+            sync_columns(mut r.layout.outputs[p.output], p.workspace)
+        }
     }
 }
 
@@ -325,7 +384,7 @@ priv fn BleedRuntime.map_surface(mut r: BleedRuntime, surface: bwl.SurfaceId, cl
     let id = WinId { raw: surface.raw }
     if r.windows.any({ w => w.id == id }) { return }
     let oi = if home == HUMAN { holding_output(r.layout, home_output(r.layout))? } else { 0u64 }
-    let token = pending_token(mut r, home.raw)
+    let (token, opener) = pending_token(mut r, home.raw)
     let info = WindowMatchInfo { app_id: app_id.clone(), title: title.clone(), spawn_token: token, output_name: if home == HUMAN { r.layout.outputs[oi].name.clone() } else { "AGENT-${home.raw - 1}" } }
     let (floating, pinned, blocked) = rule_properties(r.config.window_rules, info)
     let rect = PixelRect { x: 0, y: 0, w: 0, h: 0 }
@@ -334,6 +393,9 @@ priv fn BleedRuntime.map_surface(mut r: BleedRuntime, surface: bwl.SurfaceId, cl
             r.floats.add_floating(r.layout, rule_float(r.layout.outputs[oi], id, pinned))?
         } else {
             let _ = r.layout.map_window_with_rules(home_output(r.layout), id, info, r.config.window_rules, .Proportion { ratio: 0.5 })?
+            if r.config.layout.window_swallow && opener is .Some(parent) && find_window(r.layout, parent).is_some() {
+                r.layout.swallow_window(parent, id) ?? ()
+            }
         }
     } else {
         rect = PixelRect { x: 0, y: 0, w: 1280, h: 800 }
@@ -421,7 +483,7 @@ priv fn BleedRuntime.spawn(mut r: BleedRuntime, world: u64, argv: Vec<str>)
     }
     let now = r.now
     r.pending_tokens.retain { t => t.2 > now }
-    r.pending_tokens.push((world, token, now + 30_000_000_000))
+    r.pending_tokens.push((world, token, now + 30_000_000_000, if r.config.layout.window_swallow { r.focus } else { .None }))
     r.children.push_linear(move child)
 }
 
@@ -459,10 +521,11 @@ priv fn runtime_desk(mut r: BleedRuntime, action: BleedAction, dry_run: bool) ->
         r.layout = move desk.layout
         r.floats = move desk.floats
         for w in r.windows {
-            if find_window(r.layout, w.id) is .Some(p) {
+            if find_window(r.layout, w.id) is .Some(p) && r.layout.outputs[p.output].workspaces[p.workspace].columns[p.column].windows[p.slot].win_id == w.id {
                 r.layout.outputs[p.output].workspaces[p.workspace].columns[p.column].windows[p.slot].block_out = w.blocked.clone()
             }
         }
+        for o in mut r.layout.outputs { refresh_output(mut o) }
         reflow(mut r) ?? ()
     }
     result
@@ -965,7 +1028,7 @@ priv fn pump_events(mut r: BleedRuntime, mut k: KmsRuntime, mut poller: std.sys.
     let damaged: Map<bwl.SurfaceId, Vec<PixelRect>> = Map.new()
     client_events(mut r, mut k, events, mut damaged)?
     let changed = DesktopServices.tick(mut r, events, mut poller)
-    if changed { reflow(mut r)? }
+    if changed { apply_layout_config(mut r.layout, r.config.layout)?; reflow(mut r)? }
     for event in r.c.take_desktop_events() { r.desktop_event(event, mut poller, raw) }
     for surface in damaged.keys_view() {
         if damaged.get_view(surface) is .Some(rects) { upload_damage(mut r, surface, rects.view_of())? }
@@ -1003,7 +1066,7 @@ priv fn virtual_scene(r: BleedRuntime, output_id: OutputId, redaction: Option<Bl
     }
     let camera = if r.cameras.find({ t => t.0 == output_id }) is .Some(t) { t.1.sample_px(r.now) } else { 0i32 }
     agent_scene(r, SceneBuildInput {
-        output_id, windows, hud_banners, sdf: has_sdf(r.config.decoration), camera_main_px: camera,
+        output_id, windows, hud_banners, tile_rects: sample_tile_rects(r, output_id)?, sdf: has_sdf(r.config.decoration), camera_main_px: camera,
         zoom_factor: r.zoom.sample(r.now), overview_active: r.overview, fullscreen_policy: r.config.fullscreen_float_policy, redaction,
     })?
 }
@@ -1046,6 +1109,9 @@ priv fn frame_scene(mut r: BleedRuntime, output: OutputId) -> BuiltScene fails {
 
 priv fn frame_rendered(mut r: BleedRuntime, output: OutputId, seq: u64) needs { bwl.SocketIo } {
     let time = runtime_ms(r)
+    for w in mut r.windows {
+        if !w.presented && r.hits.any({ h => h.0 == w.id && h.2 == output }) { w.presented = true }
+    }
     r.c.notify_vblank(HUMAN, time)
     for v in r.agents.visuals {
         if !r.overview && r.agents.peek != .Some(v.world) && r.agents.portals.any({ p => p.world_id == v.world }) { continue }
@@ -1055,6 +1121,9 @@ priv fn frame_rendered(mut r: BleedRuntime, output: OutputId, seq: u64) needs { 
 }
 
 priv fn animating(r: BleedRuntime) -> bool {
+    for id in r.tile_springs.keys_view() {
+        if r.tile_springs.get_view(id) is .Some(t) && t.is_active(r.now) { return true }
+    }
     r.cameras.any({ t => t.1.is_active(r.now) }) || r.zoom.is_active(r.now) || animate_agents(r)
 }
 
@@ -1117,7 +1186,7 @@ priv fn BleedRuntime.status(r: BleedRuntime) -> ControlStatus needs { Renderer }
     for o in r.layout.outputs {
         if caller != 1 { continue }
         if o.connected { outputs.push(ControlOutputInfo { output_id: o.id.raw, name: o.name.clone(), width: o.width, height: o.height,
-            scale_x120: o.scale_x120, active_workspace: o.workspaces[o.active_workspace].id.raw }) }
+            scale_x120: o.scale_x120, layout: layout_wire_name(o.workspaces[o.active_workspace].layout.kind()), active_workspace: o.workspaces[o.active_workspace].id.raw }) }
     }
     for v in r.agents.visuals { if caller != 1 && v.world != caller { continue }; outputs.push(ControlOutputInfo { output_id: desktop_agent_output(r, v.world), name: "AGENT-${v.world - 1}", width: 1280, height: 800, scale_x120: 120, active_workspace: 0 }) }
     ControlStatus { principal_world_id: r.agents.caller, worlds, outputs, overview_active: r.overview, zoom_factor: r.factor, device_name: r.device_name.clone(),
@@ -1146,9 +1215,15 @@ priv fn control_windows(r: BleedRuntime) -> Vec<ControlWindowInfo> {
             }
         }
         let focus = agent_focus(r, w.world)
-        let occluded = !(r.hits.any { h => h.0 == w.id })
+        let hit = r.hits.find { h => h.0 == w.id && h.2.raw == output_id }
+        let occluded = hit.is_none()
+        let rect = w.rect
+        if hit is .Some((_, shown, output)) {
+            rect = shown
+            rect.x = rect.x.saturating_sub(output_origin(r.layout, output))
+        }
         windows.push(ControlWindowInfo { win_id: w.id.raw, client_id: snap.client_id.raw, damage_seq: w.damage_seq, world_id: w.world, output_id, workspace_id,
-            app_id: snap.app_id, title: snap.title, rect: w.rect, focused: focus == .Some(w.id), floating: r.is_float(w.id), pinned, fullscreen, occluded })
+            app_id: snap.app_id, title: snap.title, rect, focused: focus == .Some(w.id), floating: r.is_float(w.id), pinned, fullscreen, occluded })
     }
     windows
 }
@@ -1381,6 +1456,7 @@ priv fn start_runtime(cfg: RuntimeConfig, handle: RendererHandle, mut poller: st
             scale_x120: set.scale_x120 ?? cfg.scale_x120 }, set.axis ?? .Horizontal)?
     }
     layout.focus_output(DESKTOP)?
+    apply_layout_config(mut layout, config.layout)?
     let device_name = handle.device_name()?
     let renderer = RendererState.new([])?
     let c = bwl.Compositor.new(bwl.CompositorConfig { socket_dir: dir.clone(), desktop_protocols: true,

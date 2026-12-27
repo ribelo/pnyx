@@ -86,7 +86,18 @@ pub struct ShaderConfig {
     pub budget_ms: f32 = 4.0
 }
 
+@derive(Copy, std.Eq, std.Show)
+pub struct LayoutConfig {
+    pub default_layout: LayoutKind = .Scrolling
+    pub workspace_policy: WorkspacePolicy = .Dynamic
+    pub master_orientation: MasterOrientation = .Left
+    pub window_swallow: bool = false
+    pub default_pseudotile_width: u32 = 800
+    pub default_pseudotile_height: u32 = 600
+}
+
 pub struct BleedConfig {
+    pub layout: LayoutConfig = LayoutConfig {}
     pub decoration: DecorationConfig = DecorationConfig {}
     pub shader: ShaderConfig = ShaderConfig {}
     pub hooks: HooksConfig = HooksConfig {}
@@ -463,6 +474,37 @@ priv fn action_id(value: toml.Value, path: str) -> u64 fails { ConfigError } {
     fail config_problem(path, "expected a positive integer")
 }
 
+priv fn config_kind(value: toml.Value, path: str) -> LayoutKind fails { ConfigError } {
+    match config_name(value, path)? {
+        "scrolling" | "Scrolling" => .Scrolling,
+        "dwindle" | "Dwindle" => .Dwindle,
+        "master" | "Master" => .Master,
+        "monocle" | "Monocle" => .Monocle,
+        _ => fail config_problem(path, "expected scrolling, dwindle, master or monocle"),
+    }
+}
+
+priv fn parse_layout(value: toml.Value, mut layout: LayoutConfig) fails { ConfigError } {
+    for e in config_table(value, "layout")? {
+        let path = "layout.${e.key}"
+        match e.key {
+            "default_layout" => layout.default_layout = config_kind(e.value, path)?,
+            "workspace_policy" => layout.workspace_policy = match config_name(e.value, path)? {
+                "dynamic" => .Dynamic, "static" => .Static,
+                _ => fail config_problem(path, "expected static or dynamic"),
+            },
+            "master_orientation" => layout.master_orientation = match config_name(e.value, path)? {
+                "left" => .Left, "right" => .Right, "top" => .Top, "bottom" => .Bottom,
+                _ => fail config_problem(path, "expected left, right, top or bottom"),
+            },
+            "window_swallow" => layout.window_swallow = config_bool(e.value, path)?,
+            "default_pseudotile_width" => layout.default_pseudotile_width = config_uint(e.value, path, 1, std.u32.MAX)?,
+            "default_pseudotile_height" => layout.default_pseudotile_height = config_uint(e.value, path, 1, std.u32.MAX)?,
+            _ => fail unknown_field(path),
+        }
+    }
+}
+
 priv fn config_command(tag: str, value: toml.Value, path: str) -> BleedAction fails { ConfigError } {
     let command = tag.replace("_", "-")
     if command == "pin-portal" || command == "unpin-portal" {
@@ -484,6 +526,12 @@ priv fn config_command(tag: str, value: toml.Value, path: str) -> BleedAction fa
         return .PinPortal { world_id,win_id,max_fps }
     }
     if value is .Table(entries) {
+        if command == "swallow-window" {
+            if entries.len() != 2 { fail config_problem(path, "expected parent_win_id and child_win_id") }
+            let .Some(parent) = value.get("parent_win_id") else { fail config_problem(path, "missing parent_win_id") }
+            let .Some(child) = value.get("child_win_id") else { fail config_problem(path, "missing child_win_id") }
+            return .SwallowWindow { parent_win_id: action_id(parent, path)?, child_win_id: action_id(child, path)? }
+        }
         if command == "spawn" {
             let world_id = 1u64
             for e in entries {
@@ -500,7 +548,10 @@ priv fn config_command(tag: str, value: toml.Value, path: str) -> BleedAction fa
         let field = match command {
             "move-column-to-output" => "output_id",
             "switch-vt" => "vt",
-            "zoom-set" => "factor",
+            "set-workspace-layout" => "layout",
+            "focus-direction" | "move-direction" => "dir",
+            "inc-master-count" | "group-cycle" => "delta",
+            "zoom-set" | "set-master-factor" => "factor",
             "resolve-permission" => "decision",
             _ => fail config_problem(path, "unexpected argument table"),
         }
@@ -519,10 +570,34 @@ priv fn config_command(tag: str, value: toml.Value, path: str) -> BleedAction fa
             }
             .MoveColumnToOutput { output_id: id }
         },
-        "zoom-set" => {
+        "set-workspace-layout" => .SetWorkspaceLayout { layout: config_kind(value, path)? },
+        "focus-direction" | "move-direction" => {
+            let dir: Direction = match config_name(value, path)? {
+                "left" | "Left" => .Left, "right" | "Right" => .Right,
+                "up" | "Up" => .Up, "down" | "Down" => .Down,
+                _ => fail config_problem(path, "expected left, right, up or down"),
+            }
+            if command == "focus-direction" { return .FocusDirection { dir } }
+            .MoveDirection { dir }
+        },
+        "inc-master-count" | "group-cycle" => {
+            let n = match value {
+                .Int(v) => v,
+                .Str(raw) => std.num.parse_i64(raw.trim()) catch { _ => fail config_problem(path, "expected signed delta") },
+                _ => fail config_problem(path, "expected signed delta"),
+            }
+            if n < std.i32.MIN.to_i64() || n > std.i32.MAX.to_i64() { fail config_problem(path, "delta out of range") }
+            if command == "group-cycle" { return .GroupCycle { delta: n.to_i32() } }
+            .IncMasterCount { delta: n.to_i32() }
+        },
+        "zoom-set" | "set-master-factor" => {
             let factor = if value is .Str(raw) {
                 std.num.parse_f64(raw.trim()) catch { _ => fail config_problem(path, "expected a number") }
             } else { config_number(value, path)? }
+            if command == "set-master-factor" {
+                if !(factor > 0.0 && factor <= 1.0) { fail config_problem(path, "invalid master share") }
+                return .SetMasterFactor { factor: factor.to_f32() }
+            }
             if !(factor > 0.0 && factor <= 64.0) { fail config_problem(path, "invalid zoom factor") }
             .ZoomSet { factor: factor.to_f32() }
         },
@@ -690,6 +765,7 @@ pub fn parse_bleed_config(toml_text: str) -> BleedConfig fails { ConfigError } {
     let has_binds = false
     for e in config_table(root, "root")? {
         match e.key {
+            "layout" => parse_layout(e.value, mut cfg.layout)?,
             "decoration" => parse_decoration(e.value,mut cfg.decoration)?,
             "shader" => parse_shader(e.value,mut cfg.shader)?,
             "hooks" => {

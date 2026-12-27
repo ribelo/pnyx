@@ -927,13 +927,16 @@ priv fn layout_key(l: LayoutState) -> Vec<u64> {
 priv fn name_windows_by_position(mut l: LayoutState) {
     let next: u64 = 1
     for o in mut l.outputs {
+        let axis = o.axis
         for ws in mut o.workspaces {
             for col in mut ws.columns {
                 for win in mut col.windows {
                     win.win_id = wid(next)
+                    win.tile.members[win.tile.active] = win.win_id
                     next += 1
                 }
             }
+            import_columns(mut ws, axis)
         }
     }
 }
@@ -1404,4 +1407,87 @@ test "the invariants catch a planted bug of each kind" {
         verify.breaks("lent workspaces forgotten", fault_proof(.ForgetLent), op: .Some("replug")),
         verify.breaks("eviction inside the grace", fault_proof(.LateCancel), op: .Some("grace")),
     ])
+}
+
+test "desk switches all four algorithms with stable identities, focus and fullscreen" {
+    let l = test_layout(1)?
+    for id in 1..=4 { l.map_window(oid(1), wid(id), HALF)? }
+    let inventory = l.outputs[0].workspaces[0].layout.tiles()
+    let previous = l.compute_tile_geometry(oid(1), 8)?
+    for kind in [LayoutKind.Dwindle, .Master, .Monocle, .Scrolling] {
+        l.cycle_workspace_layout()?
+        let ws = l.outputs[0].workspaces[0].clone()
+        assert ws.layout.kind() == kind && l.focused_window() == .Some(wid(4))
+        let tiles = ws.layout.tiles()
+        assert tiles.len() == 4
+        for t in inventory { assert tiles.contains(t) }
+        let placed = l.compute_tile_geometry(oid(1), 8)?
+        assert placed != previous
+        if kind == .Monocle { assert placed.len() == 1 && placed[0].rect == viewport(l.outputs[0]) }
+        else { assert placed.len() == 4 }
+        for a in placed { for b in placed { if a.tile_id != b.tile_id { assert !rects_overlap(a.rect, b.rect) } } }
+        l.toggle_fullscreen(wid(4))?
+        assert l.compute_tile_geometry(oid(1), 8)?.any { p => p.win_id == wid(4) && p.rect == viewport(l.outputs[0]) }
+        l.toggle_fullscreen(wid(4))?
+        assert l.compute_tile_geometry(oid(1), 8)? == placed
+        previous = placed.clone()
+    }
+}
+
+test "static edge transfer keeps grouped swallowed tile and dynamic policy reclaims empties" {
+    for kind in [LayoutKind.Scrolling, .Dwindle, .Master, .Monocle] {
+        let l = test_layout(2)?
+        for i in 1..=2 {
+            l.focus_output(oid(i))?
+            l.ensure_static_workspaces(oid(i), 2)?
+            l.set_workspace_layout(kind)?
+            l.focus_workspace_delta(1)?
+            l.set_workspace_layout(kind)?
+            l.focus_workspace_delta(-1)?
+        }
+        l.focus_output(oid(1))?
+        l.map_window(oid(1), wid(1), HALF)?
+        let id = l.outputs[0].workspaces[0].layout.focused_tile() ?? TileId { raw: 0 }
+        l.layout_op(.GroupAdd { target: id, win: wid(2) })?
+        l.swallow_window(wid(2), wid(3))?
+        assert l.focused_window() == .Some(wid(3))
+        l.focus_direction(.Right)?
+        assert l.focused_output == .Some(oid(2))
+        l.focus_direction(.Left)?
+        l.focus_direction(.Down)?
+        assert l.outputs[0].active_workspace == 1
+        l.focus_direction(.Up)?
+        l.move_direction(.Right)?
+        assert l.focused_output == .Some(oid(2)) && l.focused_window() == .Some(wid(3))
+        l.move_direction(.Down)?
+        assert l.outputs[1].active_workspace == 1 && l.outputs[1].workspaces[1].layout.focused_tile() == .Some(id)
+        l.move_direction(.Up)?
+        l.move_direction(.Left)?
+        l.cycle_workspace_layout()?
+        l.unmap_window(wid(3))?
+        assert l.focused_window() == .Some(wid(2)) && l.outputs[0].workspaces[0].layout.focused_tile() == .Some(id)
+        l.layout_op(.GroupCycle { delta: 1 })?
+        assert l.focused_window() == .Some(wid(1))
+        l.unmap_window(wid(2))?
+        l.unmap_window(wid(1))?
+        assert l.outputs[0].workspaces.len() == 2
+        l.set_workspace_policy(oid(1), .Dynamic)?
+        assert l.outputs[0].workspaces.len() == 1
+    }
+}
+
+test "minimize and pseudotile preserve membership on every algorithm" {
+    for kind in [LayoutKind.Scrolling, .Dwindle, .Master, .Monocle] {
+        let l = test_layout(1)?
+        l.set_workspace_layout(kind)?
+        l.map_window(oid(1), wid(1), HALF)?
+        let slot = l.compute_tile_geometry(oid(1), 0)?[0]
+        l.layout_op(.TogglePseudotile { width: 100, height: 9000 })?
+        let p = l.compute_tile_geometry(oid(1), 0)?[0]
+        assert p.rect.w == 100 && p.rect.h == slot.rect.h && p.rect.x == slot.rect.x + ((slot.rect.w - 100) / 2).to_i32()
+        l.layout_op(.ToggleMinimize)?
+        assert l.compute_geometry(oid(1), 0)?.is_empty() && find_window(l, wid(1)).is_some()
+        l.layout_op(.ToggleMinimize)?
+        assert l.compute_tile_geometry(oid(1), 0)? == [p]
+    }
 }

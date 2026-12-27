@@ -27,33 +27,33 @@ pub enum LayoutOp {
 pub struct TilePlacement { pub tile_id: TileId, pub win_id: WinId, pub rect: PixelRect }
 
 @derive(std.Eq, std.Show)
-pub struct ScrollingColumn {
-    pub id: ColumnId
-    pub width_spec: ColumnWidthSpec
-    pub tabbed: bool = false
-    pub tiles: Vec<Tile>
-    pub focused_slot: u64 = 0
+priv struct ScrollingColumn {
+    priv id: ColumnId
+    priv width_spec: ColumnWidthSpec
+    priv tabbed: bool = false
+    priv tiles: Vec<Tile>
+    priv focused_slot: u64 = 0
 }
 
 @derive(std.Eq, std.Show)
-pub struct ScrollingLayout {
-    pub columns: Vec<ScrollingColumn> = []
-    pub axis: ScrollAxis = .Horizontal
-    pub camera_main_px: i32 = 0
-    pub next_column: u64 = 1
-    pub focused: Option<TileId> = .None
+priv struct ScrollingLayout {
+    priv columns: Vec<ScrollingColumn> = []
+    priv axis: ScrollAxis = .Horizontal
+    priv camera_main_px: i32 = 0
+    priv next_column: u64 = 1
+    priv focused: Option<TileId> = .None
 }
 
 @derive(Copy, std.Eq, std.Show)
-pub struct DwindleSplit {
-    pub horizontal: bool
-    pub ratio: f32 = 0.5
-    pub first: u64
-    pub second: u64
+priv struct DwindleSplit {
+    priv horizontal: bool
+    priv ratio: f32 = 0.5
+    priv first: u64
+    priv second: u64
 }
 
 @derive(std.Eq, std.Show)
-pub enum DwindleNode { Leaf(Tile), Split(DwindleSplit) }
+priv enum DwindleNode { Leaf(Tile), Split(DwindleSplit) }
 
 /// The geometry used for input is explicit: arrange is a read, not a hidden
 /// write. Before Desk supplies an output, use landscape logical coordinates.
@@ -64,29 +64,29 @@ priv struct InputView {
 }
 
 @derive(std.Eq, std.Show)
-pub struct DwindleLayout {
-    pub nodes: Vec<DwindleNode> = []
-    pub root: Option<u64> = .None
-    pub preserve_split: bool = true
-    pub focused: Option<TileId> = .None
+priv struct DwindleLayout {
+    priv nodes: Vec<DwindleNode> = []
+    priv root: Option<u64> = .None
+    priv preserve_split: bool = true
+    priv focused: Option<TileId> = .None
     priv input: InputView = InputView {}
 }
 
 @derive(std.Eq, std.Show)
-pub struct MasterLayout {
-    pub masters: Vec<Tile> = []
-    pub slaves: Vec<Tile> = []
-    pub master_count: u32 = 1
-    pub master_factor: f32 = 0.55
-    pub orientation: MasterOrientation = .Left
-    pub focused: Option<TileId> = .None
+priv struct MasterLayout {
+    priv masters: Vec<Tile> = []
+    priv slaves: Vec<Tile> = []
+    priv master_count: u32 = 1
+    priv master_factor: f32 = 0.55
+    priv orientation: MasterOrientation = .Left
+    priv focused: Option<TileId> = .None
     priv input: InputView = InputView {}
 }
 
 @derive(std.Eq, std.Show)
-pub struct MonocleLayout {
-    pub tiles: Vec<Tile> = []
-    pub active: u64 = 0
+priv struct MonocleLayout {
+    priv tiles: Vec<Tile> = []
+    priv active: u64 = 0
 }
 
 @derive(std.Eq, std.Show)
@@ -186,7 +186,7 @@ priv fn place_tile(mut out: Vec<TilePlacement>, t: Tile, slot: PixelRect) {
     if t.minimized || slot.w == 0 || slot.h == 0 { return }
     let .Some(win_id) = t.active_window() else { return }
     let rect = slot
-    if t.pseudotile is .Some(size) {
+    if !t.fullscreen && t.pseudotile is .Some(size) {
         let (width, height) = size
         let w = std.num.clamp(width, 1u32, slot.w)
         let h = std.num.clamp(height, 1u32, slot.h)
@@ -314,10 +314,11 @@ priv fn ScrollingLayout.project(s: ScrollingLayout, r: PixelRect, gap: u32, mut 
             .FixedPx { px } => px.to_i64(),
             .Proportion { ratio } => ((view_px - g).to_f64() * std.num.clamp(ratio.to_f64(), 0.0, 1.0)).to_i64() - g,
         }
-        let size = std.num.clamp(want, 1i64, view_px - 2 * g)
+        let size = if c.tiles[0].fullscreen { view_px } else { std.num.clamp(want, 1i64, view_px - 2 * g) }
         spans.push(MainSpan { start: at, size })
         if s.focused is .Some(id) && tile_index(c.tiles, id).is_some() {
-            camera = std.num.clamp(camera, at + size + g - view_px, at - g)
+            let margin = if c.tiles[0].fullscreen { 0i64 } else { g }
+            camera = std.num.clamp(camera, at + size + margin - view_px, at - margin)
         }
         at += size + g
     }
@@ -326,10 +327,16 @@ priv fn ScrollingLayout.project(s: ScrollingLayout, r: PixelRect, gap: u32, mut 
         let span = spans[i]
         if span.size == 0 { continue }
         let col: view ScrollingColumn = s.columns[i]
-        let slot = axis_slice(axis_slice(r, !x, g, axis_len(r, !x) - 2 * g), x, span.start - camera, span.size)
-        if col.tabbed {
-            if visible_slot(col.tiles, col.focused_slot) is .Some(j) { place_tile(mut out, col.tiles[j], slot) }
-        } else { place_stack(mut out, col.tiles, slot, !x, g) }
+        let strip = axis_slice(r, x, span.start - camera, span.size)
+        let count = if col.tabbed { 1i64 } else { visible_count(col.tiles).to_i64() }
+        let index = 0i64
+        for j in 0..col.tiles.len() {
+            let t: view Tile = col.tiles[j]
+            if t.minimized || (col.tabbed && visible_slot(col.tiles, col.focused_slot) != .Some(j)) { continue }
+            let across = cross_span(axis_len(r, !x), g, count, index)
+            place_tile(mut out, t, if t.fullscreen { strip } else { axis_slice(strip, !x, across.start, across.size) })
+            index += 1
+        }
     }
     layout_px(camera)
 }
@@ -639,6 +646,12 @@ pub fn WorkspaceLayout.set_master_orientation(mut l: WorkspaceLayout, orientatio
 pub fn WorkspaceLayout.arrange(l: WorkspaceLayout, viewport: PixelRect, gap_px: u32) -> Vec<TilePlacement> {
     let out: Vec<TilePlacement> = []
     if viewport.w == 0 || viewport.h == 0 { return out }
+    if l.kind() != .Scrolling {
+        let focus = l.focused_tile()
+        for t in l.tiles() {
+            if t.fullscreen && focus == .Some(t.id) { place_tile(mut out, t, viewport); return out }
+        }
+    }
     match l {
         .Scrolling(s) => { let _ = s.project(viewport, gap_px, mut out) },
         .Dwindle(d) => {
@@ -648,7 +661,8 @@ pub fn WorkspaceLayout.arrange(l: WorkspaceLayout, viewport: PixelRect, gap_px: 
         .Master(m) => { m.project(viewport, gap_px, mut out) },
         .Monocle(m) => {
             if visible_slot(m.tiles, m.active) is .Some(i) {
-                place_tile(mut out, m.tiles[i], inset_slot(viewport, outer_gap(viewport, gap_px, 1)))
+                let slot = if m.tiles[i].pseudotile.is_some() { inset_slot(viewport, outer_gap(viewport, gap_px, 1)) } else { viewport }
+                place_tile(mut out, m.tiles[i], slot)
             }
         },
     }
@@ -862,3 +876,109 @@ pub fn WorkspaceLayout.op(mut l: WorkspaceLayout, focused: Option<TileId>, op: L
     }
     l.focus(focus)
 }
+
+/// The compatibility index carries one entry per tile (not per group member).
+/// Only column edits and overview transfers write it. For geometric layouts
+/// apply membership deltas in place: rebuilding would discard split history.
+priv fn import_columns(mut ws: WorkspaceState, axis: ScrollAxis) {
+    let strip = ScrollingLayout { axis, camera_main_px: ws.camera_main_px }
+    for i in 0..ws.columns.len() {
+        let width = ws.columns[i].width_spec
+        for w in mut ws.columns[i].windows {
+            w.tile.width_spec = width
+            w.tile.fullscreen = w.fullscreen
+            w.tile.block_out = w.block_out.clone()
+        }
+        let col: view ColumnState = ws.columns[i]
+        let c = ScrollingColumn { id: col.id, width_spec: col.width_spec, tabbed: col.tabbed, focused_slot: col.focused_slot, tiles: [] }
+        strip.next_column = std.num.max(strip.next_column, col.id.raw + 1)
+        for w in col.windows { c.tiles.push(w.tile.clone()) }
+        if ws.focused_column == .Some(i) { strip.focused = .Some(c.tiles[c.focused_slot].id) }
+        strip.columns.push(move c)
+    }
+    let preferred = strip.focused
+    if ws.layout.kind() == .Scrolling {
+        ws.layout = .Scrolling(move strip)
+    } else {
+        let existing = ws.layout.tiles()
+        for t in existing { if strip.locate(t.id).is_none() { let _ = ws.layout.remove(t.id) } }
+        for c in strip.columns {
+            for t in c.tiles {
+                if tile_index(existing, t.id).is_some() { ws.layout.replace_tile(t.id, t, .None) }
+                else {
+                    let after = ws.layout.focused_tile()
+                    let _ = ws.layout.insert(t, after)
+                }
+            }
+        }
+    }
+    let chosen = ws.layout.focus(preferred)
+    if chosen != preferred {
+        ws.focused_column = .None
+        for i in 0..ws.columns.len() {
+            if ws.columns[i].windows.find_index({ w => chosen == .Some(w.tile.id) }) is .Some(j) {
+                ws.focused_column = .Some(i)
+                ws.columns[i].focused_slot = j
+            }
+        }
+    }
+}
+
+priv fn mirror_tile(tile: Tile, old: Vec<ColumnState>) -> TiledWindowState {
+    let win_id = tile.members[tile.active]
+    let saved: Option<SavedPlacement> = .None
+    for col in old {
+        for w in col.windows { if w.tile.id == tile.id { saved = w.saved_placement } }
+    }
+    TiledWindowState { win_id, tile: tile.clone(), block_out: tile.block_out.clone(), fullscreen: tile.fullscreen, saved_placement: saved }
+}
+
+priv fn export_columns(mut ws: WorkspaceState, mut next: u64) {
+    let old = std.mem.take(mut ws.columns)
+    ws.focused_column = .None
+    let focus = ws.layout.focused_tile()
+    if ws.layout is .Scrolling(s) {
+        ws.camera_main_px = s.camera_main_px
+        for c in s.columns {
+            if focus == .Some(c.tiles[c.focused_slot].id) { ws.focused_column = .Some(ws.columns.len()) }
+            ws.columns.push(ColumnState { id: c.id, width_spec: c.width_spec, tabbed: c.tabbed, focused_slot: c.focused_slot,
+                windows: [mirror_tile(t, old) for t in c.tiles] })
+            next = std.num.max(next, c.id.raw + 1)
+        }
+        return
+    }
+    ws.camera_main_px = 0
+    for tile in ws.layout.tiles() {
+        let id = ColumnId { raw: next }
+        if old.find({ col => col.windows[0].tile.id == tile.id }) is .Some(c) { id = c.id } else { next += 1 }
+        if focus == .Some(tile.id) { ws.focused_column = .Some(ws.columns.len()) }
+        ws.columns.push(ColumnState { id, width_spec: tile.width_spec, windows: [mirror_tile(tile, old)] })
+    }
+}
+
+priv fn layout_camera(l: WorkspaceLayout) -> i32 {
+    if l is .Scrolling(s) { return s.camera_main_px }
+    0
+}
+
+/// Allocate globally unique column ids on a return to the scrolling strip.
+priv fn number_columns(mut l: WorkspaceLayout, mut next: u64) {
+    let owned = std.mem.replace(mut l, WorkspaceLayout.new(.Monocle))
+    l = match move owned {
+        .Scrolling(s) => {
+            for c in mut s.columns { c.id = ColumnId { raw: next }; next += 1 }
+            s.next_column = next
+            .Scrolling(move s)
+        },
+        other => move other,
+    }
+}
+priv fn reserve_column_ids(mut l: WorkspaceLayout, next: u64) {
+    let owned = std.mem.replace(mut l, WorkspaceLayout.new(.Monocle))
+    l = match move owned {
+        .Scrolling(s) => { s.next_column = std.num.max(s.next_column, next); .Scrolling(move s) },
+        other => move other,
+    }
+}
+
+priv fn default_workspace_layout() -> WorkspaceLayout { WorkspaceLayout.new(.Scrolling) }

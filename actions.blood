@@ -4,6 +4,18 @@ namespace bleed
 @derive(std.Json, std.Eq, std.Show)
 @std.Json(deny_unknown_fields)
 pub enum BleedAction {
+    SetWorkspaceLayout { layout: LayoutKind }
+    CycleWorkspaceLayout
+    FocusDirection { dir: Direction }
+    MoveDirection { dir: Direction }
+    ToggleSplit
+    SwapMaster
+    IncMasterCount { delta: i32 }
+    SetMasterFactor { factor: f32 }
+    ToggleMinimize
+    TogglePseudotile
+    GroupCycle { delta: i32 }
+    SwallowWindow { parent_win_id: u64, child_win_id: u64 }
     FocusNext
     FocusPrev
     WorkspaceNext
@@ -38,6 +50,50 @@ pub enum BleedAction {
     RunScript { source: str }
     SwitchVt { vt: u32 }
     Chain { actions: Vec<BleedAction> }
+}
+
+priv fn layout_wire_name(reply: LayoutKind) -> str {
+    match reply {
+        .Scrolling => "Scrolling",
+        .Dwindle => "Dwindle",
+        .Master => "Master",
+        .Monocle => "Monocle",
+    }
+}
+
+impl std.Json for LayoutKind {
+    fn to_json(v: Self, mut out: [u8], mut at: u64) { std.Json.to_json(layout_wire_name(v), mut out, mut at) }
+    fn from_json(b: [u8], mut at: u64) -> Self fails { std.json.Bad } { std.Json.from_json_at(b, mut at, 0)? }
+    fn from_json_at(b: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let name: str = std.Json.from_json_at(b, mut at, depth)?
+        for reply in [LayoutKind.Scrolling, .Dwindle, .Master, .Monocle] {
+            if layout_wire_name(reply) == name { return reply }
+        }
+        fail std.json.Bad { at, expected: "LayoutKind", found: .Str }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail std.json.Bad { at: 0, expected: "LayoutKind", found: .Missing } }
+}
+
+priv fn direction_wire_name(reply: Direction) -> str {
+    match reply {
+        .Left => "Left",
+        .Right => "Right",
+        .Up => "Up",
+        .Down => "Down",
+    }
+}
+
+impl std.Json for Direction {
+    fn to_json(v: Self, mut out: [u8], mut at: u64) { std.Json.to_json(direction_wire_name(v), mut out, mut at) }
+    fn from_json(b: [u8], mut at: u64) -> Self fails { std.json.Bad } { std.Json.from_json_at(b, mut at, 0)? }
+    fn from_json_at(b: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let name: str = std.Json.from_json_at(b, mut at, depth)?
+        for reply in [Direction.Left, .Right, .Up, .Down] {
+            if direction_wire_name(reply) == name { return reply }
+        }
+        fail std.json.Bad { at, expected: "Direction", found: .Str }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail std.json.Bad { at: 0, expected: "Direction", found: .Missing } }
 }
 
 priv fn permission_wire_name(reply: PermissionReply) -> str {
@@ -124,6 +180,15 @@ priv fn spec(name: str, bind: str, category: str, undoable: bool, description: s
                 } else { items.reference = .Some("#bleedAction") }
                 ActionArg { kind: "array", items: .Some(items), min_items: .Some(1) }
             }
+            "layout" => ActionArg { kind: "string", values: ["Scrolling", "Dwindle", "Master", "Monocle"] },
+            "dir" => ActionArg { kind: "string", values: ["Left", "Right", "Up", "Down"] },
+            "delta" => ActionArg { kind: "integer" },
+            "parent_win_id" => {
+                schema.required.push("child_win_id")
+                schema.properties.insert("child_win_id", ActionArg { kind: "integer", minimum: .Some(1) })
+                ActionArg { kind: "integer", minimum: .Some(1) }
+            }
+            "factor" if name == "SetMasterFactor" => ActionArg { kind: "number", above: .Some(0), maximum: .Some(1) },
             "decision" => ActionArg { kind: "string", values: ["AllowOnce", "AllowSession", "AllowAlways", "Deny"] },
             "factor" => ActionArg { kind: "number", above: .Some(0), maximum: .Some(64) },
             "vt" => ActionArg { kind: "integer", minimum: .Some(1), maximum: .Some(4294967295) },
@@ -144,6 +209,18 @@ priv fn spec(name: str, bind: str, category: str, undoable: bool, description: s
 
 priv fn action_spec(action: BleedAction) -> ActionSpec {
     match action {
+        .SetWorkspaceLayout { .. } => spec("SetWorkspaceLayout", "set-workspace-layout", "layout", true, "Change the active workspace layout.", "layout"),
+        .CycleWorkspaceLayout => spec("CycleWorkspaceLayout", "cycle-workspace-layout", "layout", true, "Cycle through the four workspace layouts.", ""),
+        .FocusDirection { .. } => spec("FocusDirection", "focus-direction", "layout", true, "Focus a neighbor or cross an edge.", "dir"),
+        .MoveDirection { .. } => spec("MoveDirection", "move-direction", "layout", true, "Move the focused tile across a shared edge.", "dir"),
+        .ToggleSplit => spec("ToggleSplit", "toggle-split", "layout", true, "Rotate the enclosing split.", ""),
+        .SwapMaster => spec("SwapMaster", "swap-master", "layout", true, "Exchange this tile with the master.", ""),
+        .IncMasterCount { .. } => spec("IncMasterCount", "inc-master-count", "layout", true, "Adjust the number of master tiles.", "delta"),
+        .SetMasterFactor { .. } => spec("SetMasterFactor", "set-master-factor", "layout", true, "Set the master share.", "factor"),
+        .ToggleMinimize => spec("ToggleMinimize", "toggle-minimize", "layout", true, "Minimize or restore a tile.", ""),
+        .TogglePseudotile => spec("TogglePseudotile", "toggle-pseudotile", "layout", true, "Toggle centered, size-limited placement.", ""),
+        .GroupCycle { .. } => spec("GroupCycle", "group-cycle", "layout", true, "Cycle the active group member.", "delta"),
+        .SwallowWindow { .. } => spec("SwallowWindow", "swallow-window", "layout", true, "Replace a parent in place until the child closes.", "parent_win_id"),
         .FocusNext => spec("FocusNext", "focus-next", "layout", true, "Focus the next column.", ""),
         .FocusPrev => spec("FocusPrev", "focus-prev", "layout", true, "Focus the previous column.", ""),
         .WorkspaceNext => spec("WorkspaceNext", "workspace-next", "layout", true, "Show the next workspace.", ""),
@@ -183,6 +260,18 @@ priv fn action_spec(action: BleedAction) -> ActionSpec {
 
 priv fn action_examples() -> Vec<BleedAction> {
     [
+        .SetWorkspaceLayout { layout: .Dwindle },
+        .CycleWorkspaceLayout,
+        .FocusDirection { dir: .Right },
+        .MoveDirection { dir: .Left },
+        .ToggleSplit,
+        .SwapMaster,
+        .IncMasterCount { delta: 1 },
+        .SetMasterFactor { factor: 0.6 },
+        .ToggleMinimize,
+        .TogglePseudotile,
+        .GroupCycle { delta: 1 },
+        .SwallowWindow { parent_win_id: 1, child_win_id: 2 },
         .FocusNext,
         .FocusPrev,
         .WorkspaceNext,
@@ -270,7 +359,10 @@ priv fn desk_members(d: DeskSnapshot) -> Set<WinId> {
     let ids: Set<WinId> = Set.new()
     for o in d.layout.outputs {
         for ws in o.workspaces {
-            for col in ws.columns { for w in col.windows { let _ = ids.insert(w.win_id) } }
+            for tile in ws.layout.tiles() {
+                for id in tile.members { let _ = ids.insert(id) }
+                for link in tile.swallowed { let _ = ids.insert(link.parent) }
+            }
         }
     }
     for w in d.floats.windows { let _ = ids.insert(w.win_id) }
@@ -318,7 +410,11 @@ pub fn rebase_desk(snapshot: DeskSnapshot, live: DeskSnapshot) -> DeskSnapshot {
                 if o.workspaces.is_empty() { o.active_workspace = 0 }
                 else { o.active_workspace = std.num.min(o.active_workspace, o.workspaces.len() - 1) }
             } else {
-                for ws in mut o.workspaces { ws.columns.clear(); ws.focused_column = .None }
+                for ws in mut o.workspaces {
+                    ws.columns.clear()
+                    ws.focused_column = .None
+                    ws.layout = WorkspaceLayout.new(ws.layout.kind(), o.axis)
+                }
             }
         }
     } else {
@@ -332,6 +428,7 @@ pub fn rebase_desk(snapshot: DeskSnapshot, live: DeskSnapshot) -> DeskSnapshot {
         }
     }
     if !topology && old == ids { return d }
+    d.layout.next_tile = std.num.max(snapshot.layout.next_tile, live.layout.next_tile)
     d.layout.next_workspace = std.num.max(snapshot.layout.next_workspace, live.layout.next_workspace)
     d.layout.next_column = std.num.max(snapshot.layout.next_column, live.layout.next_column)
     for id in old.items_view() { if !ids.contains(id) { d.layout.unmap_window(id) ?? () } }
@@ -344,35 +441,48 @@ pub fn rebase_desk(snapshot: DeskSnapshot, live: DeskSnapshot) -> DeskSnapshot {
         if o.workspaces.is_empty() { continue }
         let .Some(home) = d.layout.outputs.find_index({ dst => dst.id == o.id }) else { continue }
         for ws in o.workspaces {
+            // Prune by member, not the visible head. A restored group can
+            // already own just part of a live group, including hidden parents.
+            let incoming = ws.clone()
+            for id in kept.items_view() { let _ = incoming.layout.unmap_window(id) }
+            if incoming.layout.tiles().is_empty() { continue }
             let dest = workspace_index(d.layout.outputs[home], ws.id)
-            let inserted = false
-            for index in 0..ws.columns.len() {
-                let col: view ColumnState = ws.columns[index]
-                if !(col.windows.any { tile => !kept.contains(tile.win_id) }) { continue }
-                if dest.is_none() {
-                    dest = .Some(d.layout.outputs[home].workspaces.len())
-                    d.layout.outputs[home].workspaces.push(WorkspaceState { id: ws.id, camera_main_px: ws.camera_main_px })
-                }
-                let at = dest ?? 0
-                let group = col.to_owned()
-                group.windows.retain { tile => !kept.contains(tile.win_id) }
-                let before = 0u64
-                for slot in 0..col.focused_slot { if !kept.contains(col.windows[slot].win_id) { before += 1 } }
-                group.focused_slot = std.num.min(before, group.windows.len() - 1)
+            if dest.is_none() {
+                dest = .Some(d.layout.outputs[home].workspaces.len())
+                d.layout.outputs[home].workspaces.push(move incoming)
+                sync_layout(mut d.layout, home, dest ?? 0)
+                continue
+            }
+            let at = dest ?? 0
+            let saved = d.layout.outputs[home].workspaces[at].layout.focused_tile()
+            if d.layout.outputs[home].workspaces[at].columns.is_empty() && topology {
+                d.layout.outputs[home].workspaces[at] = move incoming
+                sync_layout(mut d.layout, home, at)
+                continue
+            }
+            export_columns(mut incoming, mut d.layout.next_column)
+            for col in incoming.columns {
+                let group = col.clone()
                 if d.layout.outputs.any({ head => head.workspaces.any { place => place.columns.any { c => c.id == col.id } } }) {
                     group.id = fresh_column(mut d.layout)
                 }
+                for w in mut group.windows {
+                    let id = w.tile.id
+                    if d.layout.outputs.any({ head => head.workspaces.any { place => tile_index(place.layout.tiles(), id).is_some() } }) {
+                        w.tile.id = TileId { raw: d.layout.next_tile }
+                        d.layout.next_tile += 1
+                    }
+                }
+                let index = ws.columns.find_index { c => c.id == col.id } ?? ws.columns.len()
                 let pos = std.num.min(index, d.layout.outputs[home].workspaces[at].columns.len())
                 layout_insert_at(mut d.layout.outputs[home].workspaces[at].columns, pos, move group)
-                inserted = true
             }
-            if inserted && dest is .Some(at) {
-                let focus = ws.focused_column ?? 0
-                let columns: view Vec<ColumnState> = d.layout.outputs[home].workspaces[at].columns
-                let target = ws.columns[focus].windows[ws.columns[focus].focused_slot].win_id
-                let mapped = columns.find_index { c => c.windows.any { tile => tile.win_id == target } }
-                d.layout.outputs[home].workspaces[at].focused_column = .Some(mapped ?? std.num.min(focus, columns.len() - 1))
-            }
+            let preferred = if ws.layout.kind() == .Scrolling && d.layout.outputs[home].workspaces[at].layout.kind() == .Scrolling {
+                ws.layout.focused_tile()
+            } else { saved }
+            sync_columns(mut d.layout.outputs[home], at)
+            let _ = d.layout.outputs[home].workspaces[at].layout.focus(preferred)
+            sync_layout(mut d.layout, home, at)
         }
         compact_workspaces(mut d.layout, home)
     }
@@ -416,6 +526,28 @@ priv fn record_desk_group(mut ring: DeskUndoRing, start: DeskSnapshot, end: Desk
 
 priv fn reduce_desk(mut d: DeskSnapshot, mut ring: DeskUndoRing, a: BleedAction) fails { LayoutError } {
     match a {
+        .SetWorkspaceLayout { layout } => d.layout.set_workspace_layout(layout)?,
+        .CycleWorkspaceLayout => d.layout.cycle_workspace_layout()?,
+        .FocusDirection { dir } | .MoveDirection { dir } => {
+            if a is .FocusDirection { .. } { d.layout.focus_direction(dir)? } else { d.layout.move_direction(dir)? }
+            d.floats.set_focus_layer(d.layout, active_ws(d.layout), .Tiled)?
+        }
+        .ToggleSplit => d.layout.layout_op(.ToggleSplit)?,
+        .SwapMaster => d.layout.layout_op(.SwapMaster)?,
+        .IncMasterCount { delta } => d.layout.layout_op(.IncMasterCount(delta))?,
+        .SetMasterFactor { factor } => d.layout.layout_op(.SetMasterFactor(factor))?,
+        .ToggleMinimize => d.layout.layout_op(.ToggleMinimize)?,
+        .TogglePseudotile => {
+            let width = d.layout.pseudo_width
+            let height = d.layout.pseudo_height
+            d.layout.layout_op(.TogglePseudotile { width, height })?
+        }
+        .GroupCycle { delta } => d.layout.layout_op(.GroupCycle { delta })?,
+        .SwallowWindow { parent_win_id, child_win_id } => {
+            let child = WinId { raw: child_win_id }
+            let _ = window_path(d.layout, child)?
+            d.layout.swallow_window(WinId { raw: parent_win_id }, child)?
+        }
         .FocusNext | .FocusPrev => {
             d.layout.focus_column_delta(if a is .FocusNext { 1 } else { -1 })?
             d.floats.set_focus_layer(d.layout, active_ws(d.layout), .Tiled)?

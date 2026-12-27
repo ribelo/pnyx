@@ -140,7 +140,7 @@ test "rebase across unplug and newly connected output retains the live inventory
 
 test "action catalog and canonical wire cover every bind spelling" {
     let specs = bleed_action_specs()
-    assert specs.len() == 34
+    assert specs.len() == 46
     let names: Set<str> = Set.new()
     for action in action_examples() {
         let meta = action_spec(action)
@@ -152,7 +152,11 @@ test "action catalog and canonical wire cover every bind spelling" {
             "actions" => "['focus-next']",
             "decision" => "'resolve-permission deny'",
             "argv" => "'spawn foot'",
-            "world_id" | "vt" | "factor" | "output_id" => "'${meta.bind} 2'",
+            "layout" => "'set-workspace-layout master'",
+            "dir" => "'${meta.bind} left'",
+            "parent_win_id" => "{ swallow-window = { parent_win_id = 1, child_win_id = 2 } }",
+            "factor" if meta.name == "SetMasterFactor" => "'set-master-factor 0.6'",
+            "delta" | "world_id" | "vt" | "factor" | "output_id" => "'${meta.bind} 2'",
             "" => "'${meta.bind}'",
             _ => "'${meta.bind} example'",
         }
@@ -219,7 +223,7 @@ test "rebase keeps live tab stacks order slot and focus through mapping unplug a
     live.layout.toggle_column_tabbed()?
     let at = window_path(live.layout, wid(5))?
     assert at.column > 0
-    live.layout.outputs[0].workspaces[0].columns[at.column].focused_slot = 1
+    live.layout.focus_window_in_column_delta(1)?
     let expected = live.layout.outputs[0].workspaces[0].clone()
     assert expected.columns[at.column].tabbed && expected.columns[at.column].windows.len() == 2
     let mapped = rebase_desk(saved, live)
@@ -245,4 +249,32 @@ test "catalog action IDs start at one and Chain owns its recursive schema" {
     let json = std.json.encode(chain.args_schema)
     assert json.contains(r#""$anchor":"bleedAction""#) && json.contains(r##""$ref":"#bleedAction""##)
     assert !json.contains("#/properties/action") && json.contains("FocusNext") && json.contains("Spawn")
+}
+
+test "undo redo restores split and master state and rebases swallowed child closure" {
+    let d = sample_desk()?
+    let ring = DeskUndoRing {}
+    d.layout.set_workspace_layout(.Dwindle)?
+    d.layout.resize_focused(0.13, 0.12)?
+    d.layout.layout_op(.ToggleSplit)?
+    let bsp = d.clone()
+    let _ = apply_desk_action(mut d, mut ring, .CycleWorkspaceLayout, false)
+    let _ = apply_desk_action(mut d, mut ring, .SetMasterFactor { factor: 0.7 }, false)
+    let _ = apply_desk_action(mut d, mut ring, .IncMasterCount { delta: 1 }, false)
+    let master = d.clone()
+    let _ = apply_desk_action(mut d, mut ring, .SetWorkspaceLayout { layout: .Monocle }, false)
+    assert apply_desk_action(mut d, mut ring, .LayoutUndo, false).desk == master
+    for _i in 0..3 { let _ = apply_desk_action(mut d, mut ring, .LayoutUndo, false) }
+    assert d == bsp
+    for _i in 0..3 { let _ = apply_desk_action(mut d, mut ring, .LayoutRedo, false) }
+    assert d == master
+    let _ = apply_desk_action(mut d, mut ring, .SwallowWindow { parent_win_id: 2, child_win_id: 3 }, false)
+    let saved = d.clone()
+    d.layout.cycle_workspace_layout()?
+    d.layout.unmap_window(wid(3))?
+    d.layout.map_window(oid(1), wid(11), HALF)?
+    let restored = rebase_desk(saved, d)
+    assert restored.layout.outputs[0].workspaces[0].layout.kind() == .Master
+    assert restored.focus == .Some(wid(2)) && desk_members(restored) == desk_members(d)
+    assert restored.layout.compute_geometry(oid(1), 0)?.len() == 3
 }
