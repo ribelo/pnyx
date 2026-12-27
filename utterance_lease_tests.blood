@@ -3,7 +3,7 @@ namespace bleed
 const MS: u64 = 1_000_000
 
 priv fn give(mut t: UtteranceLeaseTable, win: u64, delivery: LeaseDelivery, ttl_ms: u32, now: u64) -> u64 fails { ControlError } {
-    lease_insert(mut t, 1, WinId { raw: win }, spoken(win), delivery, .Pending, ttl_ms, now)?.id
+    lease_insert(mut t, 1, WinId { raw: win }, spoken(win), 1, delivery, .Pending, ttl_ms, now)?.id
 }
 
 priv fn reasons(t: UtteranceLeaseTable) -> Vec<str> { [e.reason.clone() for e in t.ended] }
@@ -73,7 +73,7 @@ test "M21 the HUD previews what a client cannot show itself" {
 test "M21 the log of ended leases keeps the last 64 and who owned them" {
     let t = UtteranceLeaseTable {}
     for i in 0..70u64 {
-        let l = lease_insert(mut t,i%3+1,WinId { raw: i },"",.Live,.Pending,10,0)?
+        let l = lease_insert(mut t,i%3+1,WinId { raw: i },"",1,.Live,.Pending,10,0)?
         let _ = lease_remove(mut t,l.id,.Committed)
     }
     assert t.ended.len() == 64 && t.ended[0].lease_id == 7 && t.ended[63].lease_id == 70
@@ -95,7 +95,7 @@ test "M21 random operations keep one lease per window, bounded lifetimes and one
                 0 | 1 => {
                     let taken = lease_for_window(t,win).is_some()
                     let delivery: LeaseDelivery = if tape.pick(2) == 0 { .Live } else { .Deferred }
-                    let got = try lease_insert(mut t,tape.pick(3)+1,win,"",delivery,.Pending,(tape.pick(2_000)+1).to_u32(),now)
+                    let got = try lease_insert(mut t,tape.pick(3)+1,win,"",1,delivery,.Pending,(tape.pick(2_000)+1).to_u32(),now)
                     sound = sound && got.is_ok() == !taken
                     if got.is_ok() { made += 1 }
                 }
@@ -118,4 +118,32 @@ test "M21 random operations keep one lease per window, bounded lifetimes and one
         }
         sound
     }
+}
+
+test "M21 R1 a lease that has run out is neither renewed nor staged, and says why it waited" {
+    let t = UtteranceLeaseTable {}
+    let id = give(mut t,1,.Deferred,100,0)?
+    for now in [100*MS,101*MS,5_000*MS] {
+        assert lease_refresh(mut t,id,"late",now).is_none() && lease_stage_deferred(mut t,id,"late",now).is_none()
+        assert t.leases[0].expires_ns == 100*MS && t.leases[0].partial.is_empty() && t.leases[0].deferred_text.is_none()
+    }
+    assert lease_overdue(t.leases[0],100*MS-1).is_none() && lease_overdue(t.leases[0],100*MS) == .Some(.Expired)
+    assert lease_stage_deferred(mut t,id,"said",99*MS).is_some()
+    assert lease_overdue(t.leases[0],199*MS) == .Some(.HumanBusy)
+    // It was another utterance that it waited for, and no one typed.
+    t.leases[0].behind_lease = true
+    assert lease_overdue(t.leases[0],199*MS) == .Some(.Expired)
+    let _ = lease_take_expired(mut t,199*MS)
+    assert reasons(t) == ["expired"]
+}
+
+test "M21 R1 the params of every lease verb refuse a field they do not know" {
+    assert std.json.decode<LeaseAcquireParams>(r#"{"handle":"birch"}"#)?.handle == .Some("birch")
+    assert std.json.decode<LeaseUpdateParams>(r#"{"lease_id":1,"partial":"a"}"#)?.partial == "a"
+    assert std.json.decode<LeaseCommitParams>(r#"{"lease_id":1,"text":"a"}"#)?.text == "a"
+    assert std.json.decode<LeaseAbortParams>(r#"{"lease_id":1}"#)?.lease_id == 1
+    assert (try std.json.decode<LeaseAcquireParams>(r#"{"handle":"birch","ttl":5}"#)).is_err()
+    assert (try std.json.decode<LeaseUpdateParams>(r#"{"lease_id":1,"partial":"a","text":"a"}"#)).is_err()
+    assert (try std.json.decode<LeaseCommitParams>(r#"{"lease_id":1,"text":"a","force":true}"#)).is_err()
+    assert (try std.json.decode<LeaseAbortParams>(r#"{"lease_id":1,"why":"x"}"#)).is_err()
 }

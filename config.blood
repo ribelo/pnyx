@@ -568,6 +568,32 @@ priv fn parse_layout(value: toml.Value, mut layout: LayoutConfig) fails { Config
     }
 }
 
+/// An ID alone is enough for lease-acquire and lease-abort. The others need a table.
+priv fn config_lease(command: str, value: toml.Value, path: str) -> BleedAction fails { ConfigError } {
+    let (key, extra) = match command {
+        "lease-acquire" => ("win_id", "ttl_ms"), "lease-update" => ("lease_id", "partial"),
+        "lease-commit" => ("lease_id", "text"), _ => ("lease_id", ""),
+    }
+    let id: Option<u64> = .None
+    let text: Option<str> = .None
+    let ttl_ms = LEASE_TTL_DEFAULT_MS
+    if value is .Table(entries) {
+        for e in entries {
+            if e.key == key { id = .Some(action_id(e.value, path)?) }
+            else if extra.is_empty() || e.key != extra { fail unknown_field(path) }
+            else if extra == "ttl_ms" { ttl_ms = config_uint(e.value, path, 1, LEASE_TTL_MAX_MS)? }
+            else { text = .Some(config_text(e.value, path)?) }
+        }
+    } else { id = .Some(action_id(value, path)?) }
+    let .Some(n) = id else { fail config_problem(path, "missing $key") }
+    if command == "lease-acquire" { return .LeaseAcquire { win_id: n, ttl_ms } }
+    if command == "lease-abort" { return .LeaseAbort { lease_id: n } }
+    let .Some(said) = text else { fail config_problem(path, "missing $extra") }
+    if said.len() > LEASE_MAX_TEXT_BYTES { fail config_problem(path, "$extra exceeds $LEASE_MAX_TEXT_BYTES bytes") }
+    if command == "lease-update" { return .LeaseUpdate { lease_id: n, partial: said } }
+    .LeaseCommit { lease_id: n, text: said }
+}
+
 priv fn config_command(tag: str, value: toml.Value, path: str) -> BleedAction fails { ConfigError } {
     let command = tag.replace("_", "-")
     if command == "dvr-scrub" {
@@ -596,6 +622,7 @@ priv fn config_command(tag: str, value: toml.Value, path: str) -> BleedAction fa
         if command == "unpin-portal" { return .UnpinPortal { world_id } }
         return .PinPortal { world_id,win_id,max_fps }
     }
+    if command == "lease-acquire" || command == "lease-update" || command == "lease-commit" || command == "lease-abort" { return config_lease(command, value, path)? }
     if value is .Table(entries) {
         if command == "set-output-hdr" {
             if entries.len() != 2 { fail config_problem(path, "expected output_id and enabled") }

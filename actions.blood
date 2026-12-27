@@ -58,6 +58,10 @@ pub enum BleedAction {
     Spawn { world_id: u64 = 1, argv: Vec<str> }
     RunScript { source: str }
     SwitchVt { vt: u32 }
+    LeaseAcquire { win_id: u64, ttl_ms: u32 = LEASE_TTL_DEFAULT_MS }
+    LeaseUpdate { lease_id: u64, partial: str }
+    LeaseCommit { lease_id: u64, text: str }
+    LeaseAbort { lease_id: u64 }
     Chain { actions: Vec<BleedAction> }
 }
 
@@ -201,7 +205,20 @@ priv fn spec(name: str, bind: str, category: str, undoable: bool, description: s
             "decision" => ActionArg { kind: "string", values: ["AllowOnce", "AllowSession", "AllowAlways", "Deny"] },
             "factor" => ActionArg { kind: "number", above: .Some(0), maximum: .Some(64) },
             "vt" => ActionArg { kind: "integer", minimum: .Some(1), maximum: .Some(4294967295) },
-            "win_id" => ActionArg { kind: "integer", minimum: .Some(1) },
+            "win_id" => {
+                if name == "LeaseAcquire" {
+                    schema.properties.insert("ttl_ms", ActionArg { kind: "integer", minimum: .Some(1), maximum: .Some(LEASE_TTL_MAX_MS.to_u64()), fallback: .Some(LEASE_TTL_DEFAULT_MS.to_u64()) })
+                }
+                ActionArg { kind: "integer", minimum: .Some(1) }
+            }
+            "lease_id" => {
+                if name != "LeaseAbort" {
+                    let field = if name == "LeaseUpdate" { "partial" } else { "text" }
+                    schema.required.push(field.clone())
+                    schema.properties.insert(field, ActionArg { kind: "string" })
+                }
+                ActionArg { kind: "integer", minimum: .Some(1) }
+            }
             "world_id" => {
                 if name == "DvrScrub" {
                     schema.required.push("delta")
@@ -283,6 +300,10 @@ priv fn action_spec(action: BleedAction) -> ActionSpec {
         .Spawn { .. } => spec("Spawn", "spawn", "process", false, "Start a program in a world.", "argv"),
         .RunScript { .. } => spec("RunScript", "run-script", "process", false, "Run a PsychoScript file in a child process.", "source"),
         .SwitchVt { .. } => spec("SwitchVt", "switch-vt", "session", false, "Switch virtual terminal on the hardware seat.", "vt"),
+        .LeaseAcquire { .. } => spec("LeaseAcquire", "lease-acquire", "input", false, "Bind one utterance to a window without moving the Human focus.", "win_id"),
+        .LeaseUpdate { .. } => spec("LeaseUpdate", "lease-update", "input", false, "Show what was heard so far, and renew the lease.", "lease_id"),
+        .LeaseCommit { .. } => spec("LeaseCommit", "lease-commit", "input", false, "Type the final text into the leased window and end the lease.", "lease_id"),
+        .LeaseAbort { .. } => spec("LeaseAbort", "lease-abort", "input", false, "End a lease without typing anything.", "lease_id"),
         .Chain { .. } => spec("Chain", "chain", "composition", true, "Run actions in order, grouping desk changes for undo.", "actions"),
     }
 }
@@ -342,6 +363,10 @@ priv fn action_examples() -> Vec<BleedAction> {
         .Spawn { argv: ["foot"] },
         .RunScript { source: "file" },
         .SwitchVt { vt: 2 },
+        .LeaseAcquire { win_id: 2 },
+        .LeaseUpdate { lease_id: 1, partial: "example" },
+        .LeaseCommit { lease_id: 1, text: "example" },
+        .LeaseAbort { lease_id: 1 },
         .Chain { actions: [.FocusNext] },
     ]
 }
@@ -369,6 +394,11 @@ pub fn bleed_action_specs() -> Vec<ActionSpec> {
         }
     }
     specs
+}
+
+/// The four verbs of an utterance lease. They touch no desk.
+priv fn is_lease_action(action: BleedAction) -> bool {
+    action is .LeaseAcquire { .. } || action is .LeaseUpdate { .. } || action is .LeaseCommit { .. } || action is .LeaseAbort { .. }
 }
 
 @derive(std.Eq)
@@ -649,6 +679,7 @@ priv fn reduce_desk(mut d: DeskSnapshot, mut ring: DeskUndoRing, a: BleedAction)
         .StageAdd { .. } | .StageRemove { .. } | .StageClear | .FreezeWorld { .. } | .ThawWorld { .. } |
         .DvrClose | .DvrScrub { .. } | .ToggleOverview | .CloseWindow | .ZoomIn | .ZoomOut | .ZoomReset | .ZoomSet { .. } |
         .EnterSubmap { .. } | .ExitSubmap | .Emit { .. } | .PinPortal { .. } | .UnpinPortal { .. } | .Takeover | .Release | .ResolvePermission { .. } |
+        .LeaseAcquire { .. } | .LeaseUpdate { .. } | .LeaseCommit { .. } | .LeaseAbort { .. } |
         .Spawn { .. } | .RunScript { .. } | .SwitchVt { .. } => return,
     }
     d.floats.sync_with_layout(d.layout)

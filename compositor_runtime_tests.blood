@@ -3351,6 +3351,13 @@ pub fn LoopRig.say(mut rig: LoopRig, lease_id: u64, text: str) -> LeaseCommitRep
     jsonrpc.parse_response(reply)?.decode_result<LeaseCommitReply>()?
 }
 
+pub fn LoopRig.act(mut rig: LoopRig, action: BleedAction, dry_run: bool) -> ControlActionResult
+    needs { CgroupFreezer, DesktopServices, Display, Renderer, BleedVk, BleedHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend,
+        std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process }
+    fails { std.sys.IoError, RendererError, LayoutError, std.Malformed, jsonrpc.Error } {
+    jsonrpc.parse_response(rig.ask("action",std.json.encode(ControlActionParams { action: action.clone(),dry_run }))?)?.decode_result<ControlActionResult>()?
+}
+
 /// How this lease ended, or nothing while it is open.
 priv fn lease_end(r: BleedRuntime, lease_id: u64) -> str {
     for e in r.leases.ended { if e.lease_id == lease_id { return e.reason.clone() } }
@@ -3682,6 +3689,230 @@ test "M21 live lease ends on a real key, unmap, disconnect and session lock, and
             assert frame_scene(mut rig.r,DESKTOP)?.draws.glyphs.is_empty()
             let events = jsonrpc.parse_response(rig.ask("lease_events","{}")?)?.decode_result<LeaseEventsReply>()?.events
             assert [e.reason.clone() for e in events] == ["preempted","target_gone","target_gone","session_locked"]
+        }
+    } }
+}
+
+/// The Human types one key, down and up.
+priv fn tap(mut r: BleedRuntime, key: u32) needs { BleedHw, bwl.SocketIo, bwl.ScmSys, std.sys.Env, std.sys.Process } {
+    for phase in [KeyPhase.Press,.Release] { dispatch_key(mut r,key,phase) }
+}
+
+/// Whether no lease of the connection of "id", which has no real focus, is on its seat.
+priv fn seat_is_free(mut r: BleedRuntime, id: WinId) -> bool needs { bwl.SocketIo } {
+    let .Ok(.Entered) = try r.c.lease_enter(surface_of(id)) else { return false }
+    r.c.lease_leave(surface_of(id))
+    true
+}
+
+@timeout(secs: 90)
+test "M21 R1 live second utterance to one connection is typed once the first ends, though the Human types elsewhere" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+            let dir = service_dir()?
+            defer { std.sys.Fs.remove_tree(dir) ?? () }
+            let rig = open_rig(handle,dir,"",false)?
+            defer close_rig(move rig)
+            let other = voice_client(dir,"other","input")?
+            defer std.sys.IoChild.abort(move other)
+            rig.until_file("$dir/other")?
+            for input in [true,false] {
+                let app = if input { "rich" } else { "bare" }
+                let child = voice_client(dir,app,if input { "input pair" } else { "pair" })?
+                defer std.sys.IoChild.abort(move child)
+                rig.until_file("$dir/$app")?
+                let (one,two) = (app_window(rig.r,app),app_window(rig.r,"$app-2"))
+                let away = app_window(rig.r,"other").id
+                select_human(mut rig.r,away)?
+                let _ = rig.hear(app)?
+                let _ = rig.hear("other")?
+                let first = rig.acquire(one.handle)?
+                let second = rig.acquire(two.handle)?
+                assert first.delivery == "live" && second.delivery == "deferred"
+                let _ = rig.hear(app)?
+                rig.partial(first.lease_id,"long")?
+                assert rig.say(second.lease_id,"second")?.deferred
+                // The first goes on for as long as it likes. The second does not count that as typing.
+                rig.idle(400)?
+                assert rig.r.leases.leases.len() == 2 && rig.r.leases.leases[1].behind_lease
+                assert rig.hear(app)?.second.is_empty()
+                assert rig.say(first.lease_id,"first")?.delivered
+                let until = std.sys.Clock.now()+5_000_000_000
+                while !rig.r.leases.leases.is_empty() { assert std.sys.Clock.now() < until; tap(mut rig.r,30); let _ = rig.hear(app)? }
+                assert rig.r.now-rig.r.leases.last_human_key_ns < 300_000_000 && lease_end(rig.r,second.lease_id) == "committed"
+                let got = rig.hear(app)?
+                assert got.first == "first" && got.second == "second"
+                // Nobody else had the focus moved, and every key arrived.
+                assert rig.r.focus == .Some(away) && desktop_keyboard(rig.r) == .Some(away)
+                let typed = rig.hear("other")?
+                assert !typed.trace.is_empty() && typed.trace.all({ e => e.starts_with("key30") }) && typed.first.is_empty()
+
+                // It may wait in vain. That is no fault of the Human, who did not type.
+                let long = rig.acquire(one.handle)?
+                let brief = rig.acquire(two.handle,400)?
+                assert rig.say(brief.lease_id,"never")?.deferred
+                rig.idle(600)?
+                assert lease_end(rig.r,brief.lease_id) == "expired" && lease_end(rig.r,long.lease_id).is_empty() && rig.hear(app)?.second == "second"
+                assert !rig.ask("lease_abort",std.json.encode(LeaseAbortParams { lease_id: long.lease_id }))?.contains("error")
+            }
+        }
+    } }
+}
+
+@timeout(secs: 90)
+test "M21 R1 live failed delivery of staged text gives the seat back until the next try" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+            let dir = service_dir()?
+            defer { std.sys.Fs.remove_tree(dir) ?? () }
+            let rig = open_rig(handle,dir,"",false)?
+            defer close_rig(move rig)
+            for (app,options) in [("other","input"),("bare","pair")] {
+                let child = voice_client(dir,app,options)?
+                rig.r.children.push_linear(move child)
+                rig.until_file("$dir/$app")?
+            }
+            let (one,two) = (app_window(rig.r,"bare"),app_window(rig.r,"bare-2"))
+            select_human(mut rig.r,one.id)?
+            let lease = rig.acquire(two.handle)?
+            tap(mut rig.r,30)
+            assert rig.say(lease.lease_id,"held")?.deferred
+            select_human(mut rig.r,app_window(rig.r,"other").id)?
+            // A key held down anywhere on the seat shuts out the keymap that this client needs.
+            dispatch_key(mut rig.r,30,.Press)
+            let _ = rig.hear("bare")?
+            for _ in 0..3 {
+                rig.idle(450)?
+                assert rig.r.leases.leases.len() == 1 && rig.r.leases.leases[0].delivery == .Deferred && rig.r.leases.leases[0].deferred_text.is_some()
+                assert seat_is_free(mut rig.r,one.id)
+            }
+            let tried = rig.hear("bare")?
+            let focus = tried.trace.filter { e => e == "k+50" || e == "k-50" }
+            assert tried.second.is_empty() && focus.len() >= 2 && focus[focus.len()-1] == "k-50"
+            dispatch_key(mut rig.r,30,.Release)
+            let until = std.sys.Clock.now()+5_000_000_000
+            while !rig.r.leases.leases.is_empty() { assert std.sys.Clock.now() < until; let _ = rig.hear("bare")? }
+            assert lease_end(rig.r,lease.lease_id) == "committed" && rig.hear("bare")?.second == "held" && seat_is_free(mut rig.r,one.id)
+        }
+    } }
+}
+
+@timeout(secs: 90)
+test "M21 R1 live update and commit find a lease expired before they renew it" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+            let dir = service_dir()?
+            defer { std.sys.Fs.remove_tree(dir) ?? () }
+            let rig = open_rig(handle,dir,"",false)?
+            defer close_rig(move rig)
+            for app in ["alpha","beta"] {
+                let child = voice_client(dir,app,"input")?
+                rig.r.children.push_linear(move child)
+                rig.until_file("$dir/$app")?
+            }
+            select_human(mut rig.r,app_window(rig.r,"alpha").id)?
+            for verb in ["update","commit"] {
+                let lease = rig.acquire("birch",1_000)?
+                let _ = rig.hear("beta")?
+                rig.partial(lease.lease_id,"half")?
+                // Between two passes of the loop, so nothing but the call itself can notice.
+                rig.r.now = rig.r.leases.leases[0].expires_ns
+                let refused = if verb == "update" { (try update_lease(mut rig.r,lease.lease_id,"late")).err() } else { (try commit_lease(mut rig.r,lease.lease_id,"late")).err() }
+                assert refused is .Some(.InvalidParams { detail }) && detail == "lease ${lease.lease_id} has expired"
+                assert rig.r.leases.leases.is_empty() && lease_end(rig.r,lease.lease_id) == "expired"
+                let got = rig.hear("beta")?
+                assert got.first.is_empty() && got.preedit.is_empty() && !got.trace.contains("preedit:late")
+            }
+        }
+    } }
+}
+
+@timeout(secs: 90)
+test "M21 R1 live lease actions run all four verbs, and a preview or a chain that cannot run changes nothing" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+            let dir = service_dir()?
+            defer { std.sys.Fs.remove_tree(dir) ?? () }
+            let rig = open_rig(handle,dir,"",false)?
+            defer close_rig(move rig)
+            for app in ["alpha","beta"] {
+                let child = voice_client(dir,app,"input")?
+                rig.r.children.push_linear(move child)
+                rig.until_file("$dir/$app")?
+            }
+            let (ia,ib) = (app_window(rig.r,"alpha").id,app_window(rig.r,"beta").id)
+            select_human(mut rig.r,ia)?
+            let _ = rig.hear("beta")?
+            let acquire: BleedAction = .LeaseAcquire { win_id: ib.raw,ttl_ms: 20_000 }
+            let preview = rig.act(acquire,true)?
+            assert preview.dry_run && preview.changed && preview.leases.is_empty() && rig.r.leases.leases.is_empty() && rig.r.leases.next_id == 1
+            assert rig.hear("beta")?.trace.is_empty()
+            let got = rig.act(acquire,false)?
+            assert got.changed && got.leases.len() == 1 && got.leases[0].lease_id == 1 && got.leases[0].win_id == ib.raw && got.leases[0].ttl_ms == 20_000
+            let _ = rig.hear("beta")?
+            let before = rig.r.leases.leases[0].clone()
+            for step in [BleedAction.LeaseUpdate { lease_id: 1,partial: "x" },.LeaseCommit { lease_id: 1,text: "x" },.LeaseAbort { lease_id: 1 }] {
+                let dry = rig.act(step,true)?
+                assert dry.changed && dry.lease_commits.is_empty() && rig.r.leases.leases == [before.clone()] && rig.r.leases.ended.is_empty()
+            }
+            assert rig.hear("beta")?.trace.is_empty()
+            // The last step cannot run, so the first does not either.
+            for (last,why) in [(acquire.clone(),"Busy"),(BleedAction.LeaseAbort { lease_id: 9 },"unknown lease 9"),(.LeaseCommit { lease_id: 1,text: "a\0b" },"NUL")] {
+                let chain: BleedAction = .Chain { actions: [.LeaseUpdate { lease_id: 1,partial: "never" },last.clone()] }
+                for dry_run in [true,false] { assert rig.ask("action",std.json.encode(ControlActionParams { action: chain.clone(),dry_run }))?.contains(why) }
+            }
+            let twice: BleedAction = .Chain { actions: [.LeaseCommit { lease_id: 1,text: "a" },.LeaseCommit { lease_id: 1,text: "b" }] }
+            assert rig.ask("action",std.json.encode(ControlActionParams { action: twice }))?.contains("unknown lease 1")
+            assert rig.r.leases.leases == [before] && rig.hear("beta")?.trace.is_empty()
+
+            let _ = rig.act(.LeaseUpdate { lease_id: 1,partial: "zaż" },false)?
+            assert rig.hear("beta")?.preedit == "zaż"
+            let said = rig.act(.Chain { actions: [.LeaseCommit { lease_id: 1,text: PANGRAM },acquire.clone()] },false)?
+            assert said.lease_commits.len() == 1 && said.lease_commits[0].delivered && said.lease_commits[0].sink == "text_input" && said.leases[0].lease_id == 2
+            assert rig.hear("beta")?.first == PANGRAM && lease_end(rig.r,1) == "committed"
+            let _ = rig.act(.LeaseAbort { lease_id: 2 },false)?
+            assert lease_end(rig.r,2) == "aborted" && rig.r.leases.leases.is_empty() && rig.r.focus == .Some(ia) && rig.r.undo.past.is_empty()
+            // A bind takes the same way in.
+            bound_steps(mut rig.r,[acquire],false)
+            assert rig.r.leases.leases.len() == 1 && rig.r.config_error.is_none()
+            // desk_batch takes reversible desk actions alone.
+            assert (try desk_batch(mut rig.r,DeskBatch { ops: [BatchOp { action: .LeaseAbort { lease_id: 3 } }] })).is_err() && rig.r.leases.leases.len() == 1
+        }
+    } }
+}
+
+@timeout(secs: 90)
+test "M21 R1 live unmap of a leased window tells the client that it lost the focus" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+            let dir = service_dir()?
+            defer { std.sys.Fs.remove_tree(dir) ?? () }
+            let rig = open_rig(handle,dir,"",false)?
+            defer close_rig(move rig)
+            for app in ["alpha","beta"] {
+                let child = voice_client(dir,app,"input")?
+                rig.r.children.push_linear(move child)
+                rig.until_file("$dir/$app")?
+            }
+            select_human(mut rig.r,app_window(rig.r,"alpha").id)?
+            let lease = rig.acquire("birch")?
+            let _ = rig.hear("beta")?
+            rig.partial(lease.lease_id,"half")?
+            let _ = rig.hear("alpha")?
+            let gone = rig.hear("beta","unmap")?
+            assert lease_end(rig.r,lease.lease_id) == "target_gone" && gone.first.is_empty()
+            assert gone.trace.filter({ e => e == "k-10" }).len() == 1 && gone.trace.filter({ e => e == "t-10" }).len() == 1
+            assert rig.hear("alpha")?.trace.is_empty()
         }
     } }
 }

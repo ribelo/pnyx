@@ -614,6 +614,7 @@ priv fn runtime_action(mut r: BleedRuntime, action: BleedAction, dry_run: bool, 
     let steps: Vec<BleedAction> = []
     flatten_bind(action, mut steps)
     check_action_principal(r.agents.caller, steps)?
+    let leasing = check_lease_steps(r, steps)?
     let stage = r.stage.clone()
     let portals = r.agents.portals.clone()
     let film = r.film
@@ -676,7 +677,7 @@ priv fn runtime_action(mut r: BleedRuntime, action: BleedAction, dry_run: bool, 
     }
     let outcome = runtime_desk(mut r, action, dry_run)
     if outcome.error is .Some(e) { fail .BackendFailed { detail: "$e" } }
-    result.changed = result.changed || stage != r.stage || changed || outcome.changed || result.overview != r.overview || result.zoom != r.factor
+    result.changed = result.changed || leasing || stage != r.stage || changed || outcome.changed || result.overview != r.overview || result.zoom != r.factor
     preview_tiles(mut result, outcome.desk)
     let mode = r.keys.active_submap.clone()
     let takeover: Option<bool> = .None
@@ -725,6 +726,14 @@ priv fn runtime_action(mut r: BleedRuntime, action: BleedAction, dry_run: bool, 
                 refresh_colors(mut r)
             }
             .SwitchVt { vt } => r.pending_vt = .Some(vt),
+            // An Agent's consent for the window was settled before its action got here.
+            .LeaseAcquire { win_id, ttl_ms } => {
+                let w = leasable_window(r, r.leases, LeaseAcquireParams { win_id: .Some(win_id), ttl_ms: .Some(ttl_ms) })?
+                result.leases.push(enter_lease(mut r, w, .Some(ttl_ms))?)
+            }
+            .LeaseUpdate { lease_id, partial } => update_lease(mut r, lease_id, partial)?,
+            .LeaseCommit { lease_id, text } => result.lease_commits.push(commit_lease(mut r, lease_id, text)?),
+            .LeaseAbort { lease_id } => abort_lease(mut r, lease_id)?,
             .CloseWindow => if r.focus is .Some(id) { r.c.close_window(surface_of(id)) ?? () },
             .ResolvePermission { decision } => if !r.keys.locked { let _ = resolve_front(mut r.agents.queue, decision); r.dirty = true },
             .Release if r.agents.portal_takeover.is_some() => release_portal(mut r),
@@ -1487,7 +1496,7 @@ priv fn runtime_rpc(mut r: BleedRuntime, mut k: KmsRuntime, req: jsonrpc.Request
             check_freeze(r,p.world_id)?
             if freeze { suspend_leases(mut r,p.world_id) }
             let outcome = change_freeze(mut r,p.world_id,freeze)?
-            end_frozen_leases(mut r)
+            end_faulted_leases(mut r)
             return jsonrpc.encode_result_into(req.id,outcome,mut out)
         }
         "lease_acquire" | "lease_update" | "lease_commit" | "lease_abort" | "lease_events" => return lease_rpc(mut r,req,mut out)?
@@ -2546,11 +2555,30 @@ priv fn activate_slot(mut r: BleedRuntime, surface: bwl.SurfaceId, client: bwl.C
 }
 
 
+/// Why the lease may not go on, whoever asks. Its window can close, change Worlds, become protected or be
+/// taken over, and either World can freeze, at any moment after it was given: ask again before every use.
+priv fn lease_fault(r: BleedRuntime, l: UtteranceLease) -> Option<LeaseEndReason> {
+    let .Some(i) = r.windows.find_index({ w => w.id == l.win_id }) else { return .Some(.TargetGone) }
+    let w: view LiveWindow = r.windows[i]
+    for world in [w.world, l.owner_world] {
+        if r.c.world_suspended(bwl.WorldId { raw: world }) { return .Some(.WorldFrozen) }
+    }
+    if l.owner_world == 1 { return .None }
+    if agent_hidden(r, w) || (w.world != 1 && w.world != l.owner_world) { return .Some(.TargetGone) }
+    let ctx = agent_context(r.agents, r.config.agents, l.owner_world, "lease:${w.id.raw}")
+    let (_, level) = gate_target(r, ctx, .InputWindow, .Some(w.id)) catch {
+        e => return .Some(if e is .BlockedByTakeover { .. } { .TakenOver } else { .Revoked }),
+    }
+    if level == .Ask && w.world != l.target_world { return .Some(.Revoked) }
+    .None
+}
+
 /// The state of a lease on the seat of its window. bwl drops a lease by itself when the same
 /// connection gets the real focus on another window, so this looks again instead of remembering.
 /// Sends what was heard so far once the client has a text input for it.
 priv fn sync_lease(mut r: BleedRuntime, id: WinId) needs { bwl.SocketIo } {
     let .Some(i) = lease_for_window(r.leases, id) else { return }
+    if lease_fault(r, r.leases.leases[i]) is .Some(reason) { end_window_lease(mut r, id, reason); return }
     if r.leases.leases[i].deferred_text.is_some() { return }
     let surface = surface_of(id)
     let .Ok(entered) = try r.c.lease_enter(surface) else { return }
@@ -2596,28 +2624,33 @@ priv fn window_world(r: BleedRuntime, id: WinId) -> Option<u64> {
     .Some(r.windows[i].world)
 }
 
+/// Take the lease of a window off its seat for now. The next look at it enters again and sends the preedit
+/// anew, even to a text input that never lost its focus, or ends the lease.
+priv fn pause_lease(mut r: BleedRuntime, id: WinId) needs { bwl.SocketIo } {
+    let .Some(i) = lease_for_window(r.leases, id) else { return }
+    detach_lease(mut r, id)
+    r.leases.leases[i].sink = .Pending
+}
+
 /// A frozen client can be sent nothing, so its leases leave first. They end only once the World
 /// is frozen: the next tick enters them again after a freeze that failed.
 priv fn suspend_leases(mut r: BleedRuntime, world: u64) needs { bwl.SocketIo } {
-    for i in 0..r.leases.leases.len() {
-        let id = r.leases.leases[i].win_id
-        if window_world(r, id) != .Some(world) { continue }
-        detach_lease(mut r, id)
-        // Then the preedit goes out again, even to a text input that never lost its focus.
-        r.leases.leases[i].sink = .Pending
+    for id in lease_pinned_windows(r.leases) {
+        if window_world(r, id) == .Some(world) { pause_lease(mut r, id) }
     }
 }
 
-priv fn end_frozen_leases(mut r: BleedRuntime) needs { bwl.SocketIo } {
+priv fn end_faulted_leases(mut r: BleedRuntime) needs { bwl.SocketIo } {
     for id in lease_pinned_windows(r.leases) {
-        if window_world(r, id) is .Some(world) && r.c.world_suspended(bwl.WorldId { raw: world }) { end_window_lease(mut r, id, .WorldFrozen) }
+        let .Some(i) = lease_for_window(r.leases, id) else { continue }
+        if lease_fault(r, r.leases.leases[i]) is .Some(reason) { end_window_lease(mut r, id, reason) }
     }
 }
 
 priv fn flush_freezes(mut r: BleedRuntime) needs { BleedVk,bwl.SocketIo,CgroupFreezer } fails { ControlError } {
     if r.freeze_jobs.is_empty() { return }
     for (world,freeze) in r.freeze_jobs.clone() { if freeze { suspend_leases(mut r,world) } }
-    defer end_frozen_leases(mut r)
+    defer end_faulted_leases(mut r)
     flush_freeze_actions(mut r)?
 }
 
@@ -2630,13 +2663,21 @@ priv fn type_leased(mut r: BleedRuntime, surface: bwl.SurfaceId, text: str) -> O
     if r.c.lease_commit_keymap(surface, text) ?? false { .Some(.Keymap) } else { .None }
 }
 
+/// The window of the connection that has its real focus on the seat of its World. A lease there is taken and
+/// given back without a word to the client, so looking changes nothing.
+priv fn focused_window(mut r: BleedRuntime, client: ClientId) -> Option<WinId> needs { bwl.SocketIo } {
+    for id in [w.id for w in r.windows if w.client.raw == client.raw] {
+        let .Ok(.Entered) = try r.c.lease_enter(surface_of(id)) else { continue }
+        r.c.lease_leave(surface_of(id))
+        return .Some(id)
+    }
+    .None
+}
+
 /// The connection holds the real focus on another window. Give the target the focus for just this
 /// text and hand it back before anything else runs. It stays within one connection, so the
 /// selection is not offered anew.
-priv fn type_between_keys(mut r: BleedRuntime, id: WinId, text: str) -> bool needs { bwl.SocketIo, bwl.ScmSys } {
-    let .Some(previous) = agent_keyboard(r) else { return false }
-    let .Some(client) = agent_client(r, id) else { return false }
-    if agent_client(r, previous) != .Some(client) { return false }
+priv fn type_between_keys(mut r: BleedRuntime, id: WinId, previous: WinId, text: str) -> bool needs { bwl.SocketIo, bwl.ScmSys } {
     let surface = surface_of(id)
     defer { r.c.lease_leave(surface); r.c.focus_surface(surface_of(previous)) ?? () }
     if r.c.inject_text(surface, text) ?? return false { return true }
@@ -2644,120 +2685,220 @@ priv fn type_between_keys(mut r: BleedRuntime, id: WinId, text: str) -> bool nee
     type_leased(mut r, surface, text).is_some()
 }
 
-/// Text that was staged behind the Human's typing, after a pause in it. A failed try, as while a
-/// key is held down, waits for the next pause. The TTL bounds all of it.
-priv fn deliver_staged(mut r: BleedRuntime, lease_id: u64) needs { bwl.SocketIo, bwl.ScmSys } {
+/// Text that was staged because its connection had another window in use. Behind the Human's typing it
+/// waits for a pause, "quiet". Behind another utterance it waits for the end of that one. When the Human
+/// is elsewhere it disturbs no one. A failed try, as while a key is held down, gives the seat back and
+/// waits. The TTL bounds all of it.
+priv fn deliver_staged(mut r: BleedRuntime, lease_id: u64, quiet: bool) needs { bwl.SocketIo, bwl.ScmSys } {
     let .Some(i) = lease_index(r.leases, lease_id) else { return }
     let l = r.leases.leases[i].clone()
     let .Some(text) = l.deferred_text else { return }
+    if lease_fault(r, l) is .Some(reason) { end_window_lease(mut r, l.win_id, reason); return }
+    if l.delivery == .Deferred && r.now < l.retry_ns { return }
+    let .Some(client) = agent_client(r, l.win_id) else { return }
     let surface = surface_of(l.win_id)
-    let .Ok(entered) = try r.c.lease_enter(surface) else { return }
-    let ready = entered == .Entered && r.c.lease_has_text_input(surface)
-    // Focus went elsewhere meanwhile, so no one is disturbed. Leave the client a moment to enable its text input.
-    let fresh = entered == .Entered && l.retry_ns == 0
-    if !ready && (fresh || r.now < l.retry_ns) {
-        if fresh { r.leases.leases[i].retry_ns = r.now + LEASE_DEFERRED_IDLE_NS }
+    let .Ok(entered) = try r.c.lease_enter(surface) else {
+        r.leases.leases[i].delivery = .Deferred
+        r.c.lease_leave(surface)
         return
     }
-    let sent = if entered == .Entered { type_leased(mut r, surface, text).is_some() } else { type_between_keys(mut r, l.win_id, text) }
-    if !sent { r.leases.leases[i].retry_ns = r.now + LEASE_DEFERRED_IDLE_NS; return }
-    r.c.lease_leave(surface)
-    let _ = lease_remove(mut r.leases, lease_id, .Committed)
+    let sent = false
+    if entered == .Entered {
+        r.leases.leases[i].behind_lease = false
+        // Leave the client a moment to enable its text input. A client that let one pass has none.
+        if !r.c.lease_has_text_input(surface) && l.sink != .Keymap {
+            if l.delivery == .Deferred {
+                r.leases.leases[i].delivery = .Live
+                r.leases.leases[i].retry_ns = r.now + LEASE_DEFERRED_IDLE_NS
+                return
+            }
+            if r.now < l.retry_ns { return }
+        }
+        sent = type_leased(mut r, surface, text).is_some()
+        r.c.lease_leave(surface)
+        r.leases.leases[i].sink = .Keymap
+    } else {
+        r.leases.leases[i].delivery = .Deferred
+        let others = [o.win_id for o in r.leases.leases if o.id != l.id && o.delivery == .Live]
+        let behind = others.any({ id => agent_client(r, id) == .Some(client) })
+        r.leases.leases[i].behind_lease = behind
+        if behind { return }
+        let typing = agent_keyboard(r)
+        let here = typing is .Some(id) && agent_client(r, id) == .Some(client)
+        if here && !quiet { return }
+        let holder = focused_window(mut r, client)
+        if holder.is_none() && here { holder = typing }
+        let .Some(previous) = holder else { return }
+        sent = type_between_keys(mut r, l.win_id, previous, text)
+    }
+    if sent { let _ = lease_remove(mut r.leases, lease_id, .Committed); return }
+    r.leases.leases[i].delivery = .Deferred
+    r.leases.leases[i].retry_ns = r.now + LEASE_DEFERRED_IDLE_NS
 }
 
 priv fn tick_leases(mut r: BleedRuntime) needs { bwl.SocketIo, bwl.ScmSys } {
     if r.leases.leases.is_empty() { return }
     if r.keys.locked { end_all_leases(mut r); return }
-    end_frozen_leases(mut r)
+    end_faulted_leases(mut r)
     for (l, _) in lease_take_expired(mut r.leases, r.now) { detach_lease(mut r, l.win_id) }
     for id in lease_pinned_windows(r.leases) { sync_lease(mut r, id) }
-    for lease_id in lease_ready_deferred(r.leases, r.now) { deliver_staged(mut r, lease_id) }
+    let quiet = lease_ready_deferred(r.leases, r.now)
+    for id in [l.id for l in r.leases.leases if l.deferred_text.is_some()] { deliver_staged(mut r, id, quiet.contains(id)) }
 }
 
-/// Another World's lease looks like none at all.
-priv fn own_lease(r: BleedRuntime, lease_id: u64) -> UtteranceLease fails { ControlError } {
+/// What to tell who tried to use a lease that ended, or has to end, for this reason.
+priv fn lease_error(r: BleedRuntime, lease_id: u64, win_id: u64, reason: LeaseEndReason) -> ControlError {
+    match reason {
+        .TargetGone => .UnknownWindow { win_id },
+        .WorldFrozen => .BackendFailed { detail: "WorldFrozen" },
+        .Revoked => .BackendFailed { detail: "permission denied" },
+        .TakenOver => .BlockedByTakeover { client_id: (agent_client(r, WinId { raw: win_id }) ?? ClientId { raw: 0 }).raw },
+        .Expired | .HumanBusy => .InvalidParams { detail: "lease $lease_id has expired" },
+        _ => .InvalidParams { detail: "unknown lease $lease_id" },
+    }
+}
+
+/// Another World's lease looks like none at all. An owner whose lease was taken away learns why.
+priv fn own_lease(r: BleedRuntime, t: UtteranceLeaseTable, lease_id: u64) -> UtteranceLease fails { ControlError } {
     let caller = r.agents.caller
-    if lease_index(r.leases, lease_id) is .Some(i) && (caller == 1 || r.leases.leases[i].owner_world == caller) { return r.leases.leases[i].clone() }
+    if lease_index(t, lease_id) is .Some(i) && (caller == 1 || t.leases[i].owner_world == caller) { return t.leases[i].clone() }
+    if t.ended.find({ e => e.lease_id == lease_id && e.owner_world == caller }) is .Some(e) {
+        for reason in [LeaseEndReason.TargetGone, .WorldFrozen, .Revoked, .TakenOver] {
+            if e.reason == lease_reason_name(reason) { fail lease_error(r, lease_id, e.win_id, reason) }
+        }
+    }
     fail .InvalidParams { detail: "unknown lease $lease_id" }
 }
 
-/// The caller's own lease, about to take text. An Agent's window can become protected, change
-/// Worlds or be taken over after the lease was given.
+/// Why the lease can take no more text, and what to tell who tried.
+priv fn lease_refusal(r: BleedRuntime, l: UtteranceLease) -> Option<(LeaseEndReason, ControlError)> {
+    let reason = lease_fault(r, l) ?? lease_overdue(l, r.now) ?? return .None
+    .Some((reason, lease_error(r, l.id, l.win_id.raw, reason)))
+}
+
+/// The caller's own lease, about to take text. One that may not go on ends here.
 priv fn open_lease(mut r: BleedRuntime, lease_id: u64) -> UtteranceLease needs { bwl.SocketIo } fails { ControlError } {
-    let l = own_lease(r, lease_id)?
-    if r.agents.caller != 1 {
-        if (try resolve_address(r, .Some(l.win_id.raw), .None)) is .Err(e) { end_window_lease(mut r, l.win_id, .TargetGone); fail e }
-        if agent_client(r, l.win_id) is .Some(client) && r.agents.controller.state.is_client_locked(client) { fail .BlockedByTakeover { client_id: client.raw } }
-    }
+    let l = own_lease(r, r.leases, lease_id)?
+    if lease_refusal(r, l) is .Some((reason, error)) { end_window_lease(mut r, l.win_id, reason); fail error }
+    if l.deferred_text.is_some() { fail .InvalidParams { detail: "lease $lease_id is already committed" } }
     l
 }
 
-priv fn acquire_lease(mut r: BleedRuntime, p: LeaseAcquireParams) -> LeaseAcquireReply needs { bwl.SocketIo } fails { ControlError } {
-    let ttl_ms = lease_validate_ttl(p.ttl_ms)?
+/// The window that the caller may lease now, consent aside.
+priv fn leasable_window(r: BleedRuntime, t: UtteranceLeaseTable, p: LeaseAcquireParams) -> LiveWindow fails { ControlError } {
+    let _ = lease_validate_ttl(p.ttl_ms)?
     if r.keys.locked { fail .BackendFailed { detail: "SessionLocked" } }
+    if r.c.world_suspended(bwl.WorldId { raw: r.agents.caller }) { fail .BackendFailed { detail: "WorldFrozen" } }
     let id = resolve_address(r, p.win_id, p.handle)?
     let .Some(w) = r.windows.find({ w => w.id == id }) else { fail .UnknownWindow { win_id: id.raw } }
     if r.c.world_suspended(bwl.WorldId { raw: w.world }) { fail .BackendFailed { detail: "WorldFrozen" } }
-    if lease_for_window(r.leases, id).is_some() { fail .BackendFailed { detail: "Busy" } }
-    // Text from an Agent needs the same consent as its keys.
-    gate_action(mut r, .InputWindow, .Some(id), "lease:${id.raw}")?
-    let surface = surface_of(id)
+    if lease_for_window(t, id).is_some() { fail .BackendFailed { detail: "Busy" } }
+    w
+}
+
+/// Lease a window that the caller has consent for.
+priv fn enter_lease(mut r: BleedRuntime, w: LiveWindow, ttl: Option<u32>) -> LeaseAcquireReply needs { bwl.SocketIo } fails { ControlError } {
+    let ttl_ms = lease_validate_ttl(ttl)?
+    let surface = surface_of(w.id)
     let entered = r.c.lease_enter(surface) catch { e => fail .BackendFailed { detail: "lease: $e" } }
     let delivery: LeaseDelivery = if entered == .Entered { .Live } else { .Deferred }
     let sink: LeaseSink = if delivery == .Live && r.c.lease_has_text_input(surface) { .TextInput } else { .Pending }
-    let l = lease_insert(mut r.leases, r.agents.caller, id, w.handle, delivery, sink, ttl_ms, r.now)?
-    LeaseAcquireReply { lease_id: l.id, win_id: id.raw, handle: l.handle, delivery: lease_delivery_name(delivery), sink: lease_sink_name(sink), ttl_ms }
+    let l = lease_insert(mut r.leases, r.agents.caller, w.id, w.handle, w.world, delivery, sink, ttl_ms, r.now)?
+    LeaseAcquireReply { lease_id: l.id, win_id: w.id.raw, handle: l.handle, delivery: lease_delivery_name(delivery), sink: lease_sink_name(sink), ttl_ms }
 }
 
-priv fn update_lease(mut r: BleedRuntime, p: LeaseUpdateParams) needs { bwl.SocketIo } fails { ControlError } {
-    let l = open_lease(mut r, p.lease_id)?
-    lease_validate_text(p.partial)?
-    if l.deferred_text.is_some() { fail .InvalidParams { detail: "lease ${l.id} is already committed" } }
+priv fn acquire_lease(mut r: BleedRuntime, p: LeaseAcquireParams) -> LeaseAcquireReply needs { bwl.SocketIo } fails { ControlError } {
+    let w = leasable_window(r, r.leases, p)?
+    // Text from an Agent needs the same consent as its keys.
+    gate_action(mut r, .InputWindow, .Some(w.id), "lease:${w.id.raw}")?
+    enter_lease(mut r, w, p.ttl_ms)?
+}
+
+priv fn update_lease(mut r: BleedRuntime, lease_id: u64, partial: str) needs { bwl.SocketIo } fails { ControlError } {
+    let l = open_lease(mut r, lease_id)?
+    lease_validate_text(partial)?
     sync_lease(mut r, l.win_id)
-    let _ = lease_refresh(mut r.leases, l.id, p.partial, r.now)
+    let _ = lease_refresh(mut r.leases, l.id, partial, r.now)
     r.dirty = true
     let surface = surface_of(l.win_id)
     if r.c.lease_has_text_input(surface) {
-        let _ = r.c.lease_preedit(surface, p.partial) catch { e => fail .BackendFailed { detail: "preedit: $e" } }
+        let _ = r.c.lease_preedit(surface, partial) catch { e => fail .BackendFailed { detail: "preedit: $e" } }
     }
 }
 
-priv fn commit_lease(mut r: BleedRuntime, p: LeaseCommitParams) -> LeaseCommitReply needs { bwl.SocketIo, bwl.ScmSys } fails { ControlError } {
-    let lease_id = p.lease_id
+priv fn commit_lease(mut r: BleedRuntime, lease_id: u64, text: str) -> LeaseCommitReply needs { bwl.SocketIo, bwl.ScmSys } fails { ControlError } {
     let l = open_lease(mut r, lease_id)?
-    lease_validate_text(p.text)?
-    if l.deferred_text.is_some() { fail .InvalidParams { detail: "lease $lease_id is already committed" } }
+    lease_validate_text(text)?
     sync_lease(mut r, l.win_id)
     r.dirty = true
     if lease_index(r.leases, lease_id) is .Some(i) && r.leases.leases[i].delivery == .Deferred {
-        let _ = lease_stage_deferred(mut r.leases, lease_id, p.text, r.now)
+        let _ = lease_stage_deferred(mut r.leases, lease_id, text, r.now)
         return LeaseCommitReply { lease_id, delivered: false, deferred: true, sink: lease_sink_name(.Pending) }
     }
     let surface = surface_of(l.win_id)
-    let sink = type_leased(mut r, surface, p.text)
+    let sink = type_leased(mut r, surface, text)
     r.c.lease_leave(surface)
     let _ = lease_remove(mut r.leases, lease_id, if sink.is_some() { .Committed } else { .NoTextSink })
     let .Some(used) = sink else { fail .BackendFailed { detail: "NoTextSink" } }
     LeaseCommitReply { lease_id, delivered: true, deferred: false, sink: lease_sink_name(used) }
 }
 
+priv fn abort_lease(mut r: BleedRuntime, lease_id: u64) needs { bwl.SocketIo } fails { ControlError } {
+    let l = own_lease(r, r.leases, lease_id)?
+    end_window_lease(mut r, l.win_id, .Aborted)
+}
+
+/// Whether the steps hold a lease action. Fails when one of them could not run after those before it.
+/// Nothing changes, and no consent is asked for or used.
+priv fn check_lease_steps(r: BleedRuntime, steps: [BleedAction]) -> bool fails { ControlError } {
+    if !steps.any({ s => is_lease_action(s) }) { return false }
+    let t = r.leases.clone()
+    for step in steps {
+        match step {
+            .LeaseAcquire { win_id, ttl_ms } => {
+                let w = leasable_window(r, t, LeaseAcquireParams { win_id: .Some(win_id), ttl_ms: .Some(ttl_ms) })?
+                let _ = lease_insert(mut t, r.agents.caller, w.id, w.handle, w.world, .Live, .Pending, ttl_ms, r.now)?
+            }
+            .LeaseUpdate { lease_id, partial: text } | .LeaseCommit { lease_id, text } => {
+                let l = own_lease(r, t, lease_id)?
+                if lease_refusal(r, l) is .Some((_, error)) { fail error }
+                if l.deferred_text.is_some() { fail .InvalidParams { detail: "lease $lease_id is already committed" } }
+                lease_validate_text(text)?
+                if step is .LeaseUpdate { .. } { continue }
+                if l.delivery == .Deferred { let _ = lease_stage_deferred(mut t, lease_id, text, r.now) }
+                else { let _ = lease_remove(mut t, lease_id, .Committed) }
+            }
+            .LeaseAbort { lease_id } => {
+                let _ = own_lease(r, t, lease_id)?
+                let _ = lease_remove(mut t, lease_id, .Aborted)
+            }
+            _ => (),
+        }
+    }
+    true
+}
+
 priv fn lease_rpc(mut r: BleedRuntime, req: jsonrpc.Request, mut out: std.bytes.Bytes) needs { bwl.SocketIo, bwl.ScmSys } fails { ControlError } {
     match req.method {
         "lease_acquire" => jsonrpc.encode_result_into(req.id, acquire_lease(mut r, control_params(req)?)?, mut out),
-        "lease_commit" => jsonrpc.encode_result_into(req.id, commit_lease(mut r, control_params(req)?)?, mut out),
+        "lease_commit" => {
+            let p: LeaseCommitParams = control_params(req)?
+            jsonrpc.encode_result_into(req.id, commit_lease(mut r, p.lease_id, p.text)?, mut out)
+        }
         "lease_events" => {
+            let _: McpNoArgs = decode_control_json(req.params ?? "{}")?
             let caller = r.agents.caller
             let events = r.leases.ended.filter { e => caller == 1 || e.owner_world == caller }
             jsonrpc.encode_result_into(req.id, LeaseEventsReply { events }, mut out)
         }
         "lease_update" => {
-            update_lease(mut r, control_params(req)?)?
+            let p: LeaseUpdateParams = control_params(req)?
+            update_lease(mut r, p.lease_id, p.partial)?
             jsonrpc.encode_result_null_into(req.id, mut out)
         }
         _ => {
             let p: LeaseAbortParams = control_params(req)?
-            let l = own_lease(r, p.lease_id)?
-            end_window_lease(mut r, l.win_id, .Aborted)
+            abort_lease(mut r, p.lease_id)?
             jsonrpc.encode_result_null_into(req.id, mut out)
         }
     }

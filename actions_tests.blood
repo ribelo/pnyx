@@ -140,7 +140,7 @@ test "rebase across unplug and newly connected output retains the live inventory
 
 test "action catalog and canonical wire cover every bind spelling" {
     let specs = bleed_action_specs()
-    assert specs.len() == 55
+    assert specs.len() == 59
     let names: Set<str> = Set.new()
     for action in action_examples() {
         let meta = action_spec(action)
@@ -157,6 +157,7 @@ test "action catalog and canonical wire cover every bind spelling" {
             "layout" => "'set-workspace-layout master'",
             "dir" => "'${meta.bind} left'",
             "world_id" if meta.name == "DvrScrub" => "{ dvr-scrub = { world_id = 2, delta = -1 } }",
+            "lease_id" => "{ ${meta.bind} = { lease_id = 1${if meta.name == "LeaseUpdate" { ", partial = 'example'" } else if meta.name == "LeaseCommit" { ", text = 'example'" } else { "" }} } }",
             "parent_win_id" => "{ swallow-window = { parent_win_id = 1, child_win_id = 2 } }",
             "factor" if meta.name == "SetMasterFactor" => "'set-master-factor 0.6'",
             "win_id" | "delta" | "world_id" | "vt" | "factor" | "output_id" => "'${meta.bind} 2'",
@@ -165,6 +166,7 @@ test "action catalog and canonical wire cover every bind spelling" {
         }
         let cfg = parse_bleed_config("[binds]\nX = $value\n[submaps.example]")?
         assert action_spec(cfg.binds[0].action).name == meta.name
+        if is_lease_action(action) { assert cfg.binds[0].action == action }
     }
     let spawn = std.json.decode<BleedAction>(r#"{"Spawn":{"argv":["foot"]}}"#)?
     assert spawn is .Spawn { world_id: 1, .. }
@@ -318,4 +320,29 @@ test "M23 Stage and freeze verbs stay outside undo and belong to the Human alone
         assert (try check_action_principal(2,[verb.clone()])) is .Err(.InvalidParams { detail }) && detail == "human control required"
         assert (try check_action_principal(2,[.FocusNext,verb.clone()])).is_err()
     }
+}
+
+test "M21 R1 lease verbs are catalog actions with exact schemas that stay outside undo" {
+    let verbs: Vec<(BleedAction,str,str)> = [
+        (.LeaseAcquire { win_id: 2 },r#"{"LeaseAcquire":{"win_id":2,"ttl_ms":15000}}"#,r#"{"ttl_ms":{"type":"integer","minimum":1,"maximum":60000,"default":15000},"win_id":{"type":"integer","minimum":1}},"required":["win_id"]"#)
+        (.LeaseUpdate { lease_id: 1,partial: "ą" },r#"{"LeaseUpdate":{"lease_id":1,"partial":"ą"}}"#,r#"{"partial":{"type":"string"},"lease_id":{"type":"integer","minimum":1}},"required":["lease_id","partial"]"#)
+        (.LeaseCommit { lease_id: 1,text: "ą" },r#"{"LeaseCommit":{"lease_id":1,"text":"ą"}}"#,r#"{"text":{"type":"string"},"lease_id":{"type":"integer","minimum":1}},"required":["lease_id","text"]"#)
+        (.LeaseAbort { lease_id: 1 },r#"{"LeaseAbort":{"lease_id":1}}"#,r#"{"lease_id":{"type":"integer","minimum":1}},"required":["lease_id"]"#)
+    ]
+    for (verb,wire,schema) in verbs {
+        assert std.json.encode(verb) == wire && std.json.decode<BleedAction>(wire)? == verb
+        let meta = action_spec(verb)
+        assert is_lease_action(verb) && !meta.undoable && meta.category == "input"
+        assert std.json.encode(meta.args_schema) == "{\"type\":\"object\",\"properties\":$schema,\"additionalProperties\":false}"
+        let desk = sample_desk()?
+        let before = desk.clone()
+        let ring = DeskUndoRing {}
+        let _ = reduce_desk(mut desk,mut ring,verb)?
+        assert desk == before && ring.past.is_empty()
+        // An Agent has these too. The window and the lease decide, not the verb.
+        for caller in [1u64,2] { check_action_principal(caller,[verb.clone()])? }
+    }
+    assert std.json.decode<BleedAction>(r#"{"LeaseAcquire":{"win_id":2}}"#)? == .LeaseAcquire { win_id: 2,ttl_ms: 15_000 }
+    assert (try std.json.decode<BleedAction>(r#"{"LeaseAbort":{"lease_id":1,"why":"x"}}"#)).is_err()
+    assert !is_lease_action(.StageClear)
 }

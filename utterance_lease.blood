@@ -30,6 +30,8 @@ priv enum LeaseEndReason {
     SessionLocked
     WorldFrozen
     NoTextSink
+    TakenOver
+    Revoked
 }
 
 priv fn lease_delivery_name(d: LeaseDelivery) -> str {
@@ -58,10 +60,13 @@ priv fn lease_reason_name(r: LeaseEndReason) -> str {
         .SessionLocked => "session_locked",
         .WorldFrozen => "world_frozen",
         .NoTextSink => "no_text_sink",
+        .TakenOver => "taken_over",
+        .Revoked => "revoked",
     }
 }
 
 @derive(std.Json)
+@std.Json(deny_unknown_fields)
 priv struct LeaseAcquireParams {
     priv win_id: Option<u64> = .None
     priv handle: Option<str> = .None
@@ -69,23 +74,26 @@ priv struct LeaseAcquireParams {
 }
 
 @derive(std.Json)
+@std.Json(deny_unknown_fields)
 priv struct LeaseUpdateParams {
     priv lease_id: u64
     priv partial: str
 }
 
 @derive(std.Json)
+@std.Json(deny_unknown_fields)
 priv struct LeaseCommitParams {
     priv lease_id: u64
     priv text: str
 }
 
 @derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
 priv struct LeaseAbortParams {
     priv lease_id: u64
 }
 
-@derive(std.Json)
+@derive(std.Json, std.Eq, std.Show)
 priv struct LeaseAcquireReply {
     priv lease_id: u64
     priv win_id: u64
@@ -95,7 +103,7 @@ priv struct LeaseAcquireReply {
     priv ttl_ms: u32
 }
 
-@derive(std.Json)
+@derive(std.Json, std.Eq, std.Show)
 priv struct LeaseCommitReply {
     priv lease_id: u64
     priv delivered: bool
@@ -121,6 +129,9 @@ priv struct UtteranceLease {
     priv owner_world: u64
     priv win_id: WinId
     priv handle: str
+    /// The World of the window when the lease was given. Consent to type there holds in no other.
+    priv target_world: u64
+    /// Live while the window has the lease on its seat, also for the moment staged text waits there.
     priv delivery: LeaseDelivery
     priv sink: LeaseSink
     priv created_ns: u64
@@ -128,8 +139,10 @@ priv struct UtteranceLease {
     priv ttl_ms: u32
     priv partial: str = ""
     priv deferred_text: Option<str> = .None
-    /// No delivery of the staged text before this, except to a text input that is ready.
+    /// While live, when the staged text stops waiting for a text input. Else no try before this.
     priv retry_ns: u64 = 0
+    /// Another lease of the same connection is what the staged text waits for, not the Human.
+    priv behind_lease: bool = false
 }
 
 priv struct UtteranceLeaseTable {
@@ -180,6 +193,7 @@ priv fn lease_insert(
     owner_world: u64,
     win_id: WinId,
     handle: str,
+    target_world: u64,
     delivery: LeaseDelivery,
     sink: LeaseSink,
     ttl_ms: u32,
@@ -191,7 +205,7 @@ priv fn lease_insert(
     let id = t.next_id
     t.next_id += 1
     let expires_ns = now_ns + ttl_ms.to_u64() * 1_000_000
-    let entry = UtteranceLease { id, owner_world, win_id, handle: handle.clone(), delivery, sink, created_ns: now_ns, expires_ns, ttl_ms }
+    let entry = UtteranceLease { id, owner_world, win_id, handle: handle.clone(), target_world, delivery, sink, created_ns: now_ns, expires_ns, ttl_ms }
     t.leases.push(entry.clone())
     move entry
 }
@@ -203,8 +217,16 @@ priv fn lease_remove(mut t: UtteranceLeaseTable, lease_id: u64, reason: LeaseEnd
     .Some(old)
 }
 
+/// How the lease ends when its time is up, or nothing while it has some left.
+priv fn lease_overdue(l: UtteranceLease, now_ns: u64) -> Option<LeaseEndReason> {
+    if now_ns < l.expires_ns { return .None }
+    .Some(if l.deferred_text.is_some() && !l.behind_lease { .HumanBusy } else { .Expired })
+}
+
+/// Starts the TTL again. One that has run out stays so.
 priv fn lease_refresh(mut t: UtteranceLeaseTable, lease_id: u64, partial: str, now_ns: u64) -> Option<UtteranceLease> {
     let .Some(i) = lease_index(t, lease_id) else { return .None }
+    if lease_overdue(t.leases[i], now_ns).is_some() { return .None }
     t.leases[i].partial = partial.clone()
     t.leases[i].expires_ns = now_ns + t.leases[i].ttl_ms.to_u64() * 1_000_000
     .Some(t.leases[i].clone())
@@ -212,6 +234,7 @@ priv fn lease_refresh(mut t: UtteranceLeaseTable, lease_id: u64, partial: str, n
 
 priv fn lease_stage_deferred(mut t: UtteranceLeaseTable, lease_id: u64, text: str, now_ns: u64) -> Option<UtteranceLease> {
     let .Some(i) = lease_index(t, lease_id) else { return .None }
+    if lease_overdue(t.leases[i], now_ns).is_some() { return .None }
     t.leases[i].deferred_text = .Some(text.clone())
     t.leases[i].partial = ""
     t.leases[i].expires_ns = now_ns + t.leases[i].ttl_ms.to_u64() * 1_000_000
@@ -222,8 +245,7 @@ priv fn lease_take_expired(mut t: UtteranceLeaseTable, now_ns: u64) -> Vec<(Utte
     let out: Vec<(UtteranceLease, LeaseEndReason)> = []
     let keep: Vec<UtteranceLease> = []
     for l in std.mem.replace(mut t.leases, []) {
-        if now_ns >= l.expires_ns {
-            let reason: LeaseEndReason = if l.deferred_text.is_some() { .HumanBusy } else { .Expired }
+        if lease_overdue(l, now_ns) is .Some(reason) {
             lease_record_end(mut t, l, reason)
             out.push((l.clone(), reason))
         } else {

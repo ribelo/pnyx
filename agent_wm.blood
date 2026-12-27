@@ -763,6 +763,8 @@ priv fn rehome_transition(mut r: BleedRuntime, id: WinId, to: Option<u64>, human
         if !reset.released_buttons.is_empty() { r.c.cancel_drag(from) }
         for button in reset.released_buttons { r.c.inject_pointer_button(previous, time, button, false, bwl.Fixed.from_f64(0.0), bwl.Fixed.from_f64(0.0))? }
         r.c.leave_pointer(from)?
+        // What was heard so far stays in the World it was meant for.
+        if moved { for member in members { pause_lease(mut r, member) } }
         if moved { r.c.rehome_client(connection, bwl.WorldId { raw: dest })? }
     } catch { e => fail .BackendFailed { detail: "seat transition: $e" } }
     if moved {
@@ -821,7 +823,7 @@ priv fn rehome_transition(mut r: BleedRuntime, id: WinId, to: Option<u64>, human
             if r.focus is .Some(next) { r.c.focus_surface(surface_of(next))? }
         } else { r.c.focus_surface(surface)? }
     } catch { e => fail .BackendFailed { detail: "keyboard reset: $e" } }
-    // A lease belongs to the window, so it follows the window to its new seat.
+    // A lease belongs to the window, so it follows the window to its new seat, or ends when it may not.
     for member in members { sync_lease(mut r, member) }
     reset.applied
 }
@@ -992,8 +994,14 @@ priv fn agent_call(mut r: BleedRuntime, req: jsonrpc.Request, mut out: std.bytes
                 check_action_principal(caller, steps)?
                 // Before the first gate: no step may ask for or use up a grant in a chain that cannot run.
                 if steps.any({ s => s is .Spawn { .. } }) { require_awake(r,caller)? }
+                let _ = check_lease_steps(r, steps)?
                 for step in steps {
-                    if step is .Spawn { .. } {
+                    if step is .LeaseAcquire { win_id, .. } {
+                        // The same consent as over its RPC. The other lease steps use what it gave.
+                        gate_action(mut r, .InputWindow, .Some(WinId { raw: win_id }), "lease:$win_id", p.dry_run)?
+                    } else if is_lease_action(step) {
+                        continue
+                    } else if step is .Spawn { .. } {
                         gate_action(mut r, .Spawn, .None, std.json.encode(step), p.dry_run)?
                     } else {
                         let focus = r.focus

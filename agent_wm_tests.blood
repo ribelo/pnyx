@@ -1484,14 +1484,280 @@ test "M21 live Agent leases its own window, asks for a Human one and never sees 
             let foreign = rig.acquire(app_window(rig.r,"foe").handle)?
             assert !rig.ask("lease_abort",std.json.encode(LeaseAbortParams { lease_id: foreign.lease_id }))?.contains("error")
             let mine = jsonrpc.parse_response(rig.agent_request("robot","lease_events","{}")?)?.decode_result<LeaseEventsReply>()?.events
-            assert [(e.lease_id,e.reason.clone()) for e in mine] == [(own.lease_id,"committed"),(guest.lease_id,"target_gone")]
+            assert [(e.lease_id,e.reason.clone()) for e in mine] == [(own.lease_id,"committed"),(guest.lease_id,"target_gone"),(held.lease_id,"taken_over")]
             assert rig.agent_request("rival","lease_events","{}")?.contains(r#""events":[]"#)
-            assert jsonrpc.parse_response(rig.ask("lease_events","{}")?)?.decode_result<LeaseEventsReply>()?.events.len() == 3
+            assert jsonrpc.parse_response(rig.ask("lease_events","{}")?)?.decode_result<LeaseEventsReply>()?.events.len() == 4
             // Whoever gets the World's ID next inherits neither its lease nor its log.
             std.sys.write_text("$dir/etc/config","$settings['next','rival']\n")?
             rig.until_file("$dir/next.ctl")?
             assert rig.r.leases.leases.is_empty() && lease_end(rig.r,held.lease_id).is_empty()
             assert rig.agent_request("next","lease_events","{}")?.contains(r#""events":[]"#)
+        }
+    } }
+}
+
+priv fn step_params(action: BleedAction, dry_run: bool) -> str { std.json.encode(ControlActionParams { action: action.clone(),dry_run }) }
+
+pub fn LoopRig.agent_lease(mut rig: LoopRig, socket: str, id: WinId) -> LeaseAcquireReply
+    needs { CgroupFreezer, DesktopServices, Display, Renderer, BleedVk, BleedHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend,
+        std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process }
+    fails { std.sys.IoError, RendererError, LayoutError, std.Malformed, jsonrpc.Error } {
+    jsonrpc.parse_response(rig.agent_request(socket,"lease_acquire",std.json.encode(LeaseAcquireParams { win_id: .Some(id.raw),ttl_ms: .Some(30_000) }))?)?.decode_result<LeaseAcquireReply>()?
+}
+
+@timeout(secs: 90)
+test "M21 R1 live staged text is dropped on takeover, block_out, rehome and freeze of its Agent" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+            let dir = service_dir()?
+            defer { std.sys.Fs.remove_tree(dir) ?? () }
+            let rig = open_rig(handle,dir,"[agents]\nenabled=true\ndefault_policy='allow'\nworlds=['robot','third']\n",false)?
+            defer close_rig(move rig)
+            let cases: Vec<(str,str)> = [("takeover","taken_over"),("block","target_gone"),("move","target_gone"),("freeze","world_frozen")]
+            for (event,reason) in cases {
+                let child = voice_client(dir,event,"input pair")?
+                rig.r.children.push_linear(move child)
+                rig.until_file("$dir/$event")?
+                let (typing,target) = (app_window(rig.r,event).id,app_window(rig.r,"$event-2").id)
+                select_human(mut rig.r,typing)?
+                let lease = rig.agent_lease("robot",target)?
+                assert lease.delivery == "deferred"
+                tap(mut rig.r,30)
+                assert rig.agent_request("robot","lease_commit",std.json.encode(LeaseCommitParams { lease_id: lease.lease_id,text: "leak" }))?.contains(r#""deferred":true"#)
+                assert rig.r.leases.leases.len() == 1 && rig.r.leases.leases[0].deferred_text == .Some("leak")
+                match event {
+                    "takeover" => { let _ = rehome_transition(mut rig.r,typing,.None,true)? }
+                    "block" => std.sys.write_text("$dir/etc/config","[[window-rule]]\napp_id='block-2'\nblock_out=['agent']\n[agents]\nenabled=true\ndefault_policy='allow'\nworlds=['robot','third']\n")?,
+                    "move" => { let _ = rehome_transition(mut rig.r,typing,.Some(3),false)? }
+                    _ => { assert rig.r.c.set_world_suspended(bwl.WorldId { raw: 2 },true) }
+                }
+                let until = std.sys.Clock.now()+5_000_000_000
+                while lease_end(rig.r,lease.lease_id).is_empty() {
+                    assert std.sys.Clock.now() < until
+                    // The Human is not done yet, so a slow reload is not outrun by the delivery.
+                    if event == "block" { tap(mut rig.r,30) }
+                    rig.turn()?
+                }
+                rig.idle(450)?
+                let got = rig.hear(event)?
+                assert lease_end(rig.r,lease.lease_id) == reason && rig.r.leases.leases.is_empty()
+                assert got.first.is_empty() && got.second.is_empty() && !got.trace.any({ e => e.contains("leak") })
+                if event == "takeover" { let _ = rehome_transition(mut rig.r,typing,.None,false)? }
+            }
+            assert rig.r.c.set_world_suspended(bwl.WorldId { raw: 2 },false)
+        }
+    } }
+}
+
+@timeout(secs: 90)
+test "M21 R1 live rehome ends an Agent's lease that may not follow, and its partial stays behind" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+            let dir = service_dir()?
+            defer { std.sys.Fs.remove_tree(dir) ?? () }
+            let rig = open_rig(handle,dir,"[agents]\nenabled=true\ndefault_policy='allow'\nworlds=['robot','third']\n",false)?
+            defer close_rig(move rig)
+            for (app,options,socket) in [("notes","input","human"),("guest","input","human"),("bot","input","robot")] {
+                let child = voice_client(dir,app,options,socket)?
+                rig.r.children.push_linear(move child)
+                rig.until_file("$dir/$app")?
+            }
+            let (guest,bot) = (app_window(rig.r,"guest").id,app_window(rig.r,"bot").id)
+            select_human(mut rig.r,app_window(rig.r,"notes").id)?
+            let lease = rig.agent_lease("robot",guest)?
+            assert lease.delivery == "live"
+            let _ = rig.hear("guest")?
+            let half = std.json.encode(LeaseUpdateParams { lease_id: lease.lease_id,partial: "private" })
+            assert !rig.agent_request("robot","lease_update",half)?.contains("error") && rig.hear("guest")?.preedit == "private"
+            let _ = rehome_transition(mut rig.r,guest,.Some(3),false)?
+            assert lease_end(rig.r,lease.lease_id) == "target_gone" && rig.r.leases.leases.is_empty()
+            let moved = rig.hear("guest")?
+            rig.idle(50)?
+            let later = rig.hear("guest")?
+            // Cleared before it left, focused and ready for text in the new World, and told nothing more.
+            assert moved.trace.contains("preedit:") && moved.trace.contains("t+10") && moved.preedit.is_empty()
+            assert !(moved.trace.contains("preedit:private")) && !(later.trace.any { e => e.contains("preedit") }) && later.first.is_empty()
+            assert rig.agent_request("robot","lease_commit",std.json.encode(LeaseCommitParams { lease_id: lease.lease_id,text: "leak" }))?.contains("unknown window")
+
+            // Its own window needs no consent. Among the Human's it does, and no one gave it.
+            for (policy,reason) in [(PermissionLevel.Allow,""),(.Ask,"revoked"),(.Deny,"revoked")] {
+                rig.r.config.agents.policy_table.human_mutation = policy
+                let own = rig.agent_lease("robot",bot)?
+                let _ = rehome_transition(mut rig.r,bot,.Some(1),false)?
+                assert lease_end(rig.r,own.lease_id) == reason
+                if reason.is_empty() { assert !rig.agent_request("robot","lease_abort",std.json.encode(LeaseAbortParams { lease_id: own.lease_id }))?.contains("error") }
+                let _ = rehome_transition(mut rig.r,bot,.Some(2),false)?
+            }
+        }
+    } }
+}
+
+@timeout(secs: 90)
+test "M21 R1 live sibling windows of an Agent World take staged text in turn, focus restored" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+            let dir = service_dir()?
+            defer { std.sys.Fs.remove_tree(dir) ?? () }
+            let rig = open_rig(handle,dir,"[agents]\nenabled=true\ndefault_policy='allow'\nworlds=['robot']\n",false)?
+            defer close_rig(move rig)
+            for (app,options,socket) in [("notes","input","human"),("rich","input pair","robot"),("bare","pair","robot")] {
+                let child = voice_client(dir,app,options,socket)?
+                rig.r.children.push_linear(move child)
+                rig.until_file("$dir/$app")?
+            }
+            let notes = app_window(rig.r,"notes").id
+            select_human(mut rig.r,notes)?
+            for app in ["rich","bare"] {
+                // Each connection keeps a real focus of its own here, whoever the Human types to.
+                let (one,two) = (app_window(rig.r,app).id,app_window(rig.r,"$app-2").id)
+                rig.r.c.focus_surface(surface_of(two))?
+                let _ = rig.hear(app)?
+                let _ = rig.hear("notes")?
+                let alone = rig.agent_lease("robot",one)?
+                assert alone.delivery == "deferred"
+                assert rig.agent_request("robot","lease_commit",std.json.encode(LeaseCommitParams { lease_id: alone.lease_id,text: "alone" }))?.contains(r#""deferred":true"#)
+                let until = std.sys.Clock.now()+5_000_000_000
+                while !rig.r.leases.leases.is_empty() { assert std.sys.Clock.now() < until; tap(mut rig.r,30); rig.turn()? }
+                assert lease_end(rig.r,alone.lease_id) == "committed" && rig.r.now-rig.r.leases.last_human_key_ns < 300_000_000
+                let got = rig.hear(app)?
+                assert got.first == "alone" && got.second.is_empty()
+                assert got.trace.filter({ e => e.starts_with("k") }) == ["k-50","k+10","k-10","k+50"]
+
+                // Two at once: the one on the focused window is live, and the other follows it.
+                let live = rig.agent_lease("robot",two)?
+                let next = rig.agent_lease("robot",one)?
+                assert live.delivery == "live" && next.delivery == "deferred"
+                assert rig.agent_request("robot","lease_commit",std.json.encode(LeaseCommitParams { lease_id: next.lease_id,text: "+next" }))?.contains(r#""deferred":true"#)
+                rig.idle(400)?
+                assert rig.r.leases.leases.len() == 2 && rig.hear(app)?.trace.is_empty()
+                assert rig.agent_request("robot","lease_commit",std.json.encode(LeaseCommitParams { lease_id: live.lease_id,text: "live" }))?.contains(r#""delivered":true"#)
+                let end = std.sys.Clock.now()+5_000_000_000
+                while !rig.r.leases.leases.is_empty() { assert std.sys.Clock.now() < end; rig.turn()? }
+                let both = rig.hear(app)?
+                assert both.first == "alone+next" && both.second == "live" && lease_end(rig.r,next.lease_id) == "committed"
+                assert focused_window(mut rig.r,ClientId { raw: app_window(rig.r,app).client.raw }) == .Some(two)
+                assert desktop_keyboard(rig.r) == .Some(notes) && rig.hear("notes")?.trace.all({ e => e.starts_with("key30") })
+            }
+        }
+    } }
+}
+
+@timeout(secs: 90)
+test "M21 R1 live lease actions of an Agent ask as its RPC does and reach its own leases alone" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+            let dir = service_dir()?
+            defer { std.sys.Fs.remove_tree(dir) ?? () }
+            let rig = open_rig(handle,dir,"[[window-rule]]\napp_id='vault'\nblock_out=['agent']\n[agents]\nenabled=true\ndefault_policy='allow'\nworlds=['robot','rival']\n",false)?
+            defer close_rig(move rig)
+            for (app,options,socket) in [("notes","input","human"),("vault","input","human"),("bot","input","robot")] {
+                let child = voice_client(dir,app,options,socket)?
+                rig.r.children.push_linear(move child)
+                rig.until_file("$dir/$app")?
+            }
+            rig.r.config.agents.policy_table.human_mutation = .Ask
+            let (notes,vault,bot) = (app_window(rig.r,"notes").id,app_window(rig.r,"vault").id,app_window(rig.r,"bot").id)
+            select_human(mut rig.r,vault)?
+            for dry_run in [true,false] {
+                assert rig.agent_request("robot","action",step_params(.LeaseAcquire { win_id: vault.raw },dry_run))?.contains("unknown window")
+                // Refused before anyone is asked: the chain could not run.
+                let doomed: BleedAction = .Chain { actions: [.LeaseAcquire { win_id: notes.raw },.LeaseAbort { lease_id: 9 }] }
+                assert rig.agent_request("robot","action",step_params(doomed,dry_run))?.contains("unknown lease 9")
+            }
+            assert rig.agent_request("robot","action",step_params(.LeaseAcquire { win_id: notes.raw },true))?.contains("permission required")
+            assert rig.r.agents.queue.pending.is_empty() && rig.r.leases.leases.is_empty()
+            // Its own window: no question, though the Human's focus is on another.
+            let own = rig.agent_request("robot","action",step_params(.LeaseAcquire { win_id: bot.raw },false))?
+            assert own.contains(r#""lease_id":1"#) && rig.r.leases.leases[0].owner_world == 2 && rig.r.agents.queue.pending.is_empty()
+            let _ = rig.hear("bot")?
+            for step in [BleedAction.LeaseUpdate { lease_id: 1,partial: "x" },.LeaseCommit { lease_id: 1,text: "x" },.LeaseAbort { lease_id: 1 }] {
+                for dry_run in [true,false] { assert rig.agent_request("rival","action",step_params(step,dry_run))?.contains("unknown lease 1") }
+                assert rig.agent_request("robot","action",step_params(step,true))?.contains(r#""dry_run":true"#) && rig.r.leases.leases.len() == 1
+            }
+            assert rig.agent_request("robot","action",step_params(.LeaseCommit { lease_id: 1,text: "beep" },false))?.contains(r#""sink":"text_input""#) && rig.hear("bot")?.first == "beep"
+            // One question for the Human's window, one lease for one yes.
+            let ask = step_params(.LeaseAcquire { win_id: notes.raw },false)
+            assert rig.agent_request("robot","action",ask)?.contains("pending_req_id") && rig.r.agents.queue.pending.len() == 1 && rig.r.leases.leases.is_empty()
+            assert rig.r.agents.queue.pending[0].request.action == .InputWindow && rig.r.agents.queue.pending[0].request.win_id == .Some(notes)
+            let _ = rig.act(.ResolvePermission { decision: .AllowOnce },false)?
+            assert rig.agent_request("robot","action",ask)?.contains(r#""lease_id":2"#)
+            assert !rig.agent_request("robot","action",step_params(.LeaseAbort { lease_id: 2 },false))?.contains("error")
+            assert rig.agent_request("robot","action",ask)?.contains("pending_req_id") && rig.r.leases.leases.is_empty()
+        }
+    } }
+}
+
+@timeout(secs: 90)
+test "M21 R1 live frozen Agent World can neither keep, take nor use a lease on a Human window" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let root = "$dir/cg"
+        provide { CgroupFreezer.Test(root), Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+            let rig = open_rig(handle,dir,"[agents]\nenabled=true\ndefault_policy='allow'\nworlds=['robot']\n",false)?
+            defer close_rig(move rig)
+            for (app,options,socket) in [("notes","input","human"),("page","input","human"),("bot","input","robot")] {
+                let child = voice_client(dir,app,options,socket)?
+                rig.r.children.push_linear(move child)
+                rig.until_file("$dir/$app")?
+            }
+            rig.r.freezer_available = CgroupFreezer.probe_available()
+            let _ = fake_slice(root,std.os.current_pid(),2,"")?
+            let (page,bot) = (app_window(rig.r,"page").id,app_window(rig.r,"bot"))
+            select_human(mut rig.r,app_window(rig.r,"notes").id)?
+            let lease = rig.agent_lease("robot",page)?
+            let _ = rig.hear("page")?
+            assert !rig.agent_request("robot","lease_update",std.json.encode(LeaseUpdateParams { lease_id: lease.lease_id,partial: "half" }))?.contains("error")
+            let freeze = std.json.encode(FreezeRequest { world_id: 2 })
+            assert !rig.ask("world_freeze",freeze)?.contains("error") && suspended(rig.r,2)
+            assert lease_end(rig.r,lease.lease_id) == "world_frozen"
+            let left = rig.hear("page")?
+            assert left.first.is_empty() && left.preedit.is_empty() && left.trace == ["preedit:half","preedit:","k-10","t-10"]
+            assert rig.agent_request("robot","lease_commit",std.json.encode(LeaseCommitParams { lease_id: lease.lease_id,text: "leak" }))?.contains("WorldFrozen")
+            assert rig.agent_request("robot","lease_acquire",std.json.encode(LeaseAcquireParams { win_id: .Some(page.raw) }))?.contains("WorldFrozen")
+            for dry_run in [true,false] { assert rig.agent_request("robot","action",std.json.encode(ControlActionParams { action: .LeaseAcquire { win_id: page.raw },dry_run }))?.contains("WorldFrozen") }
+            assert rig.r.leases.leases.is_empty() && rig.hear("page")?.trace.is_empty()
+            assert !rig.ask("world_thaw",freeze)?.contains("error")
+
+            // Frozen between two passes, so that update and commit are the first to see it.
+            for verb in ["update","commit"] {
+                let again = rig.agent_lease("robot",page)?
+                let _ = rig.hear("page")?
+                assert rig.r.c.set_world_suspended(bwl.WorldId { raw: 2 },true)
+                rig.r.agents.caller = 2
+                let refused = if verb == "update" { (try update_lease(mut rig.r,again.lease_id,"leak")).err() } else { (try commit_lease(mut rig.r,again.lease_id,"leak")).err() }
+                rig.r.agents.caller = 1
+                assert refused is .Some(.BackendFailed { detail: "WorldFrozen" }) && lease_end(rig.r,again.lease_id) == "world_frozen"
+                assert rig.r.c.set_world_suspended(bwl.WorldId { raw: 2 },false)
+                assert rig.hear("page")?.trace == ["preedit:","k-10","t-10"]
+            }
+            // A lease in the frozen World itself, not taken off its seat first: the client hears of it at the thaw.
+            let notes = app_window(rig.r,"notes")
+            let inside = rig.acquire(bot.handle)?
+            let _ = rig.hear("bot")?
+            rig.r.c.leave_keyboard(bwl.WorldId { raw: 2 })?
+            rig.turn()?
+            let _ = rig.hear("bot")?
+            rig.turn()?
+            rig.partial(inside.lease_id,"cut")?
+            assert rig.hear("bot")?.preedit == "cut"
+            assert rig.r.c.set_world_suspended(bwl.WorldId { raw: 2 },true)
+            rig.turn()?
+            assert lease_end(rig.r,inside.lease_id) == "world_frozen" && rig.r.leases.leases.is_empty()
+            assert rig.r.c.set_world_suspended(bwl.WorldId { raw: 2 },false)
+            let thawed = rig.hear("bot")?
+            assert thawed.trace.filter({ e => e == "k-10" }).len() == 1 && thawed.trace.filter({ e => e == "t-10" }).len() == 1 && thawed.first.is_empty()
+            assert rig.r.focus == .Some(notes.id)
         }
     } }
 }
