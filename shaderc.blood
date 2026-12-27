@@ -1,0 +1,177 @@
+namespace bleed
+
+@derive(Copy, std.Eq, std.Show)
+pub enum EffectSlot { Decoration, Backdrop, Warp, Flatten, Post }
+pub struct EffectParamSpec { pub name: str, pub default_value: f32 }
+pub struct EffectDef {
+    pub id: str
+    pub slot: EffectSlot
+    pub abi_version: u32 = 1
+    pub wgsl_source: str
+    pub params_schema: Vec<EffectParamSpec> = []
+}
+priv fn slot_name(slot: EffectSlot) -> str {
+    match slot { .Decoration => "decoration", .Backdrop => "backdrop", .Warp => "warp", .Flatten => "flatten", .Post => "post" }
+}
+priv fn shader_key(src: str, slot: EffectSlot) -> str {
+    let name = slot_name(slot)
+    std.enc.hex_str(std.hash.blake3(std.bytes.of_str("$src\nbleed:1:$name:bnaga-0.1.3")))
+}
+priv fn bleed_cache() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let root = std.sys.Env.var("XDG_CACHE_HOME") ?? "$home/.cache"
+    "$root/bleed"
+}
+
+// ABI 1 supports one counted loop. Reject nested loops, noncanonical
+// increments, writes and aliases of the counter. Comments cannot supply
+// missing tokens. WGSL itself is still parsed and validated by bnaga.
+priv fn shader_loops(src: str) -> bool {
+    if src.contains("while") || src.contains("loop") { return false }
+    if !src.contains("for") { return true }
+    if src.contains("/*") || src.contains("//") { return false }
+    let s = src.replace(" ", "").replace("\t", "").replace("\n", "").replace("\r", "")
+    // Only ASCII tokens and whitespace handled above are permitted in a
+    // counted shader. Parenthesised lvalues must not conceal a counter store.
+    for c in s.chars() { if c < 33 || c > 126 { return false } }
+    let parts = s.split("for(")
+    if parts.len() != 2 || parts[0].contains("for") || parts[1].contains("for") { return false }
+    let clauses = parts[1].split(";")
+    if clauses.len() < 3 || !clauses[0].starts_with("var") { return false }
+    let init = clauses[0][3..].clone().split("=")
+    if init.len() != 2 || !(init[1] is "0" | "0u") { return false }
+    let counter = init[0].split(":")[0].clone()
+    if counter.is_empty() || !clauses[1].starts_with("$counter<") { return false }
+    let n = clauses[1][counter.len()+1..].clone()
+    let bound = if n.ends_with("u") { n[0..n.len()-1].clone() } else { n.clone() }
+    if (std.num.parse_u64(bound) ?? 257) > 256 { return false }
+    let step = "$counter++){"
+    if !clauses[2].starts_with(step) { return false }
+    let body = parts[1][clauses[0].len()+clauses[1].len()+2+step.len()..].clone().replace(")", "")
+    !body.contains("&") && !body.contains("$counter=") && !body.contains("$counter-") &&
+        !body.contains("$counter+") && !body.contains("$counter*") && !body.contains("$counter/") &&
+        !body.contains("$counter%") && !body.contains("$counter|") && !body.contains("$counter^") &&
+        !body.contains("$counter<") && !body.contains("$counter>")
+}
+priv fn slot_io(m: bnaga.Module, ty: bnaga.TypeId, binding: Option<bnaga.Binding>, lanes: bnaga.VectorSize) -> bool {
+    let .Some(.Location { location, blend_src, .. }) = binding else { return false }
+    let .Vector { size, scalar } = m.types.inner(ty) else { return false }
+    location == 0 && blend_src.is_none() && size == lanes && scalar.kind == .Float && scalar.width == 4
+}
+// All v1 slots have the same fixed fragment interface. Never derive the
+// pipeline layout or a vertex program from shader input.
+priv fn shader_compile(src: str) -> Vec<u8> fails { RendererError } {
+    if src.len() > 65536 || !shader_loops(src) { fail .InvalidDescriptor }
+    let ast = bnaga.wgsl.parse(src, bnaga.wgsl.Options { capabilities: 0 }) ?? fail .InvalidDescriptor
+    let m = bnaga.lower(ast) ?? fail .InvalidDescriptor
+    let info = bnaga.validate(m, bnaga.ValidationOptions { capabilities: 0 }) ?? fail .InvalidDescriptor
+    if m.globals.len() != 2 || m.entry_points.len() != 1 || !m.overrides.is_empty() { fail .InvalidDescriptor }
+    let ep = m.entry_points[0]
+    if ep.name != "fragment" || ep.stage != .Fragment || ep.function.arguments.len() != 1 { fail .InvalidDescriptor }
+    let arg = ep.function.arguments[0]
+    let .Some(res) = ep.function.result else { fail .InvalidDescriptor }
+    if !slot_io(m, arg.ty, arg.binding, .Bi) || !slot_io(m, res.ty, res.binding, .Quad) { fail .InvalidDescriptor }
+    let mask: u32 = 0
+    for i in 0..2u64 {
+        let global = m.globals[i]
+        let .Some(b) = global.binding else { fail .InvalidDescriptor }
+        if b.group != 0 || info.entry_points[0].global_uses[i] == 0 { fail .InvalidDescriptor }
+        match m.types.inner(global.ty) {
+            .Image { dim: .D2, arrayed: false, class: .Sampled { kind: .Float, multi: false } } if b.binding == 0 => mask |= 1,
+            .Sampler { comparison: false } if b.binding == 1 => mask |= 2,
+            _ => fail .InvalidDescriptor,
+        }
+    }
+    if mask != 3 { fail .InvalidDescriptor }
+    let bounds = bnaga.back.BoundsChecks { index: .Restrict, buffer: .ReadZeroSkipWrite, image_load: .ReadZeroSkipWrite, binding_array: .Restrict }
+    let flags = bnaga.spv.DEFAULT_FLAGS & ~bnaga.spv.ADJUST_COORDINATE_SPACE
+    let words = bnaga.spv.write(m, info, bnaga.spv.Options { minor: 3, flags, bounds }, .None) ?? fail .InvalidDescriptor
+    let out = std.bytes.Bytes.new()
+    for w in words { out.push_u32_le(w) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn checked_blob(path: str) -> Vec<u8> needs { std.sys.Fs } fails { RendererError } {
+    let bytes = std.sys.Fs.read(path) ?? fail .InvalidDescriptor
+    let digest = std.sys.Fs.read_text("$path.blake3") ?? fail .InvalidDescriptor
+    if std.enc.hex_str(std.hash.blake3(bytes)) != digest { fail .InvalidDescriptor }
+    move bytes
+}
+priv fn save_blob(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(path, bytes)?
+    std.sys.Fs.write_atomic("$path.blake3", std.bytes.of_str(std.enc.hex_str(std.hash.blake3(bytes))))?
+}
+priv fn shader_cached(src: str, slot: EffectSlot, dir: str) -> Vec<u8> needs { std.sys.Fs } fails { RendererError, std.sys.IoError } {
+    let hash = shader_key(src,slot)
+    let path = "$dir/$hash.spv"
+    std.sys.Fs.make_dir_all(dir)?
+    if std.sys.Fs.exists(path)? { return checked_blob(path)? }
+    let bytes = shader_compile(src)?
+    save_blob(path,bytes)?
+    move bytes
+}
+pub fn shaderc_main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let name = ""
+    let dir = std.path.join(bleed_cache(), "spv")
+    let out = ""
+    let i: u64 = 1
+    while i + 2 < args.len() {
+        match args[i] {
+            "--slot" => name = args[i+1].clone(),
+            "--cache-dir" => dir = args[i+1].clone(),
+            "--out" => out = args[i+1].clone(),
+            _ => return 2,
+        }
+        i += 2
+    }
+    if i+1 != args.len() { return 2 }
+    let slot: EffectSlot = match name {
+        "decoration" => .Decoration, "backdrop" => .Backdrop, "warp" => .Warp, "flatten" => .Flatten, "post" => .Post,
+        _ => return 2,
+    }
+    let src = std.sys.Fs.read_text(args[i]) ?? return 1
+    let bytes = shader_cached(src, slot, dir) ?? { std.sys.Stdio.eprintln("shaderc: rejected shader or invalid cache"); return 1 }
+    if !out.is_empty() { std.sys.Fs.write_atomic(out, bytes)? }
+    std.sys.Stdio.write_out(std.enc.hex_str(std.hash.blake3(bytes)))?
+    0
+}
+
+pub struct ShaderQuarantine { priv path: str }
+priv fn shader_quarantine(dir: str, hash: str) -> ShaderQuarantine { ShaderQuarantine { path: "$dir/$hash" } }
+priv fn trial_reject(q: ShaderQuarantine) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = q.path
+    std.sys.Fs.write_atomic("$path.quarantined", std.bytes.of_str("quarantined"))?
+}
+priv fn trial_start(q: ShaderQuarantine) needs { std.sys.Fs } fails { RendererError, std.sys.IoError } {
+    let path = q.path
+    if std.sys.Fs.exists("$path.trial-pending")? { trial_reject(q)? }
+    if std.sys.Fs.exists("$path.quarantined")? { fail .InvalidDescriptor }
+    std.sys.Fs.write_atomic("$path.trial-pending", std.bytes.of_str("pending"))?
+}
+priv fn trial_accept(q: ShaderQuarantine) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = q.path
+    std.sys.Fs.remove("$path.trial-pending")?
+}
+
+priv fn shader_child(exe: str, def: EffectDef, dir: str) -> Vec<u32> needs { std.sys.Process, std.sys.Fs } fails { RendererError } {
+    if def.abi_version != 1 || def.wgsl_source.len() > 65536 || !def.params_schema.is_empty() { fail .InvalidDescriptor }
+    let hash = shader_key(def.wgsl_source,def.slot)
+    let path = "$dir/$hash.wgsl"
+    std.sys.Fs.make_dir_all(dir) ?? fail .InvalidDescriptor
+    std.sys.Fs.write_atomic(path,std.bytes.of_str(def.wgsl_source)) ?? fail .InvalidDescriptor
+    defer { std.sys.Fs.remove(path) ?? () }
+    let cmd = std.sys.command("prlimit")
+    cmd.timeout_ns = 5_000_000_000
+    cmd.args = ["--as=1073741824", "--cpu=3", "--", exe.clone(), "shaderc", "--slot", slot_name(def.slot), "--cache-dir", dir.clone(), path.clone()]
+    let result = std.sys.Process.run(cmd) ?? fail .InvalidDescriptor
+    let bytes = checked_blob("$dir/$hash.spv")?
+    if result.stdout != std.enc.hex_str(std.hash.blake3(bytes)) || bytes.len() < 20 || bytes.len() % 4 != 0 { fail .InvalidDescriptor }
+    let words = Vec.with_capacity<u32>(bytes.len()/4)
+    for i in 0..bytes.len()/4 {
+        let j = i*4
+        words.push(bytes[j].to_u32() | bytes[j+1].to_u32()<<8 | bytes[j+2].to_u32()<<16 | bytes[j+3].to_u32()<<24)
+    }
+    if words[0] != 0x07230203 { fail .InvalidDescriptor }
+    move words
+}

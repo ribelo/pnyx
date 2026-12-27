@@ -28,9 +28,9 @@ struct Vertex {
 }
 """
 
-priv fn vk_shader_words() -> Vec<u32> fails { RendererError } {
+priv fn vk_shader_words(source: str = VK_QUAD_WGSL) -> Vec<u32> fails { RendererError } {
     let caps = bnaga.spv.SUPPORTED_CAPABILITIES
-    let ast = bnaga.wgsl.parse(VK_QUAD_WGSL, bnaga.wgsl.Options { capabilities: caps }) ?? fail .SubmitFailed
+    let ast = bnaga.wgsl.parse(source, bnaga.wgsl.Options { capabilities: caps }) ?? fail .SubmitFailed
     let module = bnaga.lower(ast) ?? fail .SubmitFailed
     let info = bnaga.validate(module, bnaga.ValidationOptions { capabilities: caps }) ?? fail .SubmitFailed
     let flags = bnaga.spv.DEFAULT_FLAGS & ~bnaga.spv.ADJUST_COORDINATE_SPACE
@@ -72,3 +72,92 @@ priv fn vk_atlas_pixels() -> Vec<u8> {
     }
     move pixels
 }
+
+// Both fragment programs share the quad vertex shader. Bytes 0..31 are
+// bounds and UV. Each additional vec4 is one field of a 128-byte push range.
+priv const VK_SDF_WGSL: str = """
+struct Push {
+    bounds: vec4<f32>, uv: vec4<f32>, tint: vec4<f32>,
+    shape: vec4<f32>, geometry: vec4<f32>, shade: vec4<f32>,
+    colors: vec4<u32>, settings: vec4<f32>,
+}
+var<immediate> p: Push;
+@group(0) @binding(0) var image: texture_2d<f32>;
+@group(0) @binding(1) var filtering: sampler;
+fn rgba(v: u32) -> vec4<f32> {
+    return vec4<f32>(vec4<u32>(v >> 24u, (v >> 16u) & 255u, (v >> 8u) & 255u, v & 255u)) / 255.0;
+}
+fn lab(c: vec3<f32>) -> vec3<f32> {
+    let rgb = select(c / 12.92, pow((c + 0.055) / 1.055, vec3<f32>(2.4)), c > vec3<f32>(0.04045));
+    let lms = vec3<f32>(dot(rgb, vec3<f32>(0.41222147,0.53633254,0.05144599)),
+        dot(rgb, vec3<f32>(0.2119035,0.68069954,0.10739696)), dot(rgb, vec3<f32>(0.08830246,0.28171884,0.6299787)));
+    let t = pow(lms, vec3<f32>(1.0/3.0));
+    return vec3<f32>(dot(t,vec3<f32>(0.21045426,0.79361779,-0.00407205)),
+        dot(t,vec3<f32>(1.9779985,-2.4285922,0.4505937)), dot(t,vec3<f32>(0.025904,0.7827718,-0.8086758)));
+}
+fn srgb(c: vec3<f32>) -> vec3<f32> {
+    let t = c.xxx + c.y * vec3<f32>(0.39633778,-0.10556135,-0.08948418) + c.z * vec3<f32>(0.21580376,-0.06385417,-1.2914855);
+    let v = t * t * t;
+    let rgb = max(vec3<f32>(0.0), vec3<f32>(dot(v,vec3<f32>(4.076742,-3.3077116,0.23096994)),
+        dot(v,vec3<f32>(-1.268438,2.6097574,-0.3413194)),dot(v,vec3<f32>(-0.004196,-0.7034186,1.7076147))));
+    return select(rgb * 12.92, 1.055 * pow(rgb,vec3<f32>(1.0/2.4)) - 0.055, rgb > vec3<f32>(0.0031308));
+}
+fn distance_to_edge(pt: vec2<f32>) -> f32 {
+    let halfsize = p.geometry.zw * 0.5;
+    let r = clamp(p.shape.x, 0.0, min(halfsize.x, halfsize.y));
+    let q = abs(pt - halfsize) - halfsize + r;
+    let power = clamp(p.shape.y, 2.0, 8.0);
+    let positive = pow(max(q, vec2<f32>(0.0)), vec2<f32>(power));
+    return pow(positive.x + positive.y, 1.0 / power) + min(max(q.x, q.y), 0.0) - r;
+}
+@fragment fn fragment(@location(0) uv: vec2<f32>, @builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let pt = pos.xy - p.geometry.xy;
+    let local = pt / p.geometry.zw;
+    let tex = textureSample(image,filtering,local);
+    let d = distance_to_edge(pt);
+    if p.settings.w > 0.5 {
+        let s = rgba(p.colors.w);
+        let dist = max(0.0, distance_to_edge(pt - p.shade.xy)) / max(p.shade.z, 0.001);
+        return vec4<f32>(s.rgb, s.a * exp(-4.0 * dist * dist));
+    }
+    let mask = clamp(0.5 - d, 0.0, 1.0);
+    if d > 0.0 && p.shape.w > 0.0 {
+        let ring = rgba(p.colors.z);
+        return vec4<f32>(ring.rgb,ring.a * clamp(0.5 + p.shape.w - d,0.0,1.0));
+    }
+    if d >= -p.shape.z && p.shape.z > 0.0 {
+        let a = rgba(p.colors.x);
+        let b = rgba(p.colors.y);
+        let t = clamp(dot(local - 0.5, vec2<f32>(cos(p.shade.w), sin(p.shade.w))) + 0.5, 0.0, 1.0);
+        return vec4<f32>(srgb(mix(lab(a.rgb),lab(b.rgb),t)),mix(a.a,b.a,t) * mask);
+    }
+    let base = select(p.tint,tex * p.tint,p.settings.z > 0.5);
+    let clip = select(1.0, mask, p.settings.y > 0.5);
+    return vec4<f32>(base.rgb * (1.0 - p.settings.x), base.a * clip);
+}
+"""
+
+priv const VK_KAWASE_WGSL: str = """
+struct Push {
+    bounds: vec4<f32>, uv: vec4<f32>, tint: vec4<f32>,
+    step: vec4<f32>, adjustment: vec4<f32>, grain: vec4<f32>,
+}
+var<immediate> p: Push;
+@group(0) @binding(0) var image: texture_2d<f32>;
+@group(0) @binding(1) var filtering: sampler;
+@fragment fn fragment(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+    let up = p.step.z > 0.5;
+    let a = select(p.step.xy, vec2<f32>(p.step.x, 0.0), up);
+    let b = select(vec2<f32>(p.step.x, -p.step.y), vec2<f32>(0.0, p.step.y), up);
+    let center = textureSample(image,filtering,uv);
+    let around = textureSample(image,filtering,uv + a) + textureSample(image,filtering,uv - a)
+               + textureSample(image,filtering,uv + b) + textureSample(image,filtering,uv - b);
+    let pixel = center * 0.5 + around * 0.125;
+    if p.step.w == 0.0 { return pixel; }
+    let luma = dot(pixel.rgb,vec3<f32>(0.2126,0.7152,0.0722));
+    let sat = p.adjustment.z * (1.0 - p.adjustment.w * (1.0 - luma));
+    let rgb = pixel.rgb + (pixel.rgb - luma) * sat;
+    let grain = fract(sin(dot(uv,vec2<f32>(12.9898,78.233))) * 43758.5453) - 0.5;
+    return vec4<f32>(((rgb - 0.5) * p.adjustment.x + 0.5) * p.adjustment.y + grain * p.grain.x, pixel.a);
+}
+"""

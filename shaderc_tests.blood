@@ -1,0 +1,49 @@
+namespace bleed
+
+priv const INVERT_WGSL: str = """
+@group(0) @binding(0) var image: texture_2d<f32>;
+@group(0) @binding(1) var filtering: sampler;
+@fragment fn fragment(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+    let pixel = textureSample(image, filtering, uv);
+    return vec4<f32>(1.0 - pixel.rgb, pixel.a);
+}
+"""
+test "shaderc rejects stage, binding, capability and loop escapes" {
+    assert shader_compile(INVERT_WGSL)?.len() > 20
+    for bad in ["oops", INVERT_WGSL.replace("@fragment", "@vertex"), INVERT_WGSL.replace("binding(1)", "binding(4)"),
+        INVERT_WGSL.replace("group(0)", "group(2)"), INVERT_WGSL.replace("location(0)", "location(2)"),
+        INVERT_WGSL.replace("let pixel", "loop {} let pixel"), INVERT_WGSL.replace("let pixel", "for(var i=0;i<257;i++) {} let pixel"),
+        INVERT_WGSL.replace("@fragment", "var<immediate> x: f32; @fragment"),
+        INVERT_WGSL.replace("@fragment", "@group(0) @binding(2) var extra: sampler; @fragment")] {
+        assert (try shader_compile(bad)).is_err()
+    }
+    assert shader_loops("for(var i = 0; i < 256; i++) {}")
+    assert !shader_loops("for(var i = 0; i < 256; i++) {i=0;}")
+    assert !shader_loops("for(var i = 0; i < 256; i++) {(i)=0;}")
+    assert !shader_loops("for(var i = 0; i < 256; i++) {let p=&i;}")
+}
+
+test "shaderc detects corrupt disk cache and persists failed trials" {
+    provide { std.sys.Host } {
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        for slot in [EffectSlot.Decoration,EffectSlot.Post] {
+            let bytes = shader_cached(INVERT_WGSL,slot,dir)?
+            let hash = shader_key(INVERT_WGSL,slot)
+            assert shader_cached(INVERT_WGSL,slot,dir)? == bytes
+            let validator = std.sys.command("spirv-val")
+            validator.args = ["--target-env","vulkan1.3","$dir/$hash.spv"]
+            let _ = std.sys.Process.run(validator)?
+            std.sys.Fs.write_atomic("$dir/$hash.spv", [1,2,3,4])?
+let bad: Option<Vec<u8>> = try shader_cached(INVERT_WGSL,slot,dir)
+            assert bad.is_none()
+            let q = shader_quarantine(dir,hash)
+            trial_start(q)?
+            trial_accept(q)?
+            trial_start(q)?
+            let rejected: Option<()> = try trial_start(shader_quarantine(dir,hash))
+            assert rejected.is_none()
+            assert std.sys.Fs.exists("$dir/$hash.quarantined")?
+        }
+    }
+}

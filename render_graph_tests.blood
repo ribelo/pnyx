@@ -1,0 +1,44 @@
+namespace bleed
+
+test "tier collapse follows active readers, not animation history" {
+    let p = FramePlanInput { surfaces: 1, opaque_fullscreen: true }
+    for mask in 0..128u32 {
+        p.transform_3d = mask & 1 != 0
+        p.warp = mask & 2 != 0
+        p.screen_post = mask & 4 != 0
+        p.backdrop = mask & 8 != 0
+        p.blur.enabled = mask & 16 != 0
+        p.user = mask & 32 != 0
+        p.hud = mask & 64 != 0
+        let g = plan_frame(p)
+        if mask & 7 != 0 { assert g.tier == .Tier3Spectacle }
+        else if mask & 56 != 0 { assert g.tier == .Tier2Composed }
+        else if p.hud { assert g.tier == .Tier1Flat }
+        else { assert g.tier == .Tier0DirectScanout }
+        p.tap = .Canonical
+        p.block_out = [7]
+        let c = plan_frame(p)
+        assert c.tier == .Tier1Flat && !c.user && !c.blur.enabled && c.redact == [7]
+        p.tap = .Presented
+    }
+    assert plan_frame(FramePlanInput {}).tier == .Tier1Flat
+    assert plan_frame(FramePlanInput { blend: .Linear }).tier == .Tier2Composed
+    assert plan_frame(FramePlanInput { source_color: ColorDesc { transfer: .Pq } }).tier == .Tier2Composed
+    p = FramePlanInput { surfaces: 1, opaque_fullscreen: true, decor: .Some(SdfDecorStyle { corner_radius_px: 4.0 }) }
+    assert plan_frame(p).tier == .Tier0DirectScanout
+    p.opaque_fullscreen = false
+    assert plan_frame(p).tier == .Tier2Composed
+}
+
+test "layer identity includes scale, source, rate and privacy domain" {
+    let k = LayerTexKey { source: .Window(1), width: 1280, height: 720 }
+    let keys = [k, LayerTexKey { source: .Output(1), ..k }, LayerTexKey { source: .Window(2), ..k },
+        LayerTexKey { width: 320, ..k }, LayerTexKey { height: 180, ..k }, LayerTexKey { max_fps: 30, ..k },
+        LayerTexKey { redaction: .Some(.Agent), ..k }, LayerTexKey { redaction: .Some(.Screencast), ..k }]
+    for i in 0..keys.len() {
+        for j in 0..keys.len() { assert (keys[i] == keys[j]) == (i == j) }
+        let g = plan_frame(FramePlanInput { layer: .Some(keys[i]), blur: KawaseBlurParams { enabled: true, passes: 99 } })
+        assert g.blur.enabled == keys[i].redaction.is_none()
+        assert g.blur.passes >= 1 && g.blur.passes <= 8
+    }
+}

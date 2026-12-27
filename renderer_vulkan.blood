@@ -24,6 +24,10 @@ pub service BleedVk {
         glyphs: [HudGlyphQuad], mut fd: i32) -> i32
     priv fn capture(raw: u64, output: u64, x: u32, y: u32, width: u32, height: u32,
         mut event: i32, mut memfd: i32) -> i32
+    priv fn execute(raw: u64, graph: FrameGraph, draws: OutputDrawList, mut result: GraphResult) -> i32
+    priv fn trial(raw: u64, words: [u32], slot: EffectSlot, path: str, budget: u64, mut ns: u64) -> i32
+    priv fn layer_read(raw: u64, id: ResId, w: u32, h: u32, mut event: i32, mut memfd: i32) -> i32
+    priv fn pool_budget(raw: u64, bytes: u64) -> i32
     priv fn reset(raw: u64) -> i32
     priv fn counters(raw: u64) -> RendererCounters
     priv fn inject(raw: u64)
@@ -78,9 +82,30 @@ priv fn RendererCounters.add_image(mut c: RendererCounters, im: VkImage) {
     c.live_bytes += im.allocation
 }
 
-pub bundle BleedVk.Pure = { std.sys.ProcSys, BleedVk.Driver }
+priv service VkDisk {
+    fn load(uuid: str) -> Vec<u8>
+    fn store(uuid: str, data: Vec<u8>)
+    fn quarantine(path: str)
+}
+priv layer VkDisk.Volatile: VkDisk {
+    fn load(uuid: str) -> Vec<u8> { [] }
+    fn store(uuid: str, data: Vec<u8>) {}
+    fn quarantine(path: str) {}
+}
+priv layer VkDisk.Live: VkDisk needs { std.sys.Fs, std.sys.Env } {
+    fn load(uuid: str) -> Vec<u8> { checked_blob(std.path.join(bleed_cache(), "$uuid.vkcache")) ?? Vec.new<u8>() }
+    fn store(uuid: str, data: Vec<u8>) {
+        let dir = bleed_cache()
+        std.sys.Fs.make_dir_all(dir) ?? return
+        save_blob("$dir/$uuid.vkcache", data) ?? ()
+    }
+    fn quarantine(path: str) { trial_reject(ShaderQuarantine { path: path.clone() }) ?? () }
+}
 
-priv layer BleedVk.Driver: BleedVk needs { bgpu_vk.Driver, BleedHw, std.sys.Threads, std.sys.ProcSys } {
+pub bundle BleedVk.Pure = { std.sys.ProcSys, VkDisk.Volatile, BleedVk.Driver }
+pub bundle BleedVk.Cached = { std.sys.ProcSys, VkDisk.Live, BleedVk.Driver }
+
+priv layer BleedVk.Driver: BleedVk needs { VkDisk, bgpu_vk.Driver, BleedHw, std.sys.Threads, std.sys.ProcSys } {
     let table: std.sync.Mutex<Vec<VkSession>> = vk_registry()
     defer vk_release_registry(move table)
     fn open(prefer_software: bool, major: u32, minor: u32, mut status: i32) -> Option<VkPointer> {
@@ -218,6 +243,52 @@ priv layer BleedVk.Driver: BleedVk needs { bgpu_vk.Driver, BleedHw, std.sys.Thre
             }
         }
     }
+    fn execute(raw: u64, graph: FrameGraph, draws: OutputDrawList, mut result: GraphResult) -> i32 {
+        vk_use(table,raw) { mut s =>
+            try {
+                vk_execute(mut s.r,graph,draws,mut result)?
+                if result.sync_fd >= 0 { s.exports.insert(result.sync_fd,true) }
+                0i32
+            } catch {
+                VkFault { code } => code,
+                bgpu_vk.Error { result: error } => vk_code(error),
+            }
+        }
+    }
+    fn trial(raw: u64, words: [u32], slot: EffectSlot, path: str, budget: u64, mut ns: u64) -> i32 {
+        vk_use(table,raw) { mut s =>
+            try {
+                ns = vk_trial(mut s.r,words,slot,path,budget)?
+                0i32
+            } catch {
+                VkFault { code } => code,
+                bgpu_vk.Error { result } => vk_code(result),
+            }
+        }
+    }
+    fn layer_read(raw: u64, id: ResId, w: u32, h: u32, mut event: i32, mut memfd: i32) -> i32 {
+        vk_use(table,raw) { mut s =>
+            try {
+                vk_enqueue(mut s,0,0,0,w,h,mut event,mut memfd,.Some(id))?
+                0i32
+            } catch {
+                VkFault { code } => code,
+                bgpu_vk.Error { result } => vk_code(result),
+            }
+        }
+    }
+    fn pool_budget(raw: u64, bytes: u64) -> i32 {
+        vk_use(table,raw) { mut s =>
+            try {
+                s.r.resources.age += 1
+                vk_trim(mut s.r,bytes)?
+                s.r.resources.budget = bytes
+                0i32
+            } catch {
+                bgpu_vk.Error { result } => vk_code(result),
+            }
+        }
+    }
     fn reset(raw: u64) -> i32 {
         vk_use(table, raw) { mut s =>
             try { vk_restart(mut s)?; 0i32 } catch {
@@ -238,6 +309,16 @@ priv layer BleedVk.Driver: BleedVk needs { bgpu_vk.Driver, BleedHw, std.sys.Thre
             c.live_syncobjs = s.pending
             count_exports(mut c, s.exports)
             c.add_image(s.r.device.atlas)
+            c.pool_targets = s.r.resources.targets.len()
+            for target in s.r.resources.targets {
+                c.add_image(target.out.gpu)
+                let size = target.out.gpu.allocation
+                match target.kind {
+                    .Layer => { c.layer_targets += 1; c.layer_bytes += size },
+                    .Blur => { c.blur_targets += 1; c.blur_bytes += size },
+                    .Intermediate => { c.intermediate_targets += 1; c.intermediate_bytes += size },
+                }
+            }
             c.live_outputs = s.r.outputs.len()
             for out in s.r.outputs { c.add_image(out.gpu) }
             for b in s.r.clients {
@@ -381,4 +462,37 @@ pub layer Renderer.Vulkan(handle: RendererHandle): Renderer needs { BleedVk } {
     }
 
     fn counters(state: RendererState) -> RendererCounters { vk_counts(handle) }
+}
+
+/// Presented graphs return an owned sync fd. Canonical and LayerTex graphs
+/// never replace the monitor output; read their levels through capture_layer.
+pub fn RendererHandle.execute_graph(handle: RendererHandle, graph: FrameGraph, draws: OutputDrawList) -> GraphResult
+    needs { BleedVk } fails { RendererError } {
+    let result = GraphResult {}
+    vk_status(BleedVk.execute(handle.raw(),graph,draws,mut result))?
+    move result
+}
+pub fn RendererHandle.capture_layer(handle: RendererHandle, id: ResId, w: u32, h: u32) -> CaptureResult
+    needs { BleedVk } fails { RendererError } {
+    let event: i32 = -1
+    let memfd: i32 = -1
+    vk_status(BleedVk.layer_read(handle.raw(),id,w,h,mut event,mut memfd))?
+    CaptureResult { fence_fd: event, memfd, stride: w*4, byte_len: w.to_u64()*h.to_u64()*4 }
+}
+pub fn RendererHandle.pool_budget(handle: RendererHandle, bytes: u64) needs { BleedVk } fails { RendererError } {
+    vk_status(BleedVk.pool_budget(handle.raw(),bytes))?
+}
+pub fn RendererHandle.admit_shader(handle: RendererHandle, def: EffectDef, budget_ns: u64, exe: str = "/proc/self/exe", cache_dir: str = "") -> u64
+    needs { BleedVk, std.sys.Env, std.sys.Process, std.sys.Fs } fails { RendererError } {
+    if !(def.slot is .Post | .Decoration) { fail .InvalidDescriptor }
+    let dir = if cache_dir.is_empty() { std.path.join(bleed_cache(),"spv") } else { cache_dir.clone() }
+    let binary = if exe == "/proc/self/exe" { std.sys.Fs.read_link(exe) ?? fail .InvalidDescriptor } else { exe.clone() }
+    let words = shader_child(binary,def,dir)?
+    let q = shader_quarantine(dir,shader_key(def.wgsl_source,def.slot))
+    trial_start(q) ?? fail .InvalidDescriptor
+    let ns: u64 = 0
+    let status = BleedVk.trial(handle.raw(),words,def.slot,q.path,budget_ns,mut ns)
+    if status != 0 { trial_reject(q) ?? (); vk_status(status)? }
+    trial_accept(q) ?? fail .InvalidDescriptor
+    ns
 }
