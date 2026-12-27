@@ -987,6 +987,18 @@ test "M13 KMS kill -9 explodes at the refresh of its head alone, survives Device
                 let _ = runtime_action(mut rig.r,.DemoBloodExplosion {},false,false)?
                 kms_redraw_heads(mut rig.k,mut rig.r,rig.raw)?
                 assert rig.r.spectacle.ghosts.len() == 1 && kms_build(mut rig.r,rig.k.heads[1])?.graph.tier == .Tier3Spectacle
+                // It burns out by itself, and the window has the plane again.
+                rig.r.now += blood_duration_ns(.Visceral)+1_000_000
+                kms_redraw_heads(mut rig.k,mut rig.r,rig.raw)?
+                assert !spectacle_active(rig.r.spectacle) && rig.r.spectacle.ghosts.is_empty()
+                assert kms_build(mut rig.r,rig.k.heads[1])?.graph.tier == .Tier0DirectScanout
+                rig.r.now += 1_000_000_000
+                kms_redraw_heads(mut rig.k,mut rig.r,rig.raw)?
+                assert !rig.r.dirty && !(rig.k.heads.any { h => h.dirty })
+                let _ = runtime_action(mut rig.r,.DemoBloodExplosion {},false,false)?
+                rig.r.now += 1_000_000_000
+                kms_redraw_heads(mut rig.k,mut rig.r,rig.raw)?
+                assert rig.r.spectacle.ghosts.len() == 1
                 let base = vk_counts(handle)
                 for h in mut rig.k.heads { h.cursor_disabled = true; h.dirty = true }
                 handle.inject_device_lost()
@@ -1007,6 +1019,44 @@ test "M13 KMS kill -9 explodes at the refresh of its head alone, survives Device
                 rig.r.now += 1_000_000_000
                 kms_redraw_heads(mut rig.k,mut rig.r,rig.raw)?
                 assert !rig.r.dirty && !(rig.k.heads.any { h => h.dirty })
+                kms_pause(mut rig.k)?
+            }
+        }
+    } }
+}
+
+@timeout(secs: 60)
+test "M13 R2 KMS an unplugged head takes its ghosts, surges and pulse along and leaves no image pinned" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+            provide { KmsIo.MixedRig, KmsColorIo.MixedRig } {
+                let dir = service_dir()?
+                defer { std.sys.Fs.remove_tree(dir) ?? () }
+                let rig = open_rig(handle,dir,BLOODY,true)?
+                defer close_rig(move rig)
+                defer close_spectacle(mut rig.r)
+                let side = rig.k.heads[1].id
+                for i in 0..2u64 {
+                    let output = rig.k.heads[i].id
+                    rig.r.layout.focus_output(output)?
+                    rig.add_client("w$i","0xff2080c0")?
+                    rig.r.now += 1_000_000_000
+                    kms_redraw_heads(mut rig.k,mut rig.r,rig.raw)?
+                    let w = app_window(rig.r,"w$i")
+                    let .Some((at,rect)) = on_screen(rig.r,w.id) else { assert false; return }
+                    assert at == output
+                    let .Some(image) = pin_window(mut rig.r,w,.MapSurge,.Visceral,output,rect,7) else { assert false; return }
+                    rig.r.surges.push(BloodSurge { win: w.id,image,damage_seq: w.damage_seq })
+                }
+                start_pulse(mut rig.r,.Some(app_window(rig.r,"w1").id))
+                assert rig.r.spectacle.ghosts.len() == 2 && rig.r.spectacle.pulse is .Some(p) && p.output == side
+                for o in mut rig.r.layout.outputs { if o.id == side { o.connected = false } }
+                kms_adopt(mut rig.r,[rig.k.heads[0].clone()])?
+                assert [g.output for g in rig.r.spectacle.ghosts] == [rig.k.heads[0].id] && rig.r.surges.len() == 1 && rig.r.spectacle.pulse.is_none()
+                handle.pool_budget(0)?
+                assert vk_counts(handle).pool_targets == 1
                 kms_pause(mut rig.k)?
             }
         }

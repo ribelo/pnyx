@@ -1014,16 +1014,16 @@ priv fn proof_dissolve(software: bool) needs { BleedVk,std.sys.Host } fails { Re
         plan.spectacle_items[0].t = 1.0
         assert graph_present(handle,plan,scene)? == flat
     }
-    blood_tick(handle,mut state,duration,.Visceral)?
+    blood_tick(handle,mut state,duration,.Visceral)
     assert !spectacle_active(state)
     blood_pin(handle,mut state,ghost.clone())?
-    blood_tick(handle,mut state,10,.Off)?
+    blood_tick(handle,mut state,10,.Off)
     assert !spectacle_active(state)
     blood_pin(handle,mut state,move ghost)?
     handle.inject_device_lost()
     assert (try handle.execute_graph(plan_frame(plan),scene)).is_err()
     vk_status(vk_reset(handle))?
-    blood_tick(handle,mut state,20,.Visceral)?
+    blood_tick(handle,mut state,20,.Visceral)
     assert !spectacle_active(state)
     assert vk_counts(handle) == RendererCounters { device_gen: 2,..baseline }
 }
@@ -1032,5 +1032,140 @@ test "M13 Visceral stepped dissolve, map, pulse, veil and pinned loss on hardwar
     provide { std.Unsafe } { provide { std.sys.Host,bgpu_vk.Driver,BleedHw,std.sys.Threads.Live,BleedVk.Pure } {
         proof_dissolve(false)?
         proof_dissolve(true)?
+    } }
+}
+
+test "M13 R2 four 4K closes on Linear and PQ outputs fit the default pool, blurred or not" {
+    provide { std.Unsafe } { provide { std.sys.Host,bgpu_vk.Driver,BleedHw,std.sys.Threads.Live,BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let state = BloodSpectacleState {}
+        // The most that ghosts may hold: four images, 64 MiB.
+        for i in 0..BLOOD_GHOST_CAP {
+            let image = blood_snapshot(handle,graph_solid(2048,2048,0x353942ff))?
+            blood_pin(handle,mut state,BloodGhost { image,rect: PixelRect { x: (i*560).to_i32(),y: 40,w: 2048,h: 2048 },z: 2,t0_ns: 0,
+                duration_ns: blood_duration_ns(.Crimson),seed: 9281+i.to_u32() })?
+        }
+        assert state.ghosts.len() == BLOOD_GHOST_CAP
+        let scene = graph_solid(3840,2160,0x808488ff)
+        let pq = ColorDesc { transfer: .Pq,primaries: .Bt2020,bit_depth: 10,max_nits: 1000.0 }
+        for sink in [ColorDesc {},pq] {
+            for blurred in [false,true] {
+                let plan = FramePlanInput { blend: .Linear,sink_color: sink.clone() }
+                if blurred { plan.blur_rects = [(1,vk_full(3840,2160))] }
+                let calm = graph_present(handle,plan,scene)?
+                let seen: Vec<Vec<u8>> = [move calm]
+                for n in 1..=BLOOD_GHOST_CAP {
+                    plan.spectacle_items = blood_draws(state,300_000_000).slice(0,n)
+                    let pixels = graph_present(handle,plan,scene)?
+                    // Each splat is on top of the ones before it.
+                    assert !seen.contains(pixels)
+                    seen.push(move pixels)
+                }
+                let c = vk_counts(handle)
+                std.sys.Stdio.eprintln("M13 R2 4K ghosts blur=$blurred pool=$c")
+                assert c.layer_bytes+c.blur_bytes+c.intermediate_bytes <= 268435456
+            }
+        }
+        blood_tick(handle,mut state,0,.Off)
+        assert state.ghosts.is_empty()
+        handle.pool_budget(0)?
+        assert vk_counts(handle).pool_targets == 0
+    } }
+}
+
+test "M13 R2 a graph that fails while it records leaves a clean batch for the next frame" {
+    provide { std.Unsafe } { provide { std.sys.Host,bgpu_vk.Driver,BleedHw,std.sys.Threads.Live,BleedVk.Pure } {
+        for software in [false,true] {
+            let s = vk_open(software,0,0)?
+            defer vk_close(move s)
+            let scene = graph_solid(256,256,0x406080ff)
+            let key = LayerTexKey { source: .Window(4),width: 64,height: 64 }
+            let shot = GraphResult {}
+            vk_execute(mut s.r,plan_frame(FramePlanInput { layer: .Some(key) }),graph_solid(64,64,0x353942ff),mut shot)?
+            let item = SpectacleDraw { rect: vk_full(64,64),image: .Some(shot.levels[0]),kind: .CloseDissolve,z: 1,t: 0.2,preset: .Crimson,seed: 9281 }
+            let burning = FramePlanInput { blend: .Linear,spectacle_items: [item] }
+            let full = s.r.resources.budget
+            let tight: Vec<(FramePlanInput,u64)> = [(burning.clone(),1),(burning.clone(),600_000),(burning.clone(),1_200_000),(FramePlanInput { blend: .Linear },1),
+                (FramePlanInput { blur_rects: [(1,vk_full(256,256))] },1)]
+            for (plan,budget) in tight {
+                vk_wait(s.r.device.d,mut s.r.graph_batch)?
+                for t in mut s.r.resources.targets { if t.kind == .Layer { t.pinned = true } }
+                s.r.resources.age += 1
+                vk_trim(mut s.r,0)?
+                s.r.resources.budget = budget
+                let lost = GraphResult {}
+                let drawn: Option<()> = try vk_execute(mut s.r,plan_frame(plan),scene,mut lost)
+                assert drawn.is_none()
+                assert s.r.graph_batch.cmd.is_null() && s.r.graph_batch.pool.is_null() && s.r.graph_batch.fence.is_null() && !s.r.graph_batch.pending
+                s.r.resources.budget = full
+                // The very next frame, then one that finds its batch still queued.
+                for _ in 0..2 {
+                    let next = GraphResult {}
+                    vk_execute(mut s.r,plan_frame(burning),scene,mut next)?
+                    assert next.levels.len() == 1 && s.r.graph_batch.pending
+                    BleedHw.fd_close(next.sync_fd)
+                }
+            }
+        }
+    } }
+}
+
+test "M13 R2 ghosts of two device generations: the old are forgotten, the new stay pinned until they end" {
+    provide { std.Unsafe } { provide { std.sys.Host,bgpu_vk.Driver,BleedHw,std.sys.Threads.Live,BleedVk.Pure } {
+        for fresh_first in [true,false] {
+            let handle = RendererHandle.open_vulkan(false)?
+            defer RendererHandle.close_vulkan(move handle)
+            let base = vk_counts(handle)
+            let state = BloodSpectacleState {}
+            let ghost = BloodGhost { image: blood_snapshot(handle,graph_solid(64,64,0x353942ff))?,rect: vk_full(64,64),z: 1,t0_ns: 0,duration_ns: 1_000_000,seed: 1 }
+            blood_pin(handle,mut state,ghost.clone())?
+            handle.inject_device_lost()
+            vk_status(vk_reset(handle))?
+            // One output has met the loss and taken a new image, the other has not.
+            let image = blood_snapshot(handle,graph_solid(64,64,0x353942ff))?
+            pin_target(handle,image)?
+            let fresh = BloodGhost { image,duration_ns: 1_000_000_000,..ghost }
+            if fresh_first { state.ghosts = [move fresh,state.ghosts[0].clone()] } else { state.ghosts.push(move fresh) }
+            blood_tick(handle,mut state,2_000_000,.Crimson)
+            assert [g.image for g in state.ghosts] == [image] && spectacle_active(state)
+            handle.pool_budget(0)?
+            assert vk_counts(handle).pool_targets == 1
+            blood_tick(handle,mut state,1_000_000_000,.Crimson)
+            assert !spectacle_active(state)
+            handle.pool_budget(0)?
+            assert vk_counts(handle) == RendererCounters { device_gen: 2,..base }
+        }
+    } }
+}
+
+test "M13 R2 the surge front has no tear along its noise grid" {
+    provide { std.Unsafe } { provide { std.sys.Host,bgpu_vk.Driver,BleedHw,std.sys.Threads.Live,BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let frozen = blood_snapshot(handle,graph_solid(630,786,0x2080c0ff))?
+        pin_target(handle,frozen)?
+        let plan = FramePlanInput { layer: .Some(LayerTexKey { source: .Output(7),width: 630,height: 786 }) }
+        let tears: u64 = 0
+        for seed in 0..12u32 {
+            plan.spectacle_items = [SpectacleDraw { rect: vk_full(630,786),image: .Some(frozen),kind: .MapSurge,z: 1,t: 0.5,preset: .Visceral,seed: 9281+seed*977 }]
+            let pixels = graph_present(handle,plan,graph_solid(630,786,0x11151cff))?
+            // Inside the film the colour runs smoothly. A tear is a lone step from one row to the next.
+            for x in 0..630u64 {
+                for y in 1..784u64 {
+                    let red: [i32;4] = [0;4]
+                    let ink = true
+                    for k in 0..4u64 {
+                        let at = 4*((y+k-1)*630+x)
+                        red[k] = pixels[at].to_i32()
+                        ink = ink && pixels[at+1] < 14 && pixels[at+2] < 16
+                    }
+                    if ink && (red[2]-red[1]).abs() > 8 && (red[1]-red[0]).abs() < 4 && (red[3]-red[2]).abs() < 4 { tears += 1 }
+                }
+            }
+        }
+        std.sys.Stdio.eprintln("M13 R2 torn pixels in twelve surges: $tears")
+        assert tears < 120
+        unpin_target(handle,frozen)?
     } }
 }

@@ -754,14 +754,15 @@ priv fn retire_sampled_client(mut r: VkGpu,id: u64) needs { bgpu_vk.Driver,Bleed
 }
 
 /// Tick before planning, including on preset change or after device recovery.
-/// Old generation targets have already been destroyed, never unpin by serial.
-priv fn blood_tick(handle: RendererHandle, mut s: BloodSpectacleState, now: u64, preset: BloodPreset)
-    needs { BleedVk } fails { RendererError } {
-    if !s.ghosts.is_empty() && s.ghosts[0].image.device_gen != vk_counts(handle).device_gen {
-        s = BloodSpectacleState { preset }
-        return
+/// Outputs meet a lost device one by one, so every ghost answers for its own generation: images of an
+/// old one are already destroyed and only forgotten.
+priv fn blood_tick(handle: RendererHandle, mut s: BloodSpectacleState, now: u64, preset: BloodPreset) needs { BleedVk } {
+    if !s.ghosts.is_empty() {
+        let current = BleedVk.generation(handle.raw())
+        s.ghosts.retain { g => g.image.device_gen == current }
     }
-    for id in blood_expire(mut s,now,preset) { unpin_target(handle,id)? }
+    // Only a lost device refuses, and it takes the image along.
+    for id in blood_expire(mut s,now,preset) { unpin_target(handle,id) ?? () }
 }
 
 /// Only an unshared, same-size RGBA8 LayerTex is admissible. Check before
@@ -771,7 +772,7 @@ priv fn blood_pin(handle: RendererHandle, mut s: BloodSpectacleState, move ghost
     if !blood_can_snapshot(ghost.preset,ghost.rect) || ghost.duration_ns == 0 || !(ghost.kind is .CloseDissolve | .MapSurge) {
         fail .InvalidDescriptor
     }
-    blood_tick(handle,mut s,ghost.t0_ns,ghost.preset)?
+    blood_tick(handle,mut s,ghost.t0_ns,ghost.preset)
     pin_target(handle,ghost.image,.Some(ghost.rect))?
-    for id in blood_insert(mut s,move ghost) { unpin_target(handle,id)? }
+    for id in blood_insert(mut s,move ghost) { unpin_target(handle,id) ?? () }
 }

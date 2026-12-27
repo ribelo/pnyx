@@ -263,6 +263,12 @@ priv fn vk_begin(v: VkDevice, mut b: VkBatch) needs { bgpu_vk.Driver } fails { b
     }
     v.d.begin_command_buffer(b.cmd, bgpu_vk.CommandBufferBeginInfo { flags: bgpu_vk.CommandBufferUsageFlags.ONE_TIME_SUBMIT })?
 }
+/// Forget a recording that failed. One that was submitted keeps its objects until its fence signals.
+priv fn vk_abandon(v: VkDevice, mut b: VkBatch) needs { bgpu_vk.Driver } {
+    if b.pending { return }
+    vk_drop_batch(v.d,b)
+    b = VkBatch {}
+}
 priv fn vk_queue(v: VkDevice, mut b: VkBatch, signal: bool) -> i32 needs { bgpu_vk.Driver } fails { bgpu_vk.Error } {
     v.d.end_command_buffer(b.cmd)?
     if signal && v.sync && b.release.is_null() {
@@ -1273,6 +1279,10 @@ priv fn layer_crop(rect: PixelRect, w: u32, h: u32) -> Option<[f32; 4]> {
 priv fn vk_graph_scene(mut r: VkGpu, graph: FrameGraph, draws: OutputDrawList, mut foreign: Vec<bgpu_vk.Image>) -> Vec<VkDraw>
     fails { VkFault } {
     let input = vk_draws(r,draws.rects,draws.quads,draws.glyphs,mut foreign)?
+    // A surging window is seen through its frozen image alone. Its live quad stays in the draw list, for a
+    // Canonical recomposition and for the frame after the image went with its device.
+    let surging = [fx.z for fx in graph.spectacle_items if fx.kind == .MapSurge && fx.image is .Some(id) && id.device_gen == r.generation]
+    input.retain { item => item.mode != 1 || !surging.contains(item.rect.z) }
     let items: Vec<VkDraw> = []
     for item in input {
         if graph.redact.contains(item.rect.z) {
@@ -1292,7 +1302,7 @@ priv fn vk_graph_scene(mut r: VkGpu, graph: FrameGraph, draws: OutputDrawList, m
     let views = graph.views.clone()
     if graph.view is .Some(layer) { views.push(layer) }
     for layer in views {
-        if graph.redact.contains(layer.z) { continue }
+        if graph.redact.contains(layer.z) || surging.contains(layer.z) { continue }
         // An in-progress Presented retry can outlive its lossy DVR views.
         if layer.image.serial >= 0x8000000000000000 && layer.image.device_gen != r.generation { continue }
         let src = vk_resolve(mut r,layer.image)?
@@ -1429,6 +1439,7 @@ priv fn vk_trial(mut r: VkGpu, words: [u32], slot: EffectSlot, path: str, budget
     needs { bgpu_vk.Driver, BleedHw, VkDisk } fails { bgpu_vk.Error, VkFault } {
     if r.lost { fail VkFault { code: VK_LOST } }
     if r.timestamp_bits == 0 { fail VkFault { code: 3 } }
+    errdefer vk_abandon(r.device,mut r.graph_batch)
     vk_begin(r.device,mut r.graph_batch)?
     r.resources.age += 1
     let src = vk_acquire(mut r,.Intermediate,64,64,.Presented,.None)?
@@ -1656,6 +1667,7 @@ priv fn vk_execute(mut r: VkGpu, graph: FrameGraph, draws: OutputDrawList, mut r
         items.retain { item => item.rect.z != std.u32.MAX || item.mode != 0 }
     }
     vk_trim(mut r,r.resources.budget)?
+    errdefer vk_abandon(r.device,mut r.graph_batch)
     vk_begin(r.device,mut r.graph_batch)?
     let cmd = r.graph_batch.cmd
     let general = bgpu_vk.ImageLayout.GENERAL
@@ -1678,7 +1690,10 @@ priv fn vk_execute(mut r: VkGpu, graph: FrameGraph, draws: OutputDrawList, mut r
     }
     if glass_count > 0 { vk_glass_setup(mut r.device)? }
     let post = graph.user || linear || glass_count > 0
-    let current = vk_acquire(mut r,if post { .Intermediate } else { kind },h.width,h.height,graph.tap,if post { .None } else { graph.layer },0,vk_work_format(graph))?
+    // A glass pass has one consumer, the next pass. Blur storage is recycled within the graph, so any number
+    // of splats takes two full targets, and the finished blur panels serve again.
+    let work: TargetClass = if glass_count > 0 { .Blur } else { .Intermediate }
+    let current = vk_acquire(mut r,if post { work } else { kind },h.width,h.height,graph.tap,if post { .None } else { graph.layer },0,vk_work_format(graph))?
     // Tests opt into a fence and two whole-pass timestamps. Normal presentation
     // stays asynchronous and never competes with the user shader query pair.
     if graph.measure_spectacle {
@@ -1687,9 +1702,10 @@ priv fn vk_execute(mut r: VkGpu, graph: FrameGraph, draws: OutputDrawList, mut r
         r.device.d.cmd_write_timestamp2(cmd,bgpu_vk.PipelineStageFlags2.ALL_COMMANDS,r.device.queries,0)
     }
     vk_pass(r.device,cmd,current,items)
+    if glass_count > 0 { for t in mut r.resources.targets { if t.kind == .Blur { t.scratch = true } } }
     for slot in 0..glass_count {
         let next = graph.user || linear || slot+1 < glass_count
-        let dst = vk_acquire(mut r,if next { .Intermediate } else { kind },h.width,h.height,graph.tap,if next { .None } else { graph.layer },0,vk_work_format(graph))?
+        let dst = vk_acquire(mut r,if next { work } else { kind },h.width,h.height,graph.tap,if next { .None } else { graph.layer },current.id,vk_work_format(graph))?
         let draw = vk_glass_draw(mut r.device,slot,current,graph.spectacle_items[glass[slot]],linear)?
         vk_pass(r.device,cmd,dst,[draw])
         current = move dst
@@ -1697,7 +1713,8 @@ priv fn vk_execute(mut r: VkGpu, graph: FrameGraph, draws: OutputDrawList, mut r
     if graph.measure_spectacle { r.device.d.cmd_write_timestamp2(cmd,bgpu_vk.PipelineStageFlags2.ALL_COMMANDS,r.device.queries,1) }
     for image in foreign { vk_transition(r.device.d,cmd,image,sampled,general,r.family,bgpu_vk.QUEUE_FAMILY_FOREIGN_EXT) }
     if graph.user {
-        let dst = vk_acquire(mut r,kind,h.width,h.height,graph.tap,graph.layer,0,vk_work_format(graph))?
+        let more = linear && glass_count > 0
+        let dst = vk_acquire(mut r,if more { work } else { kind },h.width,h.height,graph.tap,if more { .None } else { graph.layer },current.id,vk_work_format(graph))?
         let regions: Vec<PixelRect> = []
         if r.shader_slot == .Decoration {
             for item in items {

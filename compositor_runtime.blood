@@ -34,6 +34,10 @@ priv struct LiveWindow {
     priv surged: bool = false
     /// Of its last buffer. The surface can be gone when the window bursts.
     priv color: ColorDesc = ColorDesc {}
+    /// The buffer of its client that it shows: a wl_shm buffer or a dmabuf.
+    priv wire: Option<u64> = .None
+    /// The rules of a protected window that showed this buffer too and is gone.
+    priv sealed: Vec<BlockOut> = []
     priv id: WinId
     priv world: u64
     priv buffer: u64 = 0
@@ -521,6 +525,7 @@ priv fn upload_damage(mut r: BleedRuntime, surface: bwl.SurfaceId, rects: [Pixel
     if r.windows[i].world == 1 || r.agents.peek == .Some(r.windows[i].world) || r.overview { r.dirty = true }
     if !(r.stage is .Empty) { cast_touch(mut r.casts,STAGE_OUTPUT.to_u64()) }
     if r.windows[i].world != 1 { cast_touch(mut r.casts, agent_cast_key(r.windows[i].world)) }
+    turn_buffer(mut r,i)
     r.windows[i].color = if r.c.surface_color_desc(surface) is .Some(desc) { surface_desc(desc) } else { ColorDesc {} }
     let old = r.windows[i].buffer
     let snapshot = r.c.window_snapshot(surface)
@@ -740,7 +745,7 @@ priv fn runtime_action(mut r: BleedRuntime, action: BleedAction, dry_run: bool, 
             .FreezeWorld { world_id } | .ThawWorld { world_id } => { r.freeze_jobs.push((world_id,step is .FreezeWorld { .. })) }
             .SetSpectaclePreset { preset: next } => {
                 r.config.spectacle.preset = next
-                if next == .Off { r.spectacle_reset = true; r.demos.clear() }
+                if next == .Off { reset_spectacle(mut r) }
                 r.dirty = true
             }
             .TriggerBloodPulse { win_id } => start_pulse(mut r,win_id.map { move raw => WinId { raw } }),
@@ -1254,7 +1259,7 @@ priv fn virtual_scene(r: BleedRuntime, output_id: OutputId, redaction: Option<Bl
     let windows: Vec<WindowRenderMeta> = []
     for w in r.windows {
         if w.world != 1 || w.buffer == 0 { continue }
-        windows.push(WindowRenderMeta { win_id: w.id, world_id: WorldId { raw: 1 }, buffer_id: w.buffer, block_out: w.blocked.clone() })
+        windows.push(WindowRenderMeta { win_id: w.id, world_id: WorldId { raw: 1 }, buffer_id: w.buffer, block_out: if redaction.is_some() { ghost_policy(r,w) } else { w.blocked.clone() } })
     }
     let hud_banners: Vec<HudBannerSpec> = []
     if r.color_error is .Some(err) { hud_banners.push(err.clone()) }
@@ -1568,6 +1573,8 @@ priv fn runtime_rpc(mut r: BleedRuntime, mut k: KmsRuntime, req: jsonrpc.Request
         "lease_acquire" | "lease_update" | "lease_commit" | "lease_abort" | "lease_events" => return lease_rpc(mut r,req,mut out)?
         "spectacle_set" | "spectacle_pulse" | "spectacle_demo" | "spectacle_status" => {
             if spectacle_action(r,req)? is .Some(action) { let _ = runtime_action(mut r,action,false,false)? }
+            // Off is over before the answer says so.
+            if r.spectacle_reset { tick_spectacle(mut r) }
             return jsonrpc.encode_result_into(req.id,spectacle_status(r),mut out)
         }
         "scene_graph" => {
