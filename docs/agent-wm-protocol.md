@@ -254,11 +254,11 @@ Every action encodes as a JSON object with a single variant key:
 - **Rules:** `dry_run: true` previews target rects and sends zero Wayland configure bytes. Live execution latches affected surfaces behind a Wayland `CommitGate` until matching configure serials commit (or `timeout_ms` expires with clean top-left cropping for laggards), recording a single reversible undo step.
 
 ### 5.3 Multi-World Agent Isolation & Permissions (`agents.v1`)
-- **`peek` (Human-only):** `{ "world_id": u64, "mode"?: "peek"|"pin"|"off" }` -> `{ "world_id": u64, "active": bool }`.
-- **`takeover` / `release` (Human-only):** `{ "client_id": u64 }` -> `null` (or `{ "ok": true }`). Locks/unlocks an entire Wayland client connection so Agent input/leases fail with `-32004` (`BlockedByTakeover`).
-- **`rehome`:** `{ "win_id": u64, "world_id"?: u64 }` -> moves a client connection between Worlds after cleanly releasing active pointers/drags/leases (requires Human approval `-32001` from Agent callers; fails with `-32006 WorldFrozen` if either source or destination World is frozen).
+- **`peek` (Human-only):** `{ "world_id": u64, "output_id"?: u64 }` -> `null` (`world_id == 1` clears active peek).
+- **`takeover` / `release` (Human-only):** `{ "client_id": u64 }` -> `null`. Locks/unlocks an entire Wayland client connection so Agent input/leases fail with `-32004` (`BlockedByTakeover`).
+- **`rehome`:** `{ "client_id": u64, "target_world_id": u64 }` -> `null`. Moves a client connection between Worlds after cleanly releasing active pointers/drags/leases (requires Human approval `-32001` from Agent callers; fails with `-32006 WorldFrozen` if either source or destination World is frozen).
 - **`pending_permissions`:** `{}` -> `[{ "req_id": u64, "world_id": u64, "operation": str, "win_id": u64 | null }]`.
-- **`resolve_permission` (Human-only):** `{ "req_id": u64, "decision": "once"|"session"|"always"|"deny" }` -> `{ "resolved": bool }`.
+- **`resolve_permission` (Human-only):** `{ "req_id": u64, "decision": "once"|"session"|"always"|"deny" }` -> `null`.
 
 ### 5.4 Event-Driven 2-Tier Agent DVR & GPU Filmstrip (`dvr.v1`)
 
