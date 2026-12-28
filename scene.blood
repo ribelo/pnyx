@@ -52,7 +52,7 @@ pub struct SceneBuildInput {
     pub tile_rects: Map<WinId, PixelRect> = Map.new()
     pub camera_main_px: i32 = 0
     /// Sample CameraZoomTrack in log space once per frame. This is its linear multiplier.
-    pub scroll: i32 = 0
+    priv insert_hint: Option<(WinId, u32)> = .None
     pub shift: i32 = 0
     pub zoom_factor: f32 = 1.0
     pub overview_active: bool = false
@@ -200,7 +200,8 @@ priv fn LayoutState.project_workspace(
     let gap = scaled_gap(layout, o)
     let tiles = workspace_geometry(o, ws, gap)
     let .Some(sample) = camera else { return tiles }
-    let delta = ws.layout.camera_delta(viewport(o), gap, sample)
+    let delta = if ws.panned_for.is_some() && ws.panned_for == ws.layout.focused_tile() { ws.camera_main_px.to_i64() - sample.to_i64() }
+        else { ws.layout.camera_delta(viewport(o), gap, sample) }
     if delta == 0 { return tiles }
     for (_, rect) in mut tiles {
         match o.axis {
@@ -367,7 +368,8 @@ priv fn tab_color(tabs: TabIndicatorConfig, input: SceneBuildInput, buffers: Sce
         if tabs.urgent_color is .Some(color) { return color }
         if input.decoration.border_urgent_color is .Some(color) { return color }
     }
-    if active || m.is_cast_target { m.tab_active_color ?? normal } else { m.tab_inactive_color ?? normal }
+    if (active || m.is_cast_target) && m.tab_active_color is .Some(color) { return color }
+    if active { normal } else { m.tab_inactive_color ?? normal }
 }
 
 /// The rect is the content *after* reservation. The same calculation therefore
@@ -379,9 +381,8 @@ priv fn tab_indicator_marks(tabs: TabIndicatorConfig, scale: u32, rect: PixelRec
     let inset = tab_inset(tabs, scale)
     let outer = axis_start(rect, x) + (if tab_leading(tabs) { -inset } else { axis_len(rect, x) + inset - width })
     let full = axis_len(rect, !x)
-    let span = (full.to_f64() * tabs.length_proportion.to_f64()).round().to_i64()
+    let .Some(span) = tab_span(tabs, scale, rect, members.len()) else { return }
     let count = members.len().to_i64()
-    if count == 0 || span < count || width == 0 { return }
     let gap = std.num.min(scale_len(scale, tabs.gaps_between_tabs).to_i64(), (span - count) / std.num.max(1i64, count - 1))
     let free = span - gap * (count - 1)
     let start = axis_start(rect, !x) + (full - span) / 2
@@ -411,12 +412,6 @@ priv fn draw_workspace(
             if input.tile_rects.lookup(id) is .Some(sample) { rect = sample }
         }
     }
-    if active && fullscreen.is_none() && input.scroll != 0 {
-        for (_, rect) in mut tiles {
-            if o.axis is .Horizontal { rect.x = rect.x.saturating_sub(input.scroll) }
-            else { rect.y = rect.y.saturating_sub(input.scroll) }
-        }
-    }
     let offset: i32 = if active { 0 } else if index < o.active_workspace { -1 } else { 1 }
     let t = scene_transform(o, tiles, offset, input)
     if input.overview_active { draw_card(mut scene, input, o, t, if active { FOCUS_RGBA } else { 0x404853ff }) }
@@ -429,7 +424,9 @@ priv fn draw_workspace(
             if visible.any({ w => floats.focused_floating == .Some(w.win_id) }) { focus = floats.focused_floating }
         }
     }
-    if input.human && input.tap == .Presented && input.redaction.is_none() && input.redactions.is_empty() && fullscreen.is_none() && o.tabs.enabled {
+    let first = scene.tab_marks.len()
+    let decorate = input.human && input.tap == .Presented && input.redaction.is_none() && input.redactions.is_empty() && fullscreen.is_none()
+    if decorate && o.tabs.enabled {
         let rows = tab_rows(ws, o.tabs)
         if !rows.is_empty() {
             for (id, rect) in tiles {
@@ -441,6 +438,11 @@ priv fn draw_workspace(
         }
     }
     for (id, rect) in tiles { draw_window(mut scene, input, buffers, id, t.apply(rect), focus == .Some(id), fullscreen is .Some(f) && f.win_id == id) }
+    draw_tab_marks(mut scene, first)
+    if active && decorate && input.insert_hint is .Some((target, color)) && tiles.find({ item => item.0 == target }) is .Some(item) {
+        scene.draws.solid(t.apply(item.1), color)
+        scene.hud = true
+    }
     for w in visible { draw_window(mut scene, input, buffers, w.win_id, t.apply(input.tile_rects.lookup(w.win_id) ?? w.rect), focus == .Some(w.win_id), false) }
 }
 

@@ -349,12 +349,12 @@ test "M27 tab marks match the reserved and outside edges of a tabbed column" {
             assert scene.tab_marks[0].corner_radius == 2.0
             if pos is .Left || pos is .Right {
                 assert a.w == 4 && b.w == 4 && a.x == b.x
-                assert a.x == (if pos is .Left { r.x - 10 } else { r.x + r.w.to_i32() + 6 })
+                assert a.x == (if pos is .Left { std.num.max(0, r.x - 10) } else { r.x + r.w.to_i32() + 6 })
                 assert a.y == r.y + r.h.to_i32() / 4 && b.y == a.y + a.h.to_i32() + 4
                 assert a.h + b.h + 4 == r.h / 2
             } else {
                 assert a.h == 4 && b.h == 4 && a.y == b.y
-                assert a.y == (if pos is .Top { r.y - 10 } else { r.y + r.h.to_i32() + 6 })
+                assert a.y == (if pos is .Top { std.num.max(0, r.y - 10) } else { std.num.min(596, r.y + r.h.to_i32() + 6) })
                 assert a.x == r.x + r.w.to_i32() / 4 && b.x == a.x + a.w.to_i32() + 4
                 assert a.w + b.w + 4 == r.w / 2
             }
@@ -382,6 +382,9 @@ test "M27 master and dwindle groups share one row, cycle and prefer urgent to ca
         assert build_output_scene(l, floats, input)?.tab_marks[0].rgba8 == 5
         input.windows[0].is_cast_target = true
         assert build_output_scene(l, floats, input)?.tab_marks[0].rgba8 == 4
+        input.windows[0].tab_active_color = .None
+        assert build_output_scene(l, floats, input)?.tab_marks[0].rgba8 == 5
+        input.windows[0].tab_active_color = .Some(4)
         input.windows[0].urgent = true
         assert build_output_scene(l, floats, input)?.tab_marks[0].rgba8 == 3
         l.layout_op(.GroupCycle { delta: 1 })?
@@ -411,4 +414,42 @@ test "M27 hidden single tabs, disabled bars, canonical and redacted views have n
         configure_columns(mut l, LayoutConfig { tab_indicator: tabs })
         assert build_output_scene(l, floats, input)?.tab_marks.is_empty()
     }
+}
+
+test "M27 no tab reservation or marks for unfit rows and maximized tiles" {
+    let l = scene_layout()?
+    l.map_window(SCENE_OUT, wid(2), HALF)?
+    l.focus_column_first()?
+    l.consume_into_column()?
+    l.toggle_column_tabbed()?
+    let input = SceneBuildInput { output_id: SCENE_OUT, windows: [scene_meta(1), scene_meta(2)] }
+    let floats = FloatingLayerState.new()
+    configure_columns(mut l, LayoutConfig { tab_indicator: TabIndicatorConfig { enabled: false } })
+    let base = build_output_scene(l, floats, input)?
+    configure_columns(mut l, LayoutConfig { tab_indicator: TabIndicatorConfig { place_within_column: true, length_proportion: 0.002 } })
+    let short = build_output_scene(l, floats, input)?
+    assert short.tab_marks.is_empty() && short.windows[0].rect == base.windows[0].rect
+    configure_columns(mut l, LayoutConfig { tab_indicator: TabIndicatorConfig { place_within_column: true } })
+    assert build_output_scene(l, floats, input)?.tab_marks.len() == 2
+    l.maximize_window_to_edges(base.windows[0].win_id)?
+    let wide = build_output_scene(l, floats, input)?
+    assert wide.tab_marks.is_empty() && wide.windows[0].rect == PixelRect { x: 0, y: 0, w: 800, h: 600 }
+}
+
+test "M27 outside marks and drop slots sit under floating, shell and HUD layers" {
+    let l = scene_layout()?
+    l.toggle_column_tabbed()?
+    configure_columns(mut l, LayoutConfig { tab_indicator: TabIndicatorConfig { position: .Left, gap: 20, active_color: .Some(0xabcdefff) } })
+    let area = PixelRect { x: 0, y: 0, w: 800, h: 600 }
+    let f = FloatingLayerState.new()
+    f.add_floating(l, FloatingWindow { win_id: wid(2), output_id: SCENE_OUT, workspace_id: .Some(active_ws(l)), rect: area })?
+    let input = SceneBuildInput { output_id: SCENE_OUT, windows: [scene_meta(1), scene_meta(2)], insert_hint: .Some((wid(1), 0x11223344)), hud_banners: [config_banner("notice")] }
+    let scene = merge_desktop(l, f, input, area, [ShellQuad { buffer: 500, level: .Top, rect: area }, ShellQuad { buffer: 501, level: .Overlay, rect: area }])?
+    assert scene.tab_marks.len() == 1 && scene.tab_marks[0].rect.x == 0 && scene.tab_marks[0].rect.w == 4
+    let front = scene.windows[1].z
+    assert scene.windows[1].win_id == wid(2) && scene.draws.quads[2].z > front && scene.draws.quads[3].z > scene.draws.quads[2].z
+    for color in [0xabcdefffu32, 0x11223344] {
+        assert scene.draws.rects.any({ r => r.rgba8 == color && r.z > scene.windows[0].z && r.z < front })
+    }
+    assert scene.draws.glyphs[0].z > scene.draws.quads[3].z
 }

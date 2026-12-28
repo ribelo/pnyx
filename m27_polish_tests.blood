@@ -28,10 +28,11 @@ test "M27 Human Vulkan indicators, scratchpad first launch, rest identity and st
         let handle = RendererHandle.open_vulkan(false)?
         defer RendererHandle.close_vulkan(move handle)
         provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Input.Scripted } { provide { Display.KmsTest(true), KmsIo.Scripted } { provide { VirtualDriver } {
-            let s = open_rig(handle, dir, "[spectacle]\npreset='off'\n", false)?
+            let s = open_rig(handle, dir, "", false)?
             defer close_rig(move s)
             std.sys.Stdio.eprintln(s.r.device_name)
             start_programs(mut s.r)
+            assert s.r.config.spectacle.preset == .Crimson && s.r.config.spectacle.map_surge
             s.r.config.animations.slowdown = 0.85
             s.r.config.layout.tab_indicator = TabIndicatorConfig { enabled: true, place_within_column: true, hide_when_single_tab: true,
                 active_color: .Some(0x84dfc9ff), inactive_color: .Some(0x66728aff), urgent_color: .Some(0xe4a567ff),
@@ -41,6 +42,18 @@ test "M27 Human Vulkan indicators, scratchpad first launch, rest identity and st
             let editor = polish_command(dir, "editor", editor_panel(), 623, 784)?
             s.r.children.push_linear(std.sys.spawn_io(std.sys.argv_command(editor), std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Inherit, own_group: true, reset_sigpipe: true })?)
             s.until_file("$dir/editor")?
+            let mapped = s.r.windows[0].id
+            start_open(mut s.r, mapped, true)
+            assert s.r.opening.get_view(mapped) is .Some(t) && t.is_active(s.r.now)
+            let _ = s.r.opening.remove(mapped)
+            s.r.config.spectacle.preset = .Visceral
+            start_open(mut s.r, mapped, true)
+            assert !s.r.opening.contains(mapped)
+            s.r.config.spectacle.map_surge = false
+            start_open(mut s.r, mapped, true)
+            assert s.r.opening.contains(mapped)
+            s.r.config.spectacle.map_surge = true
+            s.r.config.spectacle.preset = .Crimson
             s.r.layout.toggle_column_tabbed()?
             assert virtual_scene(s.r, DESKTOP, .None, true)?.tab_marks.is_empty()
             s.r.layout.toggle_column_tabbed()?
@@ -48,16 +61,54 @@ test "M27 Human Vulkan indicators, scratchpad first launch, rest identity and st
             s.add_client("scout", "0xff264551")?
             s.add_client("metrics", "0xff294557")?
             let dragged = s.r.focus ?? WinId { raw: 0 }
+            let original = s.r.layout.clone()
+            let hint: u32 = 0xcafe1244
+            s.r.config.layout.insert_hint_color = .Some(hint)
+            s.r.pointer = PointerPos { x: 0.0, y: 400.0 }
+            s.r.buttons.push(272)
+            edge_frame(mut s.r)
+            s.r.now += 500_000_000
+            edge_frame(mut s.r)
+            assert s.r.dnd_edge == DndEdgeState {} && edge_deadline(s.r) == std.u64.MAX
+            s.r.buttons.clear()
             start_drag(mut s.r, dragged, 0, 272)
+            assert !frame_scene(mut s.r, DESKTOP)?.draws.rects.any({ r => r.rgba8 == hint })
+            assert s.r.windows[0].rect.x + s.r.windows[0].rect.w.to_i32() <= 0
             s.r.config.edge_gestures.dnd_edge_view_scroll = DndEdgeConfig { enabled: true, delay_ms: 100, max_speed: 500.0 }
             s.r.pointer = PointerPos { x: 0.0, y: 400.0 }
+            s.r.dirty = false
+            let initial = s.r.layout.outputs[0].workspaces[0].camera_main_px
             edge_frame(mut s.r)
-            assert s.r.drag_scroll == 0.0
+            assert !s.r.dirty && edge_deadline(s.r) == (s.r.now / 1_000_000 + 100) * 1_000_000
+            assert initial > 0 && s.r.layout.outputs[0].workspaces[0].camera_main_px == initial
             s.r.now += 200_000_000
             edge_frame(mut s.r)
-            assert s.r.drag_scroll < 0.0
+            assert s.r.layout.outputs[0].workspaces[0].camera_main_px < initial
+            assert frame_scene(mut s.r, DESKTOP)?.draws.rects.any({ r => r.rgba8 == hint })
+            s.r.now += 2_000_000_000
+            edge_frame(mut s.r)
+            let p = window_path(s.r.layout, dragged)?
+            assert p.column == 1 && column_middle(s.r, p, false) is .Some(mid) && mid > 0.0
+            let camera = s.r.layout.outputs[0].workspaces[0].camera_main_px
+            assert camera > 0 && camera < initial
+            if s.r.drag is .Some(d) { s.r.drag_tile(d) }
+            assert window_path(s.r.layout, dragged)?.column == 0
             end_drag(mut s.r)
-            assert s.r.dnd_edge == DndEdgeState {}
+            reflow(mut s.r)?
+            assert s.r.dnd_edge == DndEdgeState {} && s.r.layout.outputs[0].workspaces[0].camera_main_px == camera
+            s.r.layout.set_output_axis(DESKTOP, .Vertical)?
+            reflow(mut s.r)?
+            start_drag(mut s.r, dragged, 0, 272)
+            s.r.pointer = PointerPos { x: 640.0, y: 799.0 }
+            edge_frame(mut s.r)
+            assert !s.r.dnd_edge.workspace && s.r.dnd_edge.direction == 1
+            s.r.config.edge_gestures.dnd_edge_workspace_switch = DndEdgeConfig { enabled: true, delay_ms: 100 }
+            s.r.pointer = PointerPos { x: 0.0, y: 400.0 }
+            edge_frame(mut s.r)
+            assert s.r.dnd_edge.workspace && s.r.dnd_edge.direction == -1
+            end_drag(mut s.r)
+            s.r.layout = move original
+            reflow(mut s.r)?
             s.r.layout.focus_column_first()?
             for _ in 0..3 { s.r.layout.consume_into_column()? }
             s.r.layout.toggle_column_tabbed()?
@@ -69,8 +120,15 @@ test "M27 Human Vulkan indicators, scratchpad first launch, rest identity and st
             let member = s.r.windows[1].id
             s.r.layout.layout_op(.GroupAdd { target: group, win: member })?
             reflow(mut s.r)?
+            s.r.config.decoration.border_urgent_color = .Some(0xf19a23ff)
+            for w in mut s.r.windows { if w.id == member { w.urgent = true } }
             let grouped = s.present_at(s.r.now + 3_000_000_000)?
             let bars = virtual_scene(s.r, DESKTOP, .None, true)?.tab_marks
+            let chrome = virtual_scene(s.r, DESKTOP, .None, true)?
+            let plan = build_frame_plan(s.r, chrome, .Presented, .None, [])
+            assert plan.decor_items.any({ item => item.1.border_color_a == 0xf19a23ff && item.1.border_width_px >= 1.0 })
+            for w in mut s.r.windows { w.urgent = false }
+            s.r.config.decoration.border_urgent_color = .None
             assert bars.len() == 2
             for mark in bars { assert mark_pixel(grouped, 1280, mark) == mark.rgba8 }
             s.r.layout = move desk
@@ -95,6 +153,7 @@ test "M27 Human Vulkan indicators, scratchpad first launch, rest identity and st
             for color in [0x84dfc9ffu32, 0x66728aff, 0xe4a567ff, 0xdc688aff] { assert colors.contains(color) }
             polish_png(out, "tab-indicator-states", 1280, 800, pixels)?
             s.r.stage = .Empty
+            let previous = s.r.focus
             let toggle = BleedAction.ToggleScratch { name: "scratchpad-1" }
             let command = polish_command(dir, "scratch", terminal_panel(), 922, 600)?
             s.r.config.scratchpads = [ScratchpadConfig { name: "scratchpad-1", command, app_id: .Some("scratch"),
@@ -104,14 +163,23 @@ test "M27 Human Vulkan indicators, scratchpad first launch, rest identity and st
             assert s.r.pending_pads.len() == 1
             s.until_file("$dir/scratch")?
             assert s.r.focus == .Some(s.r.floats.scratchpads[0].win_id) && s.r.pending_pads.is_empty()
-            let pad = s.r.floats.scratchpads[0]
-            assert pad.rect == PixelRect { x: 179, y: 100, w: 922, h: 600 }
+            let pad = s.r.floats.scratchpads[0].win_id
+            assert s.r.floats.scratchpads[0].rect == PixelRect { x: 179, y: 100, w: 922, h: 600 }
             let overlay = s.present_at(s.r.now + 3_000_000_000)?
             polish_png(out, "scratchpad-overlay", 1280, 800, overlay)?
             let _ = runtime_action(mut s.r, toggle, false, false)?
-            assert !s.r.floats.scratchpads[0].visible && animating(s.r)
+            assert !s.r.floats.scratchpads[0].visible && animating(s.r) && s.r.focus == previous
             let middle = s.present_at(s.r.now + 50_000_000)?
             assert middle != overlay
+            let _ = runtime_action(mut s.r, toggle, false, false)?
+            assert s.r.opening.get_view(pad) is .Some(t) && t.is_active(s.r.now)
+            let _ = runtime_action(mut s.r, toggle, false, false)?
+            s.r.config.spectacle.preset = .Visceral
+            let _ = s.r.opening.remove(pad)
+            let _ = runtime_action(mut s.r, toggle, false, false)?
+            assert s.r.opening.get_view(pad) is .Some(t) && t.is_active(s.r.now)
+            s.r.config.spectacle.preset = .Crimson
+            let _ = runtime_action(mut s.r, toggle, false, false)?
             let _ = s.act(toggle, false)?
             assert s.r.focus == .Some(s.r.floats.scratchpads[0].win_id)
             s.kill_client()?
@@ -154,16 +222,48 @@ test "M27 Human Vulkan indicators, scratchpad first launch, rest identity and st
             let id = s.r.floats.scratchpads[0].win_id
             start_drag(mut s.r, id, 0, 272)
             s.r.pointer = PointerPos { x: 600.0, y: 799.0 }
+            assert !frame_scene(mut s.r, DESKTOP)?.draws.rects.any({ r => r.rgba8 == hint })
             let ws = active_ws(s.r.layout)
             s.r.config.edge_gestures.dnd_edge_workspace_switch = DndEdgeConfig { enabled: true, delay_ms: 100, max_speed: 500.0 }
             edge_frame(mut s.r)
             s.r.now += 101_000_000
             edge_frame(mut s.r)
-            assert active_ws(s.r.layout) != ws && animating(s.r)
+            let next = active_ws(s.r.layout)
+            assert next != ws && animating(s.r) && s.r.drag is .Some(d) && d.id == id
+            assert s.r.floats.visible_on(DESKTOP, next, .None).any({ f => f.win_id == id && f.workspace_id == .Some(next) })
+            assert s.r.work_views[0].slide.sample_px(s.r.now) == -800
             let _ = s.present_at(s.r.now + 50_000_000)?
-            assert s.r.work_views[0].slide.sample_px(s.r.now) != 0
+            let shifted = s.r.work_views[0].slide.sample_px(s.r.now)
+            assert shifted < 0 && shifted > -800
+            let sliding = scene_transform(s.r.layout.outputs[0], [], 0, SceneBuildInput { output_id: DESKTOP, shift: shifted })
+            assert sliding.center.y - sliding.origin.y == -shifted.to_f32()
             end_drag(mut s.r)
             assert s.r.dnd_edge == DndEdgeState {}
+            s.r.layout.focus_workspace_delta(-1)?
+            reflow(mut s.r)?
+            assert s.r.work_views[0].slide.sample_px(s.r.now) == 800
+            let _ = s.present_at(s.r.now + 3_000_000_000)?
+            assert s.r.work_views[0].slide.sample_px(s.r.now) == 0
+            let settled = scene_transform(s.r.layout.outputs[0], [], 0, SceneBuildInput { output_id: DESKTOP })
+            assert settled.center.y == settled.origin.y
+            let cfg = ScratchpadConfig { name: "adopt", app_id: .Some("editor") }
+            s.r.config.scratchpads = [cfg.clone()]
+            s.r.pending_pads = [(ScratchpadConfig { name: "removed" }, "own", s.r.now + 1_000_000_000), (cfg.clone(), "named", s.r.now + 1_000_000_000)]
+            assert pending_pad(s.r, "other", "", false).is_none() && pending_pad(s.r, "", "unknown", false).is_none()
+            assert pending_pad(s.r, "own", "other", false) == .Some(0)
+            assert pending_pad(s.r, "named", "editor", true).is_none() && pending_pad(s.r, "", "editor", true).is_none()
+            assert pending_pad(s.r, "other", "editor", false).is_none()
+            reload_pads(mut s.r)
+            assert s.r.pending_pads.len() == 1 && s.r.pending_pads[0].0.name == "adopt"
+            let adopt = BleedAction.ToggleScratch { name: "adopt" }
+            let _ = runtime_action(mut s.r, adopt, true, false)?
+            assert !s.r.floats.has_scratchpad("adopt") && find_window(s.r.layout, mapped).is_some()
+            let _ = runtime_action(mut s.r, adopt, false, false)?
+            assert s.r.focus == .Some(mapped) && s.r.pending_pads.is_empty() && find_window(s.r.layout, mapped).is_none()
+            s.r.config.scratchpads[0].width = .Some(.Proportion { ratio: 0.5 })
+            reload_pads(mut s.r)
+            assert s.r.floats.windows.any({ f => f.win_id == mapped && f.rect.w == 640 })
+            assert s.r.floats.scratchpads.any({ p => p.name == "adopt" && p.rect.w == 640 })
         } } }
     } }
 }
@@ -190,4 +290,30 @@ priv fn polish_command(dir: str, app: str, panel: DemoPanel, w: u32, h: u32) -> 
         attach(10,21,0,0,$w,$h)
         stage('$app',90)
         """)
+}
+
+test "M27 screenshot fades SDF edges, fills and glyphs but not toasts or hit geometry" {
+    let at = hud_port(1280, 800)
+    let hud = HudState { mode: .Screenshot { kind: .Region, drag_start: .None, drag_now: .None, hovered_win: .None, hovered_rect: .None, output_id: at.output } }
+    let plain = overlay(hud, BleedConfig {}, at)
+    hud.push_toast(HudToast { text: "Unrelated", accent_rgba8: 0xfedcbaff, expires_ns: 9000000 })
+    let full = overlay(hud, BleedConfig {}, at)
+    let half = Overlay { draws: OutputDrawList { header: full.draws.header } }
+    half.draws.solid(PixelRect { x: 0, y: 0, w: at.width, h: at.height }, 0x3a4654ff)
+    build_hud_overlay(hud, BleedConfig {}, at, mut half.draws, mut half.decor, mut half.views, mut half.hits, 0.5)
+    assert half.hits == full.hits && !half.hits.is_empty()
+    assert !plain.decor.is_empty() && half.decor.len() > plain.decor.len()
+    for i in 0..full.decor.len() {
+        let u = if i < plain.decor.len() { 0.5f32 } else { 1.0f32 }
+        assert half.decor[i].1.border_color_a == fade_color(full.decor[i].1.border_color_a, u)
+        assert half.decor[i].1.border_color_b == fade_color(full.decor[i].1.border_color_b, u)
+    }
+    for i in 1..full.draws.rects.len() {
+        let u = if i < plain.draws.rects.len() { 0.5f32 } else { 1.0f32 }
+        assert half.draws.rects[i].rgba8 == fade_color(full.draws.rects[i].rgba8, u) && half.draws.rects[i].y == full.draws.rects[i].y
+    }
+    for i in 0..full.draws.glyphs.len() {
+        let u = if i < plain.draws.glyphs.len() { 0.5f32 } else { 1.0f32 }
+        assert half.draws.glyphs[i].rgba8 == fade_color(full.draws.glyphs[i].rgba8, u) && half.draws.glyphs[i].y == full.draws.glyphs[i].y
+    }
 }

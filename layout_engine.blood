@@ -75,6 +75,8 @@ pub struct WorkspaceState {
     pub focused_column: Option<u64> = .None
     /// Strip position of the viewport's leading edge, stored by `LayoutState.settle_camera`.
     pub camera_main_px: i32 = 0
+    /// A drag pans independently of focus until a different tile takes focus.
+    priv panned_for: Option<TileId> = .None
 }
 
 /// Workspaces an unplugged output lent to another one, to be taken back on reconnect.
@@ -465,11 +467,29 @@ priv fn set_output_scale(mut o: OutputState, mut floats: FloatingLayerState, sca
 /// Where the tiles of an output go.
 priv fn viewport(o: OutputState) -> PixelRect { usable_rect(output_bounds(o), own_struts(o)) }
 
+/// Recover the strip end from placements, independent of the focused camera.
+priv fn pan_camera(ws: WorkspaceState, rect: PixelRect, gap: u32, x: bool, desired: i32) -> i32 {
+    let camera = ws.layout.camera_delta(rect, gap, 0)
+    let limit = axis_start(rect, x) + axis_len(rect, x)
+    let last: i64 = 0
+    for p in ws.layout.arrange(rect, gap) {
+        last = std.num.max(last, axis_start(p.rect, x) + axis_len(p.rect, x) + camera + outer_gap(rect, gap, 1) - limit)
+    }
+    std.num.clamp(desired, 0, layout_px(last))
+}
+
 priv fn update_viewport(mut o: OutputState, at: u64) {
     let rect = viewport(o)
     recenter(mut o.workspaces[at].layout, o.center, o.axis is .Horizontal, rect, o.gap)
     o.workspaces[at].layout.set_viewport(rect, o.gap)
-    o.workspaces[at].camera_main_px = layout_camera(o.workspaces[at].layout)
+    let ws: view WorkspaceState = o.workspaces[at]
+    if ws.panned_for.is_some() && ws.panned_for == ws.layout.focused_tile() && ws.layout.uses(.Scrolling) {
+        let camera = pan_camera(ws, rect, o.gap, o.axis is .Horizontal, ws.camera_main_px)
+        o.workspaces[at].camera_main_px = camera
+    } else {
+        o.workspaces[at].camera_main_px = layout_camera(o.workspaces[at].layout)
+        o.workspaces[at].panned_for = .None
+    }
 }
 
 priv fn sync_columns(mut o: OutputState, at: u64) {
@@ -547,14 +567,14 @@ priv fn tab_rows(ws: WorkspaceState, tabs: TabIndicatorConfig) -> Map<WinId, Vec
             let active: Option<WinId> = .None
             for i in 0..col.windows.len() {
                 let tile: view Tile = col.windows[i].tile
-                if tile.minimized || tile.fullscreen { continue }
+                if tile.minimized || tile.fullscreen || tile.to_edges { continue }
                 if active.is_none() || i == col.focused_slot { active = tile.active_window() }
                 members.append_cloned(tile.members)
             }
             if active is .Some(id) && (!tabs.hide_when_single_tab || members.len() > 1) { rows.insert(id, move members) }
         } else {
             for w in col.windows {
-                if !w.tile.minimized && !w.tile.fullscreen && w.tile.members.len() > 1 && w.tile.active_window() is .Some(id) {
+                if !w.tile.minimized && !w.tile.fullscreen && !w.tile.to_edges && w.tile.members.len() > 1 && w.tile.active_window() is .Some(id) {
                     rows.insert(id, w.tile.members.clone())
                 }
             }
@@ -569,6 +589,14 @@ priv fn tab_inset(tabs: TabIndicatorConfig, scale: u32) -> i64 {
     std.num.max(0i64, scale_px(scale, tabs.width.to_i64() + tabs.gap.to_i64()))
 }
 
+/// Both placement and painting require one physical pixel per member.
+priv fn tab_span(tabs: TabIndicatorConfig, scale: u32, rect: PixelRect, count: u64) -> Option<i64> {
+    let full = axis_len(rect, !tab_vertical(tabs))
+    let span = (full.to_f64() * tabs.length_proportion.to_f64()).round().to_i64()
+    if count == 0 || span < count.to_i64() || scale_len(scale, tabs.width) == 0 { return .None }
+    .Some(span)
+}
+
 priv fn reserve_tabs(mut out: Vec<TilePlacement>, o: OutputState, ws: WorkspaceState) {
     let tabs = o.tabs
     if !tabs.enabled || !tabs.place_within_column { return }
@@ -578,7 +606,8 @@ priv fn reserve_tabs(mut out: Vec<TilePlacement>, o: OutputState, ws: WorkspaceS
     if rows.is_empty() { return }
     let x = tab_vertical(tabs)
     for p in mut out {
-        if !rows.contains(p.win_id) { continue }
+        let .Some(members) = rows.get_view(p.win_id) else { continue }
+        if tab_span(tabs, o.scale_x120, p.rect, members.len()).is_none() { continue }
         let size = axis_len(p.rect, x)
         let take = std.num.min(inset, std.num.max(0i64, size - 1))
         let start = axis_start(p.rect, x) + (if tab_leading(tabs) { take } else { 0 })
@@ -623,6 +652,10 @@ priv fn tiles_in(o: OutputState, ws: WorkspaceState, bounds: PixelRect, gap_px: 
         p.rect = with_axis(p.rect, !x, axis_start(area, !x) + span.start, span.size)
     }
     if area != bounds && !wide.is_empty() { spread_wide(mut out, wide, focus, x, area, bounds) }
+    if strip && ws.panned_for.is_some() && ws.panned_for == focus {
+        let delta = layout.camera_delta(area, gap_px, ws.camera_main_px)
+        for p in mut out { p.rect = with_axis(p.rect, x, axis_start(p.rect, x) + delta, axis_len(p.rect, x)) }
+    }
     reserve_tabs(mut out, o, ws)
     out
 }
