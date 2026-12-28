@@ -15,7 +15,7 @@ priv fn prepare_agent_spawn_argv(argv: Vec<str>, wayland: str, display: str, pro
     let name = std.path.file_name(argv.get_cloned(0) ?? "") ?? ""
     let end = argv.find_index({ arg => arg == "--" }) ?? argv.len()
     let options = argv.slice(0, end)
-    for arg in options { command.push(arg.clone()) }
+    command.append_cloned(options)
     match name {
         "chromium" | "chromium-browser" | "chrome" | "google-chrome" | "google-chrome-stable" | "google-chrome-beta" | "google-chrome-unstable" => {
             if !(options.any { arg => arg == "--user-data-dir" || arg.starts_with("--user-data-dir=") }) {
@@ -272,13 +272,13 @@ priv fn resolve_front(mut q: PermissionHudQueue, decision: PermissionReply) -> O
     ask_event(mut q,world_id,req_id,.Some(decision))
     audit_agent(mut q, .PermissionResolved { req_id, world_id, decision: "$decision" })
     if front.operation.starts_with("handoff:") {
-        if !(decision is .Deny) { q.handoffs.push(front.request.clone()) }
+        if !(decision is .Deny) { q.handoffs.push(front.request) }
         return .Some(req_id)
     }
     match decision {
-        .AllowOnce => q.once.push(front.clone()),
-        .AllowSession => q.grants.push(front.request.clone()),
-        .AllowAlways => { q.always.push(front.request.clone()); q.changed = true }
+        .AllowOnce => q.once.push(front),
+        .AllowSession => q.grants.push(front.request),
+        .AllowAlways => { q.always.push(front.request); q.changed = true }
         .Deny => (),
     }
     .Some(req_id)
@@ -471,7 +471,7 @@ priv fn agent_scene(r: BleedRuntime, move input: SceneBuildInput) -> BuiltScene 
     for banner in mut banners {
         if banner.evidence is .Some(ev) && !(r.windows.any { w => w.id.raw == ev.win_id && w.buffer != 0 }) { banner.evidence = .None }
     }
-    for banner in std.mem.take(mut input.hud_banners) { banners.push(banner.clone()) }
+    banners.append_move(std.mem.take(mut input.hud_banners))
     let scene = desktop_scene(r, input.clone())?
     let z = (scene.draws.rects.len() + scene.draws.quads.len()).to_u32()
     for (world, slot) in slots {
@@ -528,7 +528,7 @@ priv fn agent_names(cfg: RuntimeConfig, agents: AgentsConfig) -> Vec<str> {
     if !agents.enabled { return [] }
     if cfg.agent_socket.is_none() && !agents.sockets.is_empty() { return agents.sockets.clone() }
     let names: Vec<str> = [cfg.agent_socket.clone() ?? "bleed-agent-1"]
-    for name in cfg.more_agent_sockets { names.push(name.clone()) }
+    names.append_cloned(cfg.more_agent_sockets)
     names
 }
 
@@ -698,7 +698,7 @@ priv enum HumanPlace {
 priv fn enter_human(mut layout: LayoutState, mut floats: FloatingLayerState, rules: Vec<WindowRule>, w: LiveWindow) fails { LayoutError } {
     let at = focused_output_index(layout)?
     let place: HumanPlace = .Tiled
-    if w.place is .Some(known) { place = known.clone() } else {
+    if w.place is .Some(known) { place = known } else {
         let info = w.info.clone()
         info.output_name = layout.outputs[at].name.clone()
         let rule = rule_outcome(rules, info)
@@ -708,7 +708,7 @@ priv fn enter_human(mut layout: LayoutState, mut floats: FloatingLayerState, rul
     let home = layout.outputs.find_index({ o => o.connected && o.id == window.output_id }) ?? at
     let o: view OutputState = layout.outputs[home]
     let workspace_id: Option<WorkspaceId> = if window.pinned { .None } else { .Some(o.workspaces[o.active_workspace].id) }
-    floats.add_floating(layout, FloatingWindow { output_id: o.id, workspace_id, rect: slide_inside(window.rect, o), ..window.clone() })?
+    floats.add_floating(layout, FloatingWindow { output_id: o.id, workspace_id, rect: slide_inside(window.rect, o), ..window })?
 }
 
 /// Whether the Human sees this window on the workspace that has the focus.
@@ -932,7 +932,7 @@ priv fn gate_action(mut r: BleedRuntime, action: AgentActionKind, id: Option<Win
         ctx.next_req_id = req_id.checked_add(1) catch { std.Overflow { .. } => fail .BackendFailed { detail: "request IDs exhausted" } }
         let evidence: Option<EvidenceRect> = .None
         if id is .Some(win) && r.windows.find({ w => w.id == win }) is .Some(window) { evidence = window_evidence(window,.None) }
-        ctx.pending.push(PermissionRequest { req_id, world_id: ctx.caller_world, action, app_id: target.app_id.clone(), win_id: id, evidence })
+        ctx.pending.push(PermissionRequest { req_id, world_id: ctx.caller_world, action, app_id: target.app_id, win_id: id, evidence })
         error = .Some(.PendingPermission { req_id })
         r.dirty = true
     }
@@ -1290,7 +1290,7 @@ priv fn save_agent_grants(mut q: PermissionHudQueue, worlds: Vec<ControlWorldInf
     for grant in saved ?? [] { if !(worlds.any { w => w.socket_path == grant.socket }) { grants.push(grant.clone()) } }
     for req in q.always {
         let .Some(w) = worlds.find({ world => world.world_id == req.world_id.raw }) else { continue }
-        grants.push(DurableGrant { socket: w.socket_path.clone(), app: req.app_id.clone(), verb: "${req.action}" })
+        grants.push(DurableGrant { socket: w.socket_path, app: req.app_id.clone(), verb: "${req.action}" })
     }
     std.sys.Fs.write_atomic(q.store, std.bytes.of_str(std.json.encode(grants)))?
     q.changed = false
@@ -1337,7 +1337,7 @@ priv fn portal_pointer(mut r: BleedRuntime, event: bwl.ClientEvent) -> bool need
     let dragging = r.agents.portal_target is .Some(target) && agent_client(r,target) is .Some(owner) &&
         r.agents.controller.held.any({ h => h.client == owner && !h.buttons.is_empty() })
     for i in 0..r.agents.portals.len() {
-        let p = r.agents.portals[i].clone()
+        let p = r.agents.portals[i]
         let rect = portal_rect(o,i,r.agents.portals.len())
         let slot = PixelRect { x: rect.x.saturating_add(output_origin(r.layout,output)), ..rect }
         let .Some(win) = portal_window(r,p) else { continue }

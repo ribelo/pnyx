@@ -122,8 +122,7 @@ pub fn WorkspaceLayout.kind(l: WorkspaceLayout) -> LayoutKind {
 }
 
 priv fn tile_index(ts: Vec<Tile>, id: TileId) -> Option<u64> {
-    for i in 0..ts.len() { if ts[i].id == id { return .Some(i) } }
-    .None
+    ts.find_index { t => t.id == id }
 }
 
 priv fn after_tile(ts: Vec<Tile>, focus: Option<TileId>) -> u64 {
@@ -133,8 +132,7 @@ priv fn after_tile(ts: Vec<Tile>, focus: Option<TileId>) -> u64 {
 
 priv fn visible_slot(ts: Vec<Tile>, preferred: u64) -> Option<u64> {
     if preferred < ts.len() && !ts[preferred].minimized { return .Some(preferred) }
-    for i in 0..ts.len() { if !ts[i].minimized { return .Some(i) } }
-    .None
+    ts.find_index { t => !t.minimized }
 }
 
 priv fn visible_count(ts: Vec<Tile>) -> u64 {
@@ -438,23 +436,16 @@ priv fn MasterLayout.project(m: MasterLayout, r: PixelRect, gap: u32, mut out: V
 
 priv fn MasterLayout.exchange(mut m: MasterLayout, id: TileId) {
     if m.masters.is_empty() { return }
-    let old = m.masters[0].clone()
-    if tile_index(m.masters, id) is .Some(k) && k > 0 {
-        m.masters[0] = m.masters[k].clone()
-        m.masters[k] = move old
-        return
-    }
-    if m.slaves.is_empty() || (old.id != id && tile_index(m.slaves, id).is_none()) { return }
+    if tile_index(m.masters, id) is .Some(k) && k > 0 { m.masters.swap(0, k); return }
+    if m.slaves.is_empty() || (m.masters[0].id != id && tile_index(m.slaves, id).is_none()) { return }
     let i = tile_index(m.slaves, id) ?? 0
-    m.masters[0] = m.slaves[i].clone()
-    m.slaves[i] = move old
+    std.mem.swap(mut m.masters[0], mut m.slaves[i])
 }
 
 // Dwindle. Parents precede children, so two linear passes suffice even on a
 // pathologically deep tree. The reverse pass also collapses hidden subtrees.
 priv fn DwindleLayout.leaf(d: DwindleLayout, id: TileId) -> Option<u64> {
-    for i in 0..d.nodes.len() { if d.nodes[i] is .Leaf(t) && t.id == id { return .Some(i) } }
-    .None
+    d.nodes.find_index { n => n is .Leaf(t) && t.id == id }
 }
 
 priv fn DwindleLayout.parent(d: DwindleLayout, i: u64) -> Option<(u64, DwindleSplit)> {
@@ -505,8 +496,7 @@ priv fn DwindleLayout.open(mut d: DwindleLayout, t: Tile, after: Option<TileId>)
     let slots = d.slots(d.input.rect, d.input.gap)
     let horizontal = slots[i].w >= slots[i].h
     let first = d.nodes.len()
-    let old = d.nodes[i].clone()
-    d.nodes[i] = .Split(DwindleSplit { horizontal, first, second: first + 1 })
+    let old = std.mem.replace(mut d.nodes[i], .Split(DwindleSplit { horizontal, first, second: first + 1 }))
     d.nodes.push(move old)
     d.nodes.push(.Leaf(t.clone()))
 }
@@ -527,7 +517,7 @@ priv fn DwindleLayout.close(mut d: DwindleLayout, id: TileId) {
     let .Some(i) = d.leaf(id) else { return }
     let .Some((p, s)) = d.parent(i) else { d.nodes.clear(); d.root = .None; return }
     let sibling = if s.first == i { s.second } else { s.first }
-    d.nodes[p] = d.nodes[sibling].clone()
+    d.nodes.swap(p, sibling)
     d.erase(std.num.max(i, sibling))
     d.erase(std.num.min(i, sibling))
 }
@@ -558,11 +548,11 @@ priv fn DwindleLayout.adjust(mut d: DwindleLayout, id: TileId, dw: f32, dh: f32)
 pub fn WorkspaceLayout.tiles(l: WorkspaceLayout) -> Vec<Tile> {
     let ts: Vec<Tile> = []
     match l {
-        .Scrolling(s) => { for c in s.columns { for t in c.tiles { ts.push(t.clone()) } } },
+        .Scrolling(s) => { for c in s.columns { ts.append_cloned(c.tiles) } },
         .Dwindle(d) => { for node in d.nodes { if node is .Leaf(t) { ts.push(t.clone()) } } },
         .Master(m) => {
-            for t in m.masters { ts.push(t.clone()) }
-            for t in m.slaves { ts.push(t.clone()) }
+            ts.append_cloned(m.masters)
+            ts.append_cloned(m.slaves)
         },
         .Monocle(m) => { return m.tiles.clone() },
     }
@@ -918,7 +908,7 @@ priv fn WorkspaceLayout.join(mut l: WorkspaceLayout, target: TileId, win: WinId)
     if !dest.add_member(win) { return false }
     if l.find_window(win) is .Some(source) {
         let .Some(j) = tile_index(ts, source) else { return false }
-        let src = ts[j].clone()
+        let src = ts[j]
         if !src.members.contains(win) { return false }
         let head = win
         let chain: Vec<SwallowPair> = []

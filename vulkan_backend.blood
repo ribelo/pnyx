@@ -588,8 +588,7 @@ priv fn vk_rebuild(r: VkGpu, b: VkSpec, pixels: [u8]) -> VkImage needs { bgpu_vk
     im
 }
 priv fn vk_lookup(r: VkGpu, id: u64) -> Option<u64> {
-    for i in 0..r.clients.len() { if r.clients[i].id == id { return .Some(i) } }
-    .None
+    r.clients.find_index { c => c.id == id }
 }
 priv fn vk_retain(mut r: VkGpu, id: u64, desc: VkSpec, pixels: [u8]) needs { bgpu_vk.Driver, BleedHw } fails { bgpu_vk.Error, VkFault } {
     let b = desc
@@ -697,7 +696,7 @@ priv fn vk_retire(mut r: VkGpu, id: u64) needs { bgpu_vk.Driver, BleedHw } fails
 }
 priv fn vk_target(mut r: VkGpu, id: u64, spec: VkSpec) -> u64 needs { bgpu_vk.Driver, BleedHw } fails { bgpu_vk.Error, VkFault } {
     for i in 0..r.outputs.len() {
-        let out = r.outputs[i].clone()
+        let out = r.outputs[i]
         if out.id != id { continue }
         if out.spec.w == spec.w && out.spec.h == spec.h && ((!spec.scanout && (out.spec.scanout || out.spec.format == spec.format)) || (spec.scanout && out.spec.scanout && out.spec.fourcc == spec.fourcc && out.spec.modifier == spec.modifier)) { return i }
         r.device.d.queue_wait_idle(r.device.queue)?
@@ -887,7 +886,7 @@ priv fn vk_worker(move rx: VkReceiver) needs { bgpu_vk.Driver, BleedHw } {
 priv fn vk_capture_source(mut r: VkGpu, id: u64) -> Option<ResId> needs { bgpu_vk.Driver, BleedHw, VkDisk } fails { bgpu_vk.Error, VkFault } {
     let .Some((graph,draws)) = r.recipes.get_cloned(id) else { return .None }
     if graph.blend != .Linear { return .None }
-    let pass = plan_frame(FramePlanInput { tap: .Canonical,source_color: graph.source_color.clone(),surface_colors: graph.surface_colors.clone(),block_out: graph.redact.clone() })
+    let pass = plan_frame(FramePlanInput { tap: .Canonical,source_color: graph.source_color,surface_colors: graph.surface_colors,block_out: graph.redact })
     let result = GraphResult {}
     vk_execute(mut r,pass,draws,mut result)?
     .Some(result.levels[0])
@@ -1187,7 +1186,7 @@ priv fn vk_acquire(mut r: VkGpu, kind: TargetClass, w: u32, h: u32, tap: Capture
         if !t.pinned && free && t.out.spec.format == format && t.kind == kind && t.key == key && t.tap == tap && t.out.spec.w == w && t.out.spec.h == h {
             t.age = r.resources.age
             t.scratch = kind == .Blur
-            return t.out.clone()
+            return t.out
         }
     }
     let bpp: u64 = if format == bgpu_vk.Format.R16G16B16A16_SFLOAT { 8 } else { 4 }
@@ -1208,13 +1207,13 @@ priv fn vk_acquire(mut r: VkGpu, kind: TargetClass, w: u32, h: u32, tap: Capture
 priv fn vk_resolve(mut r: VkGpu, id: ResId) -> VkOutput fails { VkFault } {
     if id.device_gen != r.generation { fail VkFault { code: 4 } }
     if id.serial >= 0x8000000000000000 {
-        for dvr in r.dvrs { for out in dvr.hot { if out.ready && out.id == id.serial { return out.clone() } } }
+        for dvr in r.dvrs { for out in dvr.hot { if out.ready && out.id == id.serial { return out } } }
         fail VkFault { code: 4 }
     }
     for t in mut r.resources.targets {
         if t.out.id == id.serial && t.out.ready {
             t.age = r.resources.age
-            return t.out.clone()
+            return t.out
         }
     }
     fail VkFault { code: 4 }
@@ -1500,8 +1499,8 @@ priv fn vk_nits(c: ColorDesc) -> f32 {
     match c.transfer { .Pq => 10000.0, .Hlg => c.max_nits, _ => c.ref_nits }
 }
 priv fn vk_surface(g: FrameGraph, z: u32) -> ColorDesc {
-    for (band,desc) in g.surface_colors { if band == z { return desc.clone() } }
-    g.source_color.clone()
+    for (band,desc) in g.surface_colors { if band == z { return desc } }
+    g.source_color
 }
 priv fn vk_paper_white(sink: ColorDesc) -> f32 {
     if sink.transfer is .Pq | .Hlg { sink.sdr_white_nits } else { sink.ref_nits }
@@ -1526,7 +1525,7 @@ priv fn vk_decode_scene(mut r: VkGpu, graph: FrameGraph, mut items: Vec<VkDraw>)
             item.params[5] -= rect.y.to_f32()
             item.rect.x = 0
             item.rect.y = 0
-            vk_pass(r.device,r.graph_batch.cmd,tmp,[item.clone()])
+            vk_pass(r.device,r.graph_batch.cmd,tmp,[item])
             item = vk_texture(tmp,PixelRect { x: rect.x,y: rect.y,w: rect.width,h: rect.height },rect.z)
         }
         let matrix = if c.icc_gamma > 0.0 { c.icc_matrix } else { primaries_matrix(c.primaries,.Bt2020) ?? fail VkFault { code: 4 } }
@@ -1741,19 +1740,19 @@ priv fn vk_execute(mut r: VkGpu, graph: FrameGraph, draws: OutputDrawList, mut r
         vk_post(r.device,cmd,current,dst,regions)
         current = move dst
     }
-    let working = current.clone()
+    let working = current
     if linear {
         // Layers and the public readback API always carry four-byte pixels.
         // A wide output is encoded directly from working, never via this preview.
         let preview = vk_acquire(mut r,kind,h.width,h.height,graph.tap,graph.layer)?
         let neutral = graph.tap == .Canonical || graph.sink.bit_depth > 8
-        let sink = if neutral { ColorDesc {} } else { graph.sink.clone() }
+        let sink = if neutral { ColorDesc {} } else { graph.sink }
         let draw = vk_encode_draw(r.device,current,sink,peak,preview.spec.format,neutral,vk_paper_white(graph.sink))?
         vk_pass(r.device,cmd,preview,[draw])
         current = move preview
     }
     result.levels.push(ResId { device_gen: r.generation, serial: current.id })
-    let base = current.clone()
+    let base = current
     if graph.layer.is_some() {
         for i in 1..=graph.mip_levels {
             if current.spec.w == 1 && current.spec.h == 1 { break }
@@ -1922,10 +1921,10 @@ priv fn vk_dvr_enqueue(mut r: VkGpu, world: u64, draws: OutputDrawList) -> bool
         h.rect_count.to_u64() != draws.rects.len() || h.quad_count.to_u64() != draws.quads.len() { fail VkFault { code: 4 } }
     let foreign: Vec<bgpu_vk.Image> = []
     let items = vk_draws(r,draws.rects,draws.quads,[],mut foreign)?
-    let src = r.dvrs[i].pair[0].clone()
-    let mip = r.dvrs[i].pair[1].clone()
+    let src = r.dvrs[i].pair[0]
+    let mip = r.dvrs[i].pair[1]
     let k = r.dvrs[i].cursor
-    let dst = r.dvrs[i].hot[k].clone()
+    let dst = r.dvrs[i].hot[k]
     vk_dvr_submit(r.device,mut r.dvrs[i].slots[j],dst,src,mip,items,foreign)?
     r.dvrs[i].slots[j].clients = [q.buffer_id for q in draws.quads]
     r.dvrs[i].slots[j].hot = k
