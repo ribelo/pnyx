@@ -1,0 +1,267 @@
+namespace bleed
+
+priv const HEISENBUG: str = "examples/heisenbug.toml"
+
+test "M28 heisenbug resolves both EDIDs, the complete keymap, rules and motion tracks" {
+    provide { std.Unsafe } { provide { std.sys.Host, FileProvider.Live } {
+        let bundle = load_config_bundle(HEISENBUG)?
+        let c = bundle.config
+        assert c.outputs.len() == 2 && c.environment.len() == 8
+        let main = c.outputs[0]
+        let side = c.outputs[1]
+        assert main.description == .Some("PNP(BNQ) BenQ RD320U 49R00604019") && main.focus_at_startup
+        assert main.width == .Some(3840) && main.height == .Some(2160) && main.scale_x120 == .Some(240)
+        assert side.description == .Some("iiyama Corporation PL2792HN 1179022402802") && side.x == .Some(-1920)
+        assert side.width == .Some(1920) && side.height == .Some(1080) && side.scale_x120 == .Some(120)
+        assert c.input.xkb_layout == .Some("pl") && c.input.xkb_options == .Some("caps:escape")
+        assert c.workspaces.len() == 2 && c.workspaces[0].name == "scratchpad" && c.workspaces[1].name == "voice-overlay" && c.workspaces[1].output == side.description
+        assert c.scratchpads.len() == 2 && c.binds.len() == 126
+        for i in 0..2 {
+            let pad = c.scratchpads[i]
+            let name = pad.name.clone()
+            let key = if i == 0 { "minus" } else { "equal" }
+            assert pad.app_id == .Some(name.clone()) && pad.command == ["alacritty", "--class", name.clone(), "--title", name.clone()]
+            assert c.binds.any({ b => b.chord.key == key && b.action is .ToggleScratch { name: target } && target == name })
+        }
+        assert c.binds.filter({ b => b.flags.allow_when_locked && b.hide_in_hotkey_overlay && b.chord.key.starts_with("XF86") }).len() == 9
+        assert c.binds.filter({ b => b.trigger is .Wheel && b.flags.cooldown_ms == 150 }).len() == 4
+        assert c.binds.any({ b => b.chord.key == "Escape" && !b.flags.allow_inhibiting })
+        assert c.window_rules.len() == 11 && c.layer_rules.len() == 2
+        assert c.window_rules[0].clip_to_geometry == .Some(true) && c.window_rules[0].corner_radius_px == .Some(6.0)
+        assert layer_rule_matches(c.layer_rules[0], "wallpaper") && c.layer_rules[0].place_within_backdrop
+        assert layer_rule_matches(c.layer_rules[1], "quickshell-notifications") && c.layer_rules[1].block_out == [.Screencast]
+        assert c.edge_gestures == GesturesConfig { dnd_edge_view_scroll: DndEdgeConfig { trigger_px: 20, delay_ms: 150, max_speed: 1000.0 }, dnd_edge_workspace_switch: DndEdgeConfig { trigger_px: 30, delay_ms: 150, max_speed: 1000.0 } }
+        assert c.animations == AnimationsConfig {
+            slowdown: 0.85,
+            config_notification_open_close: .Spring { damping_ratio: 0.6, epsilon: 0.001, stiffness: 1000.0 },
+            horizontal_view_movement: .Spring { damping_ratio: 0.7, epsilon: 0.00005, stiffness: 900.0 },
+            overview_open_close: .Spring { damping_ratio: 0.85, epsilon: 0.0001, stiffness: 900.0 },
+            screenshot_ui_open: .Easing { duration_ms: 200, curve: .EaseOutCubic },
+            window_close: .Easing { duration_ms: 120, curve: .EaseOutCubic },
+            window_movement: .Spring { damping_ratio: 0.72, epsilon: 0.00005, stiffness: 900.0 },
+            window_open: .Easing { duration_ms: 160, curve: .EaseOutCubic },
+            window_resize: .Spring { damping_ratio: 0.72, epsilon: 0.00005, stiffness: 900.0 },
+            workspace_switch: .Spring { damping_ratio: 0.68, epsilon: 0.00005, stiffness: 700.0 },
+        }
+        assert !c.agents.enabled && c.prefer_no_csd && c.spawn_at_startup.is_empty()
+    } }
+}
+
+// No host display, bus, config, clipboard database or well-known socket is inherited.
+priv fn daily_app(dir: str, argv: Vec<str>) -> std.sys.IoChild needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.argv_command(argv)
+    let path = std.sys.Env.var("PATH") ?? ""
+    let env: Vec<str> = ["PATH=$path", "HOME=$dir", "XDG_RUNTIME_DIR=$dir", "WAYLAND_DISPLAY=human", "BLEED_SOCKET=$dir/ctl",
+        "XDG_CONFIG_HOME=$dir/config", "XDG_DATA_HOME=$dir/data", "XDG_CACHE_HOME=$dir/cache", "TMPDIR=$dir", "LANG=C.UTF-8",
+        "DBUS_SESSION_BUS_ADDRESS=unix:path=$dir/no-bus", "GDK_BACKEND=wayland", "QT_QPA_PLATFORM=wayland", "GTK_A11Y=none"]
+    for key in ["WAYLAND_DEBUG", "LD_LIBRARY_PATH", "LOCALE_ARCHIVE", "FONTCONFIG_FILE", "XKB_CONFIG_ROOT"] {
+        if std.sys.Env.var(key) is .Some(value) { env.push("$key=$value") }
+    }
+    cmd.env = .Some(move env)
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Inherit, own_group: true, reset_sigpipe: true })?
+}
+
+priv fn reap_daily(move child: std.sys.IoChild) needs { std.sys.Process } {
+    defer std.sys.IoChild.abort(move child)
+    if (child.try_wait() ?? .None).is_some() { return }
+    std.sys.Process.kill(child.pid().to_u64(), 15) ?? ()
+    let _ = child.wait_within(500_000_000) ?? .None
+}
+
+priv fn installed(app: str) -> bool needs { std.sys.Process } {
+    let found: Option<std.sys.Output> = try std.sys.Process.run(std.sys.argv_command(["sh", "-c", "command -v $app"]))
+    found.is_some()
+}
+
+@timeout(secs: 90)
+test "M28 daily clients on a private headless heisenbug desktop" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let base = std.sys.Env.var("BLEED_TEST_DIR") ?? std.sys.Env.var("TMPDIR") ?? "/tmp"
+        let tmp = std.sys.argv_command(["mktemp", "-d", "$base/XXXX"])
+        tmp.stdout = .Capture
+        let dir = std.sys.Process.run(tmp)?.stdout.trim()
+        assert dir.starts_with("$base/")
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        std.sys.Fs.create_dir("$dir/data")?
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Input.Scripted } {
+            provide { Display.KmsTest(true), KmsIo.Scripted } { provide { VirtualDriver } {
+                let rig = open_rig(handle, dir, std.sys.Fs.read_text(HEISENBUG)?, false)?
+                defer close_rig(move rig)
+                desk_turn(mut rig)?
+                assert rig.r.config.binds.len() == 126 && rig.r.config.workspaces.len() == 2
+                for name in ["rofi-rbw", "pie"] {
+                    if !installed(name) { continue }
+                    let probe = daily_app(dir, [name.clone(), "--help"])?
+                    defer reap_daily(move probe)
+                    assert probe.wait_within(5_000_000_000)? is .Some(.Code { code: 0 })
+                }
+                if installed("swayidle") {
+                    let idle = daily_app(dir, ["swayidle", "-w", "timeout", "1", "touch $dir/idled"])?
+                    defer reap_daily(move idle)
+                    let end = std.sys.Clock.now() + 6_000_000_000
+                    while !std.sys.Fs.exists("$dir/idled")? { assert idle.try_wait()?.is_none() && std.sys.Clock.now() < end; desk_turn(mut rig)? }
+                }
+                if installed("wl-copy") && installed("wl-paste") {
+                    let copy = daily_app(dir, ["wl-copy", "--foreground", "--type", "text/plain", PANGRAM.clone()])?
+                    defer reap_daily(move copy)
+                    let end = std.sys.Clock.now() + 6_000_000_000
+                    while !rig.r.c.world_clipboard_mimes(HUMAN).contains("text/plain") { assert copy.try_wait()?.is_none() && std.sys.Clock.now() < end; desk_turn(mut rig)? }
+                    let paste = daily_app(dir, ["sh", "-c", "exec wl-paste --no-newline > '$dir/pasted'"])?
+                    defer reap_daily(move paste)
+                    while paste.try_wait()?.is_none() { assert std.sys.Clock.now() < end; desk_turn(mut rig)? }
+                    assert paste.try_wait()? is .Some(.Code { code: 0 }) && std.sys.Fs.read_text("$dir/pasted")? == PANGRAM
+                    if installed("clipvault") {
+                        let store = daily_app(dir, ["sh", "-ec", "clipvault store < '$dir/pasted'; id=$(clipvault list | head -1 | cut -f1); exec clipvault get \"$$id\" > '$dir/recalled'"])?
+                        defer reap_daily(move store)
+                        while store.try_wait()?.is_none() { assert std.sys.Clock.now() < end; desk_turn(mut rig)? }
+                        assert store.try_wait()? is .Some(.Code { code: 0 }) && std.sys.Fs.read_text("$dir/recalled")? == PANGRAM
+                    }
+                }
+                if installed("alacritty") {
+                    let term = daily_app(dir, ["alacritty", "--class", "scratchpad-1", "--title", "scratchpad-1", "-e", "cat"])?
+                    defer reap_daily(move term)
+                    let until = std.sys.Clock.now() + 10_000_000_000
+                    while rig.r.windows.is_empty() { assert term.try_wait()?.is_none() && std.sys.Clock.now() < until; desk_turn(mut rig)? }
+                    let id = app_window(rig.r, "scratchpad-1").id
+                    assert !rig.r.c.surface_layers(surface_of(id)).is_empty()
+                    assert desktop_keyboard(rig.r) == .Some(id)
+                    let old = app_window(rig.r, "scratchpad-1").wire
+                    let _ = runtime_action(mut rig.r, .ToggleFullscreen, false, false)?
+                    while app_window(rig.r, "scratchpad-1").wire == old { assert std.sys.Clock.now() < until; desk_turn(mut rig)? }
+                    if installed("qs") {
+                        std.sys.write_text("$dir/shell.qml", """
+                            import Quickshell
+                            import Quickshell.Wayland
+                            PanelWindow {
+                                WlrLayershell.namespace: "m28-panel"
+                                anchors { top: true; left: true; right: true }
+                                implicitHeight: 32
+                                exclusiveZone: 32
+                            }
+                            """)?
+                        let panel = daily_app(dir, ["qs", "-p", "$dir/shell.qml"])?
+                        defer reap_daily(move panel)
+                        let end = std.sys.Clock.now() + 8_000_000_000
+                        while rig.r.c.layer_surfaces(HUMAN).is_empty() { assert panel.try_wait()?.is_none() && std.sys.Clock.now() < end; desk_turn(mut rig)? }
+                        let layers = rig.r.c.layer_surfaces(HUMAN)
+                        assert layers[0].name == "m28-panel" && layers[0].state.exclusive_zone == 32
+                        let anchor = layers[0].state.anchor
+                        assert anchor.top && anchor.left && anchor.right && !anchor.bottom
+                    }
+                    if installed("anyrun") {
+                        std.sys.write_text("$dir/config.ron", "Config(plugins: [], keyboard_mode: Exclusive, layer: Overlay)")?
+                        // No service activation directories: this bus belongs only to the picker.
+                        std.sys.write_text("$dir/bus.conf", r#"<busconfig><type>session</type><listen>unix:tmpdir=/tmp</listen><policy context="default"><allow send_destination="*"/><allow receive_sender="*"/><allow own="*"/></policy></busconfig>"#.replace("/tmp", dir))?
+                        let picker = daily_app(dir, ["dbus-run-session", "--config-file=$dir/bus.conf", "--", "anyrun", "--config-dir", dir.clone()])?
+                        defer reap_daily(move picker)
+                        let end = std.sys.Clock.now() + 8_000_000_000
+                        while desktop_keyboard(rig.r) == .Some(id) { assert picker.try_wait()?.is_none() && std.sys.Clock.now() < end; desk_turn(mut rig)? }
+                        assert rig.r.c.layer_surfaces(HUMAN).any({ l => l.state.keyboard == .Exclusive && l.state.surface.raw == (rig.r.last_kb_target ?? id).raw })
+                        tap(mut rig.r, 1)
+                        while desktop_keyboard(rig.r) != .Some(id) { assert std.sys.Clock.now() < end; desk_turn(mut rig)? }
+                        assert rig.r.last_kb_target == .Some(id)
+                    }
+                    until = std.sys.Clock.now() + 8_000_000_000
+                    let _ = runtime_action(mut rig.r, .CloseWindow, false, false)?
+                    while term.try_wait()?.is_none() { assert std.sys.Clock.now() < until; desk_turn(mut rig)? }
+                    assert term.try_wait()? is .Some(.Code { code: 0 })
+                }
+                if installed("wf-recorder") {
+                    let movie = "$dir/recording.mp4"
+                    let rec = daily_app(dir, ["wf-recorder", "-o", "BLEED-1", "-D", "-c", "libx264", "-f", movie.clone()])?
+                    defer reap_daily(move rec)
+                    let stop = std.sys.Clock.now() + 1_500_000_000
+                    while std.sys.Clock.now() < stop { assert rec.try_wait()?.is_none(); desk_turn(mut rig)? }
+                    std.sys.Process.kill(rec.pid().to_u64(), 2)?
+                    let end = std.sys.Clock.now() + 5_000_000_000
+                    while rec.try_wait()?.is_none() { assert std.sys.Clock.now() < end; desk_turn(mut rig)? }
+                    assert rec.try_wait()? is .Some(.Code { code: 0 })
+                    let probe = daily_app(dir, ["sh", "-ec", "ffprobe -v error -select_streams v:0 -count_frames -show_entries stream=nb_read_frames -of default=nw=1:nk=1 '$movie' > '$dir/frames'"])?
+                    defer reap_daily(move probe)
+                    assert probe.wait_within(5_000_000_000)? is .Some(.Code { code: 0 })
+                    assert std.num.parse_u64(std.sys.Fs.read_text("$dir/frames")?.trim())? > 0
+                }
+                // Exercise the same socket and command line as a dictation front end.
+                // Both peers speak text-input-v3 on the private human socket.
+                let exe = "$dir/bleed"
+                let _ = std.sys.Process.run(std.sys.argv_command(["blood", "build", "--read-only-store", "--dev", "bleed.main", "-o", exe.clone()]))?
+                let target = voice_client(dir, "dictation", "input")?
+                defer reap_daily(move target)
+                rig.until_file("$dir/dictation")?
+                let person = voice_client(dir, "person", "input")?
+                defer reap_daily(move person)
+                rig.until_file("$dir/person")?
+                let human = app_window(rig.r, "person").id
+                let handle_name = app_window(rig.r, "dictation").handle.clone()
+                select_human(mut rig.r, human)?
+                let _ = rig.hear("person")?
+                let _ = rig.hear("dictation")?
+                for verb in ["commit", "abort"] {
+                    let acquired = rig.lease_cli("acquire $handle_name 20000", human)?
+                    let lease = std.json.decode<LeaseAcquireReply>(acquired)?
+                    let token = lease.lease_id
+                    assert lease.delivery == "live"
+                    let _ = rig.hear("dictation")?
+                    let _ = rig.lease_cli("update $token zażółć", human)?
+                    assert rig.hear("dictation")?.trace.contains("preedit:zażółć")
+                    if verb == "commit" {
+                        let committed = rig.lease_cli("commit $token '$PANGRAM'", human)?
+                        assert std.json.decode<LeaseCommitReply>(committed)?.delivered
+                    } else {
+                        let _ = rig.lease_cli("abort $token", human)?
+                    }
+                    assert rig.hear("dictation")?.first == PANGRAM
+                    let other = rig.hear("person")?
+                    assert other.first.is_empty() && other.trace.is_empty() && desktop_keyboard(rig.r) == .Some(human)
+                }
+                // Hyprlock 0.9.7 chooses an EGL-only compression modifier for the
+                // fade on NVIDIA. Use its SHM capture setting, as in the actual bind.
+                if installed("hyprlock") {
+                    std.sys.Fs.make_dir_all("$dir/config/hypr")?
+                    std.sys.write_text("$dir/config/hypr/hyprlock.conf", "background {\n color = rgba(1e2326ff)\n}\n")?
+                    let bind = rig.r.config.binds.find({ b => b.hotkey_overlay_title == .Some("Lock screen") }) ?? fail NotFound {}
+                    let .Spawn { argv, .. } = bind.action else { fail NotFound {} }
+                    let lock = daily_app(dir, argv)?
+                    defer reap_daily(move lock)
+                    let end = std.sys.Clock.now() + 8_000_000_000
+                    while !rig.r.keys.locked || rig.r.lock_pending || desktop_keyboard(rig.r).is_none() {
+                        assert lock.try_wait()?.is_none() && std.sys.Clock.now() < end
+                        desk_turn(mut rig)?
+                    }
+                    let sup = ModMask { bits: MOD_SUPER }
+                    assert rig.r.keys.on_key(rig.r.config, sup, "Return", .Press) is .PassToClient
+                    let media = rig.r.keys.on_key(rig.r.config, ModMask {}, "XF86AudioMute", .Press)
+                    assert media is .Consumed { actions, .. } && actions[0] is .Spawn { argv, .. } && argv[0] == "wpctl"
+                    // Hyprlock handles USR1 as a successful unlock. Only this test's
+                    // directly spawned locker receives the signal, never a process by name.
+                    assert lock.try_wait()?.is_none()
+                    std.sys.Process.kill(lock.pid().to_u64(), std.os.SIGUSR1)?
+                    while rig.r.keys.locked || lock.try_wait()?.is_none() {
+                        assert std.sys.Clock.now() < end
+                        desk_turn(mut rig)?
+                    }
+                    assert lock.try_wait()? is .Some(.Code { code: 0 })
+                }
+            } }
+        }
+    } }
+}
+
+priv fn LoopRig.lease_cli(mut rig: LoopRig, args: str, human: WinId) -> str
+    needs { CgroupFreezer, DesktopServices, Display, Renderer, BleedVk, BleedHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend,
+        std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process }
+    fails { std.sys.IoError, RendererError, LayoutError, std.Malformed } {
+    let dir = rig.dir.clone()
+    let child = daily_app(dir, ["sh", "-c", "exec '$dir/bleed' lease --socket '$dir/ctl' $args > '$dir/reply'"])?
+    defer reap_daily(move child)
+    let end = std.sys.Clock.now() + 5_000_000_000
+    while child.try_wait()?.is_none() {
+        assert std.sys.Clock.now() < end
+        rig.turn()?
+        assert rig.r.focus == .Some(human) && desktop_keyboard(rig.r) == .Some(human)
+    }
+    assert child.try_wait()? is .Some(.Code { code: 0 })
+    std.sys.Fs.read_text("$dir/reply")?
+}
