@@ -69,6 +69,7 @@ pub struct WorkspaceState {
     pub layout: WorkspaceLayout = default_workspace_layout()
     priv restore_minimized: Vec<TileId> = []
     pub id: WorkspaceId
+    pub name: Option<str> = .None
     pub columns: Vec<ColumnState> = []
     /// Index into `columns`; `.None` exactly when the workspace is empty.
     pub focused_column: Option<u64> = .None
@@ -106,6 +107,8 @@ pub struct OutputState {
     pub axis: ScrollAxis
     /// Index into `workspaces`.
     pub active_workspace: u64
+    /// The one shown before the active one. It may be gone.
+    priv previous_workspace: Option<WorkspaceId> = .None
     pub workspaces: Vec<WorkspaceState>
     pub connected: bool
     pub eviction: Option<Eviction> = .None
@@ -122,6 +125,26 @@ pub struct MonitorInfo {
     pub scale_x120: u32 = 120
 }
 
+/// What the actions take from the configuration. Undo leaves it alone.
+@derive(std.Eq)
+priv struct LayoutSettings {
+    priv width_presets: Vec<f32> = [0.3333, 0.5, 0.6667]
+    priv height_presets: Vec<f32> = [0.3333, 0.5, 0.6667]
+    priv back_and_forth: bool = false
+    priv workspaces: Vec<NamedWorkspaceConfig> = []
+}
+
+/// Where the Human is: the focused window, and what each output shows.
+priv struct DeskVisit {
+    priv focus: Option<WinId> = .None
+    priv shown: Vec<(OutputId, WorkspaceId)> = []
+}
+
+/// What lies past the edge of a workspace: monitors to the sides and workspaces
+/// above and below, monitors alone, or workspaces in every direction.
+@derive(Copy, std.Eq)
+pub enum Crossing { Both, Monitor, Workspace }
+
 @derive(std.Eq)
 pub struct LayoutState {
     pub outputs: Vec<OutputState>
@@ -133,6 +156,9 @@ pub struct LayoutState {
     pub next_tile: u64 = 1
     priv pseudo_width: u32 = 800
     priv pseudo_height: u32 = 600
+    priv settings: LayoutSettings = LayoutSettings {}
+    /// Windows that had the focus, the last one at the end, without the one that has it.
+    priv focus_history: Vec<WinId> = []
     /// How long a monitor may drop out, as in sleep or a link reset, before its workspaces move.
     pub disconnect_grace_ms: u64 = 1500
 }
@@ -563,18 +589,24 @@ priv fn compact_workspaces(mut l: LayoutState, output: u64) {
     }
     let i: u64 = 0
     while i + 1 < l.outputs[output].workspaces.len() {
-        if !l.outputs[output].workspaces[i].columns.is_empty() || fixed_lease(l, l.outputs[output].workspaces[i].id) {
+        if !l.outputs[output].workspaces[i].columns.is_empty() || fixed_lease(l, l.outputs[output].workspaces[i].id) || kept_name(l, l.outputs[output].workspaces[i]) {
             i += 1
         } else {
             let _ = l.outputs[output].workspaces.try_remove(i)
             if l.outputs[output].active_workspace > i { l.outputs[output].active_workspace -= 1 }
         }
     }
-    if i == l.outputs[output].workspaces.len() || !l.outputs[output].workspaces[i].columns.is_empty() || fixed_lease(l, l.outputs[output].workspaces[i].id) {
+    if i == l.outputs[output].workspaces.len() || !l.outputs[output].workspaces[i].columns.is_empty() || fixed_lease(l, l.outputs[output].workspaces[i].id)
+        || l.outputs[output].workspaces[i].name.is_some() {
         append_workspace(mut l, output)
     }
     let last = l.outputs[output].workspaces.len() - 1
     if l.outputs[output].active_workspace > last { l.outputs[output].active_workspace = last }
+}
+
+/// A configured workspace stays when it is empty.
+priv fn kept_name(l: LayoutState, ws: WorkspaceState) -> bool {
+    ws.name is .Some(name) && l.settings.workspaces.any({ cfg => cfg.name == name })
 }
 
 priv fn fixed_lease(l: LayoutState, id: WorkspaceId) -> bool {
@@ -592,19 +624,19 @@ priv fn lend_workspaces(mut l: LayoutState, from: u64, host: u64) {
     let moving = std.mem.replace(mut l.outputs[from].workspaces, [])
     let visible = l.outputs[from].active_workspace
     let active: Option<WorkspaceId> = match moving.get_view(visible) {
-        .Some(ws) if fixed || !ws.columns.is_empty() => .Some(ws.id),
+        .Some(ws) if fixed || !ws.columns.is_empty() || kept_name(l, ws) => .Some(ws.id),
         _ => .None,
     }
     let own: Vec<WorkspaceId> = []
     for ws in moving {
-        if (fixed || !ws.columns.is_empty()) && !is_lent(l, ws.id) { own.push(ws.id) }
+        if (fixed || !ws.columns.is_empty() || kept_name(l, ws)) && !is_lent(l, ws.id) { own.push(ws.id) }
     }
     let shown = l.outputs[host].active_workspace
     let shown_id = l.outputs[host].workspaces[shown].id
     let at = l.outputs[host].workspaces.len() - (if l.outputs[host].workspace_policy == .Dynamic { 1u64 } else { 0u64 })
     let next = at
     for ws in move moving {
-        if ws.columns.is_empty() && !fixed && !fixed_lease(l, ws.id) { continue }
+        if ws.columns.is_empty() && !fixed && !fixed_lease(l, ws.id) && !kept_name(l, ws) { continue }
         layout_insert_at(mut l.outputs[host].workspaces, next, move ws)
         sync_columns(mut l.outputs[host], next)
         refresh_view(mut l.outputs[host], next)
@@ -1103,9 +1135,11 @@ pub fn LayoutState.set_master_orientation(mut l: LayoutState, orientation: Maste
     l.outputs[i].workspaces[w].layout.set_master_orientation(orientation)
 }
 
-priv fn neighbor_workspace(l: LayoutState, i: u64, w: u64, dir: Direction) -> Option<(u64, u64)> {
+/// Outputs stand side by side, so there is no monitor above or below another.
+priv fn neighbor_workspace(l: LayoutState, i: u64, w: u64, dir: Direction, via: Crossing) -> Option<(u64, u64)> {
     let delta = if backwards(dir) { -1i32 } else { 1i32 }
-    if !lateral(dir) {
+    if !lateral(dir) && via == .Monitor { return .None }
+    if !lateral(dir) || via == .Workspace {
         let at = layout_step_index(w, delta, l.outputs[i].workspaces.len())
         if at != w { return .Some((i, at)) }
         return .None
@@ -1123,14 +1157,14 @@ pub fn LayoutState.focus_direction(mut l: LayoutState, dir: Direction) fails { L
     let _ = l.try_focus_direction(dir)?
 }
 
-pub fn LayoutState.try_focus_direction(mut l: LayoutState, dir: Direction) -> bool fails { LayoutError } {
+pub fn LayoutState.try_focus_direction(mut l: LayoutState, dir: Direction, via: Crossing = .Both) -> bool fails { LayoutError } {
     let i = focused_output_index(l)?
     let w = l.outputs[i].active_workspace
     let layout: view WorkspaceLayout = l.outputs[i].workspaces[w].layout
     if layout.focused_tile() is .Some(id) && layout.navigate(id, dir) is .Tile(next) {
         let _ = l.outputs[i].workspaces[w].layout.focus(.Some(next))
         sync_layout(mut l, i, w)
-    } else if neighbor_workspace(l, i, w, dir) is .Some((j, at)) {
+    } else if neighbor_workspace(l, i, w, dir, via) is .Some((j, at)) {
         l.focused_output = .Some(l.outputs[j].id)
         l.outputs[j].active_workspace = at
     } else { return false }
@@ -1141,12 +1175,12 @@ pub fn LayoutState.move_direction(mut l: LayoutState, dir: Direction) fails { La
     let _ = l.try_move_direction(dir)?
 }
 
-pub fn LayoutState.try_move_direction(mut l: LayoutState, dir: Direction) -> bool fails { LayoutError } {
+pub fn LayoutState.try_move_direction(mut l: LayoutState, dir: Direction, via: Crossing = .Both) -> bool fails { LayoutError } {
     let i = focused_output_index(l)?
     let w = l.outputs[i].active_workspace
     let .Some(id) = l.outputs[i].workspaces[w].layout.focused_tile() else { return false }
     if l.outputs[i].workspaces[w].layout.move_tile(id, dir) is .Some(edge) {
-        let .Some((j, at)) = neighbor_workspace(l, i, w, edge) else { return false }
+        let .Some((j, at)) = neighbor_workspace(l, i, w, edge, via) else { return false }
         let .Some(t) = l.outputs[i].workspaces[w].layout.remove(id) else { return false }
         let after = l.outputs[j].workspaces[at].layout.focused_tile()
         reserve_column_ids(mut l.outputs[j].workspaces[at].layout, l.next_column)
@@ -1220,4 +1254,268 @@ pub fn LayoutState.layout_op(mut l: LayoutState, op: LayoutOp) fails { LayoutErr
     }
     let _ = l.outputs[i].workspaces[w].layout.op(preferred, op)
     sync_layout(mut l, i, w)
+}
+
+// Named and numbered workspaces.
+
+priv fn named_workspace(l: LayoutState, name: str) -> Option<(u64, u64)> {
+    for i in 0..l.outputs.len() {
+        if l.outputs[i].workspaces.find_index({ ws => ws.name is .Some(own) && own == name }) is .Some(w) { return .Some((i, w)) }
+    }
+    .None
+}
+
+/// Puts a workspace before the trailing empty one of a dynamic stack, else at the
+/// end. The output keeps showing what it shows, unless that was all it had.
+priv fn place_workspace(mut l: LayoutState, output: u64, move ws: WorkspaceState) -> u64 {
+    let o: view OutputState = l.outputs[output]
+    let dynamic = o.workspace_policy == .Dynamic
+    let untouched = o.workspaces.len() == 1 && o.workspaces[0].columns.is_empty()
+    let at = o.workspaces.len() - (if dynamic { 1u64 } else { 0u64 })
+    layout_insert_at(mut l.outputs[output].workspaces, at, move ws)
+    sync_columns(mut l.outputs[output], at)
+    refresh_view(mut l.outputs[output], at)
+    if dynamic && !untouched && l.outputs[output].active_workspace == at { l.outputs[output].active_workspace += 1 }
+    at
+}
+
+priv fn open_named(mut l: LayoutState, output: u64, name: str) -> u64 {
+    if l.outputs[output].workspace_policy == .Static {
+        // A numbered slot that is free takes the name.
+        if l.outputs[output].workspaces.find_index({ ws => ws.name.is_none() && ws.columns.is_empty() }) is .Some(i) {
+            l.outputs[output].workspaces[i].name = .Some(name.clone())
+            return i
+        }
+    }
+    append_workspace(mut l, output)
+    let .Some(ws) = l.outputs[output].workspaces.try_pop() else { return 0 }
+    ws.name = .Some(name.clone())
+    place_workspace(mut l, output, move ws)
+}
+
+/// Where a workspace of this name belongs: on its own output while that is there,
+/// else on the focused one.
+priv fn name_home(l: LayoutState, name: str) -> Option<u64> {
+    if l.settings.workspaces.find({ cfg => cfg.name == name }) is .Some(cfg) && cfg.output is .Some(output) {
+        let own = l.outputs.find_index { o => o.connected && !o.workspaces.is_empty() && o.name == output }
+        if own.is_some() { return own }
+    }
+    refuge(l, l.focused_output ?? OutputId { raw: 0 })
+}
+
+/// Follows the [[workspace]] tables: opens what is missing, moves a workspace to
+/// its output once that is connected, and frees the names that are gone. Repeat it
+/// whenever the configuration or the outputs change.
+pub fn LayoutState.adopt_workspaces(mut l: LayoutState, configs: Vec<NamedWorkspaceConfig>) {
+    let old = std.mem.replace(mut l.settings.workspaces, configs.clone())
+    for cfg in old {
+        if configs.any({ next => next.name == cfg.name }) { continue }
+        if named_workspace(l, cfg.name) is .Some((i, w)) { l.outputs[i].workspaces[w].name = .None }
+    }
+    for cfg in configs {
+        let .Some(home) = name_home(l, cfg.name) else { return }
+        let .Some((i, w)) = named_workspace(l, cfg.name) else { let _ = open_named(mut l, home, cfg.name); continue }
+        if i == home || cfg.output != .Some(l.outputs[home].name.clone()) || is_lent(l, l.outputs[i].workspaces[w].id) { continue }
+        let .Some(ws) = l.outputs[i].workspaces.try_remove(w) else { continue }
+        if l.outputs[i].active_workspace > w { l.outputs[i].active_workspace -= 1 }
+        let _ = place_workspace(mut l, home, move ws)
+        compact_workspaces(mut l, i)
+    }
+    for i in 0..l.outputs.len() { if !l.outputs[i].workspaces.is_empty() { compact_workspaces(mut l, i) } }
+}
+
+/// Shows a workspace of the focused output by its place, from 1 on. A place past
+/// the end means the last one. The one on show already may give way to the one before it.
+pub fn LayoutState.focus_workspace(mut l: LayoutState, index: u64) fails { LayoutError } {
+    if index == 0 { fail .UnknownWorkspace { workspace_id: WorkspaceId { raw: 0 } } }
+    let i = focused_output_index(l)?
+    let at = std.num.min(index, l.outputs[i].workspaces.len()) - 1
+    if at == l.outputs[i].active_workspace && l.settings.back_and_forth { return l.focus_previous_workspace()? }
+    l.outputs[i].active_workspace = at
+}
+
+/// Does nothing when the workspace before this one is gone.
+pub fn LayoutState.focus_previous_workspace(mut l: LayoutState) fails { LayoutError } {
+    let i = focused_output_index(l)?
+    let o: view OutputState = l.outputs[i]
+    if o.previous_workspace is .Some(id) && workspace_index(o, id) is .Some(at) { l.outputs[i].active_workspace = at }
+}
+
+/// Shows the workspace of this name wherever it is, and opens it if there is none.
+pub fn LayoutState.focus_named_workspace(mut l: LayoutState, name: str) fails { LayoutError } {
+    let place = named_workspace(l, name)
+    if place.is_none() {
+        let .Some(home) = name_home(l, name) else { fail .NoOutput }
+        place = .Some((home, open_named(mut l, home, name)))
+    }
+    let .Some((i, at)) = place else { return }
+    let shown = l.focused_output == .Some(l.outputs[i].id) && l.outputs[i].active_workspace == at
+    if shown && l.settings.back_and_forth { return l.focus_previous_workspace()? }
+    l.focused_output = .Some(l.outputs[i].id)
+    l.outputs[i].active_workspace = at
+}
+
+priv fn desk_visit(l: LayoutState, focus: Option<WinId>) -> DeskVisit {
+    let shown: Vec<(OutputId, WorkspaceId)> = []
+    for o in l.outputs { if shown_workspace(o) is .Some(ws) { shown.push((o.id, ws)) } }
+    DeskVisit { focus, shown }
+}
+
+/// Remembers what the Human left since `from`.
+priv fn note_visit(mut l: LayoutState, from: DeskVisit, focus: Option<WinId>) {
+    for o in mut l.outputs {
+        let id = o.id
+        if from.shown.find({ s => s.0 == id }) is .Some((_, was)) && shown_workspace(o) != .Some(was) { o.previous_workspace = .Some(was) }
+    }
+    if from.focus is .Some(was) && focus != from.focus {
+        l.focus_history.retain { id => id != was && focus != .Some(id) }
+        l.focus_history.push(was)
+        if l.focus_history.len() > 64 { l.focus_history.drop_front(1) }
+    }
+}
+
+// Sizes.
+
+/// The length of an output along or across its strip.
+priv fn strip_len(o: OutputState, along: bool) -> i64 { axis_len(viewport(o), (o.axis is .Horizontal) == along) }
+
+/// A length as the share of the output that a proportion of the same length has.
+priv fn length_share(o: OutputState, along: bool, spec: ColumnWidthSpec) -> f32 {
+    match spec {
+        .Proportion { ratio } => ratio,
+        .FixedPx { px } => ((px.to_i64() + o.gap.to_i64()).to_f64() / std.num.max(1i64, strip_len(o, along) - o.gap.to_i64()).to_f64()).to_f32(),
+    }
+}
+
+/// The preset after this share, or the next larger one when it is none of them.
+priv fn next_preset(presets: Vec<f32>, share: f32) -> f32 {
+    if presets.is_empty() { return share }
+    if presets.find_index({ p => (p - share).abs() < 0.005 }) is .Some(i) { return presets[(i + 1) % presets.len()] }
+    presets.find({ p => p > share }) ?? presets[0]
+}
+
+priv fn focused_column(l: LayoutState) -> Option<(u64, view ColumnState)> fails { LayoutError } {
+    let i = focused_output_index(l)?
+    let o: view OutputState = l.outputs[i]
+    let ws: view WorkspaceState = o.workspaces[o.active_workspace]
+    let .Some(f) = ws.focused_column else { return .None }
+    .Some((i, ws.columns[f]))
+}
+
+pub fn LayoutState.cycle_column_width(mut l: LayoutState) fails { LayoutError } {
+    let .Some((i, col)) = focused_column(l)? else { return }
+    let ratio = next_preset(l.settings.width_presets, length_share(l.outputs[i], true, col.width_spec))
+    l.layout_op(.SetColumnWidth { spec: .Proportion { ratio }, restore: .None })?
+}
+
+/// Adds percentage points of the output. A column keeps 5 to 100 of them.
+pub fn LayoutState.adjust_column_width(mut l: LayoutState, delta_pct: i32) fails { LayoutError } {
+    let delta = std.num.clamp(delta_pct, -100i32, 100i32).to_f32() / 100.0
+    let .Some((i, col)) = focused_column(l)? else { return }
+    let o: view OutputState = l.outputs[i]
+    if !o.workspaces[o.active_workspace].layout.uses(.Scrolling) { return l.resize_focused(delta, 0.0)? }
+    let ratio = std.num.clamp(length_share(o, true, col.width_spec) + delta, 0.05f32, 1.0f32)
+    l.layout_op(.SetColumnWidth { spec: .Proportion { ratio }, restore: .None })?
+}
+
+/// Gives the focused column the whole width, or the width it had before.
+pub fn LayoutState.maximize_column(mut l: LayoutState) fails { LayoutError } {
+    let .Some((i, col)) = focused_column(l)? else { return }
+    let was = col.width_spec
+    if length_share(l.outputs[i], true, was) < 0.999 { return l.layout_op(.SetColumnWidth { spec: .Proportion { ratio: 1.0 }, restore: .Some(was) })? }
+    let spec = col.windows[col.focused_slot].tile.restore_width ?? .Proportion { ratio: 0.5 }
+    l.layout_op(.SetColumnWidth { spec, restore: .None })?
+}
+
+pub fn LayoutState.cycle_window_height(mut l: LayoutState) fails { LayoutError } {
+    let .Some((i, col)) = focused_column(l)? else { return }
+    let share = if col.windows[col.focused_slot].tile.height is .Some(own) { length_share(l.outputs[i], false, own) } else { 0.0f32 }
+    let ratio = next_preset(l.settings.height_presets, share)
+    l.layout_op(.SetTileHeight(.Proportion { ratio }))?
+}
+
+/// See WorkspaceLayout.center.
+pub fn LayoutState.center_columns(mut l: LayoutState, visible: bool) fails { LayoutError } {
+    let i = focused_output_index(l)?
+    let o: view OutputState = l.outputs[i]
+    let (rect, gap, w) = (viewport(o), o.gap, o.active_workspace)
+    let _ = l.outputs[i].workspaces[w].layout.center(visible, rect, gap)
+}
+
+/// Takes the focused window out of its stack into a column of its own on the
+/// `dir` side. One that is alone joins the stack next to it there, at its end.
+/// Does nothing across the strip or in a layout without columns.
+pub fn LayoutState.consume_or_expel(mut l: LayoutState, dir: Direction) fails { LayoutError } {
+    let i = focused_output_index(l)?
+    let w = l.outputs[i].active_workspace
+    if !l.outputs[i].workspaces[w].layout.uses(.Scrolling) || lateral(dir) != (l.outputs[i].axis == .Horizontal) { return }
+    let f = l.outputs[i].workspaces[w].focused_column ?? return
+    let source = l.outputs[i].workspaces[w].columns[f].id
+    let slot = l.outputs[i].workspaces[w].columns[f].focused_slot
+    let width_spec = l.outputs[i].workspaces[w].columns[f].width_spec
+    let win_id = l.outputs[i].workspaces[w].columns[f].windows[slot].win_id
+    if l.outputs[i].workspaces[w].columns[f].windows[slot].fullscreen { fail .FullscreenColumn { win_id } }
+    if l.outputs[i].workspaces[w].columns[f].windows.len() > 1 {
+        let fresh = fresh_column(mut l)
+        let frame = frame_slot(l.outputs[i].workspaces[w], source, slot)
+        let taken = take_slot(mut l.outputs[i].workspaces[w].columns[f], slot)
+        let .Some(win) = taken else { return }
+        close_frame_slot(mut l.outputs[i].workspaces[w], source, frame)
+        win.tile.height = .None
+        let at = if backwards(dir) { f } else { f + 1 }
+        layout_insert_at(mut l.outputs[i].workspaces[w].columns, at, ColumnState { id: fresh, width_spec, windows: [move win] })
+        l.outputs[i].workspaces[w].focused_column = .Some(at)
+    } else {
+        if backwards(dir) && f == 0 || !backwards(dir) && f + 1 == l.outputs[i].workspaces[w].columns.len() { return }
+        let next = if backwards(dir) { f - 1 } else { f + 1 }
+        let first = l.outputs[i].workspaces[w].columns[next].windows[0].win_id
+        if l.outputs[i].workspaces[w].columns[next].windows[0].fullscreen { fail .FullscreenColumn { win_id: first } }
+        let host = l.outputs[i].workspaces[w].columns[next].id
+        let fresh = fresh_column(mut l)
+        // Fullscreen windows that left this column keep a frame of their own.
+        release_saved_windows(mut l.outputs[i].workspaces[w], f, fresh)
+        let .Some(own) = take_column(mut l.outputs[i].workspaces[w], f) else { return }
+        let .Some(win) = own.windows.try_pop() else { return }
+        win.tile.height = .None
+        let at = if next > f { next - 1 } else { next }
+        drop_slot_claims(mut l.outputs[i].workspaces[w], host)
+        l.outputs[i].workspaces[w].columns[at].windows.push(move win)
+        l.outputs[i].workspaces[w].columns[at].focused_slot = l.outputs[i].workspaces[w].columns[at].windows.len() - 1
+        l.outputs[i].workspaces[w].focused_column = .Some(at)
+    }
+    sync_columns(mut l.outputs[i], w)
+}
+
+/// Gives a tile a height of its own.
+pub fn LayoutState.set_window_height(mut l: LayoutState, win_id: WinId, height: ColumnWidthSpec) fails { LayoutError } {
+    let p = window_path(l, win_id)?
+    l.outputs[p.output].workspaces[p.workspace].columns[p.column].windows[p.slot].tile.height = .Some(height)
+    sync_columns(mut l.outputs[p.output], p.workspace)
+}
+
+/// Exchanges a window's column with the one next to it. Focus stays on its window.
+pub fn LayoutState.swap_column(mut l: LayoutState, win_id: WinId, forward: bool) fails { LayoutError } {
+    let p = window_path(l, win_id)?
+    let count = l.outputs[p.output].workspaces[p.workspace].columns.len()
+    if !forward && p.column == 0 || forward && p.column + 1 == count { return }
+    let to = if forward { p.column + 1 } else { p.column - 1 }
+    let focus = l.outputs[p.output].workspaces[p.workspace].focused_column
+    l.outputs[p.output].workspaces[p.workspace].columns.swap(p.column, to)
+    if focus == .Some(p.column) { l.outputs[p.output].workspaces[p.workspace].focused_column = .Some(to) }
+    else if focus == .Some(to) { l.outputs[p.output].workspaces[p.workspace].focused_column = .Some(p.column) }
+    sync_columns(mut l.outputs[p.output], p.workspace)
+}
+
+/// Exchanges the places of two tiles of one workspace.
+pub fn LayoutState.swap_windows(mut l: LayoutState, a: WinId, b: WinId) fails { LayoutError } {
+    let p = window_path(l, a)?
+    let q = window_path(l, b)?
+    if p.output != q.output || p.workspace != q.workspace { return }
+    let ws: view WorkspaceState = l.outputs[p.output].workspaces[p.workspace]
+    let one = ws.columns[p.column].windows[p.slot].tile.clone()
+    let two = ws.columns[q.column].windows[q.slot].tile.clone()
+    if one.id == two.id { return }
+    l.outputs[p.output].workspaces[p.workspace].layout.replace_tile(one.id, two, .Some(one.clone()))
+    let _ = l.outputs[p.output].workspaces[p.workspace].layout.focus(.Some(one.id))
+    sync_layout(mut l, p.output, p.workspace)
 }

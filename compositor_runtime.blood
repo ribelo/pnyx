@@ -22,6 +22,8 @@ pub struct RuntimeConfig {
 priv const DESKTOP: OutputId = OutputId { raw: 1 }
 priv const HOST_TOKEN_BASE: u64 = 0x7600_0000_0000_0000
 priv const HOST_TOKEN_LIMIT: u64 = 0x7600_0000_0000_1000
+/// What a wheel scrolls per notch: libinput counts 15 degrees.
+priv const WHEEL_NOTCH: f64 = 15.0
 priv const HUMAN: bwl.WorldId = bwl.WorldId { raw: 1 }
 
 priv struct LiveWindow {
@@ -46,6 +48,18 @@ priv struct LiveWindow {
     priv rect: PixelRect
     priv info: WindowMatchInfo = WindowMatchInfo {}
     priv blocked: Vec<BlockOut> = []
+    /// What the rules and the tag actions made of it.
+    priv tags: Vec<str> = []
+    /// Tag set by the client through xdg-toplevel-tag-v1.
+    priv proto_tag: Option<str> = .None
+    priv pins: Vec<TagPin> = []
+    /// What the rules said last. Only a change of it moves the window.
+    priv rule_float: bool = false
+    priv rule_pin: bool = false
+    /// It opened with open_focused = false and has not been activated since.
+    priv quiet: bool = false
+    /// The keyboard layout that was in use here.
+    priv xkb_group: u32 = 0
     priv damage_seq: u64 = 0
     priv damage_at: u64 = 0
     priv history: Vec<DamageRecord> = []
@@ -58,12 +72,16 @@ priv struct LiveWindow {
 @derive(Copy)
 priv struct PointerPos { priv x: f64 = 0.0, priv y: f64 = 0.0 }
 
+/// A move, or with `edges` a resize, that follows the pointer.
 @derive(Copy)
 priv struct Drag {
     priv id: WinId
+    priv output: OutputId
     priv initial: PixelRect
     priv pos: PointerPos
     priv edges: u32
+    /// The button that ends it. A client that asked for it does not say: 0 is any.
+    priv button: u32 = 0
 }
 
 priv struct PendingHook { priv path: str, priv name: str, priv payload: str }
@@ -159,10 +177,23 @@ pub linear struct BleedRuntime {
     priv overview: bool = false
     priv windows: Vec<LiveWindow> = []
     priv focus: Option<WinId> = .None
+    /// The desk at the last reflow, to notice what the Human left.
+    priv visited: DeskVisit = DeskVisit {}
     priv agents: AgentWmState = AgentWmState {}
     priv pointer: PointerPos = PointerPos {}
     priv pointer_host: Option<OutputId> = .None
+    /// Where the pointer was before the event at hand.
+    priv pointer_last: PointerPos = PointerPos {}
+    /// Scrolled by a bound wheel and short of a notch.
+    priv wheel: PointerPos = PointerPos {}
+    /// Buttons whose press went on to a client or a prompt. So does their release.
+    priv buttons: Vec<u32> = []
     priv drag: Option<Drag> = .None
+    /// The desk before the drag, for undo.
+    priv drag_desk: Option<DeskSnapshot> = .None
+    /// The modifiers of the keyboard, and the layout group the Human seat was told.
+    priv seat_mods: bwl.ModifierState = bwl.ModifierState { depressed: 0, latched: 0, locked: 0, group: 0 }
+    priv seat_group: u32 = 0
     priv mods: ModMask = ModMask {}
     priv events: ControlRing = ControlRing {}
     priv releases: Vec<(bwl.SurfaceId, u32, i32, u64)> = []
@@ -227,6 +258,9 @@ priv fn BleedRuntime.is_float(r: BleedRuntime, id: WinId) -> bool {
 priv fn apply_layout_config(mut layout: LayoutState, config: LayoutConfig) fails { LayoutError } {
     layout.pseudo_width = config.default_pseudotile_width
     layout.pseudo_height = config.default_pseudotile_height
+    layout.settings.width_presets = config.column_width_presets.clone()
+    layout.settings.height_presets = config.window_height_presets.clone()
+    layout.settings.back_and_forth = config.workspace_back_and_forth
     for i in 0..layout.outputs.len() {
         let output = layout.outputs[i].id
         let previous = layout.outputs[i].default_layout
@@ -241,7 +275,7 @@ priv fn apply_layout_config(mut layout: LayoutState, config: LayoutConfig) fails
             while layout.outputs[i].workspaces.len() > count {
                 let last = layout.outputs[i].workspaces.len() - 1
                 let ws: view WorkspaceState = layout.outputs[i].workspaces[last]
-                if !ws.columns.is_empty() || is_lent(layout, ws.id) || !ws.layout.uses(config.default_layout) && !ws.layout.uses(previous) { break }
+                if !ws.columns.is_empty() || is_lent(layout, ws.id) || kept_name(layout, ws) || !ws.layout.uses(config.default_layout) && !ws.layout.uses(previous) { break }
                 let _ = layout.outputs[i].workspaces.try_pop()
                 layout.outputs[i].active_workspace = std.num.min(layout.outputs[i].active_workspace, last - 1)
             }
@@ -340,10 +374,14 @@ priv fn reflow(mut r: BleedRuntime, batch_ms: Option<u32> = .None) needs { bwl.S
         if w.world != 1 { continue }
         let fullscreen = false
         if find_window(r.layout, w.id) is .Some(p) {
-            fullscreen = r.layout.outputs[p.output].workspaces[p.workspace].columns[p.column].windows[p.slot].fullscreen
+            let win: view TiledWindowState = r.layout.outputs[p.output].workspaces[p.workspace].columns[p.column].windows[p.slot]
+            fullscreen = win.fullscreen || win.tile.windowed_fullscreen
         }
         r.c.set_window_states(surface_of(w.id), bwl.WindowStates { activated: focused == .Some(w.id), fullscreen }) ?? ()
     }
+    let visit = desk_visit(r.layout, focused)
+    note_visit(mut r.layout, r.visited, focused)
+    r.visited = move visit
     if focused != r.focus {
         release_signals(mut r.keys, .None)
         flush_router(mut r)
@@ -374,25 +412,60 @@ priv fn BleedRuntime.select_window(mut r: BleedRuntime, id: WinId) needs { bwl.S
     reflow(mut r)?
 }
 
-// Width and destination are map-time defaults. Reapply persistent properties
-// only on a change of match, leaving manual placement alone otherwise.
-priv fn rule_properties(rules: Vec<WindowRule>, info: WindowMatchInfo) -> (bool, bool, Vec<BlockOut>) {
-    let floating = false
-    let pinned = false
-    let blocked: Vec<BlockOut> = []
+/// What the matching rules say together. The first three hold for as long as the
+/// rules match, the others only for the moment the window maps.
+priv struct RuleOutcome {
+    priv floating: bool = false
+    priv pinned: bool = false
+    priv blocked: Vec<BlockOut> = []
+    priv open_floating: Option<bool> = .None
+    priv open_focused: Option<bool> = .None
+    priv width: Option<ColumnWidthSpec> = .None
+    priv height: Option<u32> = .None
+    priv x: Option<i32> = .None
+    priv y: Option<i32> = .None
+}
+
+priv fn rule_outcome(rules: Vec<WindowRule>, info: WindowMatchInfo) -> RuleOutcome {
+    let out = RuleOutcome {}
     for rule in rules {
         if !rule.matcher.matches(info) { continue }
-        floating = floating || rule.floating || rule.pinned
-        pinned = pinned || rule.pinned
-        for k in rule.block_out { if !blocked.contains(k) { blocked.push(k) } }
+        out.floating = out.floating || rule.floating || rule.pinned
+        out.pinned = out.pinned || rule.pinned
+        for k in rule.block_out { if !out.blocked.contains(k) { out.blocked.push(k) } }
+        if rule.open_floating.is_some() { out.open_floating = rule.open_floating }
+        if rule.open_focused.is_some() { out.open_focused = rule.open_focused }
+        if rule.default_width.is_some() { out.width = rule.default_width }
+        if rule.default_height.is_some() { out.height = rule.default_height }
+        if rule.default_float_x.is_some() { out.x = rule.default_float_x }
+        if rule.default_float_y.is_some() { out.y = rule.default_float_y }
     }
-    (floating, pinned, blocked)
+    out
 }
+
+/// Only a floating window can be pinned.
+priv fn opens_floating(rule: RuleOutcome) -> bool { rule.pinned || (rule.open_floating ?? rule.floating) }
 
 /// Where a window with a floating rule opens: the middle half of the output.
 priv fn rule_float(o: OutputState, win_id: WinId, pinned: bool) -> FloatingWindow {
     FloatingWindow { win_id, output_id: o.id, workspace_id: if pinned { .None } else { .Some(o.workspaces[o.active_workspace].id) }, pinned,
         rect: PixelRect { x: (o.width / 4).to_i32(), y: (o.height / 4).to_i32(), w: std.num.max(1, o.width / 2), h: std.num.max(1, o.height / 2) } }
+}
+
+/// The same with the size and place the rules ask for, centred where they do not
+/// say and never outside the output.
+priv fn open_float(o: OutputState, win_id: WinId, rule: RuleOutcome) -> FloatingWindow {
+    let f = rule_float(o, win_id, rule.pinned)
+    let w = match rule.width {
+        .Some(.FixedPx { px }) => px.to_u32(),
+        .Some(.Proportion { ratio }) => (o.width.to_f64() * ratio.to_f64()).to_u32(),
+        .None => f.rect.w,
+    }
+    let h = rule.height ?? f.rect.h
+    w = std.num.clamp(w, 1u32, o.width)
+    h = std.num.clamp(h, 1u32, o.height)
+    f.rect = slide_inside(PixelRect { x: rule.x ?? ((o.width - w) / 2).to_i32(), y: rule.y ?? ((o.height - h) / 2).to_i32(), w, h }, o)
+    f
 }
 
 /// The output that shows a window of the Human World, tiled or floating.
@@ -426,10 +499,14 @@ priv fn sync_block_out(mut r: BleedRuntime, id: WinId) {
     sync_columns(mut r.layout.outputs[p.output], p.workspace)
 }
 
-priv fn refresh_rules(mut r: BleedRuntime, surface: bwl.SurfaceId, title: Option<str>, app: Option<str>, token: Option<str> = .None) needs { bwl.SocketIo } {
+/// Reapplies the rules to a window. Floating and pinned act only on a change of
+/// what the rules say, leaving manual placement alone otherwise, and not at all
+/// without `place`.
+priv fn refresh_rules(mut r: BleedRuntime, surface: bwl.SurfaceId, title: Option<str>, app: Option<str>, token: Option<str> = .None, place: bool = true) needs { bwl.SocketIo } {
     let id = WinId { raw: surface.raw }
     let .Some(i) = r.windows.find_index({ w => w.id == id }) else { return }
-    let (was_float, was_pinned, _) = rule_properties(r.config.window_rules, r.windows[i].info)
+    let was_float = r.windows[i].rule_float
+    let was_pinned = r.windows[i].rule_pin
     let info = r.windows[i].info.clone()
     if title is .Some(value) { info.title = value.clone() }
     if app is .Some(value) { info.app_id = value.clone() }
@@ -437,14 +514,23 @@ priv fn refresh_rules(mut r: BleedRuntime, surface: bwl.SurfaceId, title: Option
     let world = r.windows[i].world
     if world != 1 { info.output_name = "AGENT-${world - 1}" }
     else if human_output_name(r, id) is .Some(name) { info.output_name = name.clone() }
-    let (floating, pinned, blocked) = rule_properties(r.config.window_rules, info)
-    if world != 1 && r.windows[i].blocked != blocked {
+    info.is_floating = world == 1 && r.is_float(id)
+    info.is_window_cast_target = stage_ids(r, r.stage).contains(id)
+    info.tags = if r.windows[i].proto_tag is .Some(t) { [t.clone()] } else { [] }
+    info.tags = rule_tags(r.config.window_rules, info, r.windows[i].pins)
+    let rule = rule_outcome(r.config.window_rules, info)
+    let (floating, pinned) = (rule.floating, rule.pinned)
+    if world != 1 && r.windows[i].blocked != rule.blocked {
         for d in mut r.dvrs { if d.capture.ring.world_id == world { d.purge = true } }
     }
-    r.windows[i].blocked = move blocked
+    r.windows[i].rule_float = floating
+    r.windows[i].rule_pin = pinned
+    r.windows[i].blocked = rule.blocked.clone()
+    r.windows[i].tags = info.tags.clone()
     r.windows[i].info = move info
     r.dirty = true
     if world != 1 { return }
+    if !place { sync_block_out(mut r, id); return }
     let toggle = (was_float != floating || (token.is_some() && floating)) && floating != r.floats.windows.any({ f => f.win_id == id })
     if toggle {
         r.toggle_float(id) ?? ()
@@ -454,6 +540,40 @@ priv fn refresh_rules(mut r: BleedRuntime, surface: bwl.SurfaceId, title: Option
         reflow(mut r) ?? ()
     }
     sync_block_out(mut r, id)
+    if r.windows.any({ w => w.id == id && w.info.is_floating != r.is_float(id) }) { refresh_rules(mut r, surface, .None, .None, .None, false) }
+}
+
+/// Rules also match on what a window is at the moment: floating, or cast on
+/// Stage. Such a rule never moves the window, or it could undo its own match.
+priv fn sync_rule_state(mut r: BleedRuntime) needs { bwl.SocketIo } {
+    let cast = stage_ids(r, r.stage)
+    let stale = [w.id for w in r.windows if w.info.is_window_cast_target != cast.contains(w.id) || (w.world == 1 && w.info.is_floating != r.is_float(w.id))]
+    for id in stale { refresh_rules(mut r, surface_of(id), .None, .None, .None, false) }
+}
+
+/// Whether the tag was not already so.
+priv fn pin_tag(mut r: BleedRuntime, id: WinId, action: BleedAction) -> bool needs { bwl.SocketIo } {
+    let .Some(i) = r.windows.find_index({ w => w.id == id }) else { return false }
+    let .Some(pin) = tag_pin(r.windows[i], action) else { return false }
+    let changed = r.windows[i].tags.contains(pin.name) != pin.on
+    r.windows[i].pins.retain { p => p.name != pin.name }
+    r.windows[i].pins.push(move pin)
+    refresh_rules(mut r, surface_of(id), .None, .None)
+    changed
+}
+
+priv fn tag_pin(w: LiveWindow, action: BleedAction) -> Option<TagPin> {
+    match action {
+        .TagAdd { tag } => .Some(TagPin { name: tag.clone(), on: true }),
+        .TagRemove { tag } => .Some(TagPin { name: tag.clone(), on: false }),
+        .TagToggle { tag } => .Some(TagPin { name: tag.clone(), on: !w.tags.contains(tag) }),
+        _ => .None,
+    }
+}
+
+priv fn window_group(r: BleedRuntime, id: WinId) -> u32 {
+    for w in r.windows { if w.id == id { return w.xkb_group } }
+    r.seat_mods.group
 }
 
 priv fn BleedRuntime.map_surface(mut r: BleedRuntime, surface: bwl.SurfaceId, client: bwl.ClientId, app_id: str, title: str)
@@ -466,17 +586,22 @@ priv fn BleedRuntime.map_surface(mut r: BleedRuntime, surface: bwl.SurfaceId, cl
     let token = if reservation is .Some(slot) { slot.token.clone() } else { "" }
     let opener: Option<WinId> = if reservation is .Some(slot) { slot.opener } else { .None }
     let info = WindowMatchInfo { app_id: app_id.clone(), title: title.clone(), spawn_token: token, output_name: if home == HUMAN { r.layout.outputs[oi].name.clone() } else { "AGENT-${home.raw - 1}" } }
-    let (floating, pinned, blocked) = rule_properties(r.config.window_rules, info)
+    let proto_tag: Option<str> = if r.c.window_snapshot(surface) is .Some(snap) { snap.toplevel_tag.clone() } else { .None }
+    if proto_tag is .Some(t) { info.tags = [t.clone()] }
+    info.tags = rule_tags(r.config.window_rules, info)
+    let rule = rule_outcome(r.config.window_rules, info)
     let rect = PixelRect { x: 0, y: 0, w: 0, h: 0 }
+    let before = r.focus
     if home == HUMAN {
-        if floating {
-            r.floats.add_floating(r.layout, rule_float(r.layout.outputs[oi], id, pinned))?
+        if opens_floating(rule) {
+            r.floats.add_floating(r.layout, open_float(r.layout.outputs[oi], id, rule))?
         } else {
             let _ = r.layout.map_window_with_rules(home_output(r.layout), id, info, r.config.window_rules, .Proportion { ratio: 0.5 })?
             if reservation is .Some(slot) { place_slot(mut r.layout, id, slot)? }
             if r.config.layout.window_swallow && opener is .Some(parent) && find_window(r.layout, parent).is_some() {
                 r.layout.swallow_window(parent, id) ?? ()
             }
+            if rule.height is .Some(px) { r.layout.set_window_height(id, .FixedPx { px: layout_px(px.to_i64()) }) ?? () }
         }
     } else {
         rect = PixelRect { x: 0, y: 0, w: 1280, h: 800 }
@@ -487,10 +612,13 @@ priv fn BleedRuntime.map_surface(mut r: BleedRuntime, surface: bwl.SurfaceId, cl
     let pins = lease_pinned_windows(r.leases)
     for ask in r.agents.queue.pending { if ask.request.win_id is .Some(pin) { pins.push(pin) } }
     let handle = allocate_handle(mut r.handles, id, pins)
-    r.windows.push(LiveWindow { id, world: home.raw, rect, blocked, info, handle, client, damage_at: r.now })
+    let quiet = home == HUMAN && rule.open_focused == .Some(false) && before.is_some()
+    r.windows.push(LiveWindow { id, world: home.raw, rect, blocked: rule.blocked.clone(), tags: info.tags.clone(), proto_tag, info, handle, client, damage_at: r.now,
+        rule_float: rule.floating, rule_pin: rule.pinned, quiet, xkb_group: r.seat_mods.group })
     lifecycle_mark(mut r,home.raw,.Map,id)
     record_event(mut r, .WindowMapped { win_id: id.raw, world_id: home.raw, app_id: app_id.clone() })
-    if home == HUMAN { r.select_window(id)? }
+    if home == HUMAN { r.select_window(if quiet { before ?? id } else { id })? }
+    sync_rule_state(mut r)
 }
 
 priv fn BleedRuntime.unmap_surface(mut r: BleedRuntime, surface: bwl.SurfaceId, client: bwl.ClientId) needs { Renderer, BleedVk, bwl.SocketIo } {
@@ -501,6 +629,7 @@ priv fn BleedRuntime.unmap_surface(mut r: BleedRuntime, surface: bwl.SurfaceId, 
     bleed_out(mut r,r.windows[i].clone())
     if buffer != 0 && buffer < GPU_BASE { retire_texture(mut r.renderer, buffer) ?? () }
     if r.resize.members.any({ m => m.id == id }) { release_resize(mut r) }
+    if r.drag is .Some(drag) && drag.id == id { end_drag(mut r) }
     end_window_lease(mut r, id, .TargetGone)
     forget_stage_window(mut r,id)
     retire_handle(mut r.handles, id)
@@ -618,6 +747,7 @@ priv fn runtime_desk(mut r: BleedRuntime, action: BleedAction, dry_run: bool) ->
     if !dry_run && result.changed {
         r.layout = move desk.layout
         r.floats = move desk.floats
+        r.visited = desk_visit(r.layout, desk.focus)
         for w in r.windows {
             if find_window(r.layout, w.id) is .Some(p) && r.layout.outputs[p.output].workspaces[p.workspace].columns[p.column].windows[p.slot].win_id == w.id {
                 r.layout.outputs[p.output].workspaces[p.workspace].columns[p.column].windows[p.slot].block_out = w.blocked.clone()
@@ -625,6 +755,7 @@ priv fn runtime_desk(mut r: BleedRuntime, action: BleedAction, dry_run: bool) ->
         }
         for o in mut r.layout.outputs { refresh_output(mut o) }
         reflow(mut r) ?? ()
+        sync_rule_state(mut r)
     }
     result
 }
@@ -713,6 +844,9 @@ priv fn runtime_action(mut r: BleedRuntime, action: BleedAction, dry_run: bool, 
     if outcome.error is .Some(e) { fail .BackendFailed { detail: "$e" } }
     result.changed = result.changed || leasing || bleeding || stage != r.stage || changed || outcome.changed || result.overview != r.overview || result.zoom != r.factor
     preview_tiles(mut result, outcome.desk)
+    if r.windows.find({ w => outcome.desk.focus == .Some(w.id) }) is .Some(w) {
+        for step in steps { if tag_pin(w, step) is .Some(pin) && w.tags.contains(pin.name) != pin.on { result.changed = true } }
+    }
     let mode = r.keys.active_submap.clone()
     let takeover: Option<bool> = .None
     for step in steps {
@@ -730,6 +864,7 @@ priv fn runtime_action(mut r: BleedRuntime, action: BleedAction, dry_run: bool, 
     if mode != r.keys.active_submap { result.changed = true }
     if dry_run { return result }
     set_stage(mut r,move stage)
+    sync_rule_state(mut r)
     r.film = film
     r.film_hidden = hidden
     if changed {
@@ -779,6 +914,7 @@ priv fn runtime_action(mut r: BleedRuntime, action: BleedAction, dry_run: bool, 
             .LeaseUpdate { lease_id, partial } => update_lease(mut r, lease_id, partial)?,
             .LeaseCommit { lease_id, text } => result.lease_commits.push(commit_lease(mut r, lease_id, text)?),
             .LeaseAbort { lease_id } => abort_lease(mut r, lease_id)?,
+            .TagAdd { .. } | .TagRemove { .. } | .TagToggle { .. } => if r.focus is .Some(id) { let _ = pin_tag(mut r, id, step) },
             .CloseWindow => if r.focus is .Some(id) { r.c.close_window(surface_of(id)) ?? () },
             .ResolvePermission { decision } => if !r.keys.locked { let _ = resolve_front(mut r.agents.queue, decision); r.dirty = true },
             .Release if r.agents.portal_takeover.is_some() => release_portal(mut r),
@@ -832,6 +968,7 @@ priv fn contains_point(rect: PixelRect, pos: PointerPos) -> bool {
 }
 
 priv fn BleedRuntime.drag_to(mut r: BleedRuntime, drag: Drag) needs { bwl.SocketIo } {
+    if !r.is_float(drag.id) { r.drag_tile(drag); return }
     let dx = (r.pointer.x - drag.pos.x).round().to_i64()
     let dy = (r.pointer.y - drag.pos.y).round().to_i64()
     let rect = drag.initial
@@ -846,15 +983,233 @@ priv fn BleedRuntime.drag_to(mut r: BleedRuntime, drag: Drag) needs { bwl.Socket
         if drag.edges & 4 != 0 { rect.x = layout_px(rect.x.to_i64() + w - rect.w.to_i64()) }
         if drag.edges & 1 != 0 { rect.y = layout_px(rect.y.to_i64() + h - rect.h.to_i64()) }
     }
-    for w in mut r.floats.windows { if w.win_id == drag.id { w.rect = rect } }
+    // The rectangle is local to the output it started on. The pointer may have left it.
+    let output = if drag.edges == 0 { pointer_output(r.layout, r.pointer) ?? drag.output } else { drag.output }
+    rect.x = layout_px(rect.x.to_i64() + output_origin(r.layout, drag.output).to_i64() - output_origin(r.layout, output).to_i64())
+    let workspace = output_workspace(r.layout, output)
+    let crossed = false
+    for w in mut r.floats.windows {
+        if w.win_id != drag.id { continue }
+        w.rect = rect
+        if drag.edges != 0 || w.output_id == output { continue }
+        w.output_id = output
+        if !w.pinned { w.workspace_id = .Some(workspace) }
+        crossed = true
+    }
+    if crossed {
+        r.layout.focus_output(output) ?? ()
+        r.floats.focus_floating(r.layout, drag.id, workspace) ?? ()
+    }
     reflow(mut r) ?? ()
 }
 
+/// A tile follows the pointer by changing places: with the next column once the
+/// pointer is past its middle, or with the tile under the pointer. It does so on
+/// a motion only, so what the change itself brings under the pointer starts nothing.
+pub fn BleedRuntime.drag_tile(mut r: BleedRuntime, drag: Drag) needs { bwl.SocketIo } {
+    if r.focus != .Some(drag.id) || find_window(r.layout, drag.id).is_none() { end_drag(mut r); return }
+    let p = window_path(r.layout, drag.id) ?? return
+    let output = r.layout.outputs[p.output].id
+    let horizontal = r.layout.outputs[p.output].axis == .Horizontal
+    let scrolls = r.layout.outputs[p.output].workspaces[p.workspace].layout.uses(.Scrolling)
+    let (dx, dy) = (r.pointer.x - drag.pos.x, r.pointer.y - drag.pos.y)
+    if drag.edges != 0 {
+        let gain_x = if drag.edges & 4 != 0 { -dx } else { dx }
+        let gain_y = if drag.edges & 1 != 0 { -dy } else { dy }
+        if scrolls {
+            let size = if horizontal { drag.initial.w.to_f64() + gain_x } else { drag.initial.h.to_f64() + gain_y }
+            let share = length_share(r.layout.outputs[p.output], true, .FixedPx { px: std.num.clamp(size, 1.0, 65535.0).to_i32() })
+            r.layout.layout_op(.SetColumnWidth { spec: .Proportion { ratio: std.num.clamp(share, 0.05f32, 1.0f32) }, restore: .None }) ?? ()
+        } else {
+            let o: view OutputState = r.layout.outputs[p.output]
+            let (dw, dh) = ((gain_x / o.width.to_f64()).to_f32(), (gain_y / o.height.to_f64()).to_f32())
+            r.layout.resize_focused(dw, dh) ?? ()
+            r.drag = .Some(Drag { pos: r.pointer, ..drag })
+        }
+        return reflow(mut r) ?? ()
+    }
+    let under = pointer_output(r.layout, r.pointer) ?? output
+    if under != output {
+        r.layout.move_column_to_output(drag.id, under) ?? ()
+        return reflow(mut r) ?? ()
+    }
+    let local = PointerPos { x: r.pointer.x - output_origin(r.layout, output).to_f64(), y: r.pointer.y }
+    if scrolls {
+        let at = if horizontal { local.x } else { local.y }
+        if column_middle(r, p, true) is .Some(middle) && at > middle { r.layout.swap_column(drag.id, true) ?? () }
+        else if column_middle(r, p, false) is .Some(middle) && at < middle { r.layout.swap_column(drag.id, false) ?? () }
+        else { return }
+    } else {
+        let ids = [t.active_window() ?? drag.id for t in r.layout.outputs[p.output].workspaces[p.workspace].layout.tiles() if !t.minimized]
+        let .Some(w) = r.windows.find({ w => w.id != drag.id && ids.contains(w.id) && contains_point(w.rect, local) }) else { return }
+        r.layout.swap_windows(drag.id, w.id) ?? ()
+    }
+    reflow(mut r) ?? ()
+}
+
+/// The middle of the column beside this one, along the strip and where it comes to rest.
+priv fn column_middle(r: BleedRuntime, p: WindowPath, forward: bool) -> Option<f64> {
+    let o: view OutputState = r.layout.outputs[p.output]
+    let ws: view WorkspaceState = o.workspaces[p.workspace]
+    if !forward && p.column == 0 || forward && p.column + 1 >= ws.columns.len() { return .None }
+    let col: view ColumnState = ws.columns[if forward { p.column + 1 } else { p.column - 1 }]
+    let id = col.windows[col.focused_slot].win_id
+    let .Some(w) = r.windows.find({ w => w.id == id }) else { return .None }
+    .Some(if o.axis is .Horizontal { w.rect.x.to_f64() + w.rect.w.to_f64() / 2.0 } else { w.rect.y.to_f64() + w.rect.h.to_f64() / 2.0 })
+}
+
+priv fn start_drag(mut r: BleedRuntime, id: WinId, edges: u32, button: u32) {
+    let .Some(output) = human_output(r, id) else { return }
+    let .Some(w) = r.windows.find({ w => w.id == id }) else { return }
+    let initial = w.rect
+    for f in r.floats.windows { if f.win_id == id { initial = f.rect } }
+    r.drag_desk = .Some(DeskSnapshot { layout: r.layout.clone(), floats: r.floats.clone(), focus: r.focus })
+    r.drag = .Some(Drag { id, output, initial, pos: r.pointer, edges, button })
+}
+
+/// However it ends, one undo takes all of it back.
+priv fn end_drag(mut r: BleedRuntime) {
+    r.drag = .None
+    let .Some(start) = std.mem.replace(mut r.drag_desk, .None) else { return }
+    record_desk_group(mut r.undo, start, DeskSnapshot { layout: r.layout.clone(), floats: r.floats.clone(), focus: r.focus })
+}
+
+/// Super with the left button moves the window under the pointer, with the right
+/// one it resizes it from the nearest corner. A bind for the same chord comes first.
+priv fn grab_window(mut r: BleedRuntime, button: u32) -> bool needs { bwl.SocketIo } {
+    if r.keys.locked || r.keys.inhibited || r.overview || r.mods.bits != MOD_SUPER || (button != 272 && button != 273) { return false }
+    let .Some((id, rect)) = window_at(r, r.pointer) else { return false }
+    if !(r.windows.any { w => w.id == id && w.world == 1 }) { return false }
+    if find_window(r.layout, id) is .Some(p) && r.layout.outputs[p.output].workspaces[p.workspace].columns[p.column].windows[p.slot].fullscreen { return false }
+    if (try r.select_window(id)).is_err() { return false }
+    let edges: u32 = 0
+    if button == 273 {
+        edges = if r.pointer.x < rect.x.to_f64() + rect.w.to_f64() / 2.0 { 4 } else { 8 }
+        edges = edges | (if r.pointer.y < rect.y.to_f64() + rect.h.to_f64() / 2.0 { 1u32 } else { 2u32 })
+    }
+    start_drag(mut r, id, edges, button)
+    true
+}
+
+/// The topmost window at a point of the desktop, and where it was drawn last.
+priv fn window_at(r: BleedRuntime, pos: PointerPos) -> Option<(WinId, PixelRect)> {
+    let found: Option<(WinId, PixelRect)> = .None
+    let under = pointer_output(r.layout, pos)
+    for (id, rect, output) in r.hits { if under == .Some(output) && contains_point(rect, pos) { found = .Some((id, rect)) } }
+    found
+}
+
+/// Before a key, button or wheel is matched.
+priv fn ready_keys(mut r: BleedRuntime) {
+    r.keys.now_ms = r.now / 1_000_000
+    r.keys.inhibited = false
+    if !r.keys.locked && agent_keyboard(r) is .Some(id) { r.keys.inhibited = r.c.shortcuts_inhibited(surface_of(id)) }
+}
+
+priv fn run_outcome(mut r: BleedRuntime, outcome: KeyMatchOutcome) needs { bwl.SocketIo, bwl.ScmSys, std.sys.Env, std.sys.Process, BleedHw } {
+    flush_router(mut r)
+    let extra = std.mem.take(mut r.keys.passthrough)
+    bound_steps(mut r, move extra, true)
+    if outcome is .Consumed { actions, .. } { r.dirty = true; bound_steps(mut r, actions.clone(), true) }
+}
+
+/// Matches a button of the Human's mouse. Whether it goes on to what is under the pointer.
+priv fn pointer_button(mut r: BleedRuntime, button: u32, pressed: bool) -> bool
+    needs { bwl.SocketIo, bwl.ScmSys, std.sys.Env, std.sys.Process, BleedHw } {
+    if pressed && r.drag.is_some() { return false }
+    // A prompt hears every click, whatever is bound.
+    if pressed && hud_at(r, r.pointer).is_some() { r.buttons.push(button); return true }
+    ready_keys(mut r)
+    let outcome = press_button(mut r.keys, r.config, r.mods, button, pressed)
+    run_outcome(mut r, outcome)
+    if !pressed {
+        let owed = r.buttons.contains(button)
+        r.buttons.retain { b => b != button }
+        return owed || (r.drag is .Some(drag) && (drag.button == 0 || drag.button == button))
+    }
+    if !(outcome is .PassToClient) || grab_window(mut r, button) { return false }
+    r.buttons.push(button)
+    true
+}
+
+/// Matches one axis of a scroll. Whether a bind took it. Fractions of a notch add
+/// up while the wheel keeps its direction.
+priv fn pointer_wheel(mut r: BleedRuntime, delta: f64, vertical: bool) -> bool
+    needs { bwl.SocketIo, bwl.ScmSys, std.sys.Env, std.sys.Process, BleedHw } {
+    if delta == 0.0 { return false }
+    ready_keys(mut r)
+    let dx = if vertical { 0.0f64 } else { delta }
+    let dy = if vertical { delta } else { 0.0f64 }
+    // Try it on a copy: a part of a notch must not reach the client either.
+    let probe = r.keys.clone()
+    let taken = !(turn_wheel(mut probe, r.config, r.mods, dx, dy) is .PassToClient)
+    let sum = if vertical { r.wheel.y } else { r.wheel.x }
+    if sum * delta < 0.0 { sum = 0.0 }
+    if taken || !probe.passthrough.is_empty() { sum = std.num.clamp(sum + delta, -8.0 * WHEEL_NOTCH, 8.0 * WHEEL_NOTCH) } else { sum = 0.0 }
+    while sum.abs() >= WHEEL_NOTCH {
+        sum -= if sum < 0.0 { -WHEEL_NOTCH } else { WHEEL_NOTCH }
+        let outcome = turn_wheel(mut r.keys, r.config, r.mods, dx, dy)
+        run_outcome(mut r, outcome)
+    }
+    if vertical { r.wheel.y = sum } else { r.wheel.x = sum }
+    taken
+}
+
+/// An event of the Human's own pointer, with the binds and grabs that a request
+/// over the control socket does not go through.
+priv fn human_pointer(mut r: BleedRuntime, event: bwl.ClientEvent)
+    needs { bwl.SocketIo, bwl.ScmSys, std.sys.Env, std.sys.Process, BleedHw } fails { bwl.CompositorError } {
+    match event {
+        .PointerButton { button, pressed, .. } => if !pointer_button(mut r, button, pressed) { return },
+        .PointerScroll { time_ms, dx, dy } => {
+            let none = bwl.Fixed { raw: 0 }
+            let x = if pointer_wheel(mut r, dx.to_f64(), false) { none } else { dx }
+            let y = if pointer_wheel(mut r, dy.to_f64(), true) { none } else { dy }
+            if x == none && y == none && (dx != none || dy != none) { return }
+            return pointer_event(mut r, .PointerScroll { time_ms, dx: x, dy: y })?
+        }
+        _ => (),
+    }
+    pointer_event(mut r, event)?
+}
+
+/// The keyboard moved the focus: the pointer goes with it.
+priv fn warp_pointer(mut r: BleedRuntime) needs { bwl.SocketIo } {
+    if !r.config.input.warp_mouse_to_focus || r.keys.locked || r.overview || r.drag.is_some() || !r.buttons.is_empty() { return }
+    let .Some(id) = r.focus else { return }
+    let .Some(w) = r.windows.find({ w => w.id == id }) else { return }
+    let rect = PixelRect { x: w.rect.x.saturating_add(target_origin(r, id)), ..w.rect }
+    if rect.w == 0 || rect.h == 0 { return }
+    r.pointer = PointerPos { x: rect.x.to_f64() + rect.w.to_f64() / 2.0, y: rect.y.to_f64() + rect.h.to_f64() / 2.0 }
+    r.pointer_last = r.pointer
+    r.dirty = true
+    let .Some((x, y)) = surface_point(r, id, rect) else { return }
+    let time = runtime_ms(r)
+    r.c.inject_pointer_move(surface_of(id), time, x, y) ?? ()
+}
+
+/// The pointer as the client of a window drawn at `rect` counts it.
+priv fn surface_point(r: BleedRuntime, id: WinId, rect: PixelRect) -> Option<(bwl.Fixed, bwl.Fixed)> {
+    let .Some(win) = r.c.window_snapshot(surface_of(id)) else { return .None }
+    .Some((bwl.Fixed.from_f64((r.pointer.x - rect.x.to_f64()) * win.width.to_f64() / rect.w.to_f64()),
+        bwl.Fixed.from_f64((r.pointer.y - rect.y.to_f64()) * win.height.to_f64() / rect.h.to_f64())))
+}
+
 priv fn pointer_event(mut r: BleedRuntime, event: bwl.ClientEvent) needs { bwl.SocketIo, bwl.ScmSys } fails { bwl.CompositorError } {
+    defer { r.pointer_last = r.pointer }
+    aim_pointer(mut r, event)?
+}
+
+priv fn aim_pointer(mut r: BleedRuntime, event: bwl.ClientEvent) needs { bwl.SocketIo, bwl.ScmSys } fails { bwl.CompositorError } {
     let pos = r.pointer
     if r.drag is .Some(drag) {
-        if event is .PointerButton { pressed: false, .. } { r.drag = .None }
-        else { r.drag_to(drag); return }
+        match event {
+            .PointerButton { pressed: false, button, .. } => if drag.button == 0 || drag.button == button {
+                end_drag(mut r)
+                if drag.button != 0 { return }
+            }
+            _ => { r.drag_to(drag); return }
+        }
     }
     if r.config.agents.enabled && agent_pointer(mut r, event)? { return }
     if hud_at(r, pos).is_some() {
@@ -865,9 +1220,8 @@ priv fn pointer_event(mut r: BleedRuntime, event: bwl.ClientEvent) needs { bwl.S
         return
     }
     let time = runtime_ms(r)
-    let which: Option<(WinId, PixelRect)> = .None
+    let which = window_at(r, pos)
     let under_pointer = pointer_output(r.layout, pos)
-    for (id, rect, output) in r.hits { if under_pointer == .Some(output) && contains_point(rect, pos) { which = .Some((id, rect)) } }
     if shell_pointer(mut r, event, which.is_some(), time)? { return }
     let .Some((id, rect)) = which else {
         if !r.keys.locked && event is .PointerButton { pressed: true, .. } && under_pointer is .Some(output) {
@@ -878,9 +1232,7 @@ priv fn pointer_event(mut r: BleedRuntime, event: bwl.ClientEvent) needs { bwl.S
     }
     if r.config.agents.enabled && r.windows.any({ w => w.id == id && w.world != 1 }) { return }
     let surface = surface_of(id)
-    let .Some(win) = r.c.window_snapshot(surface) else { return }
-    let x = bwl.Fixed.from_f64((pos.x - rect.x.to_f64()) * win.width.to_f64() / rect.w.to_f64())
-    let y = bwl.Fixed.from_f64((pos.y - rect.y.to_f64()) * win.height.to_f64() / rect.h.to_f64())
+    let .Some((x, y)) = surface_point(r, id, rect) else { return }
     match event {
         .PointerButton { button, pressed, .. } => {
             if pressed {
@@ -890,7 +1242,15 @@ priv fn pointer_event(mut r: BleedRuntime, event: bwl.ClientEvent) needs { bwl.S
             r.c.inject_pointer_button(surface, time, button, pressed, x, y)?
         }
         .PointerScroll { dx, dy, .. } => r.c.inject_pointer_scroll(surface, time, dx, dy, x, y)?
-        _ => r.c.inject_pointer_move(surface, time, x, y)?,
+        _ => {
+            // The pointer has to cross into the window. One that slides under it,
+            // as when a focus change scrolls the strip, does not take the focus.
+            let entered = !(window_at(r, r.pointer_last) is .Some((last, _)) && last == id)
+            if entered && r.config.input.focus_follows_mouse && r.focus != .Some(id) && !r.keys.locked && !r.overview && r.buttons.is_empty() {
+                r.select_window(id) ?? ()
+            }
+            r.c.inject_pointer_move(surface, time, x, y)?
+        }
     }
 }
 
@@ -957,7 +1317,7 @@ priv fn inject_synthetic_key(mut r: BleedRuntime, world: u64, surface: bwl.Surfa
     }
     let depressed: u32 = 0
     for m in r.synth_mods { if m.world == world { depressed = depressed | modifier_bit(m.key) } }
-    r.c.inject_modifiers(surface, bwl.ModifierState { depressed, latched: 0, locked: 0, group: 0 })?
+    r.c.inject_modifiers(surface, bwl.ModifierState { depressed, latched: 0, locked: 0, group: window_group(r, WinId { raw: surface.raw }) })?
 }
 
 priv fn target_origin(r: BleedRuntime, id: WinId) -> i32 {
@@ -1068,12 +1428,12 @@ priv fn dispatch_key(mut r: BleedRuntime, key: u32, phase: KeyPhase)
     }
     let target = agent_keyboard(r)
     r.keys.focus_changed(target)
+    ready_keys(mut r)
+    let before = r.focus
     let outcome = runtime_key(mut r, key, phase)
-    flush_router(mut r)
-    let extra = std.mem.take(mut r.keys.passthrough)
-    bound_steps(mut r, move extra, true)
+    run_outcome(mut r, outcome)
+    if r.focus != before { warp_pointer(mut r) }
     match outcome {
-        .Consumed { actions, .. } => { r.dirty = true; bound_steps(mut r, actions.clone(), true) }
         .PassToClient => {
             // wl_keyboard clients repeat locally. Only compositor-owned chords
             // receive synthetic repeats, never duplicate physical down events.
@@ -1084,8 +1444,20 @@ priv fn dispatch_key(mut r: BleedRuntime, key: u32, phase: KeyPhase)
                 track_keyboard(mut r, id, key, phase == .Press)
             }
         }
-        .SwallowedRelease => (),
+        .Consumed { .. } | .SwallowedRelease => (),
     }
+}
+
+/// The keyboard layout is a matter of the window in use: the host's choice of
+/// another one is for that window alone.
+priv fn seat_modifiers(mut r: BleedRuntime, mods: bwl.ModifierState) needs { bwl.SocketIo } {
+    let switched = mods.group != r.seat_mods.group
+    r.seat_mods = mods
+    let .Some(id) = agent_keyboard(r) else { return }
+    if switched { for w in mut r.windows { if w.id == id { w.xkb_group = mods.group } } }
+    let group = window_group(r, id)
+    if desktop_keyboard(r) == .Some(id) { r.seat_group = group }
+    r.c.inject_modifiers(surface_of(id), bwl.ModifierState { group, ..mods }) ?? ()
 }
 
 priv fn desktop_host_event(mut r: BleedRuntime, output_id: OutputId, event: bwl.ClientEvent)
@@ -1110,21 +1482,22 @@ priv fn desktop_host_event(mut r: BleedRuntime, output_id: OutputId, event: bwl.
         .Modifiers { depressed, latched, locked, group } => {
             let mask = depressed | latched
             r.mods.bits = ((mask & 1) | ((mask & 12) >> 1) | ((mask & 64) >> 3)).to_u8()
-            if agent_keyboard(r) is .Some(id) { r.c.inject_modifiers(surface_of(id), bwl.ModifierState { depressed, latched, locked, group }) ?? () }
+            seat_modifiers(mut r, bwl.ModifierState { depressed, latched, locked, group })
         }
         .KeyboardLeave => {
             r.mods.bits = 0
             r.host_keys.clear()
             r.keys.clear_transient()
             flush_router(mut r)
-            if agent_keyboard(r) is .Some(id) { r.c.inject_modifiers(surface_of(id), bwl.ModifierState { depressed: 0, latched: 0, locked: 0, group: 0 }) ?? () }
+            let group = r.seat_mods.group
+            seat_modifiers(mut r, bwl.ModifierState { depressed: 0, latched: 0, locked: 0, group })
         }
         .PointerEnter { sx, sy } | .PointerMotion { sx, sy, .. } => {
             r.pointer_host = .Some(output_id)
             r.pointer = PointerPos { x: sx.to_f64() + output_origin(r.layout, output_id).to_f64(), y: sy.to_f64() }
-            pointer_event(mut r, event) ?? ()
+            human_pointer(mut r, event) ?? ()
         }
-        .PointerButton { .. } | .PointerScroll { .. } => pointer_event(mut r, event) ?? (),
+        .PointerButton { .. } | .PointerScroll { .. } => human_pointer(mut r, event) ?? (),
         .PointerLeave => if r.pointer_host == .Some(output_id) {
             r.pointer_host = .None
             r.c.leave_pointer(HUMAN) ?? ()
@@ -1154,6 +1527,8 @@ priv fn BleedRuntime.desktop_event(mut r: BleedRuntime, event: bwl.DesktopEvent,
             if (try r.select_window(id)).is_err() { return }
             if r.is_float(id) && enabled { r.toggle_float(id) ?? () }
             if (try window_path(r.layout, id)) is .Ok(p) {
+                let windowed = r.layout.outputs[p.output].workspaces[p.workspace].columns[p.column].windows[p.slot].tile.windowed_fullscreen
+                if windowed && !enabled { let _ = runtime_desk(mut r, .ToggleWindowedFullscreen, false) }
                 if r.layout.outputs[p.output].workspaces[p.workspace].columns[p.column].windows[p.slot].fullscreen != enabled {
                     let _ = runtime_desk(mut r, .ToggleFullscreen, false)
                 }
@@ -1164,10 +1539,9 @@ priv fn BleedRuntime.desktop_event(mut r: BleedRuntime, event: bwl.DesktopEvent,
             if (try r.select_window(id)).is_err() { return }
             if !r.is_float(id) { r.toggle_float(id) ?? () }
             let edges = if event is .ResizeRequested { edges: value, .. } { value } else { 0u32 }
-            for w in r.floats.windows {
-                if w.win_id == id { r.drag = .Some(Drag { id, initial: w.rect, pos: r.pointer, edges }) }
-            }
+            start_drag(mut r, id, edges, 0)
         }
+        .ShortcutsInhibited { .. } => ready_keys(mut r),
         _ => (),
     }
 }
@@ -1185,6 +1559,12 @@ priv fn client_events(mut r: BleedRuntime, mut k: KmsRuntime, events: Vec<bwl.Co
             }
             .WindowTitleChanged { surface, title } => refresh_rules(mut r, surface, .Some(title.clone()), .None),
             .WindowAppIdChanged { surface, app_id } => refresh_rules(mut r, surface, .None, .Some(app_id.clone())),
+            .WindowTagChanged { surface, tag, .. } => {
+                if r.windows.find_index({ w => w.id == WinId { raw: surface.raw } }) is .Some(i) {
+                    r.windows[i].proto_tag = tag.clone()
+                    refresh_rules(mut r, surface, .None, .None)
+                }
+            }
             .WindowUnmapped { surface, client } => {
                 k.repeat.unmapped(WinId { raw: surface.raw })
                 r.unmap_surface(surface, client)
@@ -1224,6 +1604,7 @@ priv fn pump_events(mut r: BleedRuntime, mut k: KmsRuntime, mut poller: std.sys.
         defer RendererHandle.close_noop(move handle)
         for i in 0..r.dvrs.len() { if r.dvrs[i].purge { purge_recorder(mut r,handle,i) } }
         apply_layout_config(mut r.layout, r.config.layout)?
+        r.layout.adopt_workspaces(r.config.workspaces)
         reload_colors(mut r)
         reflow(mut r)?
         tick_spectacle(mut r)
@@ -1240,6 +1621,7 @@ priv fn pump_events(mut r: BleedRuntime, mut k: KmsRuntime, mut poller: std.sys.
     if r.keys.locked || r.overview || r.agents.peek.is_some() { release_portal(mut r) }
     portal_ticks(mut r)
     sync_layer_keyboard(mut r)
+    sync_rule_state(mut r)
     tick_leases(mut r)
     let tracked = std.mem.replace(mut r.children, Vec.new_linear<std.sys.IoChild>())
     for child in move tracked {
@@ -1559,6 +1941,7 @@ priv fn runtime_rpc(mut r: BleedRuntime, mut k: KmsRuntime, req: jsonrpc.Request
         }
         "stage_set" | "stage_add" | "stage_remove" | "stage_clear" | "stage_status" => {
             stage_rpc(mut r,req)?
+            sync_rule_state(mut r)
             return jsonrpc.encode_result_into(req.id,stage_status(r),mut out)
         }
         "world_freeze" | "world_thaw" => {
@@ -1757,8 +2140,11 @@ priv fn start_runtime(cfg: RuntimeConfig, handle: RendererHandle, mut poller: st
     errdefer { DesktopServices.close(move watchers, mut poller) }
     let config = default_bleed_config()
     if config_file(cfg) is .Some(path) {
-        DesktopServices.watch(path, mut watchers, mut poller)?
-        if cfg.config_path.is_some() || std.sys.Fs.exists(path)? { config = parse_bleed_config(std.sys.Fs.read_text(path)?)? }
+        let there = cfg.config_path.is_some() || std.sys.Fs.exists(path)?
+        // The first load tells what to watch. The second one misses no change.
+        let dirs = if there { provide { FileProvider.Live } { load_config_bundle(path)?.watch_dirs } } else { [] }
+        DesktopServices.watch(path, dirs, mut watchers, mut poller)?
+        if there { config = provide { FileProvider.Live } { load_config_bundle(path)?.config } }
     }
     if reserved_name(config.agents.sockets) is .Some(name) { fail ConfigError { path: "agents.worlds", message: "reserved socket '$name'" } }
     let layout = LayoutState.new()
@@ -1770,6 +2156,7 @@ priv fn start_runtime(cfg: RuntimeConfig, handle: RendererHandle, mut poller: st
     }
     layout.focus_output(DESKTOP)?
     apply_layout_config(mut layout, config.layout)?
+    layout.adopt_workspaces(config.workspaces)
     let device_name = handle.device_name()?
     let renderer = RendererState.new([])?
     let c = bwl.Compositor.new(bwl.CompositorConfig { socket_dir: dir.clone(), desktop_protocols: true,
@@ -2633,6 +3020,8 @@ priv fn activate_slot(mut r: BleedRuntime, surface: bwl.SurfaceId, client: bwl.C
             if slot.opener is .Some(parent) { r.layout.swallow_window(parent, id) ?? () }
         }
     }
+    // The launch itself does not count as asking for the focus that a rule withheld.
+    for w in mut r.windows { if w.id == id && w.quiet { w.quiet = false; return } }
     if world == HUMAN { r.select_window(id) ?? () }
 }
 

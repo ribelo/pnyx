@@ -14,7 +14,9 @@ priv fn sample_desk() -> DeskSnapshot fails { LayoutError } {
 priv fn cases_for_undo() -> Vec<BleedAction> {
     [.FocusNext, .FocusPrev, .WorkspaceNext, .WorkspacePrev, .ConsumeIntoColumn, .ExpelFromColumn,
         .ToggleColumnTabbed, .MoveColumnToOutput { output_id: 2 }, .ToggleFullscreen, .ToggleFloating,
-        .TogglePinned, .ToggleScratch { name: "pad" }, .Chain { actions: [.ConsumeIntoColumn, .ToggleColumnTabbed] }]
+        .TogglePinned, .ToggleScratch { name: "pad" }, .FocusDirectionOrMonitor { dir: .Right }, .MoveDirectionOrMonitor { dir: .Right },
+        .FocusWorkspace { index: 2 }, .FocusWorkspaceNamed { name: "new" }, .ConsumeOrExpel { dir: .Left }, .CycleColumnWidth,
+        .AdjustColumnWidth { delta_pct: 10 }, .CycleWindowHeight, .MaximizeColumn, .ToggleWindowedFullscreen, .CenterColumn, .Chain { actions: [.ConsumeIntoColumn, .ToggleColumnTabbed] }]
 }
 
 /// One edge per action x desk size x release boundary. Every edge runs the
@@ -111,7 +113,7 @@ priv fn broken_action(fault: str) -> verify.Proof<u64> {
 
 test "Plane A verifies undo redo rebase preview and key ownership at all release boundaries" {
     let graph = verify.spec<ActionModel, ProofCase, u64>(ActionModel {}).explore(.{ name: "actions" })
-    assert graph.is_exhausted() && graph.states_len() == 43
+    assert graph.is_exhausted() && graph.states_len() == 76
 }
 
 test "Plane A proofs detect corrupt undo rebase dry run and key ownership" {
@@ -140,7 +142,7 @@ test "rebase across unplug and newly connected output retains the live inventory
 
 test "action catalog and canonical wire cover every bind spelling" {
     let specs = bleed_action_specs()
-    assert specs.len() == 62
+    assert specs.len() == 80
     let names: Set<str> = Set.new()
     for action in action_examples() {
         let meta = action_spec(action)
@@ -161,7 +163,7 @@ test "action catalog and canonical wire cover every bind spelling" {
             "lease_id" => "{ ${meta.bind} = { lease_id = 1${if meta.name == "LeaseUpdate" { ", partial = 'example'" } else if meta.name == "LeaseCommit" { ", text = 'example'" } else { "" }} } }",
             "parent_win_id" => "{ swallow-window = { parent_win_id = 1, child_win_id = 2 } }",
             "factor" if meta.name == "SetMasterFactor" => "'set-master-factor 0.6'",
-            "win_id" | "delta" | "world_id" | "vt" | "factor" | "output_id" => "'${meta.bind} 2'",
+            "win_id" | "delta" | "delta_pct" | "index" | "world_id" | "vt" | "factor" | "output_id" => "'${meta.bind} 2'",
             "" => "'${meta.bind}'",
             _ => "'${meta.bind} example'",
         }
@@ -386,4 +388,258 @@ test "M13 spectacle verbs run bare or narrowed, stay outside undo and belong to 
     // An action whose arguments are all optional is an object on the wire, as its schema says.
     let schema = std.json.encode(action_items())
     assert schema.contains(r#"{"type":"object","properties":{"TriggerBloodPulse":"#) && !schema.contains(r#""const":"TriggerBloodPulse""#)
+}
+
+priv fn act(mut d: DeskSnapshot, a: BleedAction) -> bool fails { LayoutError } {
+    let ring = DeskUndoRing {}
+    let result = apply_desk_action(mut d, mut ring, a, false)
+    if result.error is .Some(e) { fail e }
+    result.changed
+}
+
+priv fn shown_name(d: DeskSnapshot) -> str {
+    let .Some(i) = d.layout.outputs.find_index({ o => d.layout.focused_output == .Some(o.id) }) else { return "none" }
+    let o: view OutputState = d.layout.outputs[i]
+    "${o.name}/${o.active_workspace + 1}/${o.workspaces[o.active_workspace].name ?? ""}"
+}
+
+priv fn focused_col(d: DeskSnapshot) -> ColumnState {
+    let o: view OutputState = d.layout.outputs[0]
+    let ws: view WorkspaceState = o.workspaces[o.active_workspace]
+    ws.columns[ws.focused_column ?? 0].clone()
+}
+
+priv fn stack_names(l: LayoutState) -> Vec<str> { [(ws.name ?? "").clone() for ws in l.outputs[0].workspaces] }
+priv fn at(d: DeskSnapshot, id: u64) -> (WinId, PixelRect) { (d.layout.compute_geometry(oid(1), 10) ?? []).find({ g => g.0 == wid(id) }) ?? (wid(0), BOX) }
+priv fn order(d: DeskSnapshot) -> Vec<Vec<u64>> { [[w.win_id.raw for w in c.windows] for c in d.layout.outputs[0].workspaces[0].columns] }
+priv fn width(d: DeskSnapshot) -> f32 { length_share(d.layout.outputs[0], true, focused_col(d).width_spec) }
+
+test "M15 workspaces go by number, by name on their own output, and back" {
+    let d = sample_desk()?
+    d.layout.adopt_workspaces([NamedWorkspaceConfig { name: "chat", output: .Some("screen-2") }, NamedWorkspaceConfig { name: "mail" }])
+    // The desk in use stays on show. An untouched output starts on its named one.
+    assert shown_name(d) == "screen-1/1/" && d.layout.outputs[1].workspaces[0].name == .Some("chat")
+    assert stack_names(d.layout) == ["", "mail", ""]
+    let _ = act(mut d, .FocusWorkspaceNamed { name: "chat" })?
+    assert shown_name(d) == "screen-2/1/chat"
+    let _ = act(mut d, .FocusWorkspaceNamed { name: "mail" })?
+    assert shown_name(d) == "screen-1/2/mail"
+    let _ = act(mut d, .FocusWorkspacePrevious)?
+    assert shown_name(d) == "screen-1/1/"
+    let _ = act(mut d, .FocusWorkspace { index: 99 })?
+    assert shown_name(d) == "screen-1/3/"
+    assert !act(mut d, .FocusWorkspace { index: 3 })?
+    d.layout.settings.back_and_forth = true
+    let _ = act(mut d, .FocusWorkspace { index: 3 })?
+    assert shown_name(d) == "screen-1/1/"
+    let _ = act(mut d, .FocusWorkspace { index: 1 })?
+    assert shown_name(d) == "screen-1/3/"
+    assert (try act(mut d, .FocusWorkspace { index: 0 })).is_err()
+    // A name nobody configured opens here, and closes with its last window.
+    let _ = act(mut d, .FocusWorkspaceNamed { name: "scratch" })?
+    assert shown_name(d) == "screen-1/3/scratch"
+    d.layout.map_window(oid(1), wid(9), HALF)?
+    d.layout.unmap_window(wid(9))?
+    assert named_workspace(d.layout, "scratch").is_none() && named_workspace(d.layout, "mail").is_some()
+}
+
+test "M15 a named workspace follows its output through unplug, first plug and a reload" {
+    let l = sample_desk()?.layout
+    let configs: Vec<NamedWorkspaceConfig> = [NamedWorkspaceConfig { name: "chat", output: .Some("screen-2") }, NamedWorkspaceConfig { name: "late", output: .Some("screen-3") }]
+    l.adopt_workspaces(configs)
+    assert named_workspace(l, "chat") == .Some((1, 0)) && named_workspace(l, "late") is .Some((0, _))
+    l.disconnect_output(oid(2))?
+    assert named_workspace(l, "chat") is .Some((0, _))
+    l.adopt_workspaces(configs)
+    assert named_workspace(l, "chat") is .Some((0, _))
+    let _ = l.reconnect_output(MonitorInfo { name: "screen-2", width: 900, height: 600 })?
+    assert named_workspace(l, "chat") is .Some((1, _))
+    l.add_output(oid(3), MonitorInfo { name: "screen-3", width: 900, height: 600 }, .Vertical)?
+    l.adopt_workspaces(configs)
+    assert named_workspace(l, "late") == .Some((2, 0)) && l.outputs[0].workspaces.len() == 2
+    let same = l.clone()
+    l.adopt_workspaces(configs)
+    assert l == same
+    l.adopt_workspaces([])
+    assert named_workspace(l, "chat").is_none() && l.outputs[1].workspaces.len() == 1
+    // A static stack gives a free slot the name and never drops it.
+    let fixed = LayoutState.new()
+    fixed.add_output(oid(1), MonitorInfo { name: "screen-1", width: 900, height: 600 }, .Horizontal)?
+    apply_layout_config(mut fixed, LayoutConfig { workspace_policy: .Static, static_workspace_count: 2 })?
+    fixed.adopt_workspaces([NamedWorkspaceConfig { name: "a" }, NamedWorkspaceConfig { name: "b" }, NamedWorkspaceConfig { name: "c" }])
+    apply_layout_config(mut fixed, LayoutConfig { workspace_policy: .Static, static_workspace_count: 2 })?
+    assert stack_names(fixed) == ["a", "b", "c"]
+}
+
+test "M15 the previous window comes back across workspaces and floats, and a closed one never does" {
+    let d = sample_desk()?
+    for a in [BleedAction.FocusNext, .FocusWindowPrevious] { let _ = act(mut d, a)? }
+    assert d.focus == .Some(wid(2))
+    let _ = act(mut d, .FocusWindowPrevious)?
+    assert d.focus == .Some(wid(3))
+    let _ = act(mut d, .Chain { actions: [.FocusWorkspace { index: 2 }, .FocusWindowPrevious] })?
+    assert d.focus == .Some(wid(3)) && shown_name(d) == "screen-1/1/"
+    let _ = act(mut d, .ToggleFloating)?
+    let _ = act(mut d, .FocusDirection { dir: .Left })?
+    let _ = act(mut d, .FocusWindowPrevious)?
+    assert d.focus == .Some(wid(3)) && d.floats.focus_layer_for(active_ws(d.layout)) is .Floating
+    let left = d.layout.focus_history.clone()
+    for id in left { if find_window(d.layout, id).is_some() { d.layout.unmap_window(id)? } }
+    assert !act(mut d, .FocusWindowPrevious)?
+}
+
+test "M15 an edge leads to a monitor alone or to a workspace alone" {
+    let d = sample_desk()?
+    d.layout.map_window(oid(2), wid(7), HALF)?
+    for a in [BleedAction.FocusDirectionOrMonitor { dir: .Down }, .MoveDirectionOrMonitor { dir: .Up }] { assert !act(mut d, a)? && d.focus == .Some(wid(2)) }
+    for id in [3u64, 7] { assert act(mut d, .FocusDirectionOrMonitor { dir: .Right })? && d.focus == .Some(wid(id)) }
+    assert !act(mut d, .FocusDirectionOrMonitor { dir: .Right })?
+    assert act(mut d, .MoveDirectionOrMonitor { dir: .Left })? && d.focus == .Some(wid(7)) && window_path(d.layout, wid(7))?.output == 0
+    let edge = window_path(d.layout, wid(7))?.column
+    assert act(mut d, .MoveDirectionOrMonitor { dir: .Left })? && window_path(d.layout, wid(7))?.column == edge - 1
+    let e = sample_desk()?
+    let _ = act(mut e, .FocusNext)?
+    assert act(mut e, .FocusDirectionOrWorkspace { dir: .Right })? && shown_name(e) == "screen-1/2/"
+    assert !act(mut e, .FocusDirectionOrWorkspace { dir: .Down })?
+    assert act(mut e, .FocusDirectionOrWorkspace { dir: .Up })? && e.focus == .Some(wid(3))
+}
+
+test "M15 consume-or-expel builds and splits stacks on either side and respects fullscreen" {
+    let d = sample_desk()?
+    assert act(mut d, .ConsumeOrExpel { dir: .Left })?
+    assert order(d) == [[1, 2], [3]] && d.focus == .Some(wid(2))
+    let _ = act(mut d, .CycleWindowHeight)?
+    assert act(mut d, .ConsumeOrExpel { dir: .Left })?
+    assert order(d) == [[2], [1], [3]] && d.focus == .Some(wid(2)) && focused_col(d).windows[0].tile.height.is_none()
+    assert !act(mut d, .ConsumeOrExpel { dir: .Left })? && !act(mut d, .ConsumeOrExpel { dir: .Up })?
+    let _ = act(mut d, .ConsumeOrExpel { dir: .Right })?
+    let _ = act(mut d, .ConsumeOrExpel { dir: .Right })?
+    let _ = act(mut d, .ConsumeOrExpel { dir: .Right })?
+    assert order(d) == [[1], [3, 2]] && d.focus == .Some(wid(2))
+    // A fullscreen window finds its slot again after its stack was split.
+    let _ = act(mut d, .ToggleFullscreen)?
+    assert (try act(mut d, .ConsumeOrExpel { dir: .Left })).is_err()
+    let _ = act(mut d, .FocusPrev)?
+    assert d.focus == .Some(wid(3))
+    let _ = act(mut d, .ConsumeOrExpel { dir: .Left })?
+    d.layout.toggle_fullscreen(wid(2))?
+    assert order(d) == [[1, 3], [2]] && desk_members(d).len() == 4
+    d.layout.set_workspace_layout(.Dwindle)?
+    d.focus = desk_focus(d)
+    assert !act(mut d, .ConsumeOrExpel { dir: .Left })?
+}
+
+test "M15 widths and heights step through presets, move by points and maximize there and back" {
+    let d = sample_desk()?
+    for want in [0.6667f32, 0.3333, 0.5] { let _ = act(mut d, .CycleColumnWidth)?; assert width(d) == want }
+    let _ = act(mut d, .AdjustColumnWidth { delta_pct: 10 })?
+    assert (width(d) - 0.6).abs() < 0.001
+    let _ = act(mut d, .MaximizeColumn)?
+    assert width(d) == 1.0
+    let _ = act(mut d, .MaximizeColumn)?
+    assert (width(d) - 0.6).abs() < 0.001
+    let _ = act(mut d, .CycleColumnWidth)?
+    assert width(d) == 0.6667
+    let _ = act(mut d, .AdjustColumnWidth { delta_pct: 90 })?
+    assert width(d) == 1.0 && !act(mut d, .AdjustColumnWidth { delta_pct: 5 })?
+    let _ = act(mut d, .AdjustColumnWidth { delta_pct: -100 })?
+    assert width(d) == 0.05
+    // From a fixed width on, the share of the same length counts.
+    d.layout.settle_camera(oid(1), 10)?
+    d.layout.layout_op(.SetColumnWidth { spec: .FixedPx { px: 435 }, restore: .None })?
+    assert (width(d) - 0.5).abs() < 0.001
+    let _ = act(mut d, .CycleColumnWidth)?
+    assert width(d) == 0.6667
+
+    d.layout.consume_into_column()?
+    let _ = act(mut d, .CycleWindowHeight)?
+    let tall = d.layout.compute_geometry(oid(1), 10)?.filter { g => g.0 == wid(2) || g.0 == wid(3) }
+    assert tall.len() == 2 && tall[0].1.h == 186 && tall[1].1.h == 600 - 30 - 186 && tall[1].1.y == 206
+    let _ = act(mut d, .CycleWindowHeight)?
+    let _ = act(mut d, .CycleWindowHeight)?
+    let _ = act(mut d, .CycleWindowHeight)?
+    assert focused_col(d).windows[0].tile.height == .Some(.Proportion { ratio: 0.3333 })
+
+    let f = sample_desk()?
+    let _ = act(mut f, .ToggleFloating)?
+    for (a, w, h) in [(BleedAction.CycleColumnWidth, 599u32, 300u32), (.AdjustColumnWidth { delta_pct: -20 }, 420, 300), (.CycleWindowHeight, 420, 400)] {
+        f.floats.windows[0].rect = PixelRect { w: if a is .CycleColumnWidth { 450 } else { f.floats.windows[0].rect.w }, h: 300, ..f.floats.windows[0].rect }
+        let _ = act(mut f, a)?
+        let rect = f.floats.windows[0].rect
+        assert (rect.w.to_i64() - w.to_i64()).abs() <= 1 && (rect.h.to_i64() - h.to_i64()).abs() <= 1
+    }
+    assert !act(mut f, .MaximizeColumn)?
+}
+
+test "M15 stacked heights always fit and leave every tile a pixel" {
+    for cross in [1i64, 3, 40, 600] {
+        for heights in [[Option<ColumnWidthSpec>.Some(.FixedPx { px: 9000 }), .None, .None], [.None, .Some(.Proportion { ratio: 1.0 }), .Some(.Proportion { ratio: 1.0 })], [.Some(.FixedPx { px: 1 }), .Some(.FixedPx { px: 1 }), .None]] {
+            let spans = stack_spans(heights.to_vec(), cross, 8)
+            let end: i64 = 0
+            for s in spans { assert s.size >= 1 && s.start >= end; end = s.start + s.size }
+            assert spans.len() == 3 && (cross < 3 || end <= cross)
+        }
+    }
+}
+
+test "M15 centered columns stand in the middle, past the ends of the strip, until the focus leaves" {
+    let d = sample_desk()?
+    for o in mut d.layout.outputs { o.gap = 10 }
+    d.layout.settle_camera(oid(1), 10)?
+    let _ = act(mut d, .FocusPrev)?
+    d.layout.settle_camera(oid(1), 10)?
+    assert at(d, 1).1.x == 10
+    assert act(mut d, .CenterColumn)? && !act(mut d, .CenterColumn)?
+    d.layout.settle_camera(oid(1), 10)?
+    let r = at(d, 1).1
+    assert (r.x * 2 + r.w.to_i32() - 900).abs() <= 1 && d.layout.outputs[0].workspaces[0].camera_main_px < 0
+    let _ = act(mut d, .FocusNext)?
+    let _ = act(mut d, .FocusPrev)?
+    d.layout.settle_camera(oid(1), 10)?
+    assert at(d, 1).1.x == 10
+    for _ in 0..3 { let _ = act(mut d, .AdjustColumnWidth { delta_pct: -10 })? }
+    d.layout.settle_camera(oid(1), 10)?
+    let _ = act(mut d, .CenterVisibleColumns)?
+    d.layout.settle_camera(oid(1), 10)?
+    let (a, b) = (at(d, 1).1, at(d, 2).1)
+    assert (a.x - (900 - b.x - b.w.to_i32())).abs() <= 1 && a.x > 10
+}
+
+test "M15 windowed fullscreen changes what the client is told and nothing else" {
+    let d = sample_desk()?
+    let before = d.layout.compute_geometry(oid(1), 8)?
+    assert act(mut d, .ToggleWindowedFullscreen)?
+    assert focused_col(d).windows[0].tile.windowed_fullscreen && !focused_col(d).windows[0].fullscreen
+    assert d.layout.compute_geometry(oid(1), 8)? == before
+    let _ = act(mut d, .ToggleWindowedFullscreen)?
+    let _ = act(mut d, .ToggleFullscreen)?
+    let _ = act(mut d, .ToggleWindowedFullscreen)?
+    assert focused_col(d).windows[0].tile.windowed_fullscreen && d.layout.compute_geometry(oid(1), 8)? == before
+}
+
+test "M15 verbs that move the Human or change tags are the Human's alone, and tags stay outside undo" {
+    let human: Vec<BleedAction> = [.FocusWorkspace { index: 1 }, .FocusWorkspacePrevious, .FocusWorkspaceNamed { name: "a" }, .FocusWindowPrevious,
+        .FocusDirectionOrMonitor { dir: .Left }, .FocusDirectionOrWorkspace { dir: .Left }, .MoveDirectionOrMonitor { dir: .Left },
+        .TagAdd { tag: "a" }, .TagRemove { tag: "a" }, .TagToggle { tag: "a" }]
+    for verb in human {
+        assert (try check_action_principal(1, [verb.clone()])).is_ok() && (try check_action_principal(2, [verb.clone()])).is_err()
+    }
+    // These act on the one window that the consent of an Agent is about.
+    for verb in [BleedAction.ConsumeOrExpel { dir: .Left }, .CycleColumnWidth, .MaximizeColumn, .CenterColumn] { check_action_principal(2, [verb.clone()])? }
+    for verb in [BleedAction.TagAdd { tag: "a" }, .TagRemove { tag: "a" }, .TagToggle { tag: "a" }] {
+        let d = sample_desk()?
+        assert !act(mut d, verb)? && !action_spec(verb).undoable
+        let result = ControlActionResult { overview: false, zoom: 1.0 }
+        view_step(mut result, verb)?
+        for bad in ["", "two words", "+a"] { assert (try view_step(mut result, .TagAdd { tag: bad.clone() })).is_err() }
+    }
+    for (text, action) in [("focus-workspace 3", BleedAction.FocusWorkspace { index: 3 }), ("adjust-column-width +10", .AdjustColumnWidth { delta_pct: 10 }),
+        ("adjust-column-width -10", .AdjustColumnWidth { delta_pct: -10 }), ("consume-or-expel right", .ConsumeOrExpel { dir: .Right }), ("tag-toggle work", .TagToggle { tag: "work" })] {
+        assert parse_bleed_config("binds.X = '$text'")?.binds[0].action == action
+    }
+    for bad in ["focus-workspace 0", "focus-workspace", "adjust-column-width 101", "tag-add +x", "consume-or-expel in"] { assert (try parse_bleed_config("binds.X = '$bad'")).is_err() }
+    let wired = LayoutState.new()
+    apply_layout_config(mut wired, parse_bleed_config("[layout]\nworkspace_back_and_forth = true\ncolumn_width_presets = [0.25]")?.layout)?
+    assert wired.settings.back_and_forth && wired.settings.width_presets == [0.25f32]
+    assert parse_bleed_config("binds.X = { focus-workspace = { index = 4 } }")?.binds[0].action == .FocusWorkspace { index: 4 }
 }

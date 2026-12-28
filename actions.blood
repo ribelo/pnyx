@@ -65,6 +65,24 @@ pub enum BleedAction {
     SetSpectaclePreset { preset: BloodPreset }
     TriggerBloodPulse { win_id: Option<u64> = .None }
     DemoBloodExplosion { win_id: Option<u64> = .None, preset: Option<BloodPreset> = .None }
+    FocusWorkspace { index: u64 }
+    FocusWorkspacePrevious
+    FocusWorkspaceNamed { name: str }
+    FocusWindowPrevious
+    FocusDirectionOrMonitor { dir: Direction }
+    FocusDirectionOrWorkspace { dir: Direction }
+    MoveDirectionOrMonitor { dir: Direction }
+    ConsumeOrExpel { dir: Direction }
+    CycleColumnWidth
+    AdjustColumnWidth { delta_pct: i32 }
+    CycleWindowHeight
+    MaximizeColumn
+    ToggleWindowedFullscreen
+    CenterColumn
+    CenterVisibleColumns
+    TagAdd { tag: str }
+    TagRemove { tag: str }
+    TagToggle { tag: str }
     Chain { actions: Vec<BleedAction> }
 }
 
@@ -199,7 +217,8 @@ priv fn spec(name: str, bind: str, category: str, undoable: bool, description: s
             "layout" => ActionArg { kind: "string", values: ["Scrolling", "Dwindle", "Master", "Monocle"] },
             "preset" => preset_arg(),
             "dir" => ActionArg { kind: "string", values: ["Left", "Right", "Up", "Down"] },
-            "delta" => ActionArg { kind: "integer" },
+            "delta" | "delta_pct" => ActionArg { kind: "integer" },
+            "index" => ActionArg { kind: "integer", minimum: .Some(1) },
             "parent_win_id" => {
                 schema.required.push("child_win_id")
                 schema.properties.insert("child_win_id", ActionArg { kind: "integer", minimum: .Some(1) })
@@ -322,6 +341,24 @@ priv fn action_spec(action: BleedAction) -> ActionSpec {
         .SetSpectaclePreset { .. } => spec("SetSpectaclePreset", "set-spectacle-preset", "view", false, "Choose how much blood windows spill, or none.", "preset"),
         .TriggerBloodPulse { .. } => blood_spec("TriggerBloodPulse", "trigger-blood-pulse", "Pulse crimson around a window or the focused output."),
         .DemoBloodExplosion { .. } => blood_spec("DemoBloodExplosion", "demo-blood-explosion", "Burst a picture of a Human window and leave the window alone."),
+        .FocusWorkspace { .. } => spec("FocusWorkspace", "focus-workspace", "layout", true, "Show a workspace of this output by its place, from 1 on.", "index"),
+        .FocusWorkspacePrevious => spec("FocusWorkspacePrevious", "focus-workspace-previous", "layout", true, "Show the workspace that this output showed before.", ""),
+        .FocusWorkspaceNamed { .. } => spec("FocusWorkspaceNamed", "focus-workspace-named", "layout", true, "Show the workspace of this name, or open it.", "name"),
+        .FocusWindowPrevious => spec("FocusWindowPrevious", "focus-window-previous", "layout", true, "Focus the window of this output that had the focus before.", ""),
+        .FocusDirectionOrMonitor { .. } => spec("FocusDirectionOrMonitor", "focus-direction-or-monitor", "layout", true, "Focus a neighbor, or the next monitor at the edge.", "dir"),
+        .FocusDirectionOrWorkspace { .. } => spec("FocusDirectionOrWorkspace", "focus-direction-or-workspace", "layout", true, "Focus a neighbor, or the next workspace at the edge.", "dir"),
+        .MoveDirectionOrMonitor { .. } => spec("MoveDirectionOrMonitor", "move-direction-or-monitor", "layout", true, "Move the focused tile, or send it to the next monitor at the edge.", "dir"),
+        .ConsumeOrExpel { .. } => spec("ConsumeOrExpel", "consume-or-expel", "layout", true, "Take the window out of its stack, or join the stack beside it.", "dir"),
+        .CycleColumnWidth => spec("CycleColumnWidth", "cycle-column-width", "layout", true, "Step through the column width presets.", ""),
+        .AdjustColumnWidth { .. } => spec("AdjustColumnWidth", "adjust-column-width", "layout", true, "Widen or narrow by percentage points of the output.", "delta_pct"),
+        .CycleWindowHeight => spec("CycleWindowHeight", "cycle-window-height", "layout", true, "Step through the window height presets.", ""),
+        .MaximizeColumn => spec("MaximizeColumn", "maximize-column", "layout", true, "Give the column the whole width, or its former width back.", ""),
+        .ToggleWindowedFullscreen => spec("ToggleWindowedFullscreen", "toggle-windowed-fullscreen", "layout", true, "Tell the window that it is fullscreen and keep it in its slot.", ""),
+        .CenterColumn => spec("CenterColumn", "center-column", "layout", true, "Hold the focused column in the middle of the screen.", ""),
+        .CenterVisibleColumns => spec("CenterVisibleColumns", "center-visible-columns", "layout", true, "Hold all wholly visible columns in the middle of the screen.", ""),
+        .TagAdd { .. } => spec("TagAdd", "tag-add", "window", false, "Give the focused window a tag.", "tag"),
+        .TagRemove { .. } => spec("TagRemove", "tag-remove", "window", false, "Take a tag from the focused window.", "tag"),
+        .TagToggle { .. } => spec("TagToggle", "tag-toggle", "window", false, "Give or take a tag of the focused window.", "tag"),
         .Chain { .. } => spec("Chain", "chain", "composition", true, "Run actions in order, grouping desk changes for undo.", "actions"),
     }
 }
@@ -388,6 +425,24 @@ priv fn action_examples() -> Vec<BleedAction> {
         .SetSpectaclePreset { preset: .Crimson },
         .TriggerBloodPulse {},
         .DemoBloodExplosion {},
+        .FocusWorkspace { index: 2 },
+        .FocusWorkspacePrevious,
+        .FocusWorkspaceNamed { name: "example" },
+        .FocusWindowPrevious,
+        .FocusDirectionOrMonitor { dir: .Right },
+        .FocusDirectionOrWorkspace { dir: .Down },
+        .MoveDirectionOrMonitor { dir: .Right },
+        .ConsumeOrExpel { dir: .Left },
+        .CycleColumnWidth,
+        .AdjustColumnWidth { delta_pct: 10 },
+        .CycleWindowHeight,
+        .MaximizeColumn,
+        .ToggleWindowedFullscreen,
+        .CenterColumn,
+        .CenterVisibleColumns,
+        .TagAdd { tag: "example" },
+        .TagRemove { tag: "example" },
+        .TagToggle { tag: "example" },
         .Chain { actions: [.FocusNext] },
     ]
 }
@@ -520,6 +575,8 @@ pub fn rebase_desk(snapshot: DeskSnapshot, live: DeskSnapshot) -> DeskSnapshot {
             o.pending_disconnect_deadline_ms = hw.pending_disconnect_deadline_ms
         }
     }
+    d.layout.settings = live.layout.settings.clone()
+    d.layout.focus_history.retain { id => ids.contains(id) }
     if !topology && old == ids { return d }
     d.layout.next_tile = std.num.max(snapshot.layout.next_tile, live.layout.next_tile)
     d.layout.next_workspace = std.num.max(snapshot.layout.next_workspace, live.layout.next_workspace)
@@ -616,11 +673,19 @@ priv fn record_desk_group(mut ring: DeskUndoRing, start: DeskSnapshot, end: Desk
 }
 
 priv fn reduce_desk(mut d: DeskSnapshot, mut ring: DeskUndoRing, a: BleedAction) fails { LayoutError } {
+    let from = desk_visit(d.layout, d.focus)
     match a {
         .SetWorkspaceLayout { layout } => d.layout.set_workspace_layout(layout)?,
         .CycleWorkspaceLayout => d.layout.cycle_workspace_layout()?,
-        .FocusDirection { dir } | .MoveDirection { dir } => {
-            let changed = if a is .FocusDirection { .. } { d.layout.try_focus_direction(dir)? } else { d.layout.try_move_direction(dir)? }
+        .FocusDirection { dir } | .FocusDirectionOrMonitor { dir } | .FocusDirectionOrWorkspace { dir } |
+        .MoveDirection { dir } | .MoveDirectionOrMonitor { dir } => {
+            let via: Crossing = match a {
+                .FocusDirectionOrMonitor { .. } | .MoveDirectionOrMonitor { .. } => .Monitor,
+                .FocusDirectionOrWorkspace { .. } => .Workspace,
+                _ => .Both,
+            }
+            let moves = a is .MoveDirection { .. } || a is .MoveDirectionOrMonitor { .. }
+            let changed = if moves { d.layout.try_move_direction(dir, via)? } else { d.layout.try_focus_direction(dir, via)? }
             if !changed { return }
             d.floats.set_focus_layer(d.layout, active_ws(d.layout), .Tiled)?
         }
@@ -645,6 +710,31 @@ priv fn reduce_desk(mut d: DeskSnapshot, mut ring: DeskUndoRing, a: BleedAction)
             d.floats.set_focus_layer(d.layout, active_ws(d.layout), .Tiled)?
         }
         .WorkspaceNext | .WorkspacePrev => d.layout.focus_workspace_delta(if a is .WorkspaceNext { 1 } else { -1 })?,
+        .FocusWorkspace { index } => d.layout.focus_workspace(index)?,
+        .FocusWorkspacePrevious => d.layout.focus_previous_workspace()?,
+        .FocusWorkspaceNamed { name } => d.layout.focus_named_workspace(name)?,
+        .FocusWindowPrevious => {
+            let .Some(id) = previous_window(d) else { return }
+            target_desk(mut d, id)?
+        }
+        .ConsumeOrExpel { .. } | .CycleColumnWidth | .AdjustColumnWidth { .. } | .CycleWindowHeight | .MaximizeColumn |
+        .ToggleWindowedFullscreen | .CenterColumn | .CenterVisibleColumns => {
+            if d.focus is .Some(id) && floating_index(d.floats, id) is .Some(at) { size_float(mut d, at, a); return }
+            match a {
+                .ConsumeOrExpel { dir } => d.layout.consume_or_expel(dir)?,
+                .CycleColumnWidth => d.layout.cycle_column_width()?,
+                .AdjustColumnWidth { delta_pct } => d.layout.adjust_column_width(delta_pct)?,
+                .CycleWindowHeight => d.layout.cycle_window_height()?,
+                .MaximizeColumn => d.layout.maximize_column()?,
+                .ToggleWindowedFullscreen => {
+                    // It gives up the real one first.
+                    if d.focus is .Some(id) && find_window(d.layout, id) is .Some(p) &&
+                        d.layout.outputs[p.output].workspaces[p.workspace].columns[p.column].windows[p.slot].fullscreen { d.layout.toggle_fullscreen(id)? }
+                    d.layout.layout_op(.ToggleWindowedFullscreen)?
+                }
+                _ => d.layout.center_columns(a is .CenterVisibleColumns)?,
+            }
+        }
         .ConsumeIntoColumn => d.layout.consume_into_column()?,
         .ExpelFromColumn => d.layout.expel_from_column()?,
         .ToggleColumnTabbed => d.layout.toggle_column_tabbed()?,
@@ -707,10 +797,47 @@ priv fn reduce_desk(mut d: DeskSnapshot, mut ring: DeskUndoRing, a: BleedAction)
         .EnterSubmap { .. } | .ExitSubmap | .Emit { .. } | .PinPortal { .. } | .UnpinPortal { .. } | .Takeover | .Release | .ResolvePermission { .. } |
         .LeaseAcquire { .. } | .LeaseUpdate { .. } | .LeaseCommit { .. } | .LeaseAbort { .. } |
         .SetSpectaclePreset { .. } | .TriggerBloodPulse { .. } | .DemoBloodExplosion { .. } |
+        .TagAdd { .. } | .TagRemove { .. } | .TagToggle { .. } |
         .Spawn { .. } | .RunScript { .. } | .SwitchVt { .. } => return,
     }
     d.floats.sync_with_layout(d.layout)
     d.focus = desk_focus(d)
+    note_visit(mut d.layout, from, d.focus)
+}
+
+/// The window of the focused output that had the focus last, if it can have it again.
+priv fn previous_window(d: DeskSnapshot) -> Option<WinId> {
+    let output = home_output(d.layout)
+    let i = d.layout.focus_history.len()
+    while i > 0 {
+        i -= 1
+        let id = d.layout.focus_history[i]
+        if d.focus == .Some(id) { continue }
+        if d.floats.windows.any({ w => w.win_id == id && w.output_id == output }) { return .Some(id) }
+        let .Some(p) = find_window(d.layout, id) else { continue }
+        let win: view TiledWindowState = d.layout.outputs[p.output].workspaces[p.workspace].columns[p.column].windows[p.slot]
+        if d.layout.outputs[p.output].id == output && win.win_id == id && !win.tile.minimized { return .Some(id) }
+    }
+    .None
+}
+
+/// The sizing actions for a floating window. The others mean nothing to it.
+priv fn size_float(mut d: DeskSnapshot, at: u64, action: BleedAction) {
+    let output = d.floats.windows[at].output_id
+    let .Some(i) = d.layout.outputs.find_index({ o => o.id == output }) else { return }
+    let o: view OutputState = d.layout.outputs[i]
+    let (width, height) = (o.width.to_f32(), o.height.to_f32())
+    let rect = d.floats.windows[at].rect
+    match action {
+        .CycleColumnWidth => rect.w = (width * next_preset(d.layout.settings.width_presets, rect.w.to_f32() / width)).to_u32(),
+        .AdjustColumnWidth { delta_pct } => {
+            let share = rect.w.to_f32() / width + std.num.clamp(delta_pct, -100i32, 100i32).to_f32() / 100.0
+            rect.w = (width * std.num.clamp(share, 0.05f32, 1.0f32)).to_u32()
+        }
+        .CycleWindowHeight => rect.h = (height * next_preset(d.layout.settings.height_presets, rect.h.to_f32() / height)).to_u32(),
+        _ => return,
+    }
+    d.floats.windows[at].rect = PixelRect { w: std.num.max(1, rect.w), h: std.num.max(1, rect.h), ..rect }
 }
 
 /// Preview and commit evaluate the same transition. Only chains can modify history

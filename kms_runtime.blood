@@ -442,10 +442,10 @@ priv fn kms_input_batch(mut k: KmsRuntime, mut r: BleedRuntime)
             .Key { keycode, pressed, .. } => {
                 r.mods = k.mods
                 dispatch_key(mut r, keycode, if pressed { .Press } else { .Release })
-                if agent_keyboard(r) is .Some(id) {
+                if agent_keyboard(r).is_some() {
                     let bits = k.mods.bits.to_u32()
                     let depressed = (bits & 1) | ((bits & 6) << 1) | ((bits & 8) << 3)
-                    r.c.inject_modifiers(surface_of(id), bwl.ModifierState { depressed, latched: 0, locked: 0, group: 0 }) ?? ()
+                    seat_modifiers(mut r, bwl.ModifierState { depressed, ..r.seat_mods })
                 }
             }
             .PointerMotion { .. } | .PointerMotionAbsolute { .. } => {
@@ -459,11 +459,11 @@ priv fn kms_input_batch(mut k: KmsRuntime, mut r: BleedRuntime)
                 r.pointer.y = std.num.clamp(r.pointer.y, 0.0, height - 1.0)
                 let sx = bwl.Fixed.from_f64(r.pointer.x)
                 let sy = bwl.Fixed.from_f64(r.pointer.y)
-                pointer_event(mut r, .PointerMotion { time_ms: time, sx, sy }) ?? ()
+                human_pointer(mut r, .PointerMotion { time_ms: time, sx, sy }) ?? ()
                 r.dirty = true
             }
-            .PointerButton { button, pressed, .. } => pointer_event(mut r, .PointerButton { time_ms: time, button, pressed }) ?? (),
-            .PointerAxis { horizontal, vertical, .. } => pointer_event(mut r, .PointerScroll { time_ms: time,
+            .PointerButton { button, pressed, .. } => human_pointer(mut r, .PointerButton { time_ms: time, button, pressed }) ?? (),
+            .PointerAxis { horizontal, vertical, .. } => human_pointer(mut r, .PointerScroll { time_ms: time,
                 dx: bwl.Fixed.from_f64(horizontal), dy: bwl.Fixed.from_f64(vertical) }) ?? (),
             .GestureBegin { kind, .. } => { k.gesture = .Some(kind); k.delta = PointerPos {}; k.scale = 1.0 }
             .GestureUpdate { dx, dy, scale, .. } => { k.delta.x += dx; k.delta.y += dy; k.scale = scale }
@@ -485,6 +485,7 @@ priv fn kms_input_batch(mut k: KmsRuntime, mut r: BleedRuntime)
 
 priv fn kms_publish(mut r: BleedRuntime, heads: Vec<KmsHead>) needs { bwl.SocketIo } fails { bwl.CompositorError, LayoutError } {
     apply_layout_config(mut r.layout, r.config.layout)?
+    r.layout.adopt_workspaces(r.config.workspaces)
     let old = r.c.world_outputs(HUMAN)
     for desc in old {
         if desc.capture_only { continue }
@@ -743,7 +744,7 @@ priv layer SeatDriver(node: DrmNode): DisplayDriver needs { Display, Session, In
         let changed = false
         while kms_dispatch(mut k, node, mut r.layout, mut r.floats, r.config.outputs, mut r.renderer, now)? {
             changed = true
-            if k.paused { r.mods = ModMask {}; r.keys.clear_transient(); flush_router(mut r); r.keys = KeyMachine.new(); r.keys.set_locked(!(r.c.session_lock(HUMAN) is .Unlocked)) }
+            if k.paused { end_drag(mut r); r.buttons.clear(); r.mods = ModMask {}; r.keys.clear_transient(); flush_router(mut r); r.keys = KeyMachine.new(); r.keys.set_locked(!(r.c.session_lock(HUMAN) is .Unlocked)) }
         }
         if !k.paused && now >= k.next_probe_ms {
             if kms_probe(mut k, mut r.layout, mut r.floats, r.config.outputs, node.identity, now)? { changed = true }

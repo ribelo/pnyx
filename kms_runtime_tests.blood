@@ -1062,3 +1062,39 @@ test "M13 R2 KMS an unplugged head takes its ghosts, surges and pulse along and 
         }
     } }
 }
+
+@timeout(secs: 90)
+test "M15 KMS adopts named workspaces per connector and routes libinput buttons, wheel and layout group" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted, Input.Scripted } {
+            let other = kms_test_monitor(false).name
+            let rig = open_rig(handle,dir,"[[workspace]]\nname='far'\noutput='$other'\n[binds]\n'Super+WheelDown'='focus-prev'\nQ='focus-next'\n[input]\nwarp_mouse_to_focus=true\nfocus_follows_mouse=true\n",true)?
+            defer close_rig(move rig)
+            let .Some((at,_)) = named_workspace(rig.r.layout,"far") else { assert false; return }
+            assert rig.r.layout.outputs[at].name == other
+            rig.add_client("alpha","0xffd32535")?
+            rig.add_client("beta","0xff2090e0")?
+            let (a,b) = (app_window(rig.r,"alpha"),app_window(rig.r,"beta"))
+            for h in rig.k.heads.clone() { let _ = kms_build(mut rig.r,h)? }
+            for w in mut rig.r.windows { if w.id == a.id { w.xkb_group = 1 } }
+            let device = InputDeviceId { raw: 1 }
+            rig.r.pointer = PointerPos { x: b.rect.x.to_f64()+20.0,y: b.rect.y.to_f64()+20.0 }
+            rig.r.pointer_last = rig.r.pointer
+            rig.k.input.events = [kms_test_input(125,true),.PointerAxis { device,time_us: 0,horizontal: 0.0,vertical: 15.0 }]
+            kms_input_batch(mut rig.k,mut rig.r)?
+            assert rig.r.focus == .Some(a.id) && rig.r.seat_group == 1 && rig.r.seat_mods.depressed == 64
+            rig.k.input.events = [.PointerButton { device,time_us: 0,button: 272,pressed: true }]
+            kms_input_batch(mut rig.k,mut rig.r)?
+            assert rig.r.drag is .Some(d) && d.id == b.id
+            // Another VT takes the seat, and with it the release.
+            let node = kms_test_node()
+            rig.k.seat.events = [.Disable]
+            provide { SeatDriver(node) } { let _ = DisplayDriver.prepare(mut rig.k,mut rig.r)? }
+            assert rig.k.paused && rig.r.drag.is_none() && rig.r.buttons.is_empty()
+        }
+    } }
+}

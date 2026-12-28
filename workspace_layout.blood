@@ -21,6 +21,9 @@ pub enum LayoutOp {
     TogglePseudotile { width: u32, height: u32 }
     Swallow { parent: WinId, child: WinId }
     Unswallow { child: WinId }
+    SetColumnWidth { spec: ColumnWidthSpec, restore: Option<ColumnWidthSpec> }
+    SetTileHeight(ColumnWidthSpec)
+    ToggleWindowedFullscreen
 }
 
 @derive(Copy, std.Eq, std.Show)
@@ -42,6 +45,9 @@ priv struct ScrollingLayout {
     priv camera_main_px: i32 = 0
     priv next_column: u64 = 1
     priv focused: Option<TileId> = .None
+    /// The columns of these tiles stand in the middle of the view, past the ends
+    /// of the strip if need be, until the focus leaves them.
+    priv centered: Vec<TileId> = []
 }
 
 @derive(Copy, std.Eq, std.Show)
@@ -278,6 +284,10 @@ priv fn ScrollingLayout.column_op(mut s: ScrollingLayout, id: TileId, op: Layout
         .ExpelFromColumn if n > 1 => {
             if s.detach(i, n - 1) is .Some(t) { s.open(t, i + 1) }
         },
+        .SetColumnWidth { spec, restore } => {
+            s.columns[i].width_spec = spec
+            for t in mut s.columns[i].tiles { t.width_spec = spec; t.restore_width = restore }
+        },
         _ => {},
     }
 }
@@ -301,6 +311,45 @@ priv fn ScrollingLayout.neighbor(s: ScrollingLayout, id: TileId, dir: Direction)
     .Edge(dir)
 }
 
+/// The spans of a stack across the strip. Tiles with a height of their own come
+/// first, as long as every other tile keeps a pixel.
+priv fn stack_spans(heights: Vec<Option<ColumnWidthSpec>>, cross: i64, gap_px: i64) -> Vec<MainSpan> {
+    let spans: Vec<MainSpan> = []
+    let n = heights.len().to_i64()
+    let flexible = heights.count({ h => h.is_none() }).to_i64()
+    if flexible == n {
+        for i in 0..heights.len() { spans.push(cross_span(cross, gap_px, n, i.to_i64())) }
+        return spans
+    }
+    let gap = std.num.clamp((cross - n) / (n + 1), 0i64, gap_px)
+    let free = std.num.max(cross - gap * (n + 1), n)
+    let owed = n
+    let sizes: Vec<i64> = []
+    for h in heights {
+        let want = match h {
+            .Some(.FixedPx { px }) => px.to_i64(),
+            .Some(.Proportion { ratio }) => ((cross - gap).to_f64() * ratio.to_f64()).to_i64() - gap,
+            .None => { sizes.push(0); continue }
+        }
+        owed -= 1
+        let size = std.num.clamp(want, 1i64, std.num.max(1i64, free - owed))
+        free -= size
+        sizes.push(size)
+    }
+    let at = gap
+    let i: i64 = 0
+    for size in sizes {
+        let own = size
+        if own == 0 {
+            own = free / flexible + (if i < free % flexible { 1i64 } else { 0i64 })
+            i += 1
+        }
+        spans.push(MainSpan { start: at, size: own })
+        at += own + gap
+    }
+    spans
+}
+
 priv fn ScrollingLayout.project(s: ScrollingLayout, r: PixelRect, gap: u32, mut out: Vec<TilePlacement>) -> i32 {
     if r.w == 0 || r.h == 0 { return 0 }
     let x = s.axis is .Horizontal
@@ -309,6 +358,8 @@ priv fn ScrollingLayout.project(s: ScrollingLayout, r: PixelRect, gap: u32, mut 
     let spans: Vec<MainSpan> = []
     let at = g
     let camera = s.camera_main_px.to_i64()
+    let keep: Option<(i64, i64)> = .None
+    let middle: Option<MainSpan> = .None
     for c in s.columns {
         if visible_slot(c.tiles, c.focused_slot).is_none() {
             spans.push(MainSpan { start: at, size: 0 })
@@ -323,11 +374,17 @@ priv fn ScrollingLayout.project(s: ScrollingLayout, r: PixelRect, gap: u32, mut 
         spans.push(MainSpan { start: at, size })
         if s.focused is .Some(id) && tile_index(c.tiles, id).is_some() {
             let margin = if full { 0i64 } else { g }
-            camera = std.num.clamp(camera, at + size + margin - view_px, at - margin)
+            keep = .Some((at + size + margin - view_px, at - margin))
+        }
+        if c.tiles.any({ t => s.centered.contains(t.id) }) {
+            let start = if middle is .Some(m) { m.start } else { at }
+            middle = .Some(MainSpan { start, size: at + size - start })
         }
         at += size + g
     }
-    camera = std.num.clamp(camera, 0i64, std.num.max(0i64, at - view_px))
+    if middle is .Some(m) { camera = m.start + (m.size - view_px) / 2 }
+    if keep is .Some((low, high)) { camera = std.num.clamp(camera, low, high) }
+    if middle.is_none() { camera = std.num.clamp(camera, 0i64, std.num.max(0i64, at - view_px)) }
     for i in 0..spans.len() {
         let span = spans[i]
         if span.size == 0 { continue }
@@ -337,13 +394,13 @@ priv fn ScrollingLayout.project(s: ScrollingLayout, r: PixelRect, gap: u32, mut 
             place_tile(mut out, full, strip)
             continue
         }
-        let count = if col.tabbed { 1i64 } else { visible_count(col.tiles).to_i64() }
-        let index = 0i64
+        let heights: Vec<Option<ColumnWidthSpec>> = if col.tabbed { [.None] } else { [t.height for t in col.tiles if !t.minimized] }
+        let across = stack_spans(heights, axis_len(r, !x), g)
+        let index: u64 = 0
         for j in 0..col.tiles.len() {
             let t: view Tile = col.tiles[j]
             if t.minimized || (col.tabbed && visible_slot(col.tiles, col.focused_slot) != .Some(j)) { continue }
-            let across = cross_span(axis_len(r, !x), g, count, index)
-            place_tile(mut out, t, axis_slice(strip, !x, across.start, across.size))
+            place_tile(mut out, t, axis_slice(strip, !x, across[index].start, across[index].size))
             index += 1
         }
     }
@@ -541,6 +598,7 @@ pub fn WorkspaceLayout.focus(mut l: WorkspaceLayout, preferred: Option<TileId>) 
     l = match move owned {
         .Scrolling(s) => {
             s.focused = chosen
+            if !(chosen is .Some(id) && s.centered.contains(id)) { s.centered.clear() }
             if chosen is .Some(id) && s.locate(id) is .Some((i, j)) { s.columns[i].focused_slot = j }
             .Scrolling(move s)
         },
@@ -658,6 +716,28 @@ pub fn WorkspaceLayout.set_master_orientation(mut l: WorkspaceLayout, orientatio
     }
 }
 
+/// Centres the focused column, or with `visible` all columns that are wholly in
+/// view. False where nothing scrolls.
+pub fn WorkspaceLayout.center(mut l: WorkspaceLayout, visible: bool, viewport: PixelRect, gap_px: u32) -> bool {
+    let .Some(focus) = l.focused_tile() else { return false }
+    let tiles: Vec<TileId> = [focus]
+    if visible {
+        for p in l.arrange(viewport, gap_px) {
+            let x = p.rect.x.to_i64() - viewport.x.to_i64()
+            let y = p.rect.y.to_i64() - viewport.y.to_i64()
+            let whole = x >= 0 && y >= 0 && x + p.rect.w.to_i64() <= viewport.w.to_i64() && y + p.rect.h.to_i64() <= viewport.h.to_i64()
+            if whole && p.tile_id != focus { tiles.push(p.tile_id) }
+        }
+    }
+    let changed = false
+    let owned = std.mem.replace(mut l, WorkspaceLayout.new(.Monocle))
+    l = match move owned {
+        .Scrolling(s) => { changed = s.centered != tiles; s.centered = tiles; .Scrolling(move s) },
+        other => move other,
+    }
+    changed
+}
+
 pub fn WorkspaceLayout.arrange(l: WorkspaceLayout, viewport: PixelRect, gap_px: u32) -> Vec<TilePlacement> {
     let out: Vec<TilePlacement> = []
     if viewport.w == 0 || viewport.h == 0 { return out }
@@ -703,7 +783,7 @@ priv fn replace_slot(mut t: Tile, id: TileId, next: Tile, other: Option<Tile>) {
     else if t.id == next.id && other is .Some(old) { t = old.clone() }
 }
 
-priv fn WorkspaceLayout.replace_tile(mut l: WorkspaceLayout, id: TileId, next: Tile, other: Option<Tile>) {
+pub fn WorkspaceLayout.replace_tile(mut l: WorkspaceLayout, id: TileId, next: Tile, other: Option<Tile>) {
     let owned = std.mem.replace(mut l, WorkspaceLayout.new(.Monocle))
     l = match move owned {
         .Scrolling(s) => {
@@ -759,7 +839,7 @@ pub fn WorkspaceLayout.resize(mut l: WorkspaceLayout, tile: TileId, dw: f32, dh:
                 }
                 changed = spec != old
                 s.columns[i].width_spec = spec
-                for t in mut s.columns[i].tiles { t.width_spec = spec }
+                for t in mut s.columns[i].tiles { t.width_spec = spec; t.restore_width = .None }
             }
             .Scrolling(move s)
         },
@@ -871,13 +951,15 @@ pub fn WorkspaceLayout.op(mut l: WorkspaceLayout, focused: Option<TileId>, op: L
         },
         .GroupAdd { target, win } => { if l.join(target, win) { focus = .Some(target) } },
         .GroupRemove { win } => { let _ = l.unmap_window(win) },
-        .GroupCycle { .. } | .ToggleMinimize | .TogglePseudotile { .. } => {
+        .GroupCycle { .. } | .ToggleMinimize | .TogglePseudotile { .. } | .SetTileHeight(_) | .ToggleWindowedFullscreen => {
             let ts = l.tiles()
             for t in mut ts {
                 if focus != .Some(t.id) { continue }
                 match op {
                     .GroupCycle { delta } => t.cycle_member(delta),
                     .ToggleMinimize => { t.minimized = !t.minimized },
+                    .SetTileHeight(height) => { t.height = .Some(height) },
+                    .ToggleWindowedFullscreen => { t.windowed_fullscreen = !t.windowed_fullscreen },
                     .TogglePseudotile { width, height } => {
                         t.pseudotile = if t.pseudotile.is_some() { .None } else { .Some((width, height)) }
                     },
@@ -897,6 +979,7 @@ pub fn WorkspaceLayout.op(mut l: WorkspaceLayout, focused: Option<TileId>, op: L
 /// apply membership deltas in place: rebuilding would discard split history.
 priv fn import_columns(mut ws: WorkspaceState, axis: ScrollAxis) {
     let strip = ScrollingLayout { axis, camera_main_px: ws.camera_main_px }
+    if ws.layout is .Scrolling(s) { strip.centered = s.centered.clone() }
     for i in 0..ws.columns.len() {
         let width = ws.columns[i].width_spec
         for w in mut ws.columns[i].windows {

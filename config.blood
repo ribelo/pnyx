@@ -110,6 +110,8 @@ pub struct LayoutConfig {
     pub default_pseudotile_height: u32 = 600
     pub column_width_presets: Vec<f32> = [0.3333, 0.5, 0.6667]
     pub window_height_presets: Vec<f32> = [0.3333, 0.5, 0.6667]
+    /// focus-workspace of the workspace on show goes to the one before it.
+    pub workspace_back_and_forth: bool = false
 }
 
 /// [[layer-rule]] for bars, launchers and other layer surfaces. Without a
@@ -710,6 +712,7 @@ priv fn parse_layout(value: toml.Value, mut layout: LayoutConfig) fails { Config
             "window_swallow" => layout.window_swallow = config_bool(e.value, path)?,
             "default_pseudotile_width" => layout.default_pseudotile_width = config_uint(e.value, path, 1, std.u32.MAX)?,
             "default_pseudotile_height" => layout.default_pseudotile_height = config_uint(e.value, path, 1, std.u32.MAX)?,
+            "workspace_back_and_forth" => layout.workspace_back_and_forth = config_bool(e.value, path)?,
             "column_width_presets" => layout.column_width_presets = config_presets(e.value, path)?,
             "window_height_presets" => layout.window_height_presets = config_presets(e.value, path)?,
             _ => fail unknown_field(path),
@@ -827,7 +830,12 @@ priv fn config_command(tag: str, value: toml.Value, path: str) -> BleedAction fa
             "set-night-light" => "kelvin",
             "set-workspace-layout" => "layout",
             "set-spectacle-preset" => "preset",
-            "focus-direction" | "move-direction" => "dir",
+            "focus-direction" | "move-direction" | "focus-direction-or-monitor" | "focus-direction-or-workspace" |
+            "move-direction-or-monitor" | "consume-or-expel" => "dir",
+            "focus-workspace" => "index",
+            "focus-workspace-named" => "name",
+            "adjust-column-width" => "delta_pct",
+            "tag-add" | "tag-remove" | "tag-toggle" => "tag",
             "inc-master-count" | "group-cycle" => "delta",
             "zoom-set" | "set-master-factor" => "factor",
             "resolve-permission" => "decision",
@@ -862,22 +870,38 @@ priv fn config_command(tag: str, value: toml.Value, path: str) -> BleedAction fa
             .MoveColumnToOutput { output_id: id }
         },
         "set-workspace-layout" => .SetWorkspaceLayout { layout: config_kind(value, path)? },
-        "focus-direction" | "move-direction" => {
+        "focus-workspace" => .FocusWorkspace { index: action_id(value, path)? },
+        "focus-workspace-named" => .FocusWorkspaceNamed { name: config_name(value, path)? },
+        "tag-add" => .TagAdd { tag: config_tag(config_name(value, path)?, path)? },
+        "tag-remove" => .TagRemove { tag: config_tag(config_name(value, path)?, path)? },
+        "tag-toggle" => .TagToggle { tag: config_tag(config_name(value, path)?, path)? },
+        "focus-direction" | "move-direction" | "focus-direction-or-monitor" | "focus-direction-or-workspace" |
+        "move-direction-or-monitor" | "consume-or-expel" => {
             let dir: Direction = match config_name(value, path)? {
                 "left" | "Left" => .Left, "right" | "Right" => .Right,
                 "up" | "Up" => .Up, "down" | "Down" => .Down,
                 _ => fail config_problem(path, "expected left, right, up or down"),
             }
-            if command == "focus-direction" { return .FocusDirection { dir } }
-            .MoveDirection { dir }
+            match command {
+                "focus-direction" => .FocusDirection { dir },
+                "focus-direction-or-monitor" => .FocusDirectionOrMonitor { dir },
+                "focus-direction-or-workspace" => .FocusDirectionOrWorkspace { dir },
+                "move-direction-or-monitor" => .MoveDirectionOrMonitor { dir },
+                "consume-or-expel" => .ConsumeOrExpel { dir },
+                _ => .MoveDirection { dir },
+            }
         },
-        "inc-master-count" | "group-cycle" => {
+        "inc-master-count" | "group-cycle" | "adjust-column-width" => {
             let n = match value {
                 .Int(v) => v,
-                .Str(raw) => std.num.parse_i64(raw.trim()) catch { _ => fail config_problem(path, "expected signed delta") },
+                .Str(raw) => std.num.parse_i64(if raw.trim().starts_with("+") { raw.trim()[1..].clone() } else { raw.trim() }) catch { _ => fail config_problem(path, "expected signed delta") },
                 _ => fail config_problem(path, "expected signed delta"),
             }
             if n < std.i32.MIN.to_i64() || n > std.i32.MAX.to_i64() { fail config_problem(path, "delta out of range") }
+            if command == "adjust-column-width" {
+                if n < -100 || n > 100 { fail config_problem(path, "expected -100..100 percentage points") }
+                return .AdjustColumnWidth { delta_pct: n.to_i32() }
+            }
             if command == "group-cycle" { return .GroupCycle { delta: n.to_i32() } }
             .IncMasterCount { delta: n.to_i32() }
         },
@@ -1056,6 +1080,11 @@ priv fn validate_submap_refs(action: BleedAction, maps: Vec<SubmapConfig>, path:
 ///   [binds]
 ///   'Super+Return' = { spawn = ['foot', '--title', 'two words'] }
 ///   'Mod+R' = { action = 'enter-submap resize', repeat = false }
+///   'Mod+2' = 'focus-workspace 2'
+///   'Mod+C' = 'focus-workspace-named chat'
+///   'Mod+BracketLeft' = 'consume-or-expel left'
+///   'Mod+equal' = 'adjust-column-width +10'
+///   'Mod+WheelDown' = { action = 'workspace-next', cooldown_ms = 150 }
 ///   [spectacle]
 ///   preset = 'crimson'
 ///   map_surge = false

@@ -4751,3 +4751,555 @@ test "M13 R2 a queued demo asks again whose window it is, and an Agent pulse is 
         }
     } }
 }
+
+/// Lets resizes and springs come to rest and draws, so that hits are where windows are.
+pub fn LoopRig.settle(mut rig: LoopRig)
+    needs { CgroupFreezer, DesktopServices, Display, Renderer, BleedVk, BleedHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend,
+        std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process }
+    fails { std.sys.IoError, RendererError, LayoutError } {
+    let until = std.sys.Clock.now()+5_000_000_000
+    rig.turn()?
+    while !rig.r.resize.members.is_empty() { assert std.sys.Clock.now() < until; rig.turn()? }
+    reflow(mut rig.r)?
+    let _ = rig.present_at(std.sys.Clock.now()+3_000_000_000)?
+    rig.turn()?
+}
+
+/// Runs the loop until the configuration was loaded anew, well or badly.
+pub fn LoopRig.reloaded(mut rig: LoopRig, bad: bool, binds: u64)
+    needs { CgroupFreezer, DesktopServices, Display, Renderer, BleedVk, BleedHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend,
+        std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process }
+    fails { std.sys.IoError, RendererError, LayoutError } {
+    let until = std.sys.Clock.now()+5_000_000_000
+    while rig.r.config_error.is_some() != bad || rig.r.config.binds.len() != binds { assert std.sys.Clock.now() < until; rig.turn()? }
+}
+
+priv fn glide(mut r: BleedRuntime, x: f64, y: f64) needs { bwl.ScmSys, BleedHw, bwl.SocketIo, std.sys.Env, std.sys.Process } {
+    desktop_host_event(mut r, DESKTOP, .PointerMotion { time_ms: 0, sx: bwl.Fixed.from_f64(x), sy: bwl.Fixed.from_f64(y) })
+}
+priv fn mouse(mut r: BleedRuntime, button: u32, pressed: bool) needs { bwl.ScmSys, BleedHw, bwl.SocketIo, std.sys.Env, std.sys.Process } {
+    desktop_host_event(mut r, DESKTOP, .PointerButton { time_ms: 0, button, pressed })
+}
+priv fn spin(mut r: BleedRuntime, dy: f64) needs { bwl.ScmSys, BleedHw, bwl.SocketIo, std.sys.Env, std.sys.Process } {
+    desktop_host_event(mut r, DESKTOP, .PointerScroll { time_ms: 0, dx: bwl.Fixed { raw: 0 }, dy: bwl.Fixed.from_f64(dy) })
+}
+priv fn middle(r: BleedRuntime, id: WinId) -> PointerPos {
+    for w in r.windows { if w.id == id { return PointerPos { x: w.rect.x.to_f64() + w.rect.w.to_f64() / 2.0, y: w.rect.y.to_f64() + w.rect.h.to_f64() / 2.0 } } }
+    PointerPos {}
+}
+priv fn strip(r: BleedRuntime) -> Vec<u64> { [c.windows[0].win_id.raw for c in r.layout.outputs[0].workspaces[r.layout.outputs[0].active_workspace].columns] }
+priv fn tags_of(r: BleedRuntime, id: WinId) -> Vec<str> {
+    for w in r.windows { if w.id == id { return w.tags.clone() } }
+    ["gone"]
+}
+
+@timeout(secs: 90)
+test "M15 live includes reload from every directory, roll back whole and follow the include graph" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+            std.sys.Fs.create_dir("$dir/parts")?
+            std.sys.Fs.create_dir("$dir/more")?
+            std.sys.write_text("$dir/parts/a.toml","[binds]\nA='focus-next'\n[[window-rule]]\napp_id='alpha'\nblock_out=['agent']\n")?
+            let rig = open_rig(handle,dir,"include=['../parts/a.toml']\n[binds]\nQ='close-window'\n",false)?
+            defer close_rig(move rig)
+            assert rig.r.config.binds.len() == 2 && rig.r.watchers[0].watches.len() == 2
+            rig.add_client("alpha","0xffd32535")?
+            let id = app_window(rig.r,"alpha").id
+            assert app_window(rig.r,"alpha").blocked == [.Agent]
+            // An editor that replaces the included file, which is in another directory.
+            std.sys.write_text("$dir/parts/next","[binds]\nA='focus-next'\nB='focus-prev'\n[[window-rule]]\napp_id_regex='^al'\nblock_out=['screencast']\n")?
+            std.sys.Fs.rename("$dir/parts/next","$dir/parts/a.toml")?
+            rig.reloaded(false,3)?
+            assert app_window(rig.r,"alpha").blocked == [.Screencast]
+            // One bad key in one file keeps all of the configuration, and the HUD names the file.
+            std.sys.write_text("$dir/parts/a.toml","[binds]\nA='focus-next'\n[[window-rule]]\ntitle_regex='['\n")?
+            rig.reloaded(true,3)?
+            assert rig.r.config_error is .Some(banner) && banner.text.contains("parts/a.toml") && app_window(rig.r,"alpha").blocked == [.Screencast]
+            std.sys.write_text("$dir/parts/a.toml","[binds]\nA='focus-next'\n")?
+            rig.reloaded(false,2)?
+            assert app_window(rig.r,"alpha").blocked.is_empty() && rig.r.windows.any({ w => w.id == id })
+            // The graph grows by a file that is bad from the start, in a directory not watched yet.
+            std.sys.write_text("$dir/more/b.toml","[binds\n")?
+            std.sys.write_text("$dir/etc/config","include=['../parts/a.toml','../more/b.toml']\n[binds]\nQ='close-window'\n")?
+            rig.reloaded(true,2)?
+            assert rig.r.watchers[0].watches.len() == 3
+            std.sys.write_text("$dir/more/b.toml","[binds]\nC='focus-next'\nD='focus-next'\n")?
+            rig.reloaded(false,4)?
+            // A directory that is replaced under its name stays watched.
+            rig.idle(400)?
+            std.sys.Fs.rename("$dir/more","$dir/old")?
+            std.sys.Fs.create_dir("$dir/more")?
+            std.sys.write_text("$dir/more/b.toml","[binds]\nC='focus-next'\n")?
+            std.sys.write_text("$dir/etc/config","include=['../parts/a.toml','../more/b.toml']\n[binds]\nQ='close-window'\n")?
+            rig.reloaded(false,3)?
+            rig.idle(400)?
+            std.sys.write_text("$dir/more/b.toml","[binds]\nC='focus-next'\nD='focus-next'\nE='focus-next'\n")?
+            rig.reloaded(false,5)?
+            // And one that is no longer included is left alone.
+            std.sys.write_text("$dir/etc/config","[binds]\nQ='close-window'\n")?
+            rig.reloaded(false,1)?
+            rig.idle(400)?
+            assert rig.r.watchers[0].watches.len() == 1 && rig.r.watchers[0].due_ms.is_none()
+            std.sys.write_text("$dir/more/b.toml","[binds\n")?
+            rig.idle(300)?
+            assert rig.r.config_error.is_none() && rig.r.config.binds.len() == 1
+        }
+    } }
+}
+
+@timeout(secs: 90)
+test "M15 live rules follow tags, floats, Stage and names, and an action outranks a rule" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+
+            let rig = open_rig(handle,dir,"""
+[[window-rule]]
+app_id_regex = '^(alpha|beta)$'
+tags = ['+work']
+[[window-rule]]
+match_tags = ['work', 'secret']
+block_out = ['agent']
+[[window-rule]]
+is_floating = true
+tags = ['+loose']
+[[window-rule]]
+is_window_cast_target = true
+tags = ['+cast']
+[[window-rule]]
+title_regex = '^float'
+floating = true
+[stage]
+width = 640
+height = 360
+""",false)?
+            defer close_rig(move rig)
+            rig.add_client("alpha","0xffd32535")?
+            rig.add_client("gamma","0xff2090e0")?
+            let (a,g) = (app_window(rig.r,"alpha").id,app_window(rig.r,"gamma").id)
+            assert tags_of(rig.r,a) == ["work"] && tags_of(rig.r,g).is_empty()
+            let dry = rig.act(.TagAdd { tag: "secret" },true)?
+            assert dry.changed && tags_of(rig.r,g).is_empty()
+            let _ = rig.act(.TagAdd { tag: "work" },false)?
+            assert app_window(rig.r,"gamma").blocked.is_empty()
+            assert rig.act(.TagAdd { tag: "secret" },false)?.changed && !rig.act(.TagAdd { tag: "secret" },false)?.changed
+            assert app_window(rig.r,"gamma").blocked == [.Agent]
+            let graph = rig.ask("scene_graph","{}")?
+            assert graph.contains(r#""work","secret"]"#) && graph.contains(r#""work"]"#)
+            let _ = rig.act(.TagToggle { tag: "secret" },false)?
+            assert app_window(rig.r,"gamma").blocked.is_empty() && tags_of(rig.r,g) == ["work"]
+            // A rule gives alpha its tag. The Human takes it away, and it stays away.
+            select_human(mut rig.r,a)?
+            let _ = rig.act(.TagRemove { tag: "work" },false)?
+            refresh_rules(mut rig.r,surface_of(a),.Some("other"),.None)
+            assert tags_of(rig.r,a).is_empty()
+            let _ = rig.act(.ToggleFloating,false)?
+            assert tags_of(rig.r,a) == ["loose"]
+            let _ = rig.act(.LayoutUndo,false)?
+            assert tags_of(rig.r,a).is_empty() && !floats_now(rig.r,a)
+            let _ = rig.act(.StageAdd { win_id: a.raw },false)?
+            assert tags_of(rig.r,a) == ["cast"]
+            let _ = rig.act(.StageClear,false)?
+            assert tags_of(rig.r,a).is_empty()
+            refresh_rules(mut rig.r,surface_of(a),.Some("floating now"),.None)
+            assert floats_now(rig.r,a) && tags_of(rig.r,a) == ["loose"]
+            refresh_rules(mut rig.r,surface_of(a),.Some("still"),.None)
+            assert !floats_now(rig.r,a)
+        }
+    } }
+}
+
+@timeout(secs: 90)
+test "M15 live open policies place, size and stay behind the window in use" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+
+            let rig = open_rig(handle,dir,"""
+[[window-rule]]
+app_id = 'tool'
+open_floating = true
+default_width = 300
+default_height = 200
+default_float_x = 40
+default_float_y = 5000
+[[window-rule]]
+app_id = 'mid'
+open_floating = true
+default_width = { proportion = 0.25 }
+[[window-rule]]
+app_id_regex = '^(quiet|tool)$'
+open_focused = false
+[[window-rule]]
+app_id = 'quiet'
+default_width = 500
+default_height = 300
+[[workspace]]
+name = 'home'
+""",false)?
+            defer close_rig(move rig)
+            assert rig.r.layout.outputs[0].workspaces[0].name == .Some("home")
+            rig.add_client("alpha","0xffd32535")?
+            let a = app_window(rig.r,"alpha").id
+            let seen = rig.r.events.seq
+            rig.add_client("quiet","0xff2090e0")?
+            rig.add_client("tool","0xff60a040",300,200)?
+            assert rig.r.focus == .Some(a) && rig.r.last_kb_target == .Some(a)
+            assert !(events_since(rig.r.events,seen,1).events.any { e => e is .FocusChanged { .. } })
+            let quiet = app_window(rig.r,"quiet")
+            assert quiet.rect.w == 500 && quiet.rect.h == 300
+            assert rig.r.floats.windows.find({ f => f.win_id == app_window(rig.r,"tool").id }) is .Some(f) && f.rect == PixelRect { x: 40,y: 600,w: 300,h: 200 } && app_window(rig.r,"tool").info.is_floating
+            rig.add_client("mid","0xffb040c0")?
+            let mid = app_window(rig.r,"mid").id
+            assert rig.r.focus == .Some(mid) && rig.r.floats.windows.find({ f => f.win_id == mid }) is .Some(f) && f.rect == PixelRect { x: 480,y: 200,w: 320,h: 400 }
+            // open_floating is for the opening alone: a new title does not float it again.
+            let _ = rig.act(.ToggleFloating,false)?
+            refresh_rules(mut rig.r,surface_of(mid),.Some("renamed"),.None)
+            assert !floats_now(rig.r,mid)
+        }
+    } }
+}
+
+@timeout(secs: 90)
+test "M15 live mouse and wheel binds act once per click and notch and leave the rest to the client" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+
+            let rig = open_rig(handle,dir,"[binds]\n'Super+MouseMiddle'='toggle-floating'\n'Super+WheelDown'='focus-prev'\n'Super+WheelUp'='focus-next'\nMouse275={ action='toggle-pinned', on_release=true }\n",false)?
+            defer close_rig(move rig)
+            rig.add_client("alpha","0xffd32535")?
+            let peer = wire_peer(dir,"""
+                shell_globals()
+                bind('zwp_keyboard_shortcuts_inhibit_manager_v1',60)
+                window()
+                send(12,3,text('beta'))
+                shm(20,21,0xff2090e0,632,784)
+                attach(10,21,0,0,632,784)
+                stage('beta',60)
+                sync()
+                got=[(e,b[-8:] if e==3 else b[-4:]) for w,e,b in log if w==33 and e in (3,4)]
+                assert got==[(4,words(5*256)),(3,words(272,1)),(3,words(272,0))], got
+                send(60,1,61,10,39)
+                stage('greedy',60)
+                sync()
+                got=[b[-8:] for w,e,b in log if w==33 and e==3]
+                assert got[2:]==[words(274,1),words(274,0)], got
+                send(61,0)
+                stage('shy',60)
+                """)?
+            defer std.sys.IoChild.abort(move peer)
+            rig.until_file("$dir/beta")?
+            rig.settle()?
+            let (a,b) = (app_window(rig.r,"alpha").id,app_window(rig.r,"beta").id)
+            let at = middle(rig.r,b)
+            glide(mut rig.r,at.x,at.y)
+            spin(mut rig.r,5.0)
+            for down in [true,false] { mouse(mut rig.r,272,down) }
+            rig.r.mods.bits = MOD_SUPER
+            // A notch that comes in thirds is one step. A turn back starts anew.
+            for _ in 0..2 { spin(mut rig.r,5.0) }
+            assert rig.r.focus == .Some(b)
+            spin(mut rig.r,5.0)
+            assert rig.r.focus == .Some(a)
+            spin(mut rig.r,10.0)
+            spin(mut rig.r,-10.0)
+            assert rig.r.focus == .Some(a)
+            spin(mut rig.r,-5.0)
+            assert rig.r.focus == .Some(b)
+            mouse(mut rig.r,274,true)
+            assert floats_now(rig.r,b)
+            rig.r.mods.bits = 0
+            mouse(mut rig.r,274,false)
+            assert floats_now(rig.r,b) && rig.r.buttons.is_empty()
+            mouse(mut rig.r,275,true)
+            assert !rig.r.floats.windows[0].pinned
+            mouse(mut rig.r,275,false)
+            assert rig.r.floats.windows[0].pinned
+            rig.settle()?
+            std.sys.write_text("$dir/beta.ok","")?
+            rig.until_file("$dir/greedy")?
+            // The window in use wants the shortcuts for itself, and gets them.
+            let there = middle(rig.r,b)
+            let origin = rig.r.floats.windows[0].rect
+            glide(mut rig.r,origin.x.to_f64()+20.0,origin.y.to_f64()+20.0)
+            rig.r.mods.bits = MOD_SUPER
+            for down in [true,false] { mouse(mut rig.r,274,down) }
+            assert rig.r.keys.inhibited && floats_now(rig.r,b) && there.x > 0.0
+            std.sys.write_text("$dir/greedy.ok","")?
+            rig.until_file("$dir/shy")?
+            for down in [true,false] { mouse(mut rig.r,274,down) }
+            assert !rig.r.keys.inhibited && !floats_now(rig.r,b)
+        }
+    } }
+}
+
+@timeout(secs: 90)
+test "M15 live focus follows the mouse without chasing the strip, and the keyboard takes the mouse along" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+
+            let rig = open_rig(handle,dir,"[input]\nfocus_follows_mouse=true\nwarp_mouse_to_focus=true\n[binds]\nH='focus-prev'\nL='focus-next'\n",false)?
+            defer close_rig(move rig)
+            for (app,argb) in [("alpha","0xffd32535"),("beta","0xff2090e0"),("gamma","0xff60a040")] { rig.add_client(app,argb)? }
+            rig.settle()?
+            let (a,b,g) = (app_window(rig.r,"alpha").id,app_window(rig.r,"beta").id,app_window(rig.r,"gamma").id)
+            assert rig.r.focus == .Some(g)
+            let (left,right) = (middle(rig.r,b),middle(rig.r,g))
+            glide(mut rig.r,right.x,right.y)
+            glide(mut rig.r,left.x,left.y)
+            assert rig.r.focus == .Some(b)
+            glide(mut rig.r,right.x,right.y)
+            assert rig.r.focus == .Some(g)
+            // The keyboard moves the focus, the strip scrolls and the pointer is in the middle.
+            glide(mut rig.r,left.x,left.y)
+            for down in [true,false] { desktop_host_event(mut rig.r,DESKTOP,.Key { time_ms: 0,key: 35,pressed: down }) }
+            assert rig.r.focus == .Some(a)
+            let warped = middle(rig.r,a)
+            assert rig.r.pointer.x == warped.x && rig.r.pointer.y == warped.y
+            rig.settle()?
+            // Another window slides under a pointer that hardly moves: the focus stays.
+            rig.r.config.input.warp_mouse_to_focus = false
+            let still = rig.r.pointer
+            for _ in 0..2 { for down in [true,false] { desktop_host_event(mut rig.r,DESKTOP,.Key { time_ms: 0,key: 38,pressed: down }) } }
+            assert rig.r.focus == .Some(g)
+            rig.settle()?
+            assert window_at(rig.r,still) is .Some((under,_)) && under != a && under != g
+            for i in 0..20u64 { glide(mut rig.r,still.x+i.to_f64(),still.y) }
+            assert rig.r.focus == .Some(g)
+            // A held button keeps the focus where it went down.
+            let (x,y) = (middle(rig.r,g).x,middle(rig.r,g).y)
+            glide(mut rig.r,x,y)
+            mouse(mut rig.r,272,true)
+            glide(mut rig.r,still.x,still.y)
+            assert rig.r.focus == .Some(g)
+            mouse(mut rig.r,272,false)
+        }
+    } }
+}
+
+@timeout(secs: 90)
+test "M15 live Super drags move and resize floats and columns, undo as one, and never get stuck" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+
+            let rig = open_rig(handle,dir,"",false)?
+            defer close_rig(move rig)
+            for (app,argb) in [("alpha","0xffd32535"),("beta","0xff2090e0")] { rig.add_client(app,argb)? }
+            rig.settle()?
+            let (a,b) = (app_window(rig.r,"alpha").id,app_window(rig.r,"beta").id)
+            let start = middle(rig.r,a)
+            let past = middle(rig.r,b)
+            assert strip(rig.r) == [a.raw,b.raw]
+            rig.r.mods.bits = MOD_SUPER
+            glide(mut rig.r,start.x,start.y)
+            mouse(mut rig.r,272,true)
+            assert rig.r.focus == .Some(a) && rig.r.drag.is_some() && rig.r.buttons.is_empty()
+            glide(mut rig.r,past.x-5.0,past.y)
+            assert strip(rig.r) == [a.raw,b.raw]
+            for i in 0..10u64 { glide(mut rig.r,past.x+5.0+i.to_f64(),past.y); assert strip(rig.r) == [b.raw,a.raw] }
+            rig.r.mods.bits = 0
+            mouse(mut rig.r,272,false)
+            assert rig.r.drag.is_none() && rig.r.undo.past.len() == 1
+            glide(mut rig.r,start.x,start.y)
+            assert strip(rig.r) == [b.raw,a.raw]
+            let _ = rig.act(.LayoutUndo,false)?
+            assert strip(rig.r) == [a.raw,b.raw]
+            rig.settle()?
+            // The right half of a column follows the right edge.
+            rig.r.mods.bits = MOD_SUPER
+            let was = app_window(rig.r,"alpha").rect.w
+            glide(mut rig.r,start.x+50.0,start.y)
+            mouse(mut rig.r,273,true)
+            for i in 1..=10u64 { glide(mut rig.r,start.x+50.0-i.to_f64()*10.0,start.y) }
+            mouse(mut rig.r,273,false)
+            let now = app_window(rig.r,"alpha").rect.w
+            assert (now.to_i64()-was.to_i64()+100).abs() <= 1
+            // A float moves and resizes by the corner nearest to the pointer.
+            let _ = rig.act(.ToggleFloating,false)?
+            rig.settle()?
+            let box = rig.r.floats.windows[0].rect
+            glide(mut rig.r,box.x.to_f64()+10.0,box.y.to_f64()+10.0)
+            mouse(mut rig.r,272,true)
+            glide(mut rig.r,box.x.to_f64()+40.0,box.y.to_f64()+60.0)
+            mouse(mut rig.r,272,false)
+            assert rig.r.floats.windows[0].rect == PixelRect { x: box.x+30,y: box.y+50,..box }
+            rig.settle()?
+            glide(mut rig.r,box.x.to_f64()+40.0,box.y.to_f64()+60.0)
+            mouse(mut rig.r,273,true)
+            glide(mut rig.r,box.x.to_f64()+20.0,box.y.to_f64()+50.0)
+            mouse(mut rig.r,273,false)
+            assert rig.r.floats.windows[0].rect == PixelRect { x: box.x+10,y: box.y+40,w: box.w+20,h: box.h+10 }
+            // The lock and the end of the window both let go, and the late release goes nowhere.
+            mouse(mut rig.r,272,true)
+            assert rig.r.drag.is_some()
+            let _ = shell_event(mut rig.r,.SessionLockRequested { world: HUMAN,client: bwl.ClientId { raw: 20 } })
+            assert rig.r.drag.is_none() && rig.r.drag_desk.is_none()
+            let _ = shell_event(mut rig.r,.SessionUnlocked { world: HUMAN })
+            mouse(mut rig.r,272,false)
+            rig.settle()?
+            let edge = middle(rig.r,b)
+            glide(mut rig.r,edge.x+app_window(rig.r,"beta").rect.w.to_f64()/2.0-10.0,edge.y)
+            mouse(mut rig.r,272,true)
+            assert rig.r.drag is .Some(d) && d.id == b
+            rig.kill_client()?
+            assert rig.r.drag.is_none() && rig.r.windows.len() == 1
+            mouse(mut rig.r,272,false)
+            glide(mut rig.r,10.0,10.0)
+            assert rig.r.drag.is_none() && rig.r.buttons.is_empty()
+            // A client's own drag still ends on any release.
+            start_drag(mut rig.r,a,0,0)
+            mouse(mut rig.r,272,false)
+            assert rig.r.drag.is_none()
+        }
+    } }
+}
+
+@timeout(secs: 90)
+test "M15 live every window keeps its keyboard layout and gets it back with the focus" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+
+            let rig = open_rig(handle,dir,"",false)?
+            defer close_rig(move rig)
+            rig.add_client("alpha","0xffd32535")?
+            let peer = wire_peer(dir,"""
+                shell_globals()
+                window()
+                send(12,3,text('beta'))
+                shm(20,21,0xff2090e0,632,784)
+                attach(10,21,0,0,632,784)
+                stage('beta',60)
+                sync()
+                groups=[struct.unpack('<5I',b)[4] for w,e,b in log if w==32 and e==4]
+                assert groups[-1]==1, groups
+                stage('back',60)
+                """)?
+            defer std.sys.IoChild.abort(move peer)
+            rig.until_file("$dir/beta")?
+            let (a,b) = (app_window(rig.r,"alpha").id,app_window(rig.r,"beta").id)
+            desktop_host_event(mut rig.r,DESKTOP,.Modifiers { depressed: 0,latched: 0,locked: 0,group: 1 })
+            assert window_group(rig.r,b) == 1 && window_group(rig.r,a) == 0 && rig.r.seat_group == 1
+            select_human(mut rig.r,a)?
+            assert rig.r.seat_group == 0
+            // The host repeats its own group with every modifier. That is no choice for alpha.
+            desktop_host_event(mut rig.r,DESKTOP,.Modifiers { depressed: 1,latched: 0,locked: 0,group: 1 })
+            assert window_group(rig.r,a) == 0 && rig.r.seat_group == 0
+            desktop_host_event(mut rig.r,DESKTOP,.Modifiers { depressed: 0,latched: 0,locked: 0,group: 1 })
+            select_human(mut rig.r,b)?
+            assert rig.r.seat_group == 1
+            std.sys.write_text("$dir/beta.ok","")?
+            rig.until_file("$dir/back")?
+        }
+    } }
+}
+
+@timeout(secs: 90)
+test "M15 live layer rules keep a bar out of captures by namespace and carry its blur" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+
+            let rig = open_rig(handle,dir,"[[layer-rule]]\nnamespace_regex='^te'\nblock_out=['screencast']\n[[layer-rule]]\nblur=true\n[[layer-rule]]\nnamespace_regex='^other'\nblock_out=['agent']\nblur=false\n",false)?
+            defer close_rig(move rig)
+            let bar = wire_peer(dir,"""
+                shell_globals()
+                layer(40,41,2,13,0,24,24)
+                shm(22,23,0xff1cc628,1280,24)
+                attach(40,23,0,0,1280,24)
+                layer(50,51,0,15,0,0,0xffffffff)
+                shm(24,25,0xff60a040,1280,800)
+                attach(50,25,0,0,1280,800)
+                stage('bar',60)
+                """)?
+            defer std.sys.IoChild.abort(move bar)
+            rig.show_until("$dir/bar")?
+            rig.add_client("alpha","0xffd32535",632,760)?
+            rig.settle()?
+            let shown = virtual_scene(rig.r,DESKTOP,.None)?
+            assert shown.shells.len() == 2 && [b.1 for b in shown.shell_blur] == [true,true]
+            let plan = build_frame_plan(rig.r,shown,.Presented,.None,[])
+            assert plan.blur.enabled && plan.blur_rects.len() == 2
+            let suppressed = shown.clone()
+            suppressed.shell_blur = [(b.0,false) for b in shown.shell_blur]
+            let off_plan = build_frame_plan(rig.r,suppressed,.Presented,.None,[])
+            assert !off_plan.blur.enabled && off_plan.blur_rects.is_empty()
+            let seen = rendered(mut rig.r,shown.draws)?
+            assert count_rgb(seen,28,198,40) == 1280*24 && count_rgb(seen,96,160,64) > 0 && count_rgb(seen,211,37,53) > 0
+            let cast = virtual_scene(rig.r,DESKTOP,.Some(.Screencast))?
+            let recorded = rendered(mut rig.r,cast.draws)?
+            assert cast.shells.is_empty() && count_rgb(recorded,28,198,40) == 0 && count_rgb(recorded,96,160,64) == 0
+            // What it hides has its place: the window is where it was, above one and below the other.
+            assert count_rgb(recorded,211,37,53) == count_rgb(seen,211,37,53) && count_rgb(recorded,36,41,49) >= 1280*24
+            let agent = virtual_scene(rig.r,DESKTOP,.Some(.Agent))?
+            assert count_rgb(rendered(mut rig.r,agent.draws)?,28,198,40) == 1280*24
+            let policy = layer_policy(rig.r.config.layer_rules,"other-bar")
+            assert policy.block_out == [.Agent] && policy.blur == .Some(false)
+        }
+    } }
+}
+
+@timeout(secs: 90)
+test "M15 live xdg-toplevel-tag-v1 sets and updates dynamic window tags and matches window rules" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+            let rig = open_rig(handle,dir,"[[window-rule]]\nmatch_tags=['urgent-tag']\nblock_out=['screencast']\ntags=['+matched']\n",false)?
+            defer close_rig(move rig)
+            let peer = wire_peer(dir,"""
+                shell_globals()
+                bind('xdg_toplevel_tag_manager_v1', 70)
+                window()
+                send(12, 3, text('tagger'))
+                send(70, 1, 12, text('urgent-tag'))
+                shm(20, 21, 0xff2090e0, 632, 784)
+                attach(10, 21, 0, 0, 632, 784)
+                stage('tagged', 60)
+                send(70, 1, 12, text(''))
+                sync()
+                stage('cleared', 60)
+                """)?
+            defer std.sys.IoChild.abort(move peer)
+            rig.until_file("$dir/tagged")?
+            let w = app_window(rig.r,"tagger")
+            assert w.tags.contains("urgent-tag") && w.tags.contains("matched") && w.blocked == [.Screencast]
+            let graph = semantic_scene(mut rig.r,SceneQuery {})?
+            assert graph.windows.any({ g => g.win_id == w.id.raw && g.tags.contains("urgent-tag") && g.tags.contains("matched") })
+            std.sys.write_text("$dir/tagged.ok","")?
+            rig.until_file("$dir/cleared")?
+            let after = app_window(rig.r,"tagger")
+            assert !after.tags.contains("urgent-tag") && !after.tags.contains("matched") && after.blocked.is_empty()
+        }
+    } }
+}

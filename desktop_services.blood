@@ -174,24 +174,67 @@ priv fn flush_screencopy(mut r: BleedRuntime) needs { Renderer, BleedVk, bwl.Soc
 priv const INOTIFY_TOKEN: std.sys.Token = std.sys.Token { raw: 0x7400_0000_0000_0003 }
 priv const X11_TOKEN: u64 = 0x7500_0000_0000_0000
 
+priv linear struct DirWatch { priv dir: str, priv fd: InotifyFd }
+
+/// Watches every directory that the configuration at `path` depends on.
 priv linear struct ConfigReloader {
-    priv watch: InotifyFd
+    priv watches: Vec<DirWatch>
     priv path: str
+    /// What to watch from the next rewatch_config on.
+    priv dirs: Vec<str>
+    /// The directories behind the configuration in use.
+    priv accepted: Vec<str>
     priv due_ms: Option<u64> = .None
 }
 
-priv fn watch_config(path: str, mut poller: std.sys.Poller) -> ConfigReloader
+priv fn watch_dir(dir: str, mut poller: std.sys.Poller) -> DirWatch needs { BleedHw, std.sys.Poll } fails { std.sys.IoError } {
+    let fd = InotifyFd.watch_parent_dir(std.path.join(dir, "config"))?
+    errdefer InotifyFd.close_live(move fd)
+    std.sys.Poll.register(mut poller, fd.raw(), INOTIFY_TOKEN, std.sys.Interest.of(.Readable))?
+    DirWatch { dir: dir.clone(), fd }
+}
+
+priv fn unwatch_dir(move watch: DirWatch, mut poller: std.sys.Poller) needs { BleedHw, std.sys.Poll } {
+    let DirWatch { fd, .. } = move watch
+    std.sys.Poll.deregister(mut poller, fd.raw()) ?? ()
+    InotifyFd.close_live(move fd)
+}
+
+/// Without `dirs` the configuration is not there yet, and its own directory will tell.
+priv fn watch_config(path: str, dirs: Vec<str>, mut poller: std.sys.Poller) -> ConfigReloader
     needs { BleedHw, std.sys.Poll } fails { std.sys.IoError } {
-    let watch = InotifyFd.watch_parent_dir(path)?
-    errdefer InotifyFd.close_live(move watch)
-    std.sys.Poll.register(mut poller, watch.raw(), INOTIFY_TOKEN, std.sys.Interest.of(.Readable))?
-    ConfigReloader { watch, path: path.clone() }
+    let wanted = dirs.clone()
+    if wanted.is_empty() { wanted.push(std.path.parent(path) ?? ".") }
+    let watches = Vec.new_linear<DirWatch>()
+    errdefer Vec.drain_with(move watches) { move w => unwatch_dir(move w, mut poller) }
+    for dir in wanted { watches.push_linear(watch_dir(dir, mut poller)?) }
+    ConfigReloader { watches, path: path.clone(), dirs: wanted.clone(), accepted: wanted }
 }
 
 priv fn unwatch_config(move reloader: ConfigReloader, mut poller: std.sys.Poller) needs { BleedHw, std.sys.Poll } {
-    let ConfigReloader { watch, .. } = move reloader
-    std.sys.Poll.deregister(mut poller, watch.raw()) ?? ()
-    InotifyFd.close_live(move watch)
+    let ConfigReloader { watches, .. } = move reloader
+    Vec.drain_with(move watches) { move w => unwatch_dir(move w, mut poller) }
+}
+
+/// Follow the include graph after a load. Every watch is opened anew, since a
+/// directory that was replaced keeps its name but not its watch. A change that
+/// neither the load nor a watch can have seen asks for one more load.
+priv fn rewatch_config(mut cfg: ConfigReloader, now_ms: u64, mut poller: std.sys.Poller) -> bool needs { BleedHw, std.sys.Poll } {
+    let old = std.mem.replace(mut cfg.watches, Vec.new_linear<DirWatch>())
+    let known: Vec<str> = []
+    for w in old { known.push(w.dir.clone()) }
+    let missed = false
+    for dir in cfg.dirs {
+        let opened = watch_dir(dir, mut poller) catch { std.sys.IoError { .. } => continue }
+        cfg.watches.push_linear(move opened)
+        missed = missed || !known.contains(dir)
+    }
+    for w in move old {
+        missed = missed || w.fd.drain() > 0
+        unwatch_dir(move w, mut poller)
+    }
+    if missed { cfg.due_ms = .Some(now_ms.saturating_add(150)) }
+    !cfg.watches.is_empty()
 }
 
 priv fn config_banner(move text: str) -> HudBannerSpec {
@@ -208,22 +251,31 @@ priv fn unsupported_mode(connectors: Vec<ConnectorState>, configs: Vec<OutputCon
 }
 
 /// Reopen by name only after the last event. Never cache the symlink target.
-/// A mode the KMS connectors lack, or a reserved agent socket, rejects the file as a syntax error does.
+/// The files are read and merged, then checked as a whole, then swapped in: an
+/// error in any of them leaves the configuration in use as it is. A mode the KMS connectors lack, or a reserved agent socket, rejects the file as a syntax error does.
 priv fn reload_tick(mut cfg: ConfigReloader, now_ms: u64, readable: bool, connectors: Vec<ConnectorState>, mut active: BleedConfig,
     mut banner: Option<HudBannerSpec>) -> Reload needs { BleedHw, std.sys.Fs } {
     if readable {
-        let count = cfg.watch.drain()
+        let count: i32 = 0
+        for w in cfg.watches {
+            let n = w.fd.drain()
+            count = if n < 0 || count < 0 { -1i32 } else { count.saturating_add(n) }
+        }
         if count < 0 { banner = .Some(config_banner("Config watch failed")); return .Rejected }
         if count > 0 { cfg.due_ms = .Some(now_ms.saturating_add(150)) }
     }
     let .Some(due) = cfg.due_ms else { return .Idle }
     if now_ms < due { return .Idle }
     cfg.due_ms = .None
-    let text = std.sys.Fs.read_text(cfg.path) catch {
-        std.sys.IoError { .. } | std.Malformed { .. } => { banner = .Some(config_banner("Config: cannot read UTF-8 TOML")); return .Rejected }
+    let reached: Vec<str> = []
+    let loaded = provide { FileProvider.Live } { try load_config_tracked(cfg.path, mut reached) }
+    cfg.dirs = cfg.accepted.clone()
+    for dir in reached { if !cfg.dirs.contains(dir) { cfg.dirs.push(dir.clone()) } }
+    let bundle = match move loaded {
+        .Ok(found) => move found,
+        .Err(e) => { banner = .Some(config_banner("Config ${e.path}: ${e.message}")); return .Rejected }
     }
-    let (next, error) = reload_bleed_config(active, text)
-    if error is .Some(message) { banner = .Some(config_banner(message.clone())); return .Rejected }
+    let next = bundle.config.clone()
     if unsupported_mode(connectors, next.outputs) is .Some(name) {
         banner = .Some(config_banner("Config outputs: unsupported mode for $name"))
         return .Rejected
@@ -234,6 +286,8 @@ priv fn reload_tick(mut cfg: ConfigReloader, now_ms: u64, readable: bool, connec
     }
     next.stage = active.stage.clone()
     active = move next
+    cfg.accepted = bundle.watch_dirs.clone()
+    cfg.dirs = bundle.watch_dirs.clone()
     banner = .None
     .Applied
 }
@@ -369,7 +423,9 @@ priv fn service_tick(mut r: BleedRuntime, events: Vec<bwl.CompositorEvent>, mut 
     for cfg in move watches {
         // Snapshot only when the debounce expires, not on every dispatch.
         let rules: Vec<WindowRule> = if cfg.due_ms is .Some(due) && now >= due { r.config.window_rules.clone() } else { [] }
-        match reload_tick(mut cfg, now, readable, r.connectors, mut r.config, mut r.config_error) {
+        let outcome = reload_tick(mut cfg, now, readable, r.connectors, mut r.config, mut r.config_error)
+        if !(outcome is .Idle) && !rewatch_config(mut cfg, now, mut poller) { r.config_error = .Some(config_banner("Config watch failed")) }
+        match outcome {
             .Idle => (),
             .Rejected => r.dirty = true,
             .Applied => {
@@ -402,14 +458,14 @@ priv fn service_tick(mut r: BleedRuntime, events: Vec<bwl.CompositorEvent>, mut 
 }
 
 priv service DesktopServices {
-    fn watch(path: str, mut watchers: Vec<ConfigReloader>, mut poller: std.sys.Poller) fails { std.sys.IoError };
+    fn watch(path: str, dirs: Vec<str>, mut watchers: Vec<ConfigReloader>, mut poller: std.sys.Poller) fails { std.sys.IoError };
     fn listen(worlds: Vec<ControlWorldInfo>, mut satellites: Vec<XwaylandSupervisor>, mut poller: std.sys.Poller) fails { std.sys.IoError };
     fn tick(mut r: BleedRuntime, events: Vec<bwl.CompositorEvent>, mut poller: std.sys.Poller) -> bool;
     fn close(move watchers: Vec<ConfigReloader>, mut poller: std.sys.Poller);
 }
 
 priv layer LiveDesktop: DesktopServices needs { BleedHw, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Poll, bwl.SocketIo } {
-    fn watch(path: str, mut watchers: Vec<ConfigReloader>, mut poller: std.sys.Poller) fails { std.sys.IoError } { watchers.push_linear(watch_config(path, mut poller)?) }
+    fn watch(path: str, dirs: Vec<str>, mut watchers: Vec<ConfigReloader>, mut poller: std.sys.Poller) fails { std.sys.IoError } { watchers.push_linear(watch_config(path, dirs, mut poller)?) }
     fn listen(worlds: Vec<ControlWorldInfo>, mut satellites: Vec<XwaylandSupervisor>, mut poller: std.sys.Poller) fails { std.sys.IoError } {
         for world in worlds {
             let parent = std.path.parent(world.socket_path) ?? "/tmp"
@@ -426,6 +482,20 @@ priv struct ShellQuad {
     priv level: bwl.LayerLevel
     priv buffer: u64
     priv rect: PixelRect
+    /// Its rules keep it from whoever this scene is for.
+    priv hidden: bool = false
+    priv blur: Option<bool> = .None
+}
+
+/// All matching [[layer-rule]] tables as one: block_out adds up, the last blur wins.
+priv fn layer_policy(rules: Vec<LayerRule>, name: str) -> LayerRule {
+    let policy = LayerRule {}
+    for rule in rules {
+        if !layer_rule_matches(rule, name) { continue }
+        for kind in rule.block_out { if !policy.block_out.contains(kind) { policy.block_out.push(kind) } }
+        if rule.blur.is_some() { policy.blur = rule.blur }
+    }
+    policy
 }
 
 priv fn scale_coord(x: i32, scale: u32) -> i32 { layout_px(x.to_i64() * scale.to_i64() / 120) }
@@ -459,7 +529,15 @@ priv fn desktop_geometry(layout: LayoutState, output: OutputId, area: PixelRect)
 
 priv fn append_shell(mut draws: OutputDrawList, q: ShellQuad) {
     let z = (draws.quads.len() + draws.rects.len() + draws.glyphs.len()).to_u32()
+    if q.hidden { draws.rects.push(DrawRect { x: q.rect.x, y: q.rect.y, width: q.rect.w, height: q.rect.h, rgba8: BLOCKED_RGBA, z }); return }
     draws.quads.push(DrawQuad { x: q.rect.x, y: q.rect.y, width: q.rect.w, height: q.rect.h, buffer_id: q.buffer, opacity: 255, z })
+}
+
+priv fn note_shell(mut scene: BuiltScene, q: ShellQuad, z: u32) {
+    let .Some(surface) = q.surface else { return }
+    if q.hidden { return }
+    scene.shells.push((z,surface,q.rect))
+    if q.blur is .Some(blur) { scene.shell_blur.push((z,blur)) }
 }
 
 /// The renderer merges three independently sorted ABI arrays by z. Insert the
@@ -481,17 +559,17 @@ priv fn merge_desktop(layout: LayoutState, floats: FloatingLayerState, move inpu
     scene.draws.header.height = o.height
     let windows = std.mem.take(mut scene.draws.quads)
     // z=0 is always the opaque desktop clear.
+    let below = OutputDrawList { header: scene.draws.header }
+    let lower: u32 = 0
     for level in [bwl.LayerLevel.Background, bwl.LayerLevel.Bottom] {
         for q in shell {
             if q.level != level { continue }
-            let z = 1 + scene.draws.quads.len().to_u32()
-            if q.surface is .Some(surface) { scene.shells.push((z,surface,q.rect)) }
-            append_shell(mut scene.draws, q)
+            append_shell(mut below, q)
+            lower += 1
+            note_shell(mut scene, q, lower)
         }
     }
-    let lower = scene.draws.quads.len().to_u32()
-    let z: u32 = 1
-    for q in mut scene.draws.quads { q.z = z; z += 1 }
+    for q in below.quads { scene.draws.quads.push(DrawQuad { z: q.z + 1, ..q }) }
     for rect in mut scene.draws.rects {
         if rect.z == 0 { rect.width = o.width; rect.height = o.height; continue }
         rect.z += lower
@@ -506,11 +584,12 @@ priv fn merge_desktop(layout: LayoutState, floats: FloatingLayerState, move inpu
     for q in windows {
         scene.draws.quads.push(DrawQuad { z: q.z + lower, x: q.x.saturating_add(area.x), y: q.y.saturating_add(area.y), ..q })
     }
+    for rect in below.rects { scene.draws.rects.push(DrawRect { z: rect.z + 1, ..rect }) }
     for level in [bwl.LayerLevel.Top, bwl.LayerLevel.Overlay] {
         for q in shell {
             if q.level != level { continue }
             let z = (scene.draws.quads.len() + scene.draws.rects.len() + scene.draws.glyphs.len()).to_u32()
-            if q.surface is .Some(surface) { scene.shells.push((z,surface,q.rect)) }
+            note_shell(mut scene, q, z)
             append_shell(mut scene.draws, q)
         }
     }
@@ -621,7 +700,11 @@ priv fn desktop_scene(r: BleedRuntime, move input: SceneBuildInput) -> BuiltScen
     for layer in r.c.layer_surfaces(HUMAN) {
         if layer.output.to_u64() != o.id.raw { continue }
         let full = physical(layer.rect, o.scale_x120)
-        if shell_quad(r, layer.state.surface, layer.state.level, layer.rect, full, o.scale_x120) is .Some(quad) { shell.push(quad) }
+        let .Some(quad) = shell_quad(r, layer.state.surface, layer.state.level, layer.rect, full, o.scale_x120) else { continue }
+        let policy = layer_policy(r.config.layer_rules, layer.name)
+        quad.blur = policy.blur
+        quad.hidden = policy.block_out.any { kind => input.redaction == .Some(kind) || input.redactions.contains(kind) }
+        shell.push(quad)
     }
     merge_desktop(r.layout, r.floats, move input, usable(r.c, o), shell)?
 }
@@ -647,10 +730,13 @@ priv fn desktop_keyboard(r: BleedRuntime) -> Option<WinId> {
 priv fn focus_keyboard(mut r: BleedRuntime) needs { bwl.SocketIo } {
     let target = desktop_keyboard(r)
     r.last_kb_target = target
-    match target {
-        .Some(id) => r.c.focus_surface(surface_of(id)) ?? ()
-        .None => r.c.leave_keyboard(HUMAN) ?? ()
-    }
+    let .Some(id) = target else { return r.c.leave_keyboard(HUMAN) ?? () }
+    r.c.focus_surface(surface_of(id)) ?? ()
+    // The layout group belongs to the window, not to the seat.
+    let group = window_group(r, id)
+    if group == r.seat_group { return }
+    r.seat_group = group
+    r.c.inject_modifiers(surface_of(id), bwl.ModifierState { group, ..r.seat_mods }) ?? ()
 }
 
 /// Observe dynamic `set_keyboard_interactivity` commits even without buffer damage:
@@ -660,14 +746,7 @@ priv fn sync_layer_keyboard(mut r: BleedRuntime) needs { bwl.SocketIo } {
         let still_on_demand = r.c.layer_surfaces(HUMAN).any { l => l.state.surface == surface && l.state.keyboard == .OnDemand }
         if !still_on_demand { r.on_demand_layer = .None }
     }
-    let target = desktop_keyboard(r)
-    if target != r.last_kb_target {
-        r.last_kb_target = target
-        match target {
-            .Some(id) => r.c.focus_surface(surface_of(id)) ?? ()
-            .None => r.c.leave_keyboard(HUMAN) ?? ()
-        }
-    }
+    if desktop_keyboard(r) != r.last_kb_target { focus_keyboard(mut r) }
 }
 
 priv fn shell_event(mut r: BleedRuntime, event: bwl.DesktopEvent) -> bool needs { bwl.SocketIo } {
@@ -679,12 +758,14 @@ priv fn shell_event(mut r: BleedRuntime, event: bwl.DesktopEvent) -> bool needs 
             r.on_demand_layer = .None
             r.hits.clear()
             r.hud.clear()
-            r.drag = .None
+            r.buttons.clear()
+            end_drag(mut r)
         }
         .SessionUnlocked { world } if world == HUMAN => { r.keys.set_locked(false); r.lock_pending = false; focus_keyboard(mut r) }
         .SessionLockOrphaned { world } if world == HUMAN => {
             r.keys.set_locked(true)
             flush_router(mut r)
+            end_drag(mut r)
             r.lock_pending = false
             r.c.allow_lock_recovery(world)
         }
