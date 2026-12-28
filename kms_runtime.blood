@@ -53,6 +53,12 @@ priv struct KmsRuntime {
     priv lost: bool = false
     /// As in BleedRuntime: which modifiers are down is a matter of what the keys mean.
     priv remaps: Vec<(u32, u32)> = []
+    /// The xkb_state of the keymap that the Human's clients have, or 0. It sees every key of the seat.
+    priv xkb_state: u64 = 0
+    /// What it says of the modifiers and the layout. Clients hear this, and binds go by `mods`.
+    priv seat_mods: bwl.ModifierState = bwl.ModifierState { depressed: 0, latched: 0, locked: 0, group: 0 }
+    /// The keys that are down in it, by their evdev codes, once for each keyboard that holds them.
+    priv held: Vec<u32> = []
     /// Heads without power until the Human does something, since PowerOffMonitors.
     priv dark: Vec<OutputId> = []
     /// Connectors that display settings turned off. They stay so when the seat comes back from another VT.
@@ -246,6 +252,7 @@ priv fn kms_pause(mut k: KmsRuntime) needs { Session, KmsIo } fails { SessionErr
     k.paused = true
     k.repeat.session_event(.Disable)
     k.mods = ModMask {}
+    k.seat_mods = bwl.ModifierState { depressed: 0, latched: 0, locked: 0, group: k.seat_mods.group }
     if k.suspended { return }
     k.suspended = true
     let fd = if k.card is .Some(card) { card.fd } else { -1i32 }
@@ -508,12 +515,45 @@ priv fn kms_welcome(k: KmsRuntime, mut r: BleedRuntime) {
     r.pointer_last = r.pointer
 }
 
-/// Compiles the keymap that [input] describes, and finds the keys that its options make into others.
-priv fn kms_keymap(mut k: KmsRuntime, mut r: BleedRuntime) needs { BleedHw } fails { InputError } {
-    let names = xkb_names(r.config.input)
-    let _ = compile_keymap(names)?
-    r.remaps = keymap_remaps(names)?
+/// Gives the seat and the Human's clients the keyboard that [input] describes.
+priv fn kms_keymap(mut k: KmsRuntime, mut r: BleedRuntime) needs { BleedHw, bwl.SocketIo, bwl.ScmSys } {
+    let before = r.keymap.clone()
+    sync_keyboard(mut r, true)
     k.remaps = r.remaps.clone()
+    // The keymap in use stays, and with it what is locked.
+    if k.xkb_state != 0 && r.keymap == before { return }
+    let .Some(state) = open_xkb_state(xkb_names(r.config.input)) else { return }
+    close_xkb_state(k.xkb_state)
+    k.xkb_state = state
+    // Num Lock (Mod2) outlives a new keymap. Caps Lock does not: there may be no key left that unlocks it.
+    k.seat_mods = set_xkb_mask(state, bwl.ModifierState { depressed: 0, latched: 0, locked: k.seat_mods.locked & 16, group: k.seat_mods.group })
+    for code in k.held { k.seat_mods = step_xkb_state(state, code, true) }
+    seat_modifiers(mut r, k.seat_mods)
+}
+
+/// A key of the board went down or up.
+priv fn kms_step_key(mut k: KmsRuntime, code: u32, pressed: bool) needs { BleedHw } {
+    if k.xkb_state == 0 { return }
+    if pressed { k.held.push(code) } else if k.held.find_index({ h => h == code }) is .Some(i) { let _ = k.held.try_remove(i) }
+    k.seat_mods = step_xkb_state(k.xkb_state, code, pressed)
+}
+
+/// No key is down and nothing is locked any more. A key that stayed down in the xkb_state would do nothing when it is
+/// pressed again, so each goes up first.
+priv fn kms_lift_keys(mut k: KmsRuntime) needs { BleedHw } {
+    if k.xkb_state == 0 { return }
+    for code in std.mem.take(mut k.held) { k.seat_mods = step_xkb_state(k.xkb_state, code, false) }
+    k.seat_mods = set_xkb_mask(k.xkb_state, bwl.ModifierState { depressed: 0, latched: 0, locked: 0, group: k.seat_mods.group })
+}
+
+/// The next key switches from the layout of the window that has the keyboard, not from that of the one before.
+priv fn kms_window_group(mut k: KmsRuntime, mut r: BleedRuntime) needs { BleedHw } {
+    if k.xkb_state == 0 { return }
+    let .Some(id) = agent_keyboard(r) else { return }
+    let group = window_group(r, id)
+    if group == k.seat_mods.group { return }
+    k.seat_mods = set_xkb_mask(k.xkb_state, bwl.ModifierState { group, ..k.seat_mods })
+    r.seat_mods.group = k.seat_mods.group
 }
 
 /// The outputs that have a connector, also those that are off.
@@ -718,10 +758,10 @@ priv fn kms_keep_off(mut k: KmsRuntime, mut r: BleedRuntime) needs { Display } {
     }
 }
 
-/// Tells the client with the keyboard which modifiers are down.
-priv fn kms_modifiers(mut r: BleedRuntime) needs { bwl.SocketIo, std.sys.Process } {
+/// Tells the client with the keyboard which modifiers are down or locked. Without an xkb_state those are the ones of binds.
+priv fn kms_modifiers(k: KmsRuntime, mut r: BleedRuntime) needs { bwl.SocketIo, std.sys.Process } {
     hud_mods(mut r)
-    if agent_keyboard(r).is_none() { return }
+    if k.xkb_state != 0 { return seat_modifiers(mut r, k.seat_mods) }
     let bits = r.mods.bits.to_u32()
     let depressed = (bits & 1) | ((bits & 6) << 1) | ((bits & 8) << 3)
     seat_modifiers(mut r, bwl.ModifierState { depressed, ..r.seat_mods })
@@ -752,13 +792,16 @@ priv fn kms_input_batch(mut k: KmsRuntime, mut r: BleedRuntime)
         match event {
             .Key { keycode, pressed, .. } => {
                 r.mods = k.mods
+                kms_window_group(mut k, mut r)
+                kms_step_key(mut k, keycode, pressed)
                 dispatch_key(mut r, keycode, if pressed { .Press } else { .Release })
-                kms_modifiers(mut r)
+                kms_modifiers(k, mut r)
             }
             .DeviceRemoved { .. } => {
                 // The release of what was held on it may never come.
                 r.mods = k.mods
-                kms_modifiers(mut r)
+                kms_lift_keys(mut k)
+                kms_modifiers(k, mut r)
                 end_drag(mut r)
                 kms_cancel_gesture(mut k, mut r)
                 for button in r.buttons.clone() { human_pointer(mut r, .PointerButton { time_ms: time, button, pressed: false }) ?? () }
@@ -1067,7 +1110,7 @@ priv fn kms_redraw_heads(mut k: KmsRuntime, mut r: BleedRuntime, raw: u64)
 priv layer SeatDriver(node: DrmNode): DisplayDriver needs { Display, Session, Input, Renderer, KmsIo, BleedHw, BleedVk,
     bwl.SocketIo, bwl.ScmSys, std.sys.Poll, std.sys.Process, std.sys.Env, std.sys.Fs } {
     fn open(mut k: KmsRuntime, mut r: BleedRuntime, mut poller: std.sys.Poller) fails { InputError, SessionError, std.sys.IoError } {
-        kms_keymap(mut k, mut r)?
+        kms_keymap(mut k, mut r)
         r.kms_mode = true
         r.layout = LayoutState.new()
         let seat_fd = Session.poll_fd(k.seat)?
@@ -1094,6 +1137,8 @@ priv layer SeatDriver(node: DrmNode): DisplayDriver needs { Display, Session, In
                 r.keys = KeyMachine.new()
                 r.keys.set_locked(!(r.c.session_lock(HUMAN) is .Unlocked))
                 hud_seat_lost(mut r)
+                kms_lift_keys(mut k)
+                kms_modifiers(k, mut r)
             }
         }
         if !k.paused && now >= k.next_probe_ms {
@@ -1116,7 +1161,7 @@ priv layer SeatDriver(node: DrmNode): DisplayDriver needs { Display, Session, In
     }
     fn reload(mut k: KmsRuntime, mut r: BleedRuntime) fails { LayoutError, bwl.CompositorError } {
         k.next_probe_ms = 0
-        if (try kms_keymap(mut k, mut r)).is_err() { r.config_error = .Some(config_banner("Config input: no such keymap")); r.dirty = true }
+        kms_keymap(mut k, mut r)
         // What the files say now is not to be taken back.
         if k.undo is .Some(undo) { k.undo = .Some(KmsUndo { configs: r.config.outputs.clone(), ..undo.clone() }) }
         if !k.paused { kms_publish(mut r, k.heads)? }
@@ -1174,7 +1219,11 @@ priv layer SeatDriver(node: DrmNode): DisplayDriver needs { Display, Session, In
     fn release(k: KmsRuntime, mut r: BleedRuntime, raw: u64, mut poller: std.sys.Poller, mut releases: Vec<KmsRelease>) fails { RendererError } {
         kms_releases(mut releases, k.heads, mut r, raw, mut poller)?
     }
-    fn close(mut k: KmsRuntime) { kms_pause(mut k) ?? () }
+    fn close(mut k: KmsRuntime) {
+        kms_pause(mut k) ?? ()
+        close_xkb_state(k.xkb_state)
+        k.xkb_state = 0
+    }
 }
 
 priv fn run_kms(cfg: KmsConfig)

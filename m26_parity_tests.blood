@@ -136,7 +136,7 @@ test "M26 live the whole configuration of a niri desktop runs a session on its t
             let rig = open_rig(handle, dir, text, false)?
             defer close_rig(move rig)
             seat_up(mut rig)?
-            kms_keymap(mut rig.k, mut rig.r)?
+            kms_keymap(mut rig.k, mut rig.r)
             start_programs(mut rig.r)
             rig.until_file("$dir/runs")?
             assert rig.r.config_error.is_none() && !rig.r.hud_state.hint.visible && rig.r.remaps == [(58u32, 1u32)]
@@ -337,7 +337,7 @@ default_column_display = 'tabbed'
             for bad in [BleedAction.MoveColumnToWorkspace { index: 0 }, .AdjustWindowWidth { delta_pct: 101 }, .AdjustWindowHeight { delta_pct: -101 }, .PowerOffMonitors] {
                 assert rig.ask("action", std.json.encode(ControlActionParams { action: bad.clone() }))?.contains("error")
             }
-            assert (try keep_from_agents(2, [.MoveColumnOrMonitor { dir: .Left }])).is_err() && (try keep_from_agents(1, [.MoveColumnOrMonitor { dir: .Left }])).is_ok()
+            assert (try check_action_principal(2, [.MoveColumnOrMonitor { dir: .Left }])).is_err() && (try check_action_principal(1, [.MoveColumnOrMonitor { dir: .Left }])).is_ok()
         } } }
     } }
 }
@@ -946,7 +946,7 @@ test "M26 live caps:escape makes Escape of Caps Lock for the overlays, the binds
             assert compile_keymap(XkbNames { model: "applealu_iso" })? != compile_keymap(XkbNames {})? && (try compile_keymap(XkbNames { rules: "no-such-rules" })) is .Err(.InvalidConfig)
             let rig = open_rig(handle, dir, "[input]\nxkb_layout='pl'\nxkb_options='caps:escape,ctrl:swap_lalt_lctl'\n[binds]\n'Ctrl+Escape'='toggle-window-floating'\n", true)?
             defer close_rig(move rig)
-            kms_keymap(mut rig.k, mut rig.r)?
+            kms_keymap(mut rig.k, mut rig.r)
             let peer = wire_peer(dir, """
                 shell_globals()
                 window()
@@ -955,8 +955,9 @@ test "M26 live caps:escape makes Escape of Caps Lock for the overlays, the binds
                 attach(10,21,0,0,632,784)
                 stage('editor',60)
                 sync()
+                # The codes are those of the board: the keymap of the client makes the others of them.
                 got=[struct.unpack_from('<II',b,8) for w,e,b in log if (w,e)==(32,3)]
-                assert got==[(1,1),(1,0),(29,1),(29,0)], got
+                assert got==[(58,1),(58,0),(56,1),(56,0)], got
                 stage('heard',60)
                 """)?
             defer std.sys.IoChild.abort(move peer)
@@ -1033,4 +1034,398 @@ test "M26 a touchpad gets its tap map and its rest while typing, and no other de
             assert given.dwt.is_some() == pad && given.tap_button_map.is_some() == pad && given.tap_to_click.is_some() == pad
         }
     }
+}
+
+/// Goes before the script of a wire peer: keeps the files that come over the socket, and tells what its keyboard hears.
+priv const KEYBOARD_PEER: str = """
+import re
+wire, files = sock, []
+class Tap:
+    def __getattr__(self, name): return getattr(wire, name)
+    def recv(self, size, flags=0):
+        data = b''
+        while len(data) < size:
+            part, extra, _, _ = wire.recvmsg(size-len(data), socket.CMSG_SPACE(64))
+            assert part, 'compositor disconnected'
+            data += part
+            for level, kind, body in extra:
+                if (level,kind)==(socket.SOL_SOCKET,socket.SCM_RIGHTS): files.extend(array.array('i',body))
+        return data
+sock = Tap()
+seen, keymap = 0, ''
+# The compiler writes most symbols as numbers.
+AOGONEK, ODIAERESIS, ESCAPE, CAPS_LOCK = '0x1b1', '0xf6', '0xff1b', '0xffe5'
+def key(name):
+    found = re.search('key <'+name+'> *{([^}]*)}', keymap)
+    return re.findall('0x[0-9a-f]+|[A-Za-z_]+', found[1].split('=')[-1]) if found else []
+def heard(name):
+    global seen, keymap
+    sync()
+    news = []
+    for who, event, body in log[seen:]:
+        if (who,event)==(32,0):
+            form, size = struct.unpack('<II',body)
+            data = os.pread(files.pop(0), size, 0)
+            assert form==1 and len(data)==size and data[-1]==0
+            keymap = data[:-1].decode()
+            news.append('keymap')
+            print(name, 'wl_keyboard.keymap', size, 'bytes, <AC01>', key('AC01'), '<CAPS>', key('CAPS'), file=sys.stderr)
+        if (who,event)==(32,5):
+            news.append(struct.unpack('<ii',body))
+            print(name, 'wl_keyboard.repeat_info', news[-1], file=sys.stderr)
+    seen = len(log)
+    return news
+"""
+
+priv fn keyboard_peer(dir: str, script: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let source = KEYBOARD_PEER.clone()
+    source.push("\n")
+    source.push(script)
+    wire_peer(dir, source)?
+}
+
+/// Changes the files and runs the loop until its driver has taken them over.
+priv fn LoopRig.change_config(mut rig: LoopRig, text: str)
+    needs { DisplayDriver, DesktopServices, std.sys.Process, std.sys.Poll, std.sys.Clock, std.sys.Fs, bwl.ScmSys, bwl.SocketIo, bwl.DmabufBackend, Renderer, BleedVk }
+    fails { std.sys.IoError, RendererError, LayoutError, bwl.CompositorError } {
+    std.sys.write_text("${rig.dir}/etc/config", text)?
+    let until = std.sys.Clock.now() + 5_000_000_000
+    while !pump_events(mut rig.r, mut rig.k, mut rig.poller, rig.raw, 1_000_000)? { assert std.sys.Clock.now() < until }
+    DisplayDriver.reload(mut rig.k, mut rig.r)?
+}
+
+priv const NO_KEYMAP: str = "Config input: no such keymap"
+
+/// One client over every change of [input] that a session may see.
+priv fn keyboard_tour(handle: RendererHandle, dir: str, seat: bool)
+    needs { CgroupFreezer, DisplayDriver, DesktopServices, Session, Display, KmsIo, Renderer, BleedVk, BleedHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend,
+        std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process }
+    fails { ConfigError, RendererError, std.sys.IoError, std.Malformed, bwl.CompositorError, LayoutError, SessionError, InputError, DisplayError } {
+    std.sys.write_text("$dir/pl.xkb", compile_keymap(XkbNames { layout: "pl", options: "caps:escape" })?)?
+    std.sys.write_text("$dir/de.xkb", compile_keymap(XkbNames { layout: "de" })?)?
+    std.sys.write_text("$dir/us.xkb", compile_keymap(XkbNames {})?)?
+    let rig = open_rig(handle, dir, "[input]\nxkb_layout='pl'\nxkb_options='caps:escape'\nrepeat_rate_hz=45\nrepeat_delay_ms=250\n", seat)?
+    defer close_rig(move rig)
+    if seat { kms_keymap(mut rig.k, mut rig.r) } else { DisplayDriver.open(mut rig.k, mut rig.r, mut rig.poller)? }
+    assert rig.r.config_error.is_none() && rig.r.remaps == [(58u32, 1u32)]
+    let peer = keyboard_peer(dir, """
+        bind('wl_seat',39,5)
+        send(39,1,32)
+        assert heard('startup')==['keymap',(45,250)]
+        assert keymap==(root/'pl.xkb').read_text() and AOGONEK in key('AC01') and key('CAPS')==[ESCAPE]
+        stage('pl')
+        assert sorted(heard('reload'),key=str)==[(30,350),'keymap']
+        assert keymap==(root/'de.xkb').read_text() and AOGONEK not in key('AC01') and ODIAERESIS in key('AC10') and key('CAPS')==[CAPS_LOCK]
+        stage('de')
+        assert heard('same keymap')==[(31,351)]
+        stage('same')
+        assert heard('no such layout')==[(20,400)]
+        stage('bad')
+        assert heard('no such rules')==[(21,401)]
+        stage('worse')
+        assert heard('back to the last one')==[(25,600)]
+        stage('back')
+        assert sorted(heard('no [input]'),key=str)==[(25,600),'keymap']
+        assert keymap==(root/'us.xkb').read_text()
+        (root/'done').touch()
+        """)?
+    defer std.sys.IoChild.abort(move peer)
+    let changes: Vec<(str, str, bool)> = [
+        ("pl", "xkb_layout='de'\nrepeat_rate_hz=30\nrepeat_delay_ms=350\n", false),
+        ("de", "xkb_layout='de'\nrepeat_rate_hz=31\nrepeat_delay_ms=351\n", false),
+        ("same", "xkb_layout='no-such-layout'\nrepeat_rate_hz=20\nrepeat_delay_ms=400\n", true),
+        ("bad", "xkb_layout='pl'\nxkb_rules='no-such-rules'\nrepeat_rate_hz=21\nrepeat_delay_ms=401\n", true),
+        ("worse", "xkb_layout='de'\n", false),
+        ("back", "", false),
+    ]
+    for (stage, input, bad) in changes {
+        rig.until_file("$dir/$stage")?
+        rig.r.dirty = false
+        rig.change_config("[input]\n$input")?
+        assert (rig.r.config_error is .Some(b) && b.text == NO_KEYMAP) == bad && rig.r.dirty
+        assert rig.r.remaps.is_empty() && rig.k.remaps.is_empty()
+        std.sys.write_text("$dir/$stage.ok", "")?
+    }
+    rig.until_file("$dir/done")?
+}
+
+@timeout(secs: 90)
+test "M26 live a client hears the keymap and the key repeat of the configuration, and every change of them, on a seat and without one" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Input.Scripted } { provide { Display.KmsTest(true), KmsIo.Scripted } {
+            let dir = service_dir()?
+            defer { std.sys.Fs.remove_tree(dir) ?? () }
+            provide { VirtualDriver } { keyboard_tour(handle, dir, false)? }
+            let desk = service_dir()?
+            defer { std.sys.Fs.remove_tree(desk) ?? () }
+            provide { SeatDriver(kms_test_node()) } { keyboard_tour(handle, desk, true)? }
+        } }
+    } }
+}
+
+@timeout(secs: 60)
+test "M26 live a keymap that is broken from the start is told, and clients type with the usual one until it is repaired" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Input.Scripted } { provide { Display.KmsTest(true), KmsIo.Scripted } { provide { VirtualDriver } {
+            let rig = open_rig(handle, dir, "[input]\nxkb_layout='no-such-layout'\nrepeat_rate_hz=45\nrepeat_delay_ms=250\n", false)?
+            defer close_rig(move rig)
+            DisplayDriver.open(mut rig.k, mut rig.r, mut rig.poller)?
+            assert rig.r.config_error is .Some(b) && b.text == NO_KEYMAP && rig.r.dirty && rig.r.keymap.is_none()
+            let peer = keyboard_peer(dir, """
+                bind('wl_seat',39,5)
+                send(39,1,32)
+                assert heard('broken at startup')==['keymap',(45,250)] and key('CAPS')==['Caps_Lock']
+                stage('up')
+                assert heard('repaired')[-1]=='keymap' and AOGONEK in key('AC01')
+                (root/'done').touch()
+                """)?
+            defer std.sys.IoChild.abort(move peer)
+            rig.until_file("$dir/up")?
+            rig.change_config("[input]\nxkb_layout='pl'\n")?
+            assert rig.r.config_error.is_none()
+            std.sys.write_text("$dir/up.ok", "")?
+            rig.until_file("$dir/done")?
+        } } }
+    } }
+}
+
+/// Waits for a path to come into being. Whether it did.
+priv fn appears(path: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let until = std.sys.Clock.now() + 15_000_000_000
+    while !std.sys.Fs.exists(path)? {
+        if std.sys.Clock.now() >= until { return false }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    true
+}
+
+/// A client of a running session that changes the configuration itself. Whether it heard all it should.
+priv fn typist(dir: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    // The control socket opens last.
+    if !appears("$dir/ctl")? { return false }
+    let peer = keyboard_peer(dir, """
+        bind('wl_seat',39,5)
+        send(39,1,32)
+        assert heard('session')==['keymap',(45,250)] and AOGONEK in key('AC01') and key('CAPS')==[ESCAPE]
+        (root/'config').write_text("[input]\\nxkb_layout='us'\\nrepeat_rate_hz=30\\nrepeat_delay_ms=350\\n")
+        expect(32,0)
+        assert sorted(heard('session reload'),key=str)==[(30,350),'keymap'] and AOGONEK not in key('AC01') and key('CAPS')==[CAPS_LOCK]
+        (root/'done').touch()
+        """)?
+    defer std.sys.IoChild.abort(move peer)
+    appears("$dir/done")?
+}
+
+@timeout(secs: 60)
+test "M26 live the loop itself gives its clients the Polish keymap at the start, and another when the files change" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        std.sys.write_text("$dir/config", "[input]\nxkb_layout='pl'\nxkb_options='caps:escape'\nrepeat_rate_hz=45\nrepeat_delay_ms=250\n")?
+        let cfg = RuntimeConfig { nested: false, socket_dir: dir.clone(), human_socket: "human", control_socket: "$dir/ctl", config_path: .Some("$dir/config"), width: 320, height: 200 }
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer { std.sys.Signals.close(move signals) ?? () }
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Display.Headless, VirtualDriver } {
+            let stop = std.sync.Atomic.new(false)
+            scope {
+                let watcher = fork {
+                    defer stop.store(true, std.sync.Ordering.Release)
+                    let heard: Option<bool> = try typist(dir)
+                    heard == .Some(true)
+                }
+                let ran: Option<()> = try drive_desktop(cfg, handle, signals, stop)
+                assert watcher.join_ok()
+                assert ran.is_some()
+            }
+        }
+    } }
+}
+
+@timeout(secs: 60)
+test "M26 live an Agent may not send a column over the edge of a monitor, alone or in a batch" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+            let rig = open_rig(handle, dir, "[agents]\nenabled = true\nworlds = ['a']\n", false)?
+            defer close_rig(move rig)
+            for (app, argb) in [("alpha", "0xffd32535"), ("beta", "0xff2090e0")] { rig.add_client(app, argb)? }
+            let before = strip(rig.r)
+            let action = std.json.encode(ControlActionParams { action: .MoveColumnOrMonitor { dir: .Left } })
+            let batch = std.json.encode(DeskBatch { ops: [BatchOp { action: .MoveColumnOrMonitor { dir: .Left } }] })
+            for (method, params) in [("action", action.clone()), ("batch", batch)] {
+                assert rig.agent_request("a", method, params)?.contains("human control required") && strip(rig.r) == before
+            }
+            assert !rig.ask("action", action)?.contains("error") && strip(rig.r) == [before[1], before[0]]
+        }
+    } }
+}
+
+/// Goes before the script of a wire peer: which modifiers its keyboard was told of since it last looked.
+priv const MODIFIERS_PEER: str = """
+seen = 0
+def told(name):
+    global seen
+    sync()
+    news = [struct.unpack('<5I',body)[1:] for who, event, body in log[seen:] if (who,event)==(32,4)]
+    seen = len(log)
+    for m in news: print(name, 'wl_keyboard.modifiers depressed=%#x latched=%#x locked=%#x group=%d' % m, file=sys.stderr)
+    return news
+def after(name, *wanted):
+    stage(name,60)
+    news = told(name)
+    assert news==list(wanted), (name,news)
+shell_globals()
+window()
+send(12,3,text('editor'))
+shm(20,21,0xff2090e0,632,784)
+attach(10,21,0,0,632,784)
+"""
+
+priv fn modifiers_peer(dir: str, script: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let source = MODIFIERS_PEER.clone()
+    source.push("\n")
+    source.push(script)
+    wire_peer(dir, source)?
+}
+
+/// Once the peer waits at `stage`: gives the seat these keys, and lets the peer look.
+priv fn LoopRig.type_keys(mut rig: LoopRig, stage: str, keys: [(u32, bool)])
+    needs { CgroupFreezer, DesktopServices, Session, Input, Display, Renderer, BleedVk, BleedHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend,
+        std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process }
+    fails { std.sys.IoError, RendererError, LayoutError, SessionError } {
+    rig.until_file("${rig.dir}/$stage")?
+    rig.k.input.events = [kms_test_input(code, down) for (code, down) in keys]
+    kms_input_batch(mut rig.k, mut rig.r)?
+    std.sys.write_text("${rig.dir}/$stage.ok", "")?
+}
+
+@timeout(secs: 90)
+test "M26 live a seat tells its client of AltGr, Caps Lock and Num Lock as the keymap means them, and of none that a lost device held" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Input.Scripted } { provide { Display.KmsTest(true), KmsIo.Scripted } { provide { SeatDriver(kms_test_node()) } {
+            let rig = open_rig(handle, dir, "[input]\nxkb_layout='pl'\nxkb_options='caps:escape'\n", true)?
+            defer close_rig(move rig)
+            kms_keymap(mut rig.k, mut rig.r)
+            assert rig.k.xkb_state != 0
+            // Nobody has the keyboard yet. The window that opens is told all the same.
+            rig.k.input.events = [kms_test_input(69, true), kms_test_input(69, false)]
+            kms_input_batch(mut rig.k, mut rig.r)?
+            let peer = modifiers_peer(dir, """
+                stage('editor',60)
+                assert told('Num Lock before the window')[-1]==(0,0,0x10,0)
+                after('Num Lock off', (0x10,0,0x10,0), (0,0,0,0))
+                after('AltGr down', (0x80,0,0,0))
+                after('AltGr and Shift', (0x81,0,0,0), (0x80,0,0,0))
+                after('AltGr up', (0,0,0,0))
+                after('left Alt', (0x08,0,0,0), (0,0,0,0))
+                after('Caps with caps:escape', (0,0,0,0), (0,0,0,0))
+                stage('plain',60)
+                assert set(told('reload to plain pl'))=={(0,0,0,0)}
+                after('Caps Lock', (0x02,0,0x02,0), (0,0,0x02,0))
+                after('Num Lock', (0x10,0,0x12,0), (0,0,0x12,0))
+                after('another key repeat')
+                stage('escape',60)
+                assert told('reload to caps:escape with AltGr down')[-1]==(0x80,0,0x10,0)
+                after('AltGr up after the reload', (0,0,0x10,0))
+                after('AltGr held', (0x80,0,0x10,0))
+                after('device removed', (0,0,0,0))
+                after('AltGr again', (0x80,0,0,0))
+                after('another VT', (0,0,0,0))
+                after('AltGr once more', (0x80,0,0,0), (0,0,0,0))
+                (root/'done').touch()
+                """)?
+            defer std.sys.IoChild.abort(move peer)
+            rig.until_file("$dir/editor")?
+            std.sys.write_text("$dir/editor.ok", "")?
+            rig.type_keys("Num Lock off", [(69, true), (69, false)])?
+            rig.type_keys("AltGr down", [(100, true)])?
+            rig.type_keys("AltGr and Shift", [(42, true), (42, false)])?
+            rig.type_keys("AltGr up", [(100, false)])?
+            rig.type_keys("left Alt", [(56, true), (56, false)])?
+            rig.type_keys("Caps with caps:escape", [(58, true), (58, false)])?
+            rig.until_file("$dir/plain")?
+            rig.change_config("[input]\nxkb_layout='pl'\n")?
+            std.sys.write_text("$dir/plain.ok", "")?
+            rig.type_keys("Caps Lock", [(58, true), (58, false)])?
+            rig.type_keys("Num Lock", [(69, true), (69, false)])?
+            // Neither the same keymap nor one that does not compile takes away what is locked.
+            rig.until_file("$dir/another key repeat")?
+            let state = rig.k.xkb_state
+            for input in ["xkb_layout='pl'\nrepeat_rate_hz=30\n", "xkb_layout='no-such-layout'\n"] {
+                rig.change_config("[input]\n$input")?
+                assert rig.k.xkb_state == state && rig.k.seat_mods.locked == 18
+            }
+            std.sys.write_text("$dir/another key repeat.ok", "")?
+            rig.until_file("$dir/escape")?
+            rig.k.input.events = [kms_test_input(100, true)]
+            kms_input_batch(mut rig.k, mut rig.r)?
+            rig.change_config("[input]\nxkb_layout='pl'\nxkb_options='caps:escape'\n")?
+            std.sys.write_text("$dir/escape.ok", "")?
+            rig.type_keys("AltGr up after the reload", [(100, false)])?
+            rig.type_keys("AltGr held", [(100, true)])?
+            rig.until_file("$dir/device removed")?
+            rig.k.input.events = [.DeviceRemoved { device: InputDeviceId { raw: 1 } }]
+            kms_input_batch(mut rig.k, mut rig.r)?
+            assert rig.k.seat_mods == bwl.ModifierState { depressed: 0, latched: 0, locked: 0, group: 0 } && rig.k.held.is_empty()
+            std.sys.write_text("$dir/device removed.ok", "")?
+            // The release never came. The key works all the same.
+            rig.type_keys("AltGr again", [(100, true)])?
+            rig.until_file("$dir/another VT")?
+            rig.k.seat.events = [.Disable]
+            let _ = DisplayDriver.prepare(mut rig.k, mut rig.r)?
+            assert rig.k.paused && rig.k.held.is_empty()
+            rig.k.seat.events = [.Enable]
+            let _ = DisplayDriver.prepare(mut rig.k, mut rig.r)?
+            assert !rig.k.paused
+            std.sys.write_text("$dir/another VT.ok", "")?
+            rig.type_keys("AltGr once more", [(100, true), (100, false)])?
+            rig.until_file("$dir/done")?
+            DisplayDriver.close(mut rig.k)
+            assert rig.k.xkb_state == 0
+        } } }
+    } }
+}
+
+@timeout(secs: 90)
+test "M26 live a key of the board switches the layout of the window in use, and each window goes on from its own" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Input.Scripted } { provide { Display.KmsTest(true), KmsIo.Scripted } { provide { SeatDriver(kms_test_node()) } {
+            for track in ["window", "global"] {
+                let dir = service_dir()?
+                defer { std.sys.Fs.remove_tree(dir) ?? () }
+                let rig = open_rig(handle, dir, "[input]\nxkb_layout='us,pl'\nxkb_options='grp:caps_toggle'\ntrack_layout='$track'\n", true)?
+                defer close_rig(move rig)
+                kms_keymap(mut rig.k, mut rig.r)
+                defer DisplayDriver.close(mut rig.k)
+                rig.add_client("alpha", "0xffd32535")?
+                rig.add_client("beta", "0xff2090e0")?
+                let (a, b) = (app_window(rig.r, "alpha").id, app_window(rig.r, "beta").id)
+                // The window that gets the keyboard, and what its layout is after Caps.
+                let steps: Vec<(WinId, u32)> = if track == "window" { [(a, 1), (b, 1), (a, 0), (a, 1), (b, 0)] } else { [(a, 1), (b, 0), (a, 1), (a, 0), (b, 1)] }
+                for (id, group) in steps {
+                    select_human(mut rig.r, id)?
+                    rig.k.input.events = [kms_test_input(58, true), kms_test_input(58, false)]
+                    kms_input_batch(mut rig.k, mut rig.r)?
+                    assert rig.k.seat_mods.group == group && window_group(rig.r, id) == group && rig.r.seat_group == group
+                }
+            }
+        } } }
+    } }
 }

@@ -241,6 +241,8 @@ pub linear struct BleedRuntime {
     priv home: str = ""
     /// The keys that xkb_options make into others, by their evdev codes.
     priv remaps: Vec<(u32, u32)> = []
+    /// The keymap that the Human's clients were given. Without one they have that of bwl.
+    priv keymap: Option<str> = .None
     /// The Human's pointer is not drawn, since they type or let it rest.
     priv cursor_hidden: bool = false
     /// When they last moved or pressed it.
@@ -834,18 +836,12 @@ priv fn commit_desk(mut r: BleedRuntime, move desk: DeskSnapshot) needs { bwl.So
     sync_rule_state(mut r)
 }
 
-/// What moves windows between monitors is for the Human alone, as the other actions that do.
-priv fn keep_from_agents(caller: u64, steps: [BleedAction]) fails { ControlError } {
-    if caller != 1 && steps.any({ s => s is .MoveColumnOrMonitor { .. } }) { fail .BackendFailed { detail: "human control required" } }
-}
-
 priv fn runtime_action(mut r: BleedRuntime, action: BleedAction, dry_run: bool, key_owned: bool)
     -> ControlActionResult needs { bwl.SocketIo, bwl.ScmSys, std.sys.Env, std.sys.Process, BleedHw } fails { ControlError } {
     let result = ControlActionResult { dry_run, overview: r.overview, zoom: r.factor }
     let steps: Vec<BleedAction> = []
     flatten_bind(action, mut steps)
     check_action_principal(r.agents.caller, steps)?
-    keep_from_agents(r.agents.caller, steps)?
     let leasing = check_lease_steps(r, steps)?
     let stage = r.stage.clone()
     let portals = r.agents.portals.clone()
@@ -1782,11 +1778,38 @@ priv fn dispatch_key(mut r: BleedRuntime, code: u32, phase: KeyPhase)
             if phase != .Repeat && agent_keyboard(r) is .Some(id) {
                 if phase == .Press && modifier_bit(key) == 0 { end_window_lease(mut r, id, .Preempted) }
                 let time = runtime_ms(r)
-                r.c.inject_key(surface_of(id), time, key, phase == .Press) ?? ()
-                track_keyboard(mut r, id, key, phase == .Press)
+                // Its keymap has the options too: a key made into another already would change twice.
+                r.c.inject_key(surface_of(id), time, code, phase == .Press) ?? ()
+                track_keyboard(mut r, id, code, phase == .Press)
             }
         }
         .Consumed { .. } | .SwallowedRelease => (),
+    }
+}
+
+/// Gives the Human's clients the key repeat and the keymap of [input], and finds the keys that its options make into
+/// others. A keymap that does not compile is told on the screen, and the one in use stays. A `seat` always has a keymap
+/// of its own; elsewhere the one of bwl does until the configuration names another.
+priv fn sync_keyboard(mut r: BleedRuntime, seat: bool) needs { BleedHw, bwl.SocketIo, bwl.ScmSys } {
+    let input = r.config.input.clone()
+    r.c.set_world_repeat_info(HUMAN, (input.repeat_rate_hz ?? 25).to_i32(), (input.repeat_delay_ms ?? 600).to_i32()) ?? ()
+    let names = xkb_names(input)
+    let named = [input.xkb_rules, input.xkb_model, input.xkb_layout, input.xkb_variant, input.xkb_options].any({ v => v.is_some() })
+    if !seat && !named && r.keymap.is_none() { return }
+    let made: Option<(str, Vec<(u32, u32)>)> = try { (compile_keymap(names)?, keymap_remaps(names)?) }
+    let .Some((text, remaps)) = made else {
+        r.config_error = .Some(config_banner("Config input: no such keymap"))
+        r.dirty = true
+        return
+    }
+    r.remaps = remaps
+    if r.keymap is .Some(now) && now == text { return }
+    r.keymap = .Some(text.clone())
+    if (try r.c.set_world_keymap(HUMAN, text)) is .Err(e) {
+        // Some clients were not told. The next reload tries again.
+        r.keymap = .None
+        r.config_error = .Some(config_banner("Config input: cannot send the keymap: $e"))
+        r.dirty = true
     }
 }
 
@@ -1795,7 +1818,11 @@ priv fn dispatch_key(mut r: BleedRuntime, code: u32, phase: KeyPhase)
 priv fn seat_modifiers(mut r: BleedRuntime, mods: bwl.ModifierState) needs { bwl.SocketIo } {
     let switched = mods.group != r.seat_mods.group
     r.seat_mods = mods
-    let .Some(id) = agent_keyboard(r) else { return }
+    let .Some(id) = agent_keyboard(r) else {
+        // No client has this group, so the next one with the keyboard is told all of it.
+        r.seat_group = std.u32.MAX
+        return
+    }
     if switched { for w in mut r.windows { if w.id == id { w.xkb_group = mods.group } } }
     let group = window_group(r, id)
     if desktop_keyboard(r) == .Some(id) { r.seat_group = group }
@@ -2606,8 +2633,8 @@ priv fn close_host(move host: NestedHost, mut poller: std.sys.Poller) needs { st
     bwl.WaylandWindow.close(move window, mut poller)
 }
 
-priv layer VirtualDriver: DisplayDriver needs { Renderer, BleedVk, bwl.SocketIo, bwl.ScmSys, std.sys.Poll, std.sys.Net } {
-    fn open(mut k: KmsRuntime, mut r: BleedRuntime, mut poller: std.sys.Poller) {}
+priv layer VirtualDriver: DisplayDriver needs { Renderer, BleedHw, BleedVk, bwl.SocketIo, bwl.ScmSys, std.sys.Poll, std.sys.Net } {
+    fn open(mut k: KmsRuntime, mut r: BleedRuntime, mut poller: std.sys.Poller) { sync_keyboard(mut r, false) }
     fn prepare(mut k: KmsRuntime, mut r: BleedRuntime) -> u64 {
         for o in r.layout.outputs {
             if o.connected && !r.blocked_hosts.contains(o.id) && (r.dirty || r.pending_hosts.contains(o.id)) { return 0 }
@@ -2615,7 +2642,7 @@ priv layer VirtualDriver: DisplayDriver needs { Renderer, BleedVk, bwl.SocketIo,
         let due = std.num.min(cursor_deadline(r), std.num.min(r.spectacle_due ?? std.u64.MAX, r.hud_state.deadline_ns(r.now) ?? std.u64.MAX))
         std.num.min(8_000_000,due.saturating_sub(r.now))
     }
-    fn reload(mut k: KmsRuntime, mut r: BleedRuntime) {}
+    fn reload(mut k: KmsRuntime, mut r: BleedRuntime) { sync_keyboard(mut r, false) }
     fn configure(mut k: KmsRuntime, mut r: BleedRuntime, nested: bool) {
         for ask in std.mem.take(mut r.output_asks) {
             if !r.keys.locked && ask.epoch != r.heads_epoch { answer_outputs(mut r, ask.id, .Cancelled, false); continue }

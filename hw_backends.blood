@@ -173,6 +173,10 @@ pub shareable extern service BleedHw {
     priv fn edid_identity(edid: [u8], mut out: [u8]) -> i32 = "bleed_hw_edid_identity";
     priv fn xkb_keymap(names: [u8], mut out: [u8]) -> i64 = "bleed_hw_xkb_keymap";
     priv fn xkb_remaps(names: [u8], mut pairs: [u32]) -> i32 = "bleed_hw_xkb_remaps";
+    priv fn xkb_state_open(names: [u8]) -> u64 = "bleed_hw_xkb_state_open";
+    priv fn xkb_state_close(state: u64) = "bleed_hw_xkb_state_close";
+    priv fn xkb_state_key(state: u64, code: u32, pressed: i32, mut mods: [u32]) -> i32 = "bleed_hw_xkb_state_key";
+    priv fn xkb_state_set_mask(state: u64, depressed: u32, latched: u32, locked: u32, group: u32, mut mods: [u32]) -> i32 = "bleed_hw_xkb_state_set_mask";
 }
 
 pub fn LibseatHandle.open_live() -> LibseatHandle needs { BleedHw } fails { SessionError } {
@@ -461,6 +465,28 @@ priv fn keymap_remaps(names: XkbNames) -> Vec<(u32, u32)> needs { BleedHw } fail
     let n = BleedHw.xkb_remaps(names.packed(), mut pairs)
     if n < 0 { fail .InvalidConfig }
     [(pairs[2 * i], pairs[2 * i + 1]) for i in 0..n.to_u64()]
+}
+
+/// What the keys of a seat do to its modifiers and layout. Its owner closes it.
+priv fn open_xkb_state(names: XkbNames) -> Option<u64> needs { BleedHw } {
+    let state = BleedHw.xkb_state_open(names.packed())
+    if state == 0 { .None } else { .Some(state) }
+}
+
+priv fn close_xkb_state(state: u64) needs { BleedHw } { BleedHw.xkb_state_close(state) }
+
+/// The modifiers and the layout after a key of the board, by its evdev code, went down or up.
+priv fn step_xkb_state(state: u64, code: u32, pressed: bool) -> bwl.ModifierState needs { BleedHw } {
+    let mods = Vec.filled<u32>(4, 0)
+    let _ = BleedHw.xkb_state_key(state, code, if pressed { 1 } else { 0 }, mut mods)
+    bwl.ModifierState { depressed: mods[0], latched: mods[1], locked: mods[2], group: mods[3] }
+}
+
+/// Puts the modifiers and the layout at `to`. The answer differs from it where the keymap has no such layout.
+priv fn set_xkb_mask(state: u64, to: bwl.ModifierState) -> bwl.ModifierState needs { BleedHw } {
+    let mods = Vec.filled<u32>(4, 0)
+    let _ = BleedHw.xkb_state_set_mask(state, to.depressed, to.latched, to.locked, to.group, mut mods)
+    bwl.ModifierState { depressed: mods[0], latched: mods[1], locked: mods[2], group: mods[3] }
 }
 
 priv fn remapped(remaps: Vec<(u32, u32)>, code: u32) -> u32 {

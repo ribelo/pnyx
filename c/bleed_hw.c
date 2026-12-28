@@ -1284,6 +1284,47 @@ int64_t bleed_hw_xkb_keymap(const uint8_t *text, size_t n, uint8_t *out, size_t 
     return (int64_t)len;
 }
 
+// What the keys of a seat do to its modifiers and layout. mods4 takes what wl_keyboard.modifiers says: the depressed,
+// latched and locked modifiers, and the layout in use.
+static void write_mods(struct xkb_state *st, uint32_t *mods4) {
+    mods4[0] = xkb_state_serialize_mods(st, XKB_STATE_MODS_DEPRESSED);
+    mods4[1] = xkb_state_serialize_mods(st, XKB_STATE_MODS_LATCHED);
+    mods4[2] = xkb_state_serialize_mods(st, XKB_STATE_MODS_LOCKED);
+    mods4[3] = xkb_state_serialize_layout(st, XKB_STATE_LAYOUT_EFFECTIVE);
+}
+uint64_t bleed_hw_xkb_state_open(const uint8_t *text, size_t n) {
+    struct xkb_rule_names names;
+    if (!rule_names(text, n, &names))
+        return 0;
+    struct xkb_keymap *map = compile_keymap(&names);
+    struct xkb_state *st = map ? xkb_state_new(map) : NULL;
+    if (map)
+        xkb_keymap_unref(map);
+    return (uint64_t)(uintptr_t)st;
+}
+void bleed_hw_xkb_state_close(uint64_t handle) {
+    if (handle)
+        xkb_state_unref((struct xkb_state *)(uintptr_t)handle);
+}
+// Returns 1 if the key changed anything.
+int bleed_hw_xkb_state_key(uint64_t handle, uint32_t evdev_code, int pressed, uint32_t *mods4, size_t cap) {
+    struct xkb_state *st = (struct xkb_state *)(uintptr_t)handle;
+    if (!st || !mods4 || cap < 4)
+        return -EINVAL;
+    enum xkb_state_component changed = xkb_state_update_key(st, evdev_code + 8, pressed ? XKB_KEY_DOWN : XKB_KEY_UP);
+    write_mods(st, mods4);
+    return changed != 0 ? 1 : 0;
+}
+int bleed_hw_xkb_state_set_mask(uint64_t handle, uint32_t depressed, uint32_t latched, uint32_t locked, uint32_t group,
+                                uint32_t *mods4, size_t cap) {
+    struct xkb_state *st = (struct xkb_state *)(uintptr_t)handle;
+    if (!st || !mods4 || cap < 4)
+        return -EINVAL;
+    xkb_state_update_mask(st, depressed, latched, locked, 0, 0, group);
+    write_mods(st, mods4);
+    return 0;
+}
+
 int bleed_hw_inotify_open(const uint8_t *parent, size_t len) {
     char *dir = text(parent, len);
     if (!dir) return -1;
