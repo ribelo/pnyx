@@ -218,24 +218,28 @@ priv fn unwatch_config(move reloader: ConfigReloader, mut poller: std.sys.Poller
 
 /// Follow the include graph after a load. Every watch is opened anew, since a
 /// directory that was replaced keeps its name but not its watch. A change that
-/// neither the load nor a watch can have seen asks for one more load.
+/// neither the load nor a watch can have seen asks for one more load, and so does
+/// a watch that broke off. Whether every directory is watched now.
 priv fn rewatch_config(mut cfg: ConfigReloader, now_ms: u64, mut poller: std.sys.Poller) -> bool needs { BleedHw, std.sys.Poll } {
     let old = std.mem.replace(mut cfg.watches, Vec.new_linear<DirWatch>())
     let known: Vec<str> = []
     for w in old { known.push(w.dir.clone()) }
     let missed = false
+    let failed = false
     for dir in cfg.dirs {
-        let opened = watch_dir(dir, mut poller) catch { std.sys.IoError { .. } => continue }
+        let opened = watch_dir(dir, mut poller) catch { std.sys.IoError { .. } => { failed = true; continue } }
         cfg.watches.push_linear(move opened)
         missed = missed || !known.contains(dir)
     }
     for w in move old {
-        missed = missed || w.fd.drain() > 0
+        missed = missed || w.fd.drain() != 0
         unwatch_dir(move w, mut poller)
     }
     if missed { cfg.due_ms = .Some(now_ms.saturating_add(150)) }
-    !cfg.watches.is_empty()
+    !failed
 }
+
+priv const WATCH_FAILED: str = "Config watch failed"
 
 priv fn config_banner(move text: str) -> HudBannerSpec {
     HudBannerSpec { text, bg_rgba8: 0x672b36ff, fg_rgba8: 0xffffffff }
@@ -261,7 +265,7 @@ priv fn reload_tick(mut cfg: ConfigReloader, now_ms: u64, readable: bool, connec
             let n = w.fd.drain()
             count = if n < 0 || count < 0 { -1i32 } else { count.saturating_add(n) }
         }
-        if count < 0 { banner = .Some(config_banner("Config watch failed")); return .Rejected }
+        if count < 0 { banner = .Some(config_banner(WATCH_FAILED.clone())); return .Rejected }
         if count > 0 { cfg.due_ms = .Some(now_ms.saturating_add(150)) }
     }
     let .Some(due) = cfg.due_ms else { return .Idle }
@@ -269,7 +273,8 @@ priv fn reload_tick(mut cfg: ConfigReloader, now_ms: u64, readable: bool, connec
     cfg.due_ms = .None
     let reached: Vec<str> = []
     let loaded = provide { FileProvider.Live } { try load_config_tracked(cfg.path, mut reached) }
-    cfg.dirs = cfg.accepted.clone()
+    // For a directory that is gone, `reached` has the one it can come back in.
+    cfg.dirs = [dir.clone() for dir in cfg.accepted if std.sys.Fs.exists(dir) ?? true]
     for dir in reached { if !cfg.dirs.contains(dir) { cfg.dirs.push(dir.clone()) } }
     let bundle = match move loaded {
         .Ok(found) => move found,
@@ -424,7 +429,11 @@ priv fn service_tick(mut r: BleedRuntime, events: Vec<bwl.CompositorEvent>, mut 
         // Snapshot only when the debounce expires, not on every dispatch.
         let rules: Vec<WindowRule> = if cfg.due_ms is .Some(due) && now >= due { r.config.window_rules.clone() } else { [] }
         let outcome = reload_tick(mut cfg, now, readable, r.connectors, mut r.config, mut r.config_error)
-        if !(outcome is .Idle) && !rewatch_config(mut cfg, now, mut poller) { r.config_error = .Some(config_banner("Config watch failed")) }
+        if !(outcome is .Idle) && !rewatch_config(mut cfg, now, mut poller) {
+            // What is wrong with the files themselves stays readable.
+            let text = if outcome is .Rejected && r.config_error is .Some(b) && b.text != WATCH_FAILED { "$WATCH_FAILED. ${b.text}" } else { WATCH_FAILED.clone() }
+            r.config_error = .Some(config_banner(text))
+        }
         match outcome {
             .Idle => (),
             .Rejected => r.dirty = true,
@@ -765,6 +774,7 @@ priv fn shell_event(mut r: BleedRuntime, event: bwl.DesktopEvent) -> bool needs 
         .SessionLockOrphaned { world } if world == HUMAN => {
             r.keys.set_locked(true)
             flush_router(mut r)
+            r.buttons.clear()
             end_drag(mut r)
             r.lock_pending = false
             r.c.allow_lock_recovery(world)

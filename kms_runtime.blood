@@ -259,7 +259,7 @@ priv fn kms_next_input(mut k: KmsRuntime, config: DeviceInputConfig, focus: Opti
                 if kind is .Keyboard | .Touch { options.accel = .None; options.natural_scroll = .None }
                 Input.apply_device_config(mut k.input, device, options) ?? ()
             }
-            .DeviceRemoved { .. } => { k.repeat.cancel(); k.mods.bits = 0 }
+            .DeviceRemoved { .. } => { k.repeat.cancel(); k.mods.bits = 0; return .Some(event) }
             .Key { keycode, pressed, .. } => {
                 let bit: u8 = match keycode { 29 | 97 => MOD_CTRL, 56 | 100 => MOD_ALT, 42 | 54 => MOD_SHIFT, 125 | 126 => MOD_SUPER, _ => 0 }
                 if pressed { k.mods.bits = k.mods.bits | bit } else { k.mods.bits = k.mods.bits & (255u8 ^ bit); k.repeat.release(keycode) }
@@ -433,6 +433,14 @@ priv fn kms_power(mut k: KmsRuntime, mut layout: LayoutState, params: KmsPowerPa
     }
 }
 
+/// Tells the client with the keyboard which modifiers are down.
+priv fn kms_modifiers(mut r: BleedRuntime) needs { bwl.SocketIo } {
+    if agent_keyboard(r).is_none() { return }
+    let bits = r.mods.bits.to_u32()
+    let depressed = (bits & 1) | ((bits & 6) << 1) | ((bits & 8) << 3)
+    seat_modifiers(mut r, bwl.ModifierState { depressed, ..r.seat_mods })
+}
+
 priv fn kms_input_batch(mut k: KmsRuntime, mut r: BleedRuntime)
     needs { Session, Input, BleedHw, bwl.SocketIo, bwl.ScmSys, std.sys.Env, std.sys.Process } fails { SessionError } {
     let now = r.now / 1_000_000
@@ -442,11 +450,15 @@ priv fn kms_input_batch(mut k: KmsRuntime, mut r: BleedRuntime)
             .Key { keycode, pressed, .. } => {
                 r.mods = k.mods
                 dispatch_key(mut r, keycode, if pressed { .Press } else { .Release })
-                if agent_keyboard(r).is_some() {
-                    let bits = k.mods.bits.to_u32()
-                    let depressed = (bits & 1) | ((bits & 6) << 1) | ((bits & 8) << 3)
-                    seat_modifiers(mut r, bwl.ModifierState { depressed, ..r.seat_mods })
-                }
+                kms_modifiers(mut r)
+            }
+            .DeviceRemoved { .. } => {
+                // The release of what was held on it may never come.
+                r.mods = k.mods
+                kms_modifiers(mut r)
+                end_drag(mut r)
+                for button in r.buttons.clone() { human_pointer(mut r, .PointerButton { time_ms: time, button, pressed: false }) ?? () }
+                r.buttons.clear()
             }
             .PointerMotion { .. } | .PointerMotionAbsolute { .. } => {
                 let width = 0.0f64

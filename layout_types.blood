@@ -52,7 +52,10 @@ pub struct WindowMatchInfo {
     pub title: str = ""
     pub output_name: str = ""
     pub spawn_token: str = ""
+    /// What it is tagged with before any rule: the rules start from here.
     pub tags: Vec<str> = []
+    /// The tags that actions decided. They stand over `tags` and over every rule.
+    priv pins: Vec<TagPin> = []
     pub is_floating: bool = false
     pub is_window_cast_target: bool = false
 }
@@ -115,23 +118,58 @@ pub struct WindowRule {
 @derive(std.Eq, std.Show)
 priv struct TagPin { priv name: str, priv on: bool }
 
-/// The tags of a window once every rule has spoken. One pass, in order: a rule
-/// sees what the rules before it did, never what a later one does.
-priv fn rule_tags(rules: [WindowRule], info: WindowMatchInfo, pins: [TagPin] = []) -> Vec<str> {
+/// What the matching rules say together. The tags and the first three fields hold
+/// for as long as the rules match, the others only for the moment the window maps.
+priv struct RuleOutcome {
+    priv tags: Vec<str> = []
+    priv floating: bool = false
+    priv pinned: bool = false
+    priv blocked: Vec<BlockOut> = []
+    priv open_floating: Option<bool> = .None
+    priv open_focused: Option<bool> = .None
+    priv width: Option<ColumnWidthSpec> = .None
+    priv height: Option<u32> = .None
+    priv x: Option<i32> = .None
+    priv y: Option<i32> = .None
+    priv to_output: Option<OutputId> = .None
+    priv to_workspace: Option<WorkspaceId> = .None
+}
+
+/// One pass, in order: a rule sees the tags that the rules before it left, never
+/// what a later one does. All of a rule that matched applies, even when it takes
+/// away the tag it matched on. A later value replaces an earlier one, while
+/// `block_out`, `floating` and `pinned` add up.
+priv fn rule_outcome(rules: [WindowRule], info: WindowMatchInfo) -> RuleOutcome {
     let seen = info.clone()
-    for pin in pins {
+    for pin in info.pins {
         seen.tags.retain { tag => tag != pin.name }
         if pin.on { seen.tags.push(pin.name.clone()) }
     }
+    let out = RuleOutcome {}
     for rule in rules {
         if !rule.matcher.matches(seen) { continue }
-        seen.tags.retain { tag => !rule.remove_tags.contains(tag) || pins.any({ p => p.name == tag }) }
+        seen.tags.retain { tag => !rule.remove_tags.contains(tag) || info.pins.any({ p => p.name == tag }) }
         for tag in rule.add_tags {
-            if !seen.tags.contains(tag) && !pins.any({ p => p.name == tag }) { seen.tags.push(tag.clone()) }
+            if !seen.tags.contains(tag) && !info.pins.any({ p => p.name == tag }) { seen.tags.push(tag.clone()) }
         }
+        out.floating = out.floating || rule.floating || rule.pinned
+        out.pinned = out.pinned || rule.pinned
+        for kind in rule.block_out { if !out.blocked.contains(kind) { out.blocked.push(kind) } }
+        if rule.open_floating.is_some() { out.open_floating = rule.open_floating }
+        if rule.open_focused.is_some() { out.open_focused = rule.open_focused }
+        if rule.default_width.is_some() { out.width = rule.default_width }
+        if rule.default_height.is_some() { out.height = rule.default_height }
+        if rule.default_float_x.is_some() { out.x = rule.default_float_x }
+        if rule.default_float_y.is_some() { out.y = rule.default_float_y }
+        if rule.target_output.is_some() { out.to_output = rule.target_output }
+        if rule.target_workspace.is_some() { out.to_workspace = rule.target_workspace }
     }
-    seen.tags
+    out.tags = seen.tags
+    out
 }
+
+/// The tags alone.
+priv fn rule_tags(rules: [WindowRule], info: WindowMatchInfo) -> Vec<str> { rule_outcome(rules, info).tags }
 
 @derive(Copy, std.Eq, std.Hash, std.Show)
 pub struct TileId { pub raw: u64 }

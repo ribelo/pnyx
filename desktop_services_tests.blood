@@ -45,6 +45,25 @@ test "Linux inotify reopens atomic TOML symlink swaps and preserves binds and ru
     }
 }
 
+test "M15 R1 a watch that broke off asks for a reload, and a directory that cannot be watched is a failure" {
+    provide { std.sys.Host, BleedHw } {
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let cfg = watch_config("$dir/config.toml", [], mut poller)?
+        defer unwatch_config(move cfg, mut poller)
+        assert rewatch_config(mut cfg, 10, mut poller) && cfg.due_ms.is_none()
+        // Reading a directory fails, as reading a broken watch does.
+        let raw = std.os.into_raw(std.sys.Fs.open(dir, .Read)?)
+        cfg.watches.push_linear(DirWatch { dir: dir.clone(), fd: InotifyFd.from_raw(raw) })
+        assert cfg.watches[1].fd.drain() < 0
+        assert rewatch_config(mut cfg, 10, mut poller) && cfg.due_ms == .Some(160) && cfg.watches.len() == 1
+        cfg.dirs.push("$dir/none")
+        assert !rewatch_config(mut cfg, 10, mut poller) && cfg.watches.len() == 1
+    }
+}
+
 test "Satellite backoff saturates and resets after stable service" {
     let s = SatelliteState {}
     for i in 0..50 { satellite_failed(mut s, i) }

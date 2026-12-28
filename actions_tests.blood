@@ -16,7 +16,8 @@ priv fn cases_for_undo() -> Vec<BleedAction> {
         .ToggleColumnTabbed, .MoveColumnToOutput { output_id: 2 }, .ToggleFullscreen, .ToggleFloating,
         .TogglePinned, .ToggleScratch { name: "pad" }, .FocusDirectionOrMonitor { dir: .Right }, .MoveDirectionOrMonitor { dir: .Right },
         .FocusWorkspace { index: 2 }, .FocusWorkspaceNamed { name: "new" }, .ConsumeOrExpel { dir: .Left }, .CycleColumnWidth,
-        .AdjustColumnWidth { delta_pct: 10 }, .CycleWindowHeight, .MaximizeColumn, .ToggleWindowedFullscreen, .CenterColumn, .Chain { actions: [.ConsumeIntoColumn, .ToggleColumnTabbed] }]
+        .AdjustColumnWidth { delta_pct: 10 }, .CycleWindowHeight, .MaximizeColumn, .ToggleWindowedFullscreen, .CenterColumn,
+        .FocusWorkspacePrevious, .FocusWindowPrevious, .FocusDirectionOrWorkspace { dir: .Right }, .CenterVisibleColumns, .Chain { actions: [.ConsumeIntoColumn, .ToggleColumnTabbed] }]
 }
 
 /// One edge per action x desk size x release boundary. Every edge runs the
@@ -27,6 +28,8 @@ priv fn desk_law(action: BleedAction, extra: u64, fault: str) -> str fails { Lay
     d.layout.focus_output(oid(1))?
     if action is .WorkspacePrev { d.layout.focus_workspace_delta(1)? }
     if action is .ExpelFromColumn { d.layout.consume_into_column()? }
+    if action is .FocusWorkspacePrevious { let _ = act(mut d, .WorkspaceNext)? }
+    if action is .FocusWindowPrevious { let _ = act(mut d, .FocusNext)? }
     d.focus = desk_focus(d)
     let initial = d.clone()
     if rebase_desk(d, d) != d { return "identity" }
@@ -113,7 +116,7 @@ priv fn broken_action(fault: str) -> verify.Proof<u64> {
 
 test "Plane A verifies undo redo rebase preview and key ownership at all release boundaries" {
     let graph = verify.spec<ActionModel, ProofCase, u64>(ActionModel {}).explore(.{ name: "actions" })
-    assert graph.is_exhausted() && graph.states_len() == 76
+    assert graph.is_exhausted() && graph.states_len() == 4 + 3 * 28
 }
 
 test "Plane A proofs detect corrupt undo rebase dry run and key ownership" {
@@ -257,6 +260,18 @@ test "catalog action IDs start at one and Chain owns its recursive schema" {
     let json = std.json.encode(chain.args_schema)
     assert json.contains(r#""$anchor":"bleedAction""#) && json.contains(r##""$ref":"#bleedAction""##)
     assert !json.contains("#/properties/action") && json.contains("FocusNext") && json.contains("Spawn")
+}
+
+test "M15 R1 schemas bound the points of a width and refuse the tags and names that the seat refuses" {
+    let schemas: Vec<(BleedAction, str)> = [
+        (.AdjustColumnWidth { delta_pct: 1 }, r#""delta_pct":{"type":"integer","minimum":-100,"maximum":100}"#),
+        (.TagAdd { tag: "a" }, r#""tag":{"type":"string","minLength":1,"pattern":"^[^\\s+-]\\S*$"}"#),
+        (.TagRemove { tag: "a" }, r#""tag":{"type":"string","minLength":1,"pattern":"^[^\\s+-]\\S*$"}"#),
+        (.TagToggle { tag: "a" }, r#""tag":{"type":"string","minLength":1,"pattern":"^[^\\s+-]\\S*$"}"#),
+        (.FocusWorkspaceNamed { name: "a" }, r#""name":{"type":"string","minLength":1,"pattern":"\\S"}"#),
+        (.IncMasterCount { delta: 1 }, r#""delta":{"type":"integer"}"#),
+    ]
+    for (verb, field) in schemas { assert std.json.encode(action_spec(verb).args_schema).contains(field) }
 }
 
 test "undo redo restores split and master state and rebases swallowed child closure" {

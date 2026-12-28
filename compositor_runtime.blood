@@ -46,13 +46,12 @@ priv struct LiveWindow {
     priv width: u32 = 0
     priv height: u32 = 0
     priv rect: PixelRect
+    /// What the rules go by. Its own tags are the one that the client set through
+    /// xdg-toplevel-tag-v1, and the pins of the tag actions.
     priv info: WindowMatchInfo = WindowMatchInfo {}
     priv blocked: Vec<BlockOut> = []
     /// What the rules and the tag actions made of it.
     priv tags: Vec<str> = []
-    /// Tag set by the client through xdg-toplevel-tag-v1.
-    priv proto_tag: Option<str> = .None
-    priv pins: Vec<TagPin> = []
     /// What the rules said last. Only a change of it moves the window.
     priv rule_float: bool = false
     priv rule_pin: bool = false
@@ -412,37 +411,6 @@ priv fn BleedRuntime.select_window(mut r: BleedRuntime, id: WinId) needs { bwl.S
     reflow(mut r)?
 }
 
-/// What the matching rules say together. The first three hold for as long as the
-/// rules match, the others only for the moment the window maps.
-priv struct RuleOutcome {
-    priv floating: bool = false
-    priv pinned: bool = false
-    priv blocked: Vec<BlockOut> = []
-    priv open_floating: Option<bool> = .None
-    priv open_focused: Option<bool> = .None
-    priv width: Option<ColumnWidthSpec> = .None
-    priv height: Option<u32> = .None
-    priv x: Option<i32> = .None
-    priv y: Option<i32> = .None
-}
-
-priv fn rule_outcome(rules: Vec<WindowRule>, info: WindowMatchInfo) -> RuleOutcome {
-    let out = RuleOutcome {}
-    for rule in rules {
-        if !rule.matcher.matches(info) { continue }
-        out.floating = out.floating || rule.floating || rule.pinned
-        out.pinned = out.pinned || rule.pinned
-        for k in rule.block_out { if !out.blocked.contains(k) { out.blocked.push(k) } }
-        if rule.open_floating.is_some() { out.open_floating = rule.open_floating }
-        if rule.open_focused.is_some() { out.open_focused = rule.open_focused }
-        if rule.default_width.is_some() { out.width = rule.default_width }
-        if rule.default_height.is_some() { out.height = rule.default_height }
-        if rule.default_float_x.is_some() { out.x = rule.default_float_x }
-        if rule.default_float_y.is_some() { out.y = rule.default_float_y }
-    }
-    out
-}
-
 /// Only a floating window can be pinned.
 priv fn opens_floating(rule: RuleOutcome) -> bool { rule.pinned || (rule.open_floating ?? rule.floating) }
 
@@ -516,8 +484,6 @@ priv fn refresh_rules(mut r: BleedRuntime, surface: bwl.SurfaceId, title: Option
     else if human_output_name(r, id) is .Some(name) { info.output_name = name.clone() }
     info.is_floating = world == 1 && r.is_float(id)
     info.is_window_cast_target = stage_ids(r, r.stage).contains(id)
-    info.tags = if r.windows[i].proto_tag is .Some(t) { [t.clone()] } else { [] }
-    info.tags = rule_tags(r.config.window_rules, info, r.windows[i].pins)
     let rule = rule_outcome(r.config.window_rules, info)
     let (floating, pinned) = (rule.floating, rule.pinned)
     if world != 1 && r.windows[i].blocked != rule.blocked {
@@ -526,7 +492,7 @@ priv fn refresh_rules(mut r: BleedRuntime, surface: bwl.SurfaceId, title: Option
     r.windows[i].rule_float = floating
     r.windows[i].rule_pin = pinned
     r.windows[i].blocked = rule.blocked.clone()
-    r.windows[i].tags = info.tags.clone()
+    r.windows[i].tags = rule.tags.clone()
     r.windows[i].info = move info
     r.dirty = true
     if world != 1 { return }
@@ -556,8 +522,8 @@ priv fn pin_tag(mut r: BleedRuntime, id: WinId, action: BleedAction) -> bool nee
     let .Some(i) = r.windows.find_index({ w => w.id == id }) else { return false }
     let .Some(pin) = tag_pin(r.windows[i], action) else { return false }
     let changed = r.windows[i].tags.contains(pin.name) != pin.on
-    r.windows[i].pins.retain { p => p.name != pin.name }
-    r.windows[i].pins.push(move pin)
+    r.windows[i].info.pins.retain { p => p.name != pin.name }
+    r.windows[i].info.pins.push(move pin)
     refresh_rules(mut r, surface_of(id), .None, .None)
     changed
 }
@@ -586,9 +552,7 @@ priv fn BleedRuntime.map_surface(mut r: BleedRuntime, surface: bwl.SurfaceId, cl
     let token = if reservation is .Some(slot) { slot.token.clone() } else { "" }
     let opener: Option<WinId> = if reservation is .Some(slot) { slot.opener } else { .None }
     let info = WindowMatchInfo { app_id: app_id.clone(), title: title.clone(), spawn_token: token, output_name: if home == HUMAN { r.layout.outputs[oi].name.clone() } else { "AGENT-${home.raw - 1}" } }
-    let proto_tag: Option<str> = if r.c.window_snapshot(surface) is .Some(snap) { snap.toplevel_tag.clone() } else { .None }
-    if proto_tag is .Some(t) { info.tags = [t.clone()] }
-    info.tags = rule_tags(r.config.window_rules, info)
+    if r.c.window_snapshot(surface) is .Some(snap) && snap.toplevel_tag is .Some(t) { info.tags = [t.clone()] }
     let rule = rule_outcome(r.config.window_rules, info)
     let rect = PixelRect { x: 0, y: 0, w: 0, h: 0 }
     let before = r.focus
@@ -596,7 +560,7 @@ priv fn BleedRuntime.map_surface(mut r: BleedRuntime, surface: bwl.SurfaceId, cl
         if opens_floating(rule) {
             r.floats.add_floating(r.layout, open_float(r.layout.outputs[oi], id, rule))?
         } else {
-            let _ = r.layout.map_window_with_rules(home_output(r.layout), id, info, r.config.window_rules, .Proportion { ratio: 0.5 })?
+            let _ = r.layout.map_window_by(home_output(r.layout), id, rule, .Proportion { ratio: 0.5 })?
             if reservation is .Some(slot) { place_slot(mut r.layout, id, slot)? }
             if r.config.layout.window_swallow && opener is .Some(parent) && find_window(r.layout, parent).is_some() {
                 r.layout.swallow_window(parent, id) ?? ()
@@ -613,7 +577,7 @@ priv fn BleedRuntime.map_surface(mut r: BleedRuntime, surface: bwl.SurfaceId, cl
     for ask in r.agents.queue.pending { if ask.request.win_id is .Some(pin) { pins.push(pin) } }
     let handle = allocate_handle(mut r.handles, id, pins)
     let quiet = home == HUMAN && rule.open_focused == .Some(false) && before.is_some()
-    r.windows.push(LiveWindow { id, world: home.raw, rect, blocked: rule.blocked.clone(), tags: info.tags.clone(), proto_tag, info, handle, client, damage_at: r.now,
+    r.windows.push(LiveWindow { id, world: home.raw, rect, blocked: rule.blocked.clone(), tags: rule.tags.clone(), info, handle, client, damage_at: r.now,
         rule_float: rule.floating, rule_pin: rule.pinned, quiet, xkb_group: r.seat_mods.group })
     lifecycle_mark(mut r,home.raw,.Map,id)
     record_event(mut r, .WindowMapped { win_id: id.raw, world_id: home.raw, app_id: app_id.clone() })
@@ -1561,7 +1525,7 @@ priv fn client_events(mut r: BleedRuntime, mut k: KmsRuntime, events: Vec<bwl.Co
             .WindowAppIdChanged { surface, app_id } => refresh_rules(mut r, surface, .None, .Some(app_id.clone())),
             .WindowTagChanged { surface, tag, .. } => {
                 if r.windows.find_index({ w => w.id == WinId { raw: surface.raw } }) is .Some(i) {
-                    r.windows[i].proto_tag = tag.clone()
+                    r.windows[i].info.tags = if tag is .Some(t) { [t.clone()] } else { [] }
                     refresh_rules(mut r, surface, .None, .None)
                 }
             }

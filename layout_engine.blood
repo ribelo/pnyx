@@ -873,10 +873,7 @@ pub fn LayoutState.map_window(mut l: LayoutState, output_id: OutputId, win_id: W
 /// Opens a window where the matching rules say and returns the output it landed on. An empty
 /// `info.output_name` matches as the default output's name.
 ///
-/// Every matching rule applies in order: a later width or target replaces an earlier one, and
-/// `block_out` flags add up. A target workspace wins over a target output, and is not switched to. A
-/// target that is gone or unplugged gives way to the next best, last the default output, so a stale
-/// rule cannot lose a window. `floating` and `pinned` are for the floating layer and ignored here.
+/// `rule_outcome` says how the rules add up, and `map_window_by` what becomes of their targets.
 pub fn LayoutState.map_window_with_rules(
     mut l: LayoutState,
     default_output: OutputId,
@@ -888,35 +885,30 @@ pub fn LayoutState.map_window_with_rules(
     let fallback = output_index(l, default_output)?
     let seen = info.clone()
     if seen.output_name == "" { seen.output_name = l.outputs[fallback].name.clone() }
-    let width_spec = fallback_width
-    let block_out: Vec<BlockOut> = []
-    let to_output: Option<OutputId> = .None
-    let to_workspace: Option<WorkspaceId> = .None
-    for rule in rules {
-        if !rule.matcher.matches(seen) { continue }
-        if rule.default_width is .Some(w) { width_spec = w }
-        if rule.target_output is .Some(o) { to_output = .Some(o) }
-        if rule.target_workspace is .Some(ws) { to_workspace = .Some(ws) }
-        for kind in rule.block_out {
-            if !block_out.contains(kind) { block_out.push(kind) }
-        }
-    }
+    l.map_window_by(default_output, win_id, rule_outcome(rules, seen), fallback_width)?
+}
+
+/// Opens a window as `rule` says. A target workspace wins over a target output, and is not
+/// switched to. A target that is gone or unplugged gives way to the next best, last the default
+/// output, so a stale rule cannot lose a window. What `rule` says of floating is ignored here.
+pub fn LayoutState.map_window_by(mut l: LayoutState, default_output: OutputId, win_id: WinId, rule: RuleOutcome,
+    fallback_width: ColumnWidthSpec) -> OutputId fails { LayoutError } {
     let at: Option<WindowPath> = .None
     for output in 0..l.outputs.len() {
         let o: view OutputState = l.outputs[output]
         if o.workspaces.is_empty() { continue }
-        if to_workspace is .Some(id) && o.workspaces.find_index({ ws => ws.id == id }) is .Some(workspace) {
+        if rule.to_workspace is .Some(id) && o.workspaces.find_index({ ws => ws.id == id }) is .Some(workspace) {
             at = .Some(WindowPath { output, workspace, column: 0, slot: 0 })
             break
         }
-        if to_output == .Some(o.id) { at = .Some(WindowPath { output, workspace: o.active_workspace, column: 0, slot: 0 }) }
+        if rule.to_output == .Some(o.id) { at = .Some(WindowPath { output, workspace: o.active_workspace, column: 0, slot: 0 }) }
     }
     if at is .None {
         let output = holding_output(l, default_output)?
         at = .Some(WindowPath { output, workspace: l.outputs[output].active_workspace, column: 0, slot: 0 })
     }
     let .Some(place) = at else { fail .NoOutput }
-    open_window(mut l, place, win_id, move block_out, width_spec)?
+    open_window(mut l, place, win_id, rule.blocked.clone(), rule.width ?? fallback_width)?
     l.outputs[place.output].id
 }
 

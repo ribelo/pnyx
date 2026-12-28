@@ -4852,6 +4852,89 @@ test "M15 live includes reload from every directory, roll back whole and follow 
 }
 
 @timeout(secs: 90)
+test "M15 R1 live a missing required file, and a broken one behind a link, reload once repaired where they are" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+            for d in ["parts","store"] { std.sys.Fs.create_dir("$dir/$d")? }
+            let rig = open_rig(handle,dir,"[binds]\nQ='close-window'\n",false)?
+            defer close_rig(move rig)
+            std.sys.write_text("$dir/etc/config","include=['../parts/gone.toml']\n[binds]\nQ='close-window'\n")?
+            rig.reloaded(true,1)?
+            assert rig.r.config_error is .Some(b) && b.text.contains("no such file '../parts/gone.toml'") && rig.r.watchers[0].watches.len() == 2
+            rig.idle(400)?
+            std.sys.write_text("$dir/parts/gone.toml","[binds]\nA='focus-next'\n")?
+            rig.reloaded(false,2)?
+            // Its directory is missing too, and is made first.
+            std.sys.write_text("$dir/etc/config","include=['../parts/new/deep.toml']\n[binds]\nQ='close-window'\n")?
+            rig.reloaded(true,2)?
+            rig.idle(400)?
+            std.sys.Fs.create_dir("$dir/parts/new")?
+            rig.idle(500)?
+            assert rig.r.watchers[0].watches.any({ w => w.dir.ends_with("/parts/new") })
+            std.sys.write_text("$dir/parts/new/deep.toml","[binds]\nA='focus-next'\nB='focus-next'\n")?
+            rig.reloaded(false,3)?
+            // The directory in use goes away. The HUD says what is missing, not that a watch failed.
+            std.sys.Fs.remove_tree("$dir/parts/new")?
+            rig.reloaded(true,3)?
+            rig.idle(400)?
+            assert rig.r.config_error is .Some(b) && b.text.contains("no such file") && !b.text.contains("watch")
+            std.sys.Fs.write("$dir/store/1.toml",[0xff])?
+            std.sys.Fs.symlink("$dir/store/1.toml","$dir/parts/link.toml")?
+            std.sys.write_text("$dir/etc/config","include=['../parts/link.toml']\n[binds]\nQ='close-window'\n")?
+            let until = std.sys.Clock.now()+5_000_000_000
+            while !(rig.r.config_error is .Some(b) && b.text.contains("UTF-8")) { assert std.sys.Clock.now() < until; rig.turn()? }
+            rig.idle(400)?
+            std.sys.write_text("$dir/store/1.toml","[binds]\nA='focus-next'\nB='focus-next'\nC='focus-next'\n")?
+            rig.reloaded(false,4)?
+        }
+    } }
+}
+
+@timeout(secs: 60)
+test "M15 R1 live a rule that takes its tag away still redacts and sizes, at the opening and on every refresh" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+            let rig = open_rig(handle,dir,"""
+[[window-rule]]
+match_tags = ['later']
+block_out = ['agent']
+default_width = 300
+[[window-rule]]
+app_id = 'alpha'
+tags = ['+x']
+[[window-rule]]
+match_tags = ['x']
+tags = ['-x', '+later']
+block_out = ['screencast']
+default_width = 500
+""",false)?
+            defer close_rig(move rig)
+            rig.add_client("alpha","0xffd32535")?
+            let id = app_window(rig.r,"alpha").id
+            for title in ["one","two"] {
+                let w = app_window(rig.r,"alpha")
+                assert w.tags == ["later"] && w.blocked == [BlockOut.Screencast] && w.rect.w == 500
+                assert rig.r.layout.is_blocked_from(id,.Screencast)? && !rig.r.layout.is_blocked_from(id,.Agent)?
+                refresh_rules(mut rig.r,surface_of(id),.Some(title.clone()),.None)
+            }
+            // A tag that the Human gave is there before the first rule.
+            let _ = rig.act(.TagAdd { tag: "later" },false)?
+            assert app_window(rig.r,"alpha").blocked == [BlockOut.Agent,.Screencast]
+            let _ = rig.act(.TagRemove { tag: "x" },false)?
+            assert app_window(rig.r,"alpha").blocked == [BlockOut.Agent] && tags_of(rig.r,id) == ["later"]
+        }
+    } }
+}
+
+@timeout(secs: 90)
 test "M15 live rules follow tags, floats, Stage and names, and an action outranks a rule" {
     provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
         let handle = RendererHandle.open_vulkan(false)?
