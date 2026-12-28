@@ -64,6 +64,35 @@ pub struct KeyMachine {
     // The seat has one repeat timer. A mode or lock transition cancels its
     // ownership, even if the destination has a binding for the very same key.
     priv repeating: Option<KeyChord> = .None
+    /// The emergency escape was pressed. Whoever closes overlays and grabs clears it.
+    pub emergency_escape: bool = false
+}
+
+/// Ctrl+Alt+Shift+Escape leaves any submap whatever is configured, locked or inhibited.
+pub fn is_emergency_escape(mods: ModMask, key: str) -> bool {
+    mods.bits == (MOD_CTRL | MOD_ALT | MOD_SHIFT) && std.text.eq_ignore_ascii_case(key, "Escape")
+}
+
+/// The VT that Ctrl+Alt+F1 to F12 names.
+pub fn emergency_vt(mods: ModMask, key: str) -> Option<u32> {
+    if mods.bits != (MOD_CTRL | MOD_ALT) || key.len() < 2 || !(key.byte(0) is 'F' | 'f') { return .None }
+    for vt in 1u32..=12 { if key[1..] == "$vt" { return .Some(vt) } }
+    .None
+}
+
+priv fn emergency_vt_bind(mods: ModMask, key: str) -> Option<KeybindEntry> {
+    let vt = emergency_vt(mods, key) ?? return .None
+    .Some(KeybindEntry { chord: KeyChord { mods, key: key.clone() }, action: .SwitchVt { vt },
+        flags: BindFlags { repeat: false, allow_when_locked: true, allow_inhibiting: false, submap_universal: true } })
+}
+
+/// The keymap of a session whose configuration did not load: a terminal, help and a way out.
+pub fn emergency_fallback_binds() -> Vec<KeybindEntry> {
+    [
+        super_bind("Return", .Spawn { argv: ["foot"] }, false),
+        once(super_bind("Slash", .ToggleHotkeyOverlay, false)),
+        once(super_bind("E", .RequestExit, true)),
+    ]
 }
 
 /// Consumed.actions is a flat, ordered transcript, including mode changes.
@@ -178,6 +207,18 @@ priv fn find_bind(binds: Vec<KeybindEntry>, trigger: BindTrigger, mods: ModMask,
         (b.flags.catchall || std.text.eq_ignore_ascii_case(b.chord.key, key)) }
 }
 
+/// A bind that names the very chord. A catchall names none.
+priv fn names_chord(binds: Vec<KeybindEntry>, mods: ModMask, key: str) -> bool {
+    binds.any { b => b.trigger == .Key && b.chord.mods == mods && !b.flags.catchall && std.text.eq_ignore_ascii_case(b.chord.key, key) }
+}
+
+/// Whether the keymap in force, [binds] or the active submap, gives the chord a meaning.
+priv fn chord_taken(engine: KeyMachine, config: BleedConfig, mods: ModMask, key: str) -> bool {
+    if names_chord(config.binds, mods, key) { return true }
+    let .Some(name) = engine.active_submap else { return false }
+    config.submaps.any { m => m.name == name && names_chord(m.binds, mods, key) }
+}
+
 priv fn bind_id(entry: KeybindEntry, submap: str) -> str {
     "${entry.trigger} ${entry.chord.mods.bits} ${std.text.ascii_lower_str(entry.chord.key)} $submap"
 }
@@ -240,7 +281,8 @@ priv fn release_deferred(mut engine: KeyMachine, config: BleedConfig, bind: Defe
 }
 
 /// Lookup is modal: inside a submap only its own binds and the submap_universal ones
-/// of [binds] count, in that order. The seat supplies the same base keysym on
+/// of [binds] count, in that order. The emergency escape and, where the keymap leaves them
+/// free, the VT switches come before all of it. The seat supplies the same base keysym on
 /// down and up, even if a modifier changed. Unclaimed input goes to the seat's
 /// current client (the lock surface while locked).
 pub fn KeyMachine.on_key(mut engine: KeyMachine, config: BleedConfig, mods: ModMask, key: str,
@@ -299,9 +341,20 @@ priv fn match_trigger(mut engine: KeyMachine, config: BleedConfig, mods: ModMask
         return .SwallowedRelease
     }
     if phase == .Repeat {
+        // Also when the seat lost the keyboard in between and no longer knows the press.
+        if trigger == .Key && is_emergency_escape(mods, key) { return .SwallowedRelease }
         if !held { return .PassToClient }
         let .Some(chord) = engine.repeating else { return .SwallowedRelease }
         if trigger != .Key || mods != chord.mods || !std.text.eq_ignore_ascii_case(chord.key, key) { return .SwallowedRelease }
+    }
+    if trigger == .Key && phase == .Press {
+        if is_emergency_escape(mods, key) {
+            engine.emergency_escape = true
+            return consume_bind(mut engine, config, key, .ExitSubmap)
+        }
+        if emergency_vt_bind(mods, key) is .Some(entry) && !chord_taken(engine, config, mods, key) {
+            return press_bind(mut engine, config, entry, "", key, phase)
+        }
     }
     if !engine.locked && engine.active_submap is .Some(name) {
         for m in config.submaps {

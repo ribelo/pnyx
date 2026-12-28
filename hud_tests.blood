@@ -1,0 +1,627 @@
+namespace bleed
+
+priv struct Overlay {
+    priv draws: OutputDrawList
+    priv decor: Vec<(u32, SdfDecorStyle)> = []
+    priv views: Vec<LayerView> = []
+    priv hits: Vec<HudHit> = []
+}
+
+priv fn hud_port(width: u32, height: u32) -> HudViewport { HudViewport { output: OutputId { raw: 1 }, width, height, now_ns: 1000 } }
+
+priv fn overlay(hud: HudState, config: BleedConfig, at: HudViewport) -> Overlay {
+    let out = Overlay { draws: OutputDrawList { header: OutputDrawHeader { output_id: 1, width: at.width, height: at.height, rect_count: 0, quad_count: 0, glyph_count: 0 } } }
+    out.draws.solid(PixelRect { x: 0, y: 0, w: at.width, h: at.height }, 0x3a4654ff)
+    build_hud_overlay(hud, config, at, mut out.draws, mut out.decor, mut out.views, mut out.hits)
+    out
+}
+
+priv fn inside(r: PixelRect, at: HudViewport) -> bool {
+    r.x >= 0 && r.y >= 0 && r.w > 0 && r.h > 0 && r.x.to_i64() + r.w.to_i64() <= at.width.to_i64() && r.y.to_i64() + r.h.to_i64() <= at.height.to_i64()
+}
+
+/// What holds of every overlay on every output.
+priv fn sound(o: Overlay, at: HudViewport) -> str {
+    if o.hits.any({ h => h.output != at.output || !inside(h.rect, at) }) { return "hit" }
+    if o.draws.rects.any({ r => !inside(PixelRect { x: r.x, y: r.y, w: r.width, h: r.height }, at) }) { return "rect" }
+    if o.draws.quads.any({ q => q.opacity > 255 || !inside(PixelRect { x: q.x, y: q.y, w: q.width, h: q.height }, at) }) { return "quad" }
+    if o.draws.glyphs.any({ g => g.glyph_index > 255 || !inside(PixelRect { x: g.x, y: g.y, w: g.width, h: g.height }, at) }) { return "glyph" }
+    if o.views.any({ v => !inside(v.rect, at) }) { return "view" }
+    if o.decor.any({ d => !(o.draws.rects.any { r => r.z == d.0 }) || o.draws.quads.any({ q => q.z == d.0 }) }) { return "decor" }
+    let h = o.draws.header
+    if h.rect_count.to_u64() != o.draws.rects.len() || h.quad_count.to_u64() != o.draws.quads.len() || h.glyph_count.to_u64() != o.draws.glyphs.len() { return "header" }
+    ""
+}
+
+/// The words on the screen, a line for each z.
+priv fn words(o: Overlay) -> Vec<str> {
+    let lines: Vec<str> = []
+    let z = std.u32.MAX
+    for g in o.draws.glyphs {
+        if g.z != z { lines.push(""); z = g.z }
+        let cp = if g.glyph_index < 128 { g.glyph_index } else { MSDF_EXTRA[(g.glyph_index - 128).to_u64()] }
+        let i = lines.len() - 1
+        std.text.push_char(mut lines[i], std.text.Char(cp))
+    }
+    lines
+}
+
+priv fn says(o: Overlay, text: str) -> bool { words(o).any { line => line.contains(text) } }
+
+priv fn hit_of(o: Overlay, action: HudHitAction) -> PixelRect fails { NotFound } {
+    let .Some(i) = o.hits.find_index({ h => h.action == action }) else { fail NotFound {} }
+    o.hits[i].rect
+}
+
+/// Presses the left button in the middle of a hit, and lets go of it.
+priv fn click(mut hud: HudState, o: Overlay, at: HudViewport, action: HudHitAction) -> Option<HudEffect> fails { NotFound } {
+    let r = hit_of(o, action)?
+    let x = r.x + (r.w / 2).to_i32()
+    let y = r.y + (r.h / 2).to_i32()
+    let down = hud_pointer_button(mut hud, o.hits, at, x, y, 272, true)
+    let up = hud_pointer_button(mut hud, [], at, x, y, 272, false)
+    assert down.consumed && up.consumed && up.effect.is_none()
+    down.effect
+}
+
+priv fn press(mut hud: HudState, at: HudViewport, mods: u8, key: str) -> HudReply {
+    hud_key_action(mut hud, default_bleed_config(), at, ModMask { bits: mods }, key, .Press)
+}
+
+priv fn hud_entries(n: u64) -> Vec<AltTabEntry> {
+    let out: Vec<AltTabEntry> = []
+    for i in 0..n { out.push(AltTabEntry { win_id: wid(i + 1), app_id: "foot", title: "Zażółć gęślą jaźń $i", width: 1920, height: 1080, buffer_id: 40 + i }) }
+    out
+}
+
+priv fn alt_tab(n: u64) -> HudState {
+    let hud = HudState {}
+    hud.open_alt_tab(hud_entries(n), .Some(wid(1)), false)
+    hud
+}
+
+priv fn chosen(hud: HudState) -> Option<u64> { if hud.mode is .AltTab { selected, .. } { .Some(selected) } else { .None } }
+
+priv fn sampled(at: HudViewport, x: i32, y: i32) -> HudState {
+    let hud = HudState {}
+    let _ = hud.open_color_picker(at, x, y)
+    let source = color_patch_rect(at, x, y)
+    let pixels: Vec<u8> = []
+    for i in 0..source.w * source.h {
+        let shade = (i * 2 % 256).to_u8()
+        for v in [184u8, shade, 62, 0] { pixels.push(v) }
+    }
+    assert hud.set_sample(pixels, source, x, y)
+    hud
+}
+
+priv fn hung(at: HudViewport) -> HudState {
+    let hud = HudState {}
+    let half = at.width / 2
+    let _ = hud.anr.tick([
+        AnrWindow { win_id: wid(1), output: at.output, rect: PixelRect { x: 0, y: 0, w: half, h: at.height }, title: "Zażółć gęślą jaźń: a very long title that has to be cut somewhere", unresponsive: true },
+        AnrWindow { win_id: wid(2), output: at.output, rect: PixelRect { x: half.to_i32(), y: 0, w: half, h: at.height }, title: "日本語", unresponsive: true },
+        AnrWindow { win_id: wid(3), output: at.output, rect: PixelRect { x: half.to_i32() + 40, y: at.height.to_i32() - 9, w: 900, h: 700 }, unresponsive: true },
+        AnrWindow { win_id: wid(4), output: OutputId { raw: 2 }, rect: PixelRect { x: 0, y: 0, w: 100, h: 100 }, unresponsive: true },
+        AnrWindow { win_id: wid(5), output: at.output, rect: PixelRect { x: -500, y: 0, w: 400, h: 300 }, unresponsive: true },
+    ], 0)
+    hud
+}
+
+/// Each overlay in the states that change its layout, by name.
+priv fn gallery(at: HudViewport) -> Vec<(str, HudState)> {
+    let all: Vec<(str, HudState)> = []
+    for n in [1u64, 5, 40] { all.push(("alt-tab-$n", alt_tab(n))) }
+    let mixed = alt_tab(5)
+    if mixed.mode is .AltTab { entries, original_focus, .. } {
+        let list = entries.clone()
+        list[0].layer = .Some(ResId { device_gen: 1, serial: 7 })
+        list[1].icon_tex = .Some(90)
+        list[1].title_tex = .Some((91, 700, 16))
+        list[2].redacted = true
+        list[2].layer = .Some(ResId { device_gen: 1, serial: 8 })
+        list[2].icon_tex = .Some(92)
+        list[2].title_tex = .Some((93, 80, 16))
+        list[3].anr = true
+        list[4].buffer_id = 0
+        list[4].icon_tex = .Some(94)
+        mixed.mode = .AltTab { entries: list, selected: 1, original_focus }
+    }
+    all.push(("alt-tab-mixed", mixed))
+    let shot = HudState {}
+    shot.open_screenshot(at.output)
+    all.push(("screenshot-empty", shot))
+    let area = HudState {}
+    area.open_screenshot(at.output)
+    let _ = hud_pointer_button(mut area, [], at, at.width.to_i32() / 5, at.height.to_i32() / 5, 272, true)
+    let _ = hud_pointer_move(mut area, [], at, at.width.to_i32() / 2, at.height.to_i32() / 2)
+    all.push(("screenshot-region", area))
+    let window = HudState {}
+    window.open_screenshot(at.output)
+    let _ = press(mut window, at, 0, "2")
+    let _ = hud_pointer_move(mut window, [(wid(3), PixelRect { x: -30, y: 60, w: 400, h: 9000 })], at, 5, 70)
+    all.push(("screenshot-window", window))
+    let output = HudState {}
+    output.open_screenshot(at.output)
+    let _ = press(mut output, at, 0, "3")
+    all.push(("screenshot-output", output))
+    for scroll in [0u32, 3, 9999] { all.push(("hotkeys-$scroll", HudState { mode: .HotkeyOverlay { scroll } })) }
+    for (x, y) in [(0i32, 0i32), (at.width.to_i32() - 1, at.height.to_i32() - 1), (at.width.to_i32() / 2, at.height.to_i32() / 3)] { all.push(("picker-$x-$y", sampled(at, x, y))) }
+    for exit in [false, true] { all.push(("exit-$exit", HudState { mode: .ExitConfirm { window_count: 3, selected_exit: exit } })) }
+    all.push(("anr", hung(at)))
+    let first = HudState { hint: FirstBootHint { visible: true } }
+    for i in 0..6 { first.push_toast(HudToast { text: "Zapisano zrzut ekranu $i: ~/Pictures/Screenshots/żółw.png and then some more words to cut", accent_rgba8: HUD_ACCENT, expires_ns: 5000 }) }
+    all.push(("welcome", first))
+    all
+}
+
+test "every overlay keeps all it draws and all it can hit on the output, at every size" {
+    let cfg = default_bleed_config()
+    for (w, h) in [(640u32, 480u32), (1280, 800), (3840, 2160), (1080, 1920), (320, 200)] {
+        for scale in [120u32, 240, 60] {
+            let at = HudViewport { scale_x120: scale, ..hud_port(w, h) }
+            for (name, hud) in gallery(at) {
+                let o = overlay(hud, cfg, at)
+                let broken = sound(o, at)
+                assert "$name at $w×$h/$scale: $broken" == "$name at $w×$h/$scale: "
+                assert !o.draws.glyphs.is_empty() && !o.decor.is_empty()
+            }
+        }
+    }
+    for (w, h) in [(0u32, 0u32), (1, 1), (17, 900), (30_000, 3)] {
+        let at = hud_port(w, h)
+        for i in 0..4u64 {
+            let o = overlay(alt_tab(i * 9 + 1), cfg, at)
+            assert !(o.hits.any { hit => !inside(hit.rect, at) })
+            let _ = overlay(HudState { mode: .HotkeyOverlay { scroll: 1 } }, cfg, at)
+            let _ = overlay(HudState { mode: .ExitConfirm { window_count: 0, selected_exit: true } }, cfg, at)
+        }
+    }
+}
+
+test "an overlay appends above the scene and stays off other outputs, captures of a locked seat and closed states" {
+    let cfg = default_bleed_config()
+    let at = hud_port(1280, 800)
+    for (_, shown) in gallery(at) {
+        let hud = shown.clone()
+        let o = overlay(hud, cfg, at)
+        assert o.draws.rects[0] == DrawRect { x: 0, y: 0, width: 1280, height: 800, rgba8: 0x3a4654ff, z: 0 }
+        assert !(o.draws.rects[1..].any { r => r.z == 0 }) && !(o.draws.glyphs.any { g => g.z == 0 })
+        hud.set_locked(true)
+        let dark = overlay(hud, cfg, at)
+        assert dark.draws.rects.len() == 1 && dark.draws.glyphs.is_empty() && dark.hits.is_empty()
+        assert !press(mut hud, at, 0, "Escape").consumed && !hud_pointer_button(mut hud, o.hits, at, 640, 400, 272, true).consumed
+        hud.open_exit(1)
+        hud.toggle_hotkeys()
+        hud.open_screenshot(at.output)
+        hud.open_alt_tab(hud_entries(2), .None, false)
+        assert !hud.open_color_picker(at, 1, 1).consumed && !hud.is_open()
+    }
+    let side = HudViewport { output: OutputId { raw: 2 }, focused: false, ..at }
+    for (name, hud) in gallery(at) {
+        if name != "anr" { assert overlay(hud, cfg, side).draws.rects.len() == 1 }
+    }
+    assert overlay(HudState {}, cfg, at).draws.rects.len() == 1
+}
+
+test "no overlay has a text field: letters change nothing and never reach a client" {
+    let at = hud_port(1280, 800)
+    let cfg = default_bleed_config()
+    for (name, shown) in gallery(at) {
+        let hud = shown.clone()
+        let before = overlay(hud, cfg, at)
+        let modal = hud.is_open()
+        for key in ["a", "Z", "ż", "space", "BackSpace", "9", "Delete"] {
+            let reply = press(mut hud, at, 0, key)
+            assert reply.consumed == modal && reply.effect.is_none() && !hud_key_action(mut hud, cfg, at, ModMask {}, key, .Release).consumed
+        }
+        if name != "welcome" { assert overlay(hud, cfg, at).draws == before.draws }
+    }
+}
+
+test "MRU order puts recent windows first, keeps the rest in place and forgets closed ones" {
+    let mru = MruTracker {}
+    for id in [1u64, 2, 3, 2, 2] { mru.touch(wid(id)) }
+    assert mru.order([wid(1), wid(9), wid(2), wid(3), wid(8)]) == [wid(2), wid(3), wid(1), wid(9), wid(8)]
+    mru.remove(wid(2))
+    assert mru.order([wid(1), wid(2), wid(3)]) == [wid(3), wid(1), wid(2)] && mru.order([]).is_empty()
+}
+
+test "Alt-Tab starts at the window before, cycles both ways and switches when Alt goes up" {
+    let at = hud_port(1280, 800)
+    let hud = alt_tab(3)
+    assert chosen(hud) == .Some(1)
+    assert press(mut hud, at, MOD_ALT, "Tab") == HudReply { consumed: true, redraw: true } && chosen(hud) == .Some(2)
+    assert hud_key_action(mut hud, default_bleed_config(), at, ModMask { bits: MOD_ALT }, "Tab", .Repeat).consumed && chosen(hud) == .Some(0)
+    let _ = press(mut hud, at, MOD_ALT | MOD_SHIFT, "Tab")
+    assert chosen(hud) == .Some(2)
+    let _ = press(mut hud, at, MOD_ALT, "Left")
+    assert chosen(hud) == .Some(1)
+    assert !hud_modifiers(mut hud, ModMask { bits: MOD_ALT }).consumed && hud.is_open()
+    assert hud_modifiers(mut hud, ModMask { bits: MOD_SHIFT }).effect == .Some(.FocusWindow { win_id: wid(2) }) && !hud.is_open()
+    assert hud_modifiers(mut hud, ModMask {}) == HudReply {}
+    hud.open_alt_tab(hud_entries(3), .Some(wid(1)), true)
+    assert chosen(hud) == .Some(2)
+    assert press(mut hud, at, MOD_ALT, "Escape").effect == .Some(.FocusWindow { win_id: wid(1) }) && !hud.is_open()
+    hud.open_alt_tab(hud_entries(3), .None, false)
+    assert chosen(hud) == .Some(0) && press(mut hud, at, 0, "Return").effect == .Some(.FocusWindow { win_id: wid(1) })
+    hud.open_alt_tab([], .None, false)
+    assert !hud.is_open()
+    let custom = parse_bleed_config("[binds]\n'Super+J' = 'alt-tab-next'\n'Super+K' = 'alt-tab-prev'")?
+    let other = alt_tab(4)
+    let _ = hud_key_action(mut other, custom, at, ModMask { bits: MOD_SUPER }, "j", .Press)
+    let _ = hud_key_action(mut other, custom, at, ModMask { bits: MOD_SUPER }, "j", .Press)
+    let _ = hud_key_action(mut other, custom, at, ModMask { bits: MOD_SUPER }, "K", .Press)
+    assert chosen(other) == .Some(2)
+}
+
+test "Alt-Tab moves by rows, pages with the selection and a click picks the card under it" {
+    let at = hud_port(640, 480)
+    let hud = alt_tab(14)
+    let cfg = default_bleed_config()
+    let o = overlay(hud, cfg, at)
+    assert o.hits.len() == 6 && says(o, "2 of 14") && says(o, "Zażółć")
+    let _ = press(mut hud, at, MOD_ALT, "Down")
+    assert chosen(hud) == .Some(4)
+    let _ = press(mut hud, at, MOD_ALT, "Up")
+    let _ = press(mut hud, at, MOD_ALT, "Up")
+    assert chosen(hud) == .Some(1)
+    for _ in 0..12 { let _ = press(mut hud, at, MOD_ALT, "Right") }
+    let last = overlay(hud, cfg, at)
+    assert chosen(hud) == .Some(13) && last.hits.len() == 2 && says(last, "14 of 14")
+    assert click(mut hud, last, at, .AltTabPick { index: 12 })? == .Some(.FocusWindow { win_id: wid(13) }) && !hud.is_open()
+    let away = alt_tab(2)
+    let reply = hud_pointer_button(mut away, overlay(away, cfg, at).hits, at, 1, 1, 272, true)
+    assert reply.consumed && reply.effect == .Some(.FocusWindow { win_id: wid(1) }) && !away.is_open()
+}
+
+test "a card shows the live layer, else the buffer, else the icon, and nothing of a redacted window" {
+    let at = hud_port(1280, 800)
+    let hud = HudState {}
+    let live = ResId { device_gen: 1, serial: 7 }
+    let base = AltTabEntry { win_id: wid(1), app_id: "org.foot", title: "secret", width: 1000, height: 500, icon_tex: .Some(90), layer: .Some(live), buffer_id: 40 }
+    hud.open_alt_tab([base.clone()], .None, false)
+    let o = overlay(hud, BleedConfig {}, at)
+    assert o.views.len() == 1 && o.views[0].image == live && o.views[0].rect.w == hud_thumb_size(at).0 - 2
+    assert (o.views[0].rect.w.to_i64() - 2 * o.views[0].rect.h.to_i64()).abs() <= 1
+    let back = o.draws.rects.find { r => r.z + 1 == o.views[0].z }
+    assert back is .Some(r) && r.rgba8 == HUD_SURFACE && r.width == o.views[0].rect.w + 2
+    assert [q.buffer_id for q in o.draws.quads] == [90u64] && says(o, "secret")
+    hud.open_alt_tab([AltTabEntry { layer: .None, title: " ", ..base.clone() }], .None, false)
+    let flat = overlay(hud, BleedConfig {}, at)
+    assert flat.views.is_empty() && [q.buffer_id for q in flat.draws.quads] == [40u64, 90] && says(flat, "org.foot")
+    hud.open_alt_tab([AltTabEntry { layer: .None, buffer_id: 0, title_tex: .Some((91, 100, hud_title_px(at))), anr: true, ..base.clone() }], .None, false)
+    let shaped = overlay(hud, BleedConfig {}, at)
+    assert [q.buffer_id for q in shaped.draws.quads] == [90u64, 90, 91] && !says(shaped, "secret") && says(shaped, "Not responding")
+    assert shaped.draws.quads[2].width == 100 && shaped.draws.quads[2].height == 16
+    hud.open_alt_tab([AltTabEntry { redacted: true, title_tex: .Some((91, 100, 16)), anr: true, ..base.clone() }], .None, false)
+    let hidden = overlay(hud, BleedConfig {}, at)
+    assert hidden.views.is_empty() && hidden.draws.quads.is_empty() && words(hidden) == ["Hidden", "Hidden window", "1 of 1"]
+}
+
+test "a window that closes leaves Alt-Tab, the screenshot and its pill" {
+    let hud = alt_tab(3)
+    hud.forget_window(wid(1))
+    assert chosen(hud) == .Some(0) && hud.mode is .AltTab { entries, original_focus, .. } && entries.len() == 2 && original_focus.is_none()
+    hud.forget_window(wid(3))
+    hud.forget_window(wid(3))
+    assert chosen(hud) == .Some(0)
+    hud.forget_window(wid(2))
+    assert !hud.is_open()
+    let at = hud_port(1280, 800)
+    hud.open_screenshot(at.output)
+    let _ = press(mut hud, at, 0, "2")
+    let _ = hud_pointer_move(mut hud, [(wid(7), PixelRect { x: 0, y: 0, w: 50, h: 50 })], at, 5, 5)
+    hud.forget_window(wid(7))
+    assert press(mut hud, at, 0, "Return") == HudReply { consumed: true } && hud.is_open()
+    let stuck = hung(at)
+    stuck.forget_window(wid(1))
+    assert !(stuck.anr.pills.any { p => p.win_id == wid(1) }) && !stuck.anr.is_unresponsive(wid(1))
+}
+
+test "a region is dragged in any direction, clamped to its output and captured when confirmed" {
+    let at = hud_port(1280, 800)
+    let cfg = default_bleed_config()
+    let hud = HudState {}
+    hud.open_screenshot(at.output)
+    assert press(mut hud, at, 0, "Return") == HudReply { consumed: true } && says(overlay(hud, cfg, at), "Drag to select a region")
+    assert hud_pointer_button(mut hud, [], at, 300, 200, 272, true).consumed
+    assert hud_pointer_move(mut hud, [], at, -40, 99).redraw
+    let _ = hud_pointer_move(mut hud, [], HudViewport { output: OutputId { raw: 2 }, ..at }, 900, 700)
+    assert hud_pointer_button(mut hud, [], at, -40, 99, 272, false) == HudReply { consumed: true, redraw: true }
+    let _ = hud_pointer_move(mut hud, [], at, 1000, 700)
+    let o = overlay(hud, cfg, at)
+    assert says(o, "301 × 102") && o.draws.rects.any({ r => r.rgba8 == HUD_ACCENT && r.x == 0 && r.y == 99 && r.width == 301 })
+    let area: HudEffect = .Capture { kind: .Region, output: at.output, rect: .Some(PixelRect { x: 0, y: 99, w: 301, h: 102 }), win_id: .None }
+    assert click(mut hud, o, at, .ScreenshotConfirm)? == .Some(area) && !hud.is_open()
+    // A click that goes nowhere takes the old selection back.
+    hud.open_screenshot(at.output)
+    for down in [true, false] { let _ = hud_pointer_button(mut hud, [], at, 9, 9, 272, down) }
+    assert press(mut hud, at, 0, "Return").effect.is_none() && hud.is_open()
+    assert hud_pointer_button(mut hud, [], at, 9, 9, 273, true).consumed && !hud.is_open()
+}
+
+test "window and output shots take one click, digits and arrows change the kind and Escape cancels" {
+    let at = hud_port(1280, 800)
+    let cfg = default_bleed_config()
+    let windows = [(wid(4), PixelRect { x: 100, y: 100, w: 200, h: 200 }), (wid(5), PixelRect { x: 0, y: 0, w: 1280, h: 800 })]
+    let hud = HudState {}
+    hud.open_screenshot(at.output)
+    assert click(mut hud, overlay(hud, cfg, at), at, .ScreenshotMode { kind: .Window })? == .None
+    assert hud_pointer_move(mut hud, windows, at, 150, 150).redraw && !hud_pointer_move(mut hud, windows, at, 151, 150).redraw
+    assert says(overlay(hud, cfg, at), "200 × 200")
+    assert hud_pointer_button(mut hud, [], at, 151, 150, 272, true).effect == .Some(.Capture { kind: .Window, output: at.output, rect: .None, win_id: .Some(wid(4)) })
+    let _ = hud_pointer_button(mut hud, [], at, 151, 150, 272, false)
+    hud.open_screenshot(at.output)
+    let second = HudViewport { output: OutputId { raw: 2 }, ..at }
+    let _ = press(mut hud, at, 0, "Left")
+    let _ = hud_pointer_move(mut hud, windows, second, 4, 4)
+    assert press(mut hud, second, 0, "Return").effect == .Some(.Capture { kind: .Output, output: second.output, rect: .None, win_id: .None })
+    hud.open_screenshot(at.output)
+    for (key, kind) in [("2", ScreenshotKind.Window), ("Tab", .Output), ("Tab", .Region), ("3", .Output), ("1", .Region)] {
+        let _ = press(mut hud, at, 0, key)
+        assert hud.mode is .Screenshot { kind: now, .. } && now == kind
+    }
+    assert press(mut hud, at, 0, "Escape") == HudReply { consumed: true, redraw: true } && !hud.is_open()
+}
+
+test "the shortcut list is the live keymap with what always works, and scrolls to its end and back" {
+    let cfg = parse_bleed_config("""
+        [binds]
+        'Super+Return' = 'spawn kitty'
+        'Super+Shift+Slash' = ['toggle-overview', 'close-window']
+        'Alt+H' = 'focus-direction left'
+        'Ctrl+Alt+F3' = 'close-window'
+        """)?
+    let at = hud_port(1280, 800)
+    let hud = HudState {}
+    hud.toggle_hotkeys()
+    let o = overlay(hud, cfg, at)
+    let lines = words(o)
+    for text in ["Programs", "Super+Enter", "Start kitty", "Super+Shift+/", "Toggle the overview (+1)", "Left: Focus a neighbor or cross an edge", "Always", "Ctrl+Alt+Shift+Escape", "Ctrl+Alt+F4", "Esc closes"] {
+        assert lines.contains(text)
+    }
+    assert !lines.contains("Ctrl+Alt+F1…F12") && says(overlay(hud, default_bleed_config(), at), "Ctrl+Alt+F1…F12")
+    let small = hud_port(640, 480)
+    let limit = hotkey_scroll_limit(default_bleed_config(), small)
+    assert limit > 5 && hotkey_scroll_limit(default_bleed_config(), hud_port(3840, 2160)) == 0
+    for _ in 0..limit + 9 { assert press(mut hud, small, 0, "Down").consumed }
+    assert hud.mode is .HotkeyOverlay { scroll } && scroll == limit && says(overlay(hud, default_bleed_config(), small), "Ctrl+Alt+F1…F12")
+    let _ = press(mut hud, small, 0, "Up")
+    assert hud.mode is .HotkeyOverlay { scroll } && scroll == limit - 1
+    let sup = ModMask { bits: MOD_SUPER }
+    assert hud_key_action(mut hud, default_bleed_config(), at, sup, "slash", .Repeat).consumed && hud.is_open()
+    assert hud_key_action(mut hud, default_bleed_config(), at, sup, "slash", .Press).consumed && !hud.is_open()
+    hud.toggle_hotkeys()
+    assert click(mut hud, overlay(hud, cfg, at), at, .DismissHotkeys)?.is_none() && !hud.is_open()
+}
+
+test "the picker samples the pixel under the cursor, blanks what is off the output and copies the hex" {
+    let at = hud_port(1280, 800)
+    let hud = HudState {}
+    assert hud.open_color_picker(at, 0, 0).effect == .Some(.SampleColor { output: at.output, x: 0, y: 0 })
+    assert press(mut hud, at, 0, "Return") == HudReply { consumed: true } && hud.is_open()
+    let source = color_patch_rect(at, 0, 0)
+    assert source == PixelRect { x: 0, y: 0, w: 6, h: 6 } && color_patch_rect(at, 1279, 799) == PixelRect { x: 1274, y: 794, w: 6, h: 6 }
+    let pixels: Vec<u8> = Vec.filled(144, 9)
+    pixels[0] = 0xb8
+    pixels[1] = 0x32
+    pixels[2] = 0x3e
+    assert !hud.set_sample(pixels, source, 1, 0) && !hud.set_sample([1, 2, 3], source, 0, 0) && hud.set_sample(pixels, source, 0, 0)
+    assert hud.mode is .ColorPicker { rgba8, loupe_rgba, loupe_size, .. } && rgba8 == 0xb8323eff && loupe_size == 11 && loupe_rgba.len() == 484 && loupe_rgba[60 * 4] == 0xb8 && loupe_rgba[59 * 4 + 3] == 0
+    let o = overlay(hud, BleedConfig {}, at)
+    assert says(o, "#B8323E") && says(o, "rgb(184, 50, 62)")
+    let cells = o.draws.rects.filter { r => r.rgba8 == 0x090909ff && r.width == 12 && r.height == 12 }
+    assert cells.len() == 35
+    assert press(mut hud, at, 0, "Left").effect == .Some(.SampleColor { output: at.output, x: 0, y: 0 })
+    assert press(mut hud, at, 0, "Down").effect == .Some(.SampleColor { output: at.output, x: 0, y: 1 })
+    let done = hud_pointer_button(mut hud, o.hits, at, 900, 500, 272, true)
+    assert done.effect == .Some(.CopyColor { rgba8: 0xb8323eff, text: "#B8323E" }) && !hud.is_open()
+    let again = sampled(at, 640, 700)
+    assert click(mut again, overlay(again, BleedConfig {}, at), at, .ColorPickCancel)?.is_none() && !again.is_open()
+    assert color_hex(0x00ff0aff) == "#00FF0A"
+}
+
+test "leaving needs a choice: Enter alone cancels, and the count of windows is right" {
+    let at = hud_port(1280, 800)
+    let cfg = default_bleed_config()
+    let hud = HudState {}
+    for (n, text) in [(0u32, "No windows are open."), (1, "1 open window will close."), (7, "7 open windows will close.")] {
+        hud.open_exit(n)
+        assert says(overlay(hud, cfg, at), text)
+    }
+    assert press(mut hud, at, 0, "Return").effect.is_none() && !hud.is_open()
+    hud.open_exit(2)
+    let _ = press(mut hud, at, 0, "Tab")
+    assert press(mut hud, at, 0, "Return").effect == .Some(.Exit) && !hud.is_open()
+    hud.open_exit(2)
+    let o = overlay(hud, cfg, at)
+    assert click(mut hud, o, at, .ExitConfirm)? == .Some(.Exit)
+    hud.open_exit(2)
+    let _ = press(mut hud, at, 0, "Right")
+    let away = hud_pointer_button(mut hud, o.hits, at, 3, 3, 272, true)
+    assert away.consumed && away.effect.is_none() && !hud.is_open()
+}
+
+test "the emergency escape, VT switches and lock screen binds pass through an open overlay" {
+    let at = hud_port(1280, 800)
+    let cfg = parse_bleed_config("[binds]\nXF86AudioMute = { action = 'spawn mute', allow_when_locked = true }\n'Super+Q' = 'close-window'")?
+    for (_, shown) in gallery(at) {
+        let hud = shown.clone()
+        if !hud.is_open() { continue }
+        assert !hud_key_action(mut hud, cfg, at, ModMask {}, "XF86AudioMute", .Press).consumed && hud.is_open()
+        assert !hud_key_action(mut hud, cfg, at, ModMask { bits: MOD_CTRL | MOD_ALT }, "F2", .Press).consumed && hud.is_open()
+        assert hud_key_action(mut hud, cfg, at, ModMask { bits: MOD_SUPER }, "Q", .Press).consumed && hud.is_open()
+        assert !hud_key_action(mut hud, cfg, at, ModMask { bits: MOD_CTRL | MOD_ALT | MOD_SHIFT }, "Escape", .Press).consumed && !hud.is_open()
+    }
+}
+
+test "a hang and a recovery are told once each, and Wait hides the pill for 15 s but not the state" {
+    let t = AnrTracker {}
+    let w = AnrWindow { win_id: wid(1), output: OutputId { raw: 1 }, rect: PixelRect { x: 0, y: 0, w: 500, h: 400 }, title: "vim" }
+    let calm = AnrTransitions {}
+    assert t.tick([w.clone()], 0) == calm && t.pills.is_empty()
+    w.unresponsive = true
+    assert t.tick([w.clone()], 10) == AnrTransitions { became_unresponsive: [wid(1)] }
+    assert t.pills == [AnrPill { win_id: wid(1), output: w.output, rect: w.rect, title: "vim" }]
+    assert t.tick([w.clone()], 20) == calm && t.pills.len() == 1
+    t.snooze(wid(1), 20)
+    assert t.pills.is_empty() && t.is_unresponsive(wid(1))
+    assert t.tick([w.clone()], 19 + ANR_SNOOZE_NS) == calm && t.pills.is_empty() && t.is_unresponsive(wid(1))
+    assert t.tick([w.clone()], 20 + ANR_SNOOZE_NS) == calm && t.pills.len() == 1
+    w.visible = false
+    assert t.tick([w.clone()], 21 + ANR_SNOOZE_NS) == calm && t.pills.is_empty() && t.is_unresponsive(wid(1))
+    w.visible = true
+    w.unresponsive = false
+    assert t.tick([w.clone()], 22 + ANR_SNOOZE_NS) == AnrTransitions { recovered: [wid(1)] } && t.pills.is_empty() && !t.is_unresponsive(wid(1))
+    assert t.tick([w.clone()], 23 + ANR_SNOOZE_NS) == calm
+    // A new hang does not inherit the old patience, and a closed window says nothing.
+    w.unresponsive = true
+    assert t.tick([w.clone()], 24 + ANR_SNOOZE_NS).became_unresponsive == [wid(1)] && t.pills.len() == 1
+    assert t.tick([], 25 + ANR_SNOOZE_NS) == calm && !t.is_unresponsive(wid(1)) && t.pills.is_empty()
+}
+
+test "pills name what they can, never cover each other's buttons, and answer clicks without taking the desktop" {
+    let at = HudViewport { now_ns: 50, ..hud_port(1280, 800) }
+    let hud = hung(at)
+    let o = overlay(hud, BleedConfig {}, at)
+    assert o.hits.len() == 6 && says(o, "… is not responding") && says(o, "This window is not responding")
+    for a in o.hits { for b in o.hits { if a != b { assert clip_rect(a.rect, b.rect).w == 0 || clip_rect(a.rect, b.rect).h == 0 } } }
+    assert click(mut hud, o, at, .KillAnr { win_id: wid(2) })? == .Some(.KillClient { win_id: wid(2) })
+    assert click(mut hud, o, at, .WaitAnr { win_id: wid(1) })?.is_none() && hud.anr.pills.len() == 4 && hud.anr.is_unresponsive(wid(1))
+    assert hud.deadline_ns(50) == .Some(50 + ANR_SNOOZE_NS)
+    assert !hud_pointer_button(mut hud, o.hits, at, 640, 400, 272, true).consumed && !hud_pointer_button(mut hud, o.hits, at, 640, 400, 272, false).consumed
+    assert !press(mut hud, at, 0, "Return").consumed && !hud_pointer_move(mut hud, [], at, 1, 1).consumed
+}
+
+test "toasts end at their time, the newest four stay and one that repeats lasts longer" {
+    let hud = HudState {}
+    for i in 0..5u64 { hud.push_toast(HudToast { text: "t$i", accent_rgba8: HUD_ACCENT, expires_ns: 100 + i }) }
+    assert [t.text.clone() for t in hud.toasts] == ["t1", "t2", "t3", "t4"]
+    hud.push_toast(HudToast { text: "t1", accent_rgba8: HUD_ACCENT, expires_ns: 900 })
+    assert hud.toasts.len() == 4 && hud.deadline_ns(0) == .Some(102) && !hud.expire_toasts(101) && hud.expire_toasts(104)
+    assert [t.text.clone() for t in hud.toasts] == ["t1"]
+    assert hud.expire_toasts(900) && hud.deadline_ns(0).is_none()
+}
+
+test "the first boot hint shows the three shortcuts and the first key or click ends it" {
+    let at = hud_port(640, 480)
+    let hud = HudState { hint: FirstBootHint { visible: true } }
+    let o = overlay(hud, BleedConfig {}, at)
+    assert words(o) == [FIRST_BOOT_HINT]
+    assert press(mut hud, at, 0, "a") == HudReply { redraw: true } && !hud.hint.visible && press(mut hud, at, 0, "a") == HudReply {}
+    hud.hint.visible = true
+    assert click(mut hud, o, at, .DismissHint)?.is_none() && !hud.hint.visible
+    hud.hint.visible = true
+    let elsewhere = hud_pointer_button(mut hud, o.hits, at, 1, 1, 272, true)
+    assert elsewhere == HudReply { redraw: true } && !hud.hint.visible
+}
+
+priv fn thread_count() -> u64 needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.list("/proc/self/task")?.len() }
+priv fn open_fds() -> u64 needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.list("/proc/self/fd")?.len() }
+
+priv fn finished(mut w: ScreenshotWorker) -> ScreenshotEncodeDone needs { BleedHw } fails { NotFound } {
+    let fds = w.wake_fds()
+    assert BleedHw.fd_poll(fds[0], 20_000)
+    w.try_recv() ?? fail NotFound {}
+}
+
+/// Leaves one job for the close to finish.
+priv fn use_worker(mut w: ScreenshotWorker, base: str, rgba: Vec<u8>) -> Vec<u8> needs { BleedHw, std.sys.Fs } fails { NotFound, std.sys.IoError, image.Error } {
+    let path = "$base/sub/żółw.png"
+    assert w.submit(ScreenshotEncodeJob { id: 7, width: 64, height: 48, rgba: rgba.clone(), save_path: .Some(path.clone()) })
+    assert w.wake_fds().len() == 1
+    let done = finished(mut w)?
+    let png = done.png.clone() ?? fail NotFound {}
+    assert done.id == 7 && done.width == 64 && done.height == 48 && done.error.is_none() && done.saved_path == .Some(path.clone())
+    assert png[0..8].eq(b"\x89PNG\r\n\x1a\n")
+    let back = image.decode(png, image.Caps {})?
+    assert back.w == 64 && back.h == 48 && back.pixels == rgba
+    assert std.sys.Fs.read(path)? == png && std.sys.Fs.list("$base/sub")?.len() == 1
+    // A file that cannot be written keeps the picture for the clipboard.
+    assert w.submit(ScreenshotEncodeJob { id: 8, width: 64, height: 48, rgba: rgba.clone(), save_path: .Some("$path/no.png") })
+    let lost = finished(mut w)?
+    assert lost.id == 8 && lost.png == .Some(png.clone()) && lost.saved_path.is_none() && lost.error is .Some(why) && why.contains("cannot save")
+    assert w.submit(ScreenshotEncodeJob { id: 9, width: 64, height: 47, rgba: rgba.clone() })
+    let odd = finished(mut w)?
+    assert odd.id == 9 && odd.png.is_none() && odd.error.is_some() && w.wake_fds().is_empty()
+    assert w.submit(ScreenshotEncodeJob { id: 10, width: 64, height: 48, rgba: rgba.clone(), save_path: .Some("$base/late.png") })
+    png
+}
+
+test "the PNG worker encodes on its own thread, saves whole files and leaves no thread or fd" {
+    provide { std.sys.Host, BleedHw, std.sys.ProcSys, std.sys.Threads.Live } {
+        let base = std.path.join(std.sys.Env.var("MR_ROBOT_SCRATCH") ?? std.sys.Env.var("TMPDIR") ?? "/tmp", "bleed-png-${std.sys.Clock.now()}")
+        let rgba: Vec<u8> = []
+        for i in 0..64u32 * 48 { for v in [i % 251, i / 64, 200, 255 - i % 3] { rgba.push(v.to_u8()) } }
+        let threads = thread_count()?
+        let fds = open_fds()?
+        let w = ScreenshotWorker.open()?
+        let running = try thread_count()
+        let idle = w.try_recv().is_none() && w.wake_fds().is_empty()
+        let used: Option<Vec<u8>> = try use_worker(mut w, base, rgba)
+        ScreenshotWorker.close(move w)
+        assert running == .Ok(threads + 1) && idle
+        let .Some(png) = used else { fail NotFound {} }
+        assert std.sys.Fs.read("$base/late.png")? == png && thread_count()? == threads && open_fds()? == fds
+        std.sys.Fs.remove_tree(base)?
+    }
+}
+
+priv fn flood_worker(mut w: ScreenshotWorker) needs { BleedHw, std.sys.Clock, std.sys.Stdio } fails { NotFound } {
+    let frame: Vec<u8> = Vec.filled(3840 * 2160 * 4, 0)
+    for i in 0..frame.len() / 4 { frame[i * 4] = (i * i / 977 % 256).to_u8() }
+    let taken: u64 = 0
+    let slowest: u64 = 0
+    for id in 0..8u64 {
+        let copy = frame.clone()
+        let start = std.sys.Clock.now()
+        if w.submit(ScreenshotEncodeJob { id, width: 3840, height: 2160, rgba: move copy }) { taken += 1 }
+        slowest = std.num.max(slowest, std.sys.Clock.now() - start)
+    }
+    let start = std.sys.Clock.now()
+    for id in 0..taken {
+        let done = finished(mut w)?
+        assert done.id == id && done.png.is_some()
+    }
+    std.sys.Stdio.eprintln("4K PNG: $taken of 8 taken, slowest submit ${slowest / 1000} us, drained in ${(std.sys.Clock.now() - start) / 1_000_000} ms")
+    assert taken >= 4 && taken < 8 && w.try_recv().is_none() && w.wake_fds().is_empty()
+}
+
+test "a full PNG queue refuses at once and the main thread never waits for a 4K frame" {
+    provide { std.sys.Host, BleedHw, std.sys.ProcSys, std.sys.Threads.Live } {
+        let fds = open_fds()?
+        let w = ScreenshotWorker.open()?
+        let used = try flood_worker(mut w)
+        ScreenshotWorker.close(move w)
+        used?
+        assert open_fds()? == fds
+    }
+}
+
+priv fn draw_gallery(handle: RendererHandle, mut state: RendererState, folder: Option<str>) needs { BleedVk, Renderer, std.sys.Host } fails { RendererError, image.Error, std.sys.IoError } {
+    let at = hud_port(1280, 800)
+    let ids: Set<u64> = Set.new()
+    let buffers: Vec<u64> = [90, 91, 92, 93, 94]
+    for i in 0..40u64 { buffers.push(40 + i) }
+    for id in buffers { if ids.insert(id) { Renderer.import_buffer(mut state, id, msdf_cards())? } }
+    let live = handle.execute_graph(plan_frame(FramePlanInput { layer: .Some(LayerTexKey { source: .Window(1), width: 320, height: 180 }), mip_levels: 1 }), graph_solid(320, 180, 0x6f8f7cff))?
+    BleedVk.close_fd(live.sync_fd)
+    for (name, hud) in gallery(at) {
+        let o = overlay(hud, default_bleed_config(), at)
+        for v in mut o.views { v.image = live.levels[0] }
+        let pixels = graph_present(handle, FramePlanInput { hud: true, decor_items: o.decor.clone(), views: o.views.clone() }, o.draws)?
+        assert pixels.len() == 1280 * 800 * 4
+        if folder is .Some(dir) { std.sys.Fs.write(std.path.join(dir, "slice2a-$name.png"), image.png_encode(image.Image { w: 1280, h: 800, pixels: move pixels })?)? }
+    }
+    for id in ids.items() { Renderer.retire_buffer(mut state, id)? }
+}
+
+test "every overlay draws on the GPU with its card styles and live layers" {
+    provide { std.Unsafe } { provide { std.sys.Host, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let state = RendererState.new([])?
+        provide { Renderer.Vulkan(handle) } { draw_gallery(handle, mut state, std.sys.Env.var("BLEED_M17_PROOF"))? }
+    } }
+}

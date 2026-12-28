@@ -290,7 +290,7 @@ test "an on_release bind holds its fire once its surface inhibits shortcuts, and
 }
 
 @derive(Copy, std.Eq, std.Show)
-priv enum SeatFault { Clean, Stuck, Leak, Locked, Inhibited, Repeats, Dead, EarlyFire, LateFire, Modal, Shared, Taken }
+priv enum SeatFault { Clean, Stuck, Leak, Locked, Inhibited, Repeats, Dead, EarlyFire, LateFire, Modal, Shared, Taken, Deaf, Trapped, Guarded }
 
 @derive(Copy, std.Eq, std.Show)
 priv enum SeatAct { Press(u64), Release(u64), Repeat(u64), Lock, Inhibit, Focus, Leave, Tick }
@@ -357,6 +357,9 @@ priv fn seat_model(inputs: Vec<str>, fault: SeatFault, inner: bool = false) -> S
         B = { action = 'spawn sb', repeat = false }
         M = 'exit-submap'
         MouseRight = { action = 'spawn sr', on_release = true, cooldown_ms = 2 }
+        G = { action = 'enter-submap n', repeat = false }
+        [submaps.n]
+        A = 'spawn na'
         """)?
     let run = config.clone()
     if !inner { plant_seat_fault(mut run.binds, fault) }
@@ -364,12 +367,27 @@ priv fn seat_model(inputs: Vec<str>, fault: SeatFault, inner: bool = false) -> S
     SeatModel { config, run, inputs: inputs.clone(), fault }
 }
 
+priv const PANIC_MODS: ModMask = ModMask { bits: MOD_CTRL | MOD_ALT | MOD_SHIFT }
+priv const VT_MODS: ModMask = ModMask { bits: MOD_CTRL | MOD_ALT }
+
 priv fn spawn_name(action: BleedAction) -> str {
+    if action is .SwitchVt { vt } { return "vt$vt" }
     if action is .Spawn { argv, .. } && !argv.is_empty() { argv[0].clone() } else { "" }
+}
+
+/// What no configuration takes away: "Panic" is Ctrl+Alt+Shift+Escape and "Vt" is Ctrl+Alt+F3.
+priv fn hard_bind(key: str) -> Option<KeybindEntry> {
+    let flags = BindFlags { repeat: false, allow_when_locked: true, allow_inhibiting: false }
+    match key {
+        "Panic" => .Some(KeybindEntry { chord: KeyChord { mods: PANIC_MODS, key: "Escape" }, action: .ExitSubmap, flags }),
+        "Vt" => .Some(KeybindEntry { chord: KeyChord { mods: VT_MODS, key: "F3" }, action: .SwitchVt { vt: 3 }, flags }),
+        _ => .None,
+    }
 }
 
 /// The bind that a chord means, read straight from the configuration.
 priv fn meant_bind(config: BleedConfig, submap: Option<str>, key: str) -> Option<KeybindEntry> {
+    if hard_bind(key) is .Some(bind) { return .Some(bind) }
     if submap is .Some(name) {
         for m in config.submaps {
             if m.name == name && m.binds.find({ b => b.chord.key == key }) is .Some(own) { return .Some(own) }
@@ -380,6 +398,7 @@ priv fn meant_bind(config: BleedConfig, submap: Option<str>, key: str) -> Option
 }
 
 priv fn bind_named(config: BleedConfig, name: str) -> Option<KeybindEntry> {
+    if name == "vt3" { return hard_bind("Vt") }
     for m in config.submaps { if m.binds.find({ b => spawn_name(b.action) == name }) is .Some(b) { return .Some(b) } }
     config.binds.find { b => spawn_name(b.action) == name }
 }
@@ -391,6 +410,8 @@ priv fn seat_drive(mut engine: KeyMachine, config: BleedConfig, key: str, phase:
         "MouseRight" => press_button(mut engine, config, plain, 273, phase == .Press),
         "WheelUp" => turn_wheel(mut engine, config, plain, 0.0, -1.0),
         "WheelDown" => turn_wheel(mut engine, config, plain, 0.0, 1.0),
+        "Panic" => engine.on_key(config, PANIC_MODS, "Escape", phase),
+        "Vt" => engine.on_key(config, VT_MODS, "F3", phase),
         _ => engine.on_key(config, plain, key, phase),
     }
 }
@@ -405,9 +426,20 @@ priv fn seat_input(m: SeatModel, mut s: SeatWalk, key: str, phase: KeyPhase) -> 
     if m.fault == .Leak && phase == .Release { s.engine.forwarded_keys.append_move(std.mem.take(mut s.engine.swallowed_keys)) }
     if m.fault == .Locked { s.engine.locked = false }
     if m.fault == .Inhibited { s.engine.inhibited = false }
-    let outcome = seat_drive(mut s.engine, m.run, key, phase)
+    // A plain Escape in place of the chord, as an engine without the escape would see it.
+    let outcome = if m.fault == .Deaf && key == "Panic" { s.engine.on_key(BleedConfig {}, ModMask {}, "Escape", phase) }
+        else if m.fault == .Guarded && key == "Panic" && (was_locked || was_inhibited) { KeyMatchOutcome.PassToClient }
+        else { seat_drive(mut s.engine, m.run, key, phase) }
+    if m.fault == .Trapped && key == "Panic" { s.engine.active_submap = submap.clone() }
     s.engine.locked = was_locked
     s.engine.inhibited = was_inhibited
+
+    let escaped = std.mem.replace(mut s.engine.emergency_escape, false)
+    if key == "Panic" {
+        if outcome is .PassToClient { return "the emergency escape never reaches a client" }
+        if phase == .Press && !(escaped && s.engine.active_submap.is_none() && outcome is .Consumed { actions, exited_submap, .. } &&
+            exited_submap && actions == [BleedAction.ExitSubmap]) { return "the emergency escape always leaves the submap" }
+    } else if escaped { return "only the emergency escape says that it was pressed" }
 
     let cold = [f.0.clone() for f in s.fired]
     let fired = [spawn_name(a) for a in std.mem.take(mut s.engine.passthrough)]
@@ -560,12 +592,69 @@ test "KeyMachine laws hold over every interleaving of press, release, repeat, lo
         (["MouseLeft", "MouseRight", "M"], 15_840, 138_600),
         (["MouseLeft", "MouseRight", "A"], 10_680, 93_720),
         (["WheelUp", "WheelDown", "M", "C"], 720, 7_500),
+        (["Panic", "M", "G", "C"], 2_304, 27_264),
+        (["Panic", "Vt", "M", "U"], 1_728, 20_448),
+        (["Panic", "A", "B"], 11_700, 119_520),
     ]
     for (inputs, states, edges) in groups {
         let run = verify.spec<SeatModel, SeatWalk, SeatAct>(seat_model(inputs, .Clean)?).try_explore(.{ name: "key_machine" })
         run.verdict.assert_proved()
-        assert run.space.is_exhausted() && run.space.states_len() == states && run.space.generated_edges() == edges
+        assert run.space.is_exhausted() && "$inputs: ${run.space.states_len()} ${run.space.generated_edges()}" == "$inputs: $states $edges"
     }
+}
+
+test "the emergency escape and the VT switches hold with no binds at all, from every state" {
+    let model = SeatModel { config: BleedConfig {}, run: BleedConfig {}, inputs: ["Panic", "Vt", "C", "MouseLeft"] }
+    let run = verify.spec<SeatModel, SeatWalk, SeatAct>(model).try_explore(.{ name: "bare_keys" })
+    run.verdict.assert_proved()
+    assert run.space.is_exhausted() && run.space.states_len() > 100
+}
+
+test "a bind that names a VT chord replaces the switch, in its own keymap only, and a catchall does not" {
+    let cfg = parse_bleed_config("""
+        [binds]
+        'Ctrl+Alt+F2' = 'close-window'
+        M = 'enter-submap m'
+        [submaps.m]
+        'Alt+Ctrl+f4' = 'focus-next'
+        """)?
+    let keys = KeyMachine.new()
+    assert keys.on_key(cfg, VT_MODS, "F2", .Press) is .Consumed { actions, .. } && actions == [BleedAction.CloseWindow]
+    assert keys.on_key(cfg, VT_MODS, "F4", .Press) is .Consumed { actions, .. } && actions == [BleedAction.SwitchVt { vt: 4 }]
+    assert keys.on_key(cfg, VT_MODS, "F4", .Repeat) is .SwallowedRelease && keys.on_key(cfg, ModMask {}, "F4", .Release) is .SwallowedRelease
+    let _ = keys.on_key(cfg, ModMask {}, "M", .Press)
+    assert keys.on_key(cfg, VT_MODS, "F4", .Press) is .Consumed { actions, .. } && actions == [BleedAction.FocusNext]
+    assert keys.on_key(cfg, VT_MODS, "F12", .Press) is .Consumed { actions, .. } && actions == [BleedAction.SwitchVt { vt: 12 }]
+    assert keys.active_submap == .Some("m")
+    for (mods, key) in [(VT_MODS, "F13"), (VT_MODS, "F0"), (VT_MODS, "F01"), (VT_MODS, "F"), (VT_MODS, "é1"), (PANIC_MODS, "F1"), (ModMask { bits: MOD_ALT }, "F1")] {
+        assert emergency_vt(mods, key).is_none()
+    }
+    for vt in 1u32..=12 { assert emergency_vt(VT_MODS, "f$vt") == .Some(vt) }
+    let greedy = parse_bleed_config("[binds]\n'Ctrl+Alt+X' = { action = 'close-window', catchall = true }")?
+    let fresh = KeyMachine.new()
+    assert fresh.on_key(greedy, VT_MODS, "F1", .Press) is .Consumed { actions, .. } && actions == [BleedAction.SwitchVt { vt: 1 }]
+}
+
+test "the emergency escape takes no bind, wins over a pending prompt and is flagged until someone clears it" {
+    for chord in ["Ctrl+Alt+Shift+Escape", "Shift+control+alt+escape"] {
+        for head in ["[binds]", "[submaps.m]"] { assert (try parse_bleed_config("$head\n'$chord' = 'close-window'")) is .Err(e) && e.message.contains("emergency escape") }
+    }
+    assert !is_emergency_escape(ModMask { bits: PANIC_MODS.bits | MOD_SUPER }, "Escape") && !is_emergency_escape(PANIC_MODS, "F1")
+    let keys = KeyMachine.new()
+    let forced = BleedConfig { binds: [KeybindEntry { chord: KeyChord { mods: PANIC_MODS, key: "Escape" }, action: .ResolvePermission { decision: .AllowAlways } }] }
+    assert resolve_input_precedence(false, true, mut keys, forced, PANIC_MODS, "Escape", .Press) is .Consumed { actions, .. } && actions == [BleedAction.ExitSubmap]
+    assert keys.emergency_escape
+    assert resolve_input_precedence(false, true, mut keys, forced, ModMask {}, "Escape", .Release) is .SwallowedRelease && keys.emergency_escape
+}
+
+test "the emergency keymap opens a terminal, help and the way out" {
+    let cfg = BleedConfig { binds: emergency_fallback_binds() }
+    let keys = KeyMachine.new()
+    let sup = ModMask { bits: MOD_SUPER }
+    assert keys.on_key(cfg, sup, "return", .Press) is .Consumed { actions, .. } && actions == [BleedAction.Spawn { argv: ["foot"] }]
+    assert keys.on_key(cfg, sup, "slash", .Press) is .Consumed { actions, .. } && actions == [BleedAction.ToggleHotkeyOverlay]
+    assert keys.on_key(cfg, sup, "slash", .Repeat) is .SwallowedRelease
+    assert keys.on_key(cfg, ModMask { bits: MOD_SUPER | MOD_SHIFT }, "e", .Press) is .Consumed { actions, .. } && actions == [BleedAction.RequestExit]
 }
 
 priv fn seat_broken(fault: SeatFault, inputs: Vec<str>, inner: bool = false) -> verify.Proof<SeatAct> fails { ConfigError } {
@@ -587,6 +676,10 @@ test "each KeyMachine law catches the fault it is for" {
         verify.breaks("consumed press shared", seat_broken(.Shared, ["A"])?, op: .Some("a press goes to the desktop or to the client")),
         verify.breaks("shared press consumed", seat_broken(.Taken, ["P"])?, op: .Some("a press goes to the desktop or to the client")),
         verify.breaks("late shared press consumed", seat_broken(.Taken, ["N"])?, op: .Some("a press goes to the desktop or to the client")),
+        verify.breaks("emergency escape not known", seat_broken(.Deaf, ["Panic", "M"])?, op: .Some("the emergency escape never reaches a client")),
+        verify.breaks("emergency escape barred by lock or inhibitor", seat_broken(.Guarded, ["Panic"])?, op: .Some("the emergency escape never reaches a client")),
+        verify.breaks("emergency escape keeps a nested submap", seat_broken(.Trapped, ["Panic", "M", "G"])?, op: .Some("the emergency escape always leaves the submap")),
+        verify.breaks("VT switch lost to the lock", seat_broken(.Locked, ["Vt", "U"])?, op: .Some("a locked seat fires nothing of the desktop")),
         verify.breaks("repeat flag ignored in a submap", seat_broken(.Repeats, ["M", "B"], true)?, op: .Some("a repeat fires only what repeats")),
         verify.breaks("repeats lost in a submap", seat_broken(.Dead, ["M", "A"], true)?, op: .Some("a held key repeats what its press fired")),
         verify.breaks("no cooldown in a submap", seat_broken(.EarlyFire, ["M", "MouseRight"], true)?, op: .Some("nothing fires while it cools")),

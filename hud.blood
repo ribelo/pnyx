@@ -1,0 +1,1328 @@
+/// The overlays that bleed draws itself: Alt-Tab, screenshots, shortcuts, color picker, exit
+/// and windows that hang. None of them takes text. A key only moves, confirms or cancels, and
+/// no overlay has the keyboard focus, so the client under it never learns that it was open.
+/// Everything here is a value: the runtime feeds in keys, pointer and time, and gets back
+/// quads, hit rectangles and at most one HudEffect to carry out.
+namespace bleed
+
+pub const HUD_SURFACE: u32 = 0x14171dee
+pub const HUD_CARD: u32 = 0x1c212bff
+pub const HUD_BORDER: u32 = 0x2e3646ff
+pub const HUD_INK: u32 = 0xe6ebf2ff
+pub const HUD_MUTED: u32 = 0x8e99adff
+pub const HUD_ACCENT: u32 = 0xb8323eff
+priv const HUD_DIM: u32 = 0x0a0c1099
+
+pub const HUD_LOUPE: u32 = 11
+pub const ANR_SNOOZE_NS: u64 = 15_000_000_000
+pub const FIRST_BOOT_HINT: str = "bleed · Super+/ hotkeys · Print screenshot · Alt+Tab switch"
+priv const HUD_TOASTS: u64 = 4
+
+/// The Human's windows by when they last had the focus, the latest first.
+pub struct MruTracker { priv recent: Vec<WinId> = [] }
+
+pub fn MruTracker.touch(mut t: MruTracker, id: WinId) {
+    if t.recent.get_cloned(0) == .Some(id) { return }
+    let next: Vec<WinId> = [id]
+    for w in t.recent { if w != id { next.push(w) } }
+    t.recent = move next
+}
+
+pub fn MruTracker.remove(mut t: MruTracker, id: WinId) { t.recent.retain { w => w != id } }
+
+/// The given windows, each once. Those that never had the focus come last, in their own order.
+pub fn MruTracker.order(t: MruTracker, windows: [WinId]) -> Vec<WinId> {
+    let out: Vec<WinId> = []
+    for id in t.recent { if windows.any({ w => w == id }) { out.push(id) } }
+    for id in windows { if !out.contains(id) { out.push(id) } }
+    out
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum ScreenshotKind { Region, Window, Output }
+
+/// A picture comes from the live layer, else from the retained buffer. A redacted
+/// window shows neither, nor its title, name and icon.
+pub struct AltTabEntry {
+    pub win_id: WinId
+    pub app_id: str = ""
+    pub title: str = ""
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub redacted: bool = false
+    pub anr: bool = false
+    pub icon_tex: Option<u64> = .None
+    /// Buffer, width and height of the title as the text helper shaped it.
+    pub title_tex: Option<(u64, u32, u32)> = .None
+    pub layer: Option<ResId> = .None
+    /// 0 when the window has no buffer.
+    pub buffer_id: u64 = 0
+}
+
+/// Positions are pixels of the named output.
+pub enum HudMode {
+    None
+    AltTab { entries: Vec<AltTabEntry>, selected: u64, original_focus: Option<WinId> }
+    Screenshot { kind: ScreenshotKind, drag_start: Option<(i32, i32)>, drag_now: Option<(i32, i32)>,
+        hovered_win: Option<WinId>, hovered_rect: Option<PixelRect>, output_id: OutputId }
+    HotkeyOverlay { scroll: u32 }
+    ColorPicker { output_id: OutputId, x: i32, y: i32, rgba8: u32, loupe_rgba: Vec<u8>, loupe_size: u32 }
+    ExitConfirm { window_count: u32, selected_exit: bool }
+}
+
+/// A window of the Human as one tick sees it. The rectangle is local to the output.
+pub struct AnrWindow {
+    pub win_id: WinId
+    pub output: OutputId
+    pub rect: PixelRect
+    pub title: str = ""
+    pub unresponsive: bool = false
+    /// Off for a window on a workspace that is not shown. It keeps its state but has no pill.
+    pub visible: bool = true
+}
+
+@derive(std.Eq, std.Show)
+pub struct AnrPill {
+    pub win_id: WinId
+    pub output: OutputId
+    pub rect: PixelRect
+    pub title: str
+}
+
+@derive(std.Eq, std.Show)
+pub struct AnrTransitions {
+    pub became_unresponsive: Vec<WinId> = []
+    pub recovered: Vec<WinId> = []
+}
+
+@derive(Copy)
+priv struct AnrMark { priv win_id: WinId, priv snoozed_until: u64 = 0 }
+
+pub struct AnrTracker {
+    priv marks: Vec<AnrMark> = []
+    pub pills: Vec<AnrPill> = []
+}
+
+/// Each change is told once. A window that closes while it hangs did not recover, so it
+/// leaves without a word: its unmap says the rest.
+pub fn AnrTracker.tick(mut t: AnrTracker, windows: [AnrWindow], now_ns: u64) -> AnrTransitions {
+    let out = AnrTransitions {}
+    t.marks.retain { m => windows.any({ w => w.win_id == m.win_id }) }
+    t.pills.clear()
+    for w in windows {
+        let at = t.marks.find_index { m => m.win_id == w.win_id }
+        if !w.unresponsive {
+            if at.is_some() {
+                out.recovered.push(w.win_id)
+                t.marks.retain { m => m.win_id != w.win_id }
+            }
+            continue
+        }
+        if at.is_none() {
+            out.became_unresponsive.push(w.win_id)
+            t.marks.push(AnrMark { win_id: w.win_id })
+        }
+        let snoozed = if at is .Some(i) { t.marks[i].snoozed_until } else { 0 }
+        if w.visible && now_ns >= snoozed { t.pills.push(AnrPill { win_id: w.win_id, output: w.output, rect: w.rect, title: w.title.clone() }) }
+    }
+    out
+}
+
+/// Wait: no pill for 15 s. The window stays unresponsive, and gray, until it answers.
+pub fn AnrTracker.snooze(mut t: AnrTracker, win_id: WinId, now_ns: u64) {
+    for i in 0..t.marks.len() {
+        if t.marks[i].win_id == win_id { t.marks[i].snoozed_until = now_ns.saturating_add(ANR_SNOOZE_NS) }
+    }
+    t.pills.retain { p => p.win_id != win_id }
+}
+
+/// Whether to draw the window without its colors.
+pub fn AnrTracker.is_unresponsive(t: AnrTracker, win_id: WinId) -> bool { t.marks.any { m => m.win_id == win_id } }
+
+@derive(std.Eq, std.Show)
+pub struct HudToast { pub text: str, pub accent_rgba8: u32, pub expires_ns: u64 }
+
+/// The welcome strip of a session that found no configuration. The first key or click ends it.
+@derive(Copy, std.Eq, std.Show)
+pub struct FirstBootHint { pub visible: bool = false }
+
+@derive(Copy, std.Eq, std.Show)
+pub enum HudHitAction {
+    WaitAnr { win_id: WinId }
+    KillAnr { win_id: WinId }
+    AltTabPick { index: u64 }
+    ScreenshotMode { kind: ScreenshotKind }
+    ScreenshotConfirm
+    ScreenshotCancel
+    ColorPickConfirm
+    ColorPickCancel
+    ExitConfirm
+    ExitCancel
+    DismissHotkeys
+    DismissHint
+}
+
+/// Of two that overlap, the later one is on top.
+@derive(Copy, std.Eq, std.Show)
+pub struct HudHit { pub output: OutputId, pub rect: PixelRect, pub action: HudHitAction }
+
+/// What the runtime has to do. The overlay that asked for it is closed by then, but for
+/// SampleColor: the picker waits for HudState.set_sample.
+@derive(std.Eq, std.Show)
+pub enum HudEffect {
+    FocusWindow { win_id: WinId }
+    /// A region has a rectangle, a window its id. An output has neither.
+    Capture { kind: ScreenshotKind, output: OutputId, rect: Option<PixelRect>, win_id: Option<WinId> }
+    SampleColor { output: OutputId, x: i32, y: i32 }
+    CopyColor { rgba8: u32, text: str }
+    KillClient { win_id: WinId }
+    Exit
+}
+
+/// Input that is not consumed goes on to the keymap and the clients.
+@derive(std.Eq, std.Show)
+pub struct HudReply {
+    pub consumed: bool = false
+    pub redraw: bool = false
+    pub effect: Option<HudEffect> = .None
+}
+
+/// The output that is drawn, or that an input belongs to.
+@derive(Copy)
+pub struct HudViewport {
+    pub output: OutputId
+    pub width: u32
+    pub height: u32
+    pub scale_x120: u32 = 120
+    /// Overlays without an output of their own show on the focused one.
+    pub focused: bool = true
+    pub now_ns: u64 = 0
+}
+
+pub struct HudState {
+    pub mode: HudMode = .None
+    pub mru: MruTracker = MruTracker {}
+    pub anr: AnrTracker = AnrTracker {}
+    pub toasts: Vec<HudToast> = []
+    pub hint: FirstBootHint = FirstBootHint {}
+    priv locked: bool = false
+    priv dragging: bool = false
+    /// Buttons whose press an overlay took. It takes their release too.
+    priv buttons: Vec<u32> = []
+}
+
+pub fn HudState.is_open(hud: HudState) -> bool { !(hud.mode is .None) }
+
+pub fn HudState.close(mut hud: HudState) {
+    hud.mode = .None
+    hud.dragging = false
+}
+
+/// Nothing of the HUD shows on or acts through a lock screen.
+pub fn HudState.set_locked(mut hud: HudState, locked: bool) {
+    hud.locked = locked
+    if locked { hud.close() }
+}
+
+/// The entries come in MRU order. The first Alt+Tab goes to the window before this one.
+pub fn HudState.open_alt_tab(mut hud: HudState, move entries: Vec<AltTabEntry>, focus: Option<WinId>, backward: bool) {
+    if hud.locked || entries.is_empty() { return }
+    let here = focus.is_some() && focus == .Some(entries[0].win_id)
+    let selected: u64 = if backward { entries.len() - 1 } else if here && entries.len() > 1 { 1 } else { 0 }
+    hud.close()
+    hud.mode = .AltTab { entries, selected, original_focus: focus }
+}
+
+pub fn HudState.open_screenshot(mut hud: HudState, output_id: OutputId) {
+    if hud.locked { return }
+    hud.close()
+    hud.mode = .Screenshot { kind: .Region, drag_start: .None, drag_now: .None, hovered_win: .None, hovered_rect: .None, output_id }
+}
+
+pub fn HudState.toggle_hotkeys(mut hud: HudState) {
+    let open = hud.mode is .HotkeyOverlay { .. }
+    hud.close()
+    if !open && !hud.locked { hud.mode = .HotkeyOverlay { scroll: 0 } }
+}
+
+/// The picker opens under the pointer. The reply asks for its first sample.
+pub fn HudState.open_color_picker(mut hud: HudState, at: HudViewport, x: i32, y: i32) -> HudReply {
+    if hud.locked { return HudReply {} }
+    hud.close()
+    hud.mode = .ColorPicker { output_id: at.output, x, y, rgba8: 0x000000ff, loupe_rgba: [], loupe_size: HUD_LOUPE }
+    aim_picker(mut hud, at, x.to_i64(), y.to_i64())
+}
+
+pub fn HudState.open_exit(mut hud: HudState, window_count: u32) {
+    if hud.locked { return }
+    hud.close()
+    hud.mode = .ExitConfirm { window_count, selected_exit: false }
+}
+
+/// A window that closed cannot be picked, waited for or captured.
+pub fn HudState.forget_window(mut hud: HudState, id: WinId) {
+    hud.mru.remove(id)
+    hud.anr.marks.retain { m => m.win_id != id }
+    hud.anr.pills.retain { p => p.win_id != id }
+    if hud.mode is .AltTab { entries, selected, original_focus } {
+        let .Some(gone) = entries.find_index({ e => e.win_id == id }) else { return }
+        let rest = entries.clone()
+        rest.retain { e => e.win_id != id }
+        if rest.is_empty() { hud.close(); return }
+        let next = if gone < selected { selected - 1 } else { std.num.min(selected, rest.len() - 1) }
+        let origin: Option<WinId> = if original_focus == .Some(id) { .None } else { original_focus }
+        hud.mode = .AltTab { entries: rest, selected: next, original_focus: origin }
+        return
+    }
+    if hud.mode is .Screenshot { kind, drag_start, drag_now, hovered_win, output_id, .. } && hovered_win == .Some(id) {
+        hud.mode = .Screenshot { kind, drag_start, drag_now, hovered_win: .None, hovered_rect: .None, output_id }
+    }
+}
+
+/// The newest toasts stay. One that says the same again only lasts longer.
+pub fn HudState.push_toast(mut hud: HudState, move toast: HudToast) {
+    hud.toasts.retain { t => t.text != toast.text }
+    hud.toasts.push(move toast)
+    if hud.toasts.len() > HUD_TOASTS { hud.toasts.drop_front(hud.toasts.len() - HUD_TOASTS) }
+}
+
+/// Whether a toast ended, so that the screen needs a frame.
+pub fn HudState.expire_toasts(mut hud: HudState, now_ns: u64) -> bool {
+    let before = hud.toasts.len()
+    hud.toasts.retain { t => t.expires_ns > now_ns }
+    hud.toasts.len() != before
+}
+
+/// When the HUD changes by itself next: a toast ends or a snoozed pill returns.
+pub fn HudState.deadline_ns(hud: HudState, now_ns: u64) -> Option<u64> {
+    let next = std.u64.MAX
+    for t in hud.toasts { next = std.num.min(next, t.expires_ns) }
+    for m in hud.anr.marks { if m.snoozed_until > now_ns { next = std.num.min(next, m.snoozed_until) } }
+    if next == std.u64.MAX { .None } else { .Some(next) }
+}
+
+/// The square around the cursor that the picker needs, cut to the output.
+pub fn color_patch_rect(at: HudViewport, x: i32, y: i32) -> PixelRect {
+    let half = (HUD_LOUPE / 2).to_i32()
+    clip_rect(PixelRect { x: x.saturating_sub(half), y: y.saturating_sub(half), w: HUD_LOUPE, h: HUD_LOUPE }, PixelRect { x: 0, y: 0, w: at.width, h: at.height })
+}
+
+/// Takes the pixels of "source", tight RGBA8, for the picker. What lies outside of it is
+/// left blank. A sample of a place the cursor has left is dropped.
+pub fn HudState.set_sample(mut hud: HudState, pixels: [u8], source: PixelRect, x: i32, y: i32) -> bool {
+    let .ColorPicker { output_id, x: cx, y: cy, loupe_size, .. } = hud.mode else { return false }
+    let (sw, sh) = (source.w.to_u64(), source.h.to_u64())
+    if cx != x || cy != y || pixels.len() != sw * sh * 4 { return false }
+    let patch: Vec<u8> = Vec.with_capacity(484)
+    let half = (HUD_LOUPE / 2).to_i64()
+    let rgba8 = 0x000000ffu32
+    for dy in -half..=half {
+        for dx in -half..=half {
+            let px = x.to_i64() + dx - source.x.to_i64()
+            let py = y.to_i64() + dy - source.y.to_i64()
+            if px < 0 || py < 0 || px >= sw.to_i64() || py >= sh.to_i64() {
+                for _ in 0..4 { patch.push(0) }
+                continue
+            }
+            let i = (py.to_u64() * sw + px.to_u64()) * 4
+            for k in 0u64..3 { patch.push(pixels[i + k]) }
+            patch.push(255)
+            if dx == 0 && dy == 0 { rgba8 = pixels[i].to_u32() << 24 | pixels[i + 1].to_u32() << 16 | pixels[i + 2].to_u32() << 8 | 255 }
+        }
+    }
+    hud.mode = .ColorPicker { output_id, x, y, rgba8, loupe_rgba: patch, loupe_size }
+    true
+}
+
+/// "#RRGGBB", as it goes to the clipboard.
+pub fn color_hex(rgba8: u32) -> str {
+    let out = "#"
+    for i in 0u32..6 {
+        let n = (rgba8 >> (28 - 4 * i) & 15).to_u64()
+        out.push("0123456789ABCDEF"[n..n + 1])
+    }
+    out
+}
+
+priv fn color_rgb(rgba8: u32) -> str { "rgb(${rgba8 >> 24}, ${rgba8 >> 16 & 255}, ${rgba8 >> 8 & 255})" }
+
+// ---- input
+
+@derive(Copy, std.Eq)
+priv enum HudNav { Next, Prev, Up, Down, Left, Right, Confirm, Cancel, Pick(u32) }
+
+priv fn same_chord(b: KeybindEntry, mods: ModMask, key: str) -> bool {
+    b.trigger == .Key && b.chord.mods == mods && std.text.eq_ignore_ascii_case(b.chord.key, key)
+}
+
+/// The chord that opened an overlay also drives or closes it, whatever the keymap calls it.
+priv fn bound_nav(mode: HudMode, action: BleedAction) -> Option<HudNav> {
+    match mode {
+        .AltTab { .. } => match action { .AltTabNext => .Some(.Next), .AltTabPrev => .Some(.Prev), _ => .None },
+        .Screenshot { .. } if action is .ScreenshotUi => .Some(.Cancel),
+        .HotkeyOverlay { .. } if action is .ToggleHotkeyOverlay => .Some(.Cancel),
+        .ColorPicker { .. } if action is .OpenColorPicker => .Some(.Cancel),
+        .ExitConfirm { .. } if action is .RequestExit => .Some(.Cancel),
+        _ => .None,
+    }
+}
+
+priv fn key_nav(mods: ModMask, key: str) -> Option<HudNav> {
+    match std.text.ascii_lower_str(key) {
+        "tab" => .Some(if (mods.bits & MOD_SHIFT) != 0 { .Prev } else { .Next }),
+        "iso_left_tab" => .Some(.Prev),
+        "up" => .Some(.Up),
+        "down" => .Some(.Down),
+        "left" => .Some(.Left),
+        "right" => .Some(.Right),
+        "return" | "kp_enter" => .Some(.Confirm),
+        "escape" => .Some(.Cancel),
+        "1" => .Some(.Pick(0)),
+        "2" => .Some(.Pick(1)),
+        "3" => .Some(.Pick(2)),
+        _ => .None,
+    }
+}
+
+/// A key while an overlay may be open. Ask before the keymap. An open overlay takes every
+/// press but the emergency escape, the VT switches and what is bound for a locked screen.
+/// It leaves releases alone: KeyMachine owes them to whoever had the press.
+pub fn hud_key_action(mut hud: HudState, config: BleedConfig, at: HudViewport, mods: ModMask, key: str, phase: KeyPhase) -> HudReply {
+    if hud.locked || phase == .Release { return HudReply {} }
+    let hinted = hud.hint.visible
+    hud.hint.visible = false
+    if hud.mode is .None { return HudReply { redraw: hinted } }
+    if is_emergency_escape(mods, key) {
+        hud.close()
+        return HudReply { redraw: true }
+    }
+    let nav = key_nav(mods, key)
+    if config.binds.find_index({ b => same_chord(b, mods, key) }) is .Some(i) {
+        if config.binds[i].flags.allow_when_locked { return HudReply { redraw: hinted } }
+        let bound = bound_nav(hud.mode, config.binds[i].action)
+        if bound.is_some() { nav = bound }
+    } else if emergency_vt(mods, key).is_some() { return HudReply { redraw: hinted } }
+    let reply = HudReply {}
+    if nav is .Some(step) {
+        // The chord that opened the overlay is still down. Its repeat must not close it.
+        if phase != .Repeat || !(step is .Confirm | .Cancel | .Pick(_)) { reply = hud_nav(mut hud, config, at, step) }
+    }
+    reply.consumed = true
+    reply.redraw = reply.redraw || hinted
+    reply
+}
+
+/// Alt-Tab switches when the last modifier but Shift goes up. Call it on every change of the modifiers.
+pub fn hud_modifiers(mut hud: HudState, mods: ModMask) -> HudReply {
+    let .AltTab { selected, .. } = hud.mode else { return HudReply {} }
+    if (mods.bits & (MOD_ALT | MOD_CTRL | MOD_SUPER)) != 0 { return HudReply {} }
+    hud_apply(mut hud, .AltTabPick { index: selected }, 0)
+}
+
+priv fn step_index(at: u64, len: u64, delta: i64) -> u64 {
+    let n = len.to_i64()
+    (((at.to_i64() + delta) % n + n) % n).to_u64()
+}
+
+priv fn hud_nav(mut hud: HudState, config: BleedConfig, at: HudViewport, nav: HudNav) -> HudReply {
+    match hud.mode {
+        .AltTab { entries, selected, original_focus } => {
+            let row = alt_tab_grid(hud_unit(at), at, entries.len()).columns
+            let delta: i64 = match nav {
+                .Next | .Right => 1,
+                .Prev | .Left => -1,
+                .Down => if selected + row < entries.len() { row.to_i64() } else { 0 },
+                .Up => if selected >= row { -row.to_i64() } else { 0 },
+                .Confirm => return hud_apply(mut hud, .AltTabPick { index: selected }, at.now_ns),
+                .Cancel => {
+                    let effect = focus_effect(original_focus)
+                    hud.close()
+                    return HudReply { consumed: true, redraw: true, effect }
+                }
+                .Pick(_) => return HudReply {},
+            }
+            hud.mode = .AltTab { entries: entries.clone(), selected: step_index(selected, entries.len(), delta), original_focus }
+        }
+        .Screenshot { kind, .. } => {
+            let kinds: [ScreenshotKind; 3] = [.Region, .Window, .Output]
+            let now: u64 = match kind { .Region => 0, .Window => 1, .Output => 2 }
+            let next = match nav {
+                .Next | .Right | .Down => step_index(now, 3, 1),
+                .Prev | .Left | .Up => step_index(now, 3, -1),
+                .Pick(n) => n.to_u64() % 3,
+                .Confirm => return hud_apply(mut hud, .ScreenshotConfirm, at.now_ns),
+                .Cancel => return hud_apply(mut hud, .ScreenshotCancel, at.now_ns),
+            }
+            return hud_apply(mut hud, .ScreenshotMode { kind: kinds[next] }, at.now_ns)
+        }
+        .HotkeyOverlay { scroll } => {
+            let limit = hotkey_scroll_limit(config, at)
+            let from = std.num.min(scroll, limit)
+            let to = match nav {
+                .Down | .Right | .Next => std.num.min(from + 1, limit),
+                .Up | .Left | .Prev => from.saturating_sub(1),
+                .Confirm | .Cancel => return hud_apply(mut hud, .DismissHotkeys, at.now_ns),
+                .Pick(_) => return HudReply {},
+            }
+            hud.mode = .HotkeyOverlay { scroll: to }
+        }
+        .ColorPicker { x, y, .. } => {
+            let dx: i64 = 0
+            let dy: i64 = 0
+            match nav {
+                .Left => dx = -1,
+                .Right => dx = 1,
+                .Up => dy = -1,
+                .Down => dy = 1,
+                .Confirm => return hud_apply(mut hud, .ColorPickConfirm, at.now_ns),
+                .Cancel => return hud_apply(mut hud, .ColorPickCancel, at.now_ns),
+                .Next | .Prev | .Pick(_) => return HudReply {},
+            }
+            return aim_picker(mut hud, at, x.to_i64() + dx, y.to_i64() + dy)
+        }
+        .ExitConfirm { window_count, selected_exit } => {
+            let exit = match nav {
+                .Next | .Prev => !selected_exit,
+                .Left | .Up => false,
+                .Right | .Down => true,
+                .Confirm => return hud_apply(mut hud, if selected_exit { .ExitConfirm } else { .ExitCancel }, at.now_ns),
+                .Cancel => return hud_apply(mut hud, .ExitCancel, at.now_ns),
+                .Pick(_) => return HudReply {},
+            }
+            hud.mode = .ExitConfirm { window_count, selected_exit: exit }
+        }
+        .None => return HudReply {},
+    }
+    HudReply { consumed: true, redraw: true }
+}
+
+priv fn focus_effect(id: Option<WinId>) -> Option<HudEffect> { if id is .Some(win_id) { .Some(.FocusWindow { win_id }) } else { .None } }
+
+priv fn aim_picker(mut hud: HudState, at: HudViewport, x: i64, y: i64) -> HudReply {
+    let .ColorPicker { rgba8, loupe_rgba, loupe_size, .. } = hud.mode else { return HudReply {} }
+    let (cx, cy) = clamp_point(at, x, y)
+    hud.mode = .ColorPicker { output_id: at.output, x: cx, y: cy, rgba8, loupe_rgba: loupe_rgba.clone(), loupe_size }
+    HudReply { consumed: true, redraw: true, effect: .Some(.SampleColor { output: at.output, x: cx, y: cy }) }
+}
+
+/// Both ends of a drag belong to the selection.
+priv fn drag_rect(from: Option<(i32, i32)>, to: Option<(i32, i32)>) -> Option<PixelRect> {
+    let .Some((ax, ay)) = from else { return .None }
+    let .Some((bx, by)) = to else { return .None }
+    if ax == bx && ay == by { return .None }
+    let x = std.num.min(ax, bx)
+    let y = std.num.min(ay, by)
+    .Some(PixelRect { x, y, w: (std.num.max(ax, bx).to_i64() - x.to_i64() + 1).to_u32(), h: (std.num.max(ay, by).to_i64() - y.to_i64() + 1).to_u32() })
+}
+
+/// Carries out one button or its key. The runtime owns what comes back as an effect.
+priv fn hud_apply(mut hud: HudState, action: HudHitAction, now_ns: u64) -> HudReply {
+    let effect: Option<HudEffect> = .None
+    match action {
+        .WaitAnr { win_id } => hud.anr.snooze(win_id, now_ns),
+        .KillAnr { win_id } => effect = .Some(.KillClient { win_id }),
+        .AltTabPick { index } => {
+            let .AltTab { entries, .. } = hud.mode else { return HudReply {} }
+            if index < entries.len() { effect = .Some(.FocusWindow { win_id: entries[index].win_id }) }
+            hud.close()
+        }
+        .ScreenshotMode { kind } => {
+            let .Screenshot { hovered_win, hovered_rect, output_id, .. } = hud.mode else { return HudReply {} }
+            hud.dragging = false
+            hud.mode = .Screenshot { kind, drag_start: .None, drag_now: .None, hovered_win, hovered_rect, output_id }
+        }
+        .ScreenshotConfirm => {
+            let .Screenshot { kind, drag_start, drag_now, hovered_win, output_id, .. } = hud.mode else { return HudReply {} }
+            let rect: Option<PixelRect> = if kind == .Region { drag_rect(drag_start, drag_now) } else { .None }
+            let win_id: Option<WinId> = if kind == .Window { hovered_win } else { .None }
+            // Nothing is chosen yet. The overlay stays and goes on asking.
+            if kind == .Region && rect.is_none() || kind == .Window && win_id.is_none() { return HudReply { consumed: true } }
+            effect = .Some(.Capture { kind, output: output_id, rect, win_id })
+            hud.close()
+        }
+        .ColorPickConfirm => {
+            let .ColorPicker { rgba8, loupe_rgba, .. } = hud.mode else { return HudReply {} }
+            // Before the first sample there is no color to copy.
+            if loupe_rgba.is_empty() { return HudReply { consumed: true } }
+            effect = .Some(.CopyColor { rgba8, text: color_hex(rgba8) })
+            hud.close()
+        }
+        .ExitConfirm => { effect = .Some(.Exit); hud.close() }
+        .ScreenshotCancel | .ColorPickCancel | .ExitCancel | .DismissHotkeys => hud.close(),
+        .DismissHint => hud.hint.visible = false,
+    }
+    HudReply { consumed: true, redraw: true, effect }
+}
+
+priv fn clamp_point(at: HudViewport, x: i64, y: i64) -> (i32, i32) {
+    let right = layout_px(std.num.max(at.width.to_i64(), 1) - 1)
+    let bottom = layout_px(std.num.max(at.height.to_i64(), 1) - 1)
+    (std.num.clamp(x, 0, right.to_i64()).to_i32(), std.num.clamp(y, 0, bottom.to_i64()).to_i32())
+}
+
+priv fn holds_point(r: PixelRect, x: i32, y: i32) -> bool {
+    x >= r.x && y >= r.y && x.to_i64() < r.x.to_i64() + r.w.to_i64() && y.to_i64() < r.y.to_i64() + r.h.to_i64()
+}
+
+/// The pointer moved to a pixel of the output. The windows are the Human's on it, the top one
+/// first. An open overlay takes the motion.
+pub fn hud_pointer_move(mut hud: HudState, windows: [(WinId, PixelRect)], at: HudViewport, x: i32, y: i32) -> HudReply {
+    if hud.mode is .None { return HudReply {} }
+    if hud.mode is .ColorPicker { output_id, x: px, y: py, .. } {
+        if output_id == at.output && px == x && py == y { return HudReply { consumed: true } }
+        return aim_picker(mut hud, at, x.to_i64(), y.to_i64())
+    }
+    let .Screenshot { kind, drag_start, drag_now, hovered_win, output_id, .. } = hud.mode else { return HudReply { consumed: true } }
+    let moved = output_id != at.output
+    // A region stays on the output it began on.
+    if moved && (hud.dragging || kind == .Region && drag_start.is_some()) { return HudReply { consumed: true } }
+    if hud.dragging {
+        hud.mode = .Screenshot { kind, drag_start, drag_now: .Some(clamp_point(at, x.to_i64(), y.to_i64())), hovered_win: .None, hovered_rect: .None, output_id }
+        return HudReply { consumed: true, redraw: true }
+    }
+    let win: Option<WinId> = .None
+    let rect: Option<PixelRect> = .None
+    for (id, r) in windows {
+        if !holds_point(r, x, y) { continue }
+        win = .Some(id)
+        rect = .Some(r)
+        break
+    }
+    let changed = moved || kind == .Window && win != hovered_win
+    hud.mode = .Screenshot { kind, drag_start, drag_now, hovered_win: win, hovered_rect: rect, output_id: at.output }
+    HudReply { consumed: true, redraw: changed }
+}
+
+/// A button, by its evdev code. The hits are those of the frame on the screen.
+pub fn hud_pointer_button(mut hud: HudState, hits: [HudHit], at: HudViewport, x: i32, y: i32, button: u32, pressed: bool) -> HudReply {
+    if !pressed {
+        if !hud.buttons.contains(button) { return HudReply {} }
+        hud.buttons.retain { b => b != button }
+        let dropped = button == 272 && hud.dragging
+        if dropped { hud.dragging = false }
+        return HudReply { consumed: true, redraw: dropped }
+    }
+    if hud.locked { return HudReply {} }
+    let hinted = hud.hint.visible
+    hud.hint.visible = false
+    let hit: Option<HudHitAction> = .None
+    for h in hits { if h.output == at.output && holds_point(h.rect, x, y) { hit = .Some(h.action) } }
+    let reply = HudReply {}
+    if hit is .Some(action) && button == 272 { reply = hud_apply(mut hud, action, at.now_ns) }
+    else if hud.is_open() { reply = press_outside(mut hud, at, x, y, button) }
+    reply.redraw = reply.redraw || hinted
+    if reply.consumed { hud.buttons.push(button) }
+    reply
+}
+
+/// A press on an open overlay but on none of its buttons. The right button cancels.
+priv fn press_outside(mut hud: HudState, at: HudViewport, x: i32, y: i32, button: u32) -> HudReply {
+    if button != 272 && button != 273 { return HudReply { consumed: true } }
+    if hud.mode is .AltTab { .. } { return hud_nav(mut hud, BleedConfig {}, at, .Cancel) }
+    if button == 272 && hud.mode is .Screenshot { kind, hovered_win, hovered_rect, .. } {
+        if kind != .Region { return hud_apply(mut hud, .ScreenshotConfirm, at.now_ns) }
+        let start: Option<(i32, i32)> = .Some(clamp_point(at, x.to_i64(), y.to_i64()))
+        hud.dragging = true
+        hud.mode = .Screenshot { kind, drag_start: start, drag_now: start, hovered_win, hovered_rect, output_id: at.output }
+    } else { hud.close() }
+    HudReply { consumed: true, redraw: true }
+}
+
+// ---- layout
+
+/// Every layout fits 640 by 480 units of 1/120 of the scale. A smaller output has smaller units.
+priv fn hud_unit(at: HudViewport) -> u32 {
+    let fit = std.num.min(at.width.to_u64() * 120 / 640, at.height.to_u64() * 120 / 480)
+    std.num.max(std.num.min(std.num.clamp(at.scale_x120, 60, 960).to_u64(), fit), 12).to_u32()
+}
+
+priv fn hud_px(unit: u32, n: u32) -> u32 { std.num.max(1, n * unit / 120) }
+
+/// The height to shape titles at.
+pub fn hud_title_px(at: HudViewport) -> u32 { hud_px(hud_unit(at), 16) }
+
+/// The box to render live window layers into.
+pub fn hud_thumb_size(at: HudViewport) -> (u32, u32) {
+    let grid = alt_tab_grid(hud_unit(at), at, 1)
+    (grid.thumb_w, grid.thumb_h)
+}
+
+@derive(Copy)
+priv struct AltTabGrid {
+    priv columns: u64
+    priv rows: u64
+    priv card_w: u32
+    priv card_h: u32
+    priv thumb_w: u32
+    priv thumb_h: u32
+    priv gap: u32
+    priv pad: u32
+    priv footer: u32
+}
+
+priv fn alt_tab_grid(unit: u32, at: HudViewport, count: u64) -> AltTabGrid {
+    let wide = at.width.to_u64() * 120 / unit.to_u64() >= 1200
+    let thumb_w = hud_px(unit, if wide { 224 } else { 160 })
+    let thumb_h = hud_px(unit, if wide { 140 } else { 100 })
+    let gap = hud_px(unit, 12)
+    let pad = hud_px(unit, 16)
+    let edge = 2 * (hud_px(unit, 24) + pad)
+    let footer = hud_px(unit, 24)
+    let inner = hud_px(unit, 8)
+    let card_w = thumb_w + 2 * inner
+    let card_h = thumb_h + 3 * inner + hud_px(unit, 20)
+    let room_w = at.width.saturating_sub(edge) + gap
+    let room_h = at.height.saturating_sub(edge + footer) + gap
+    let columns = std.num.clamp((room_w / (card_w + gap)).to_u64(), 1, std.num.max(1, count))
+    let rows = std.num.clamp((room_h / (card_h + gap)).to_u64(), 1, std.num.max(1, (count + columns - 1) / columns))
+    AltTabGrid { columns, rows, card_w, card_h, thumb_w, thumb_h, gap, pad, footer }
+}
+
+priv fn clip_rect(r: PixelRect, area: PixelRect) -> PixelRect {
+    let x = std.num.max(r.x, area.x)
+    let y = std.num.max(r.y, area.y)
+    let right = std.num.min(r.x.to_i64() + r.w.to_i64(), area.x.to_i64() + area.w.to_i64())
+    let bottom = std.num.min(r.y.to_i64() + r.h.to_i64(), area.y.to_i64() + area.h.to_i64())
+    if right <= x.to_i64() || bottom <= y.to_i64() { return PixelRect { x, y, w: 0, h: 0 } }
+    PixelRect { x, y, w: (right - x.to_i64()).to_u32(), h: (bottom - y.to_i64()).to_u32() }
+}
+
+priv fn at_offset(r: PixelRect, dx: u32, dy: u32, w: u32, h: u32) -> PixelRect {
+    PixelRect { x: layout_px(r.x.to_i64() + dx.to_i64()), y: layout_px(r.y.to_i64() + dy.to_i64()), w, h }
+}
+
+priv fn center_in(r: PixelRect, w: u32, h: u32) -> PixelRect {
+    PixelRect { x: layout_px(r.x.to_i64() + (r.w.to_i64() - w.to_i64()) / 2), y: layout_px(r.y.to_i64() + (r.h.to_i64() - h.to_i64()) / 2), w, h }
+}
+
+/// Moves a box onto the output. One that is too large keeps its top left corner.
+priv fn keep_in(r: PixelRect, area: PixelRect) -> PixelRect {
+    let x = std.num.max(std.num.min(r.x.to_i64(), area.x.to_i64() + area.w.to_i64() - r.w.to_i64()), area.x.to_i64())
+    let y = std.num.max(std.num.min(r.y.to_i64(), area.y.to_i64() + area.h.to_i64() - r.h.to_i64()), area.y.to_i64())
+    PixelRect { x: layout_px(x), y: layout_px(y), ..r }
+}
+
+/// The whole picture in the box, never larger than it is.
+priv fn contain(w: u32, h: u32, within: PixelRect) -> PixelRect {
+    if w == 0 || h == 0 { return within }
+    let fw = w.to_u64()
+    let fh = h.to_u64()
+    let bw = within.w.to_u64()
+    let bh = within.h.to_u64()
+    if fw <= bw && fh <= bh { return center_in(within, w, h) }
+    if fw * bh >= fh * bw { return center_in(within, within.w, std.num.max(1, fh * bw / fw).to_u32()) }
+    center_in(within, std.num.max(1, fw * bh / fh).to_u32(), within.h)
+}
+
+/// The text, cut with an ellipsis when it is wider than the room for it.
+priv fn fit_text(text: str, px: u32, room: u32) -> str {
+    if msdf_measure_width(text, px) <= room { return text.clone() }
+    let width = msdf_advance_ratio(msdf_glyph_or_fallback(0x2026)).to_f64() * px.to_f64()
+    if width > room.to_f64() { return "" }
+    let end: u64 = 0
+    for at in 1..=text.len() {
+        if !text.is_char_boundary(at) { continue }
+        let next = std.text.decode_char(text, end).c
+        width += msdf_advance_ratio(msdf_glyph_or_fallback(next)).to_f64() * px.to_f64()
+        if width > room.to_f64() { break }
+        end = at
+    }
+    "${text[0..end]}…"
+}
+
+priv struct HudPainter {
+    priv draws: OutputDrawList
+    priv decor: Vec<(u32, SdfDecorStyle)>
+    priv views: Vec<LayerView>
+    priv hits: Vec<HudHit>
+    priv output: OutputId
+    priv area: PixelRect
+    priv unit: u32
+}
+
+priv fn HudPainter.px(p: HudPainter, n: u32) -> u32 { hud_px(p.unit, n) }
+
+priv fn HudPainter.solid(mut p: HudPainter, r: PixelRect, rgba8: u32) {
+    let shown = clip_rect(r, p.area)
+    if shown.w != 0 && shown.h != 0 { p.draws.solid(shown, rgba8) }
+}
+
+/// A frame inside the edges of the box.
+priv fn HudPainter.frame(mut p: HudPainter, r: PixelRect, thick: u32, rgba8: u32) {
+    let t = std.num.min(thick, std.num.min(r.w, r.h) / 2)
+    if t == 0 { return }
+    let side = r.h - 2 * t
+    p.solid(PixelRect { h: t, ..r }, rgba8)
+    p.solid(at_offset(r, 0, r.h - t, r.w, t), rgba8)
+    p.solid(at_offset(r, 0, t, t, side), rgba8)
+    p.solid(at_offset(r, r.w - t, t, t, side), rgba8)
+}
+
+/// A rounded box of its own z, for the style to find it.
+priv fn HudPainter.card(mut p: HudPainter, r: PixelRect, fill: u32, border: u32, thick: u32, radius: u32) {
+    let shown = clip_rect(r, p.area)
+    if shown.w == 0 || shown.h == 0 { return }
+    let z = p.draws.next_z()
+    p.draws.solid(shown, fill)
+    p.decor.push((z, SdfDecorStyle { corner_radius_px: radius.to_f32(), border_width_px: thick.to_f32(), border_color_a: border, border_color_b: border }))
+}
+
+/// A quad cannot be cut, so it shows whole or not at all.
+priv fn HudPainter.texture(mut p: HudPainter, r: PixelRect, buffer_id: u64) {
+    if r.w == 0 || r.h == 0 || clip_rect(r, p.area) != r { return }
+    let z = p.draws.next_z()
+    p.draws.quads.push(DrawQuad { buffer_id, x: r.x, y: r.y, width: r.w, height: r.h, opacity: 255, z })
+}
+
+/// One line at the left edge of the box and in the middle of its height.
+priv fn HudPainter.text(mut p: HudPainter, text: str, r: PixelRect, size: u32, rgba8: u32) {
+    let line = fit_text(text, size, r.w)
+    if line.is_empty() { return }
+    let y = layout_px(r.y.to_i64() + (r.h.to_i64() - size.to_i64()) / 2)
+    let z = p.draws.next_z()
+    let _ = push_msdf_text(mut p.draws.glyphs, line, r.x, y, size, rgba8, z)
+}
+
+priv fn HudPainter.centered(mut p: HudPainter, text: str, r: PixelRect, size: u32, rgba8: u32) {
+    let w = std.num.min(msdf_measure_width(text, size), r.w)
+    p.text(text, at_offset(r, (r.w - w) / 2, 0, w, r.h), size, rgba8)
+}
+
+priv fn HudPainter.hit(mut p: HudPainter, r: PixelRect, action: HudHitAction) {
+    let shown = clip_rect(r, p.area)
+    if shown.w != 0 && shown.h != 0 { p.hits.push(HudHit { output: p.output, rect: shown, action }) }
+}
+
+@derive(Copy, std.Eq)
+priv enum HudButton { Plain, Selected, Danger }
+
+priv fn HudPainter.button_width(p: HudPainter, label: str) -> u32 { msdf_measure_width(label, p.px(16)) + p.px(22) }
+
+priv fn HudPainter.button(mut p: HudPainter, label: str, r: PixelRect, look: HudButton, action: HudHitAction) {
+    let fill = if look == .Danger { HUD_ACCENT } else { HUD_CARD }
+    let border = if look == .Plain { HUD_BORDER } else { HUD_ACCENT }
+    p.card(r, fill, border, p.px(if look == .Selected { 2 } else { 1 }), p.px(6))
+    p.centered(label, r, p.px(16), if look == .Plain { HUD_MUTED } else { HUD_INK })
+    p.hit(r, action)
+}
+
+/// Puts buttons side by side, from the top left of the box on and as high as it.
+priv fn HudPainter.buttons(mut p: HudPainter, r: PixelRect, items: [(str, HudButton, HudHitAction)]) {
+    let dx: u32 = 0
+    for (label, look, action) in items {
+        let w = p.button_width(label)
+        p.button(label, at_offset(r, dx, 0, w, r.h), look, action)
+        dx += w + p.px(8)
+    }
+}
+
+priv fn HudPainter.buttons_width(p: HudPainter, labels: [str]) -> u32 {
+    let w: u32 = 0
+    for label in labels { w += p.button_width(label) + p.px(8) }
+    w.saturating_sub(p.px(8))
+}
+
+/// Appends what the HUD shows on this output to a scene, above all that is in it. The card
+/// styles, live layers and hits go to the lists that the frame plan and the pointer use.
+/// Only for a frame that the Human sees: a capture has no HUD in it.
+pub fn build_hud_overlay(hud: HudState, config: BleedConfig, at: HudViewport, mut draws: OutputDrawList,
+    mut decor_items: Vec<(u32, SdfDecorStyle)>, mut views: Vec<LayerView>, mut hits: Vec<HudHit>) {
+    if hud.locked || at.width == 0 || at.height == 0 { return }
+    let header = draws.header
+    let p = HudPainter { draws: std.mem.replace(mut draws, OutputDrawList { header }), decor: std.mem.take(mut decor_items),
+        views: std.mem.take(mut views), hits: std.mem.take(mut hits), output: at.output,
+        area: PixelRect { x: 0, y: 0, w: at.width, h: at.height }, unit: hud_unit(at) }
+    match hud.mode {
+        // What is under a modal overlay cannot be clicked, so it is not shown.
+        .None => {
+            draw_pills(mut p, hud.anr.pills)
+            if hud.hint.visible && at.focused { draw_hint(mut p) }
+        }
+        .AltTab { entries, selected, .. } if at.focused => draw_alt_tab(mut p, at, entries, selected),
+        .Screenshot { kind, drag_start, drag_now, hovered_rect, output_id, .. } if output_id == at.output => {
+            let chosen: Option<PixelRect> = match kind {
+                .Region => drag_rect(drag_start, drag_now),
+                .Window => hovered_rect,
+                .Output => .Some(p.area),
+            }
+            draw_screenshot(mut p, kind, chosen)
+        }
+        .HotkeyOverlay { scroll } if at.focused => draw_hotkeys(mut p, at, config, scroll),
+        .ColorPicker { output_id, x, y, rgba8, loupe_rgba, loupe_size } if output_id == at.output =>
+            draw_picker(mut p, x, y, rgba8, loupe_rgba, loupe_size),
+        .ExitConfirm { window_count, selected_exit } if at.focused => draw_exit(mut p, window_count, selected_exit),
+        _ => (),
+    }
+    if at.focused { draw_toasts(mut p, hud.toasts, at.now_ns) }
+    let HudPainter { draws: drawn, decor, views: layers, hits: targets, .. } = move p
+    draws = move drawn
+    decor_items = move decor
+    views = move layers
+    hits = move targets
+    draws.header.rect_count = draws.rects.len().to_u32()
+    draws.header.quad_count = draws.quads.len().to_u32()
+    draws.header.glyph_count = draws.glyphs.len().to_u32()
+}
+
+priv fn draw_alt_tab(mut p: HudPainter, at: HudViewport, entries: Vec<AltTabEntry>, selected: u64) {
+    if entries.is_empty() { return }
+    let g = alt_tab_grid(p.unit, at, entries.len())
+    let shown = g.columns * g.rows
+    let first = selected / shown * shown
+    let last = std.num.min(first + shown, entries.len())
+    let panel = center_in(p.area, g.columns.to_u32() * (g.card_w + g.gap) - g.gap + 2 * g.pad, g.rows.to_u32() * (g.card_h + g.gap) - g.gap + 2 * g.pad + g.footer)
+    p.card(panel, HUD_SURFACE, HUD_BORDER, p.px(1), p.px(12))
+    for i in first..last {
+        let slot = i - first
+        let dx = g.pad + (slot % g.columns).to_u32() * (g.card_w + g.gap)
+        let dy = g.pad + (slot / g.columns).to_u32() * (g.card_h + g.gap)
+        let card = at_offset(panel, dx, dy, g.card_w, g.card_h)
+        draw_window_card(mut p, g, card, entries[i], i == selected)
+        p.hit(card, .AltTabPick { index: i })
+    }
+    let foot = at_offset(panel, g.pad, panel.h - g.pad - g.footer + p.px(8), panel.w - 2 * g.pad, g.footer)
+    p.centered("${selected + 1} of ${entries.len()}", foot, p.px(14), HUD_MUTED)
+}
+
+priv fn draw_window_card(mut p: HudPainter, g: AltTabGrid, card: PixelRect, e: AltTabEntry, selected: bool) {
+    let inner = p.px(8)
+    p.card(card, HUD_CARD, if selected { HUD_ACCENT } else { HUD_BORDER }, p.px(if selected { 2 } else { 1 }), p.px(8))
+    let thumb = at_offset(card, inner, inner, g.thumb_w, g.thumb_h)
+    let back = p.draws.next_z()
+    p.solid(thumb, HUD_SURFACE)
+    // The picture leaves the edge to the frame.
+    let picture = contain(e.width, e.height, at_offset(thumb, 1, 1, thumb.w.saturating_sub(2), thumb.h.saturating_sub(2)))
+    if e.redacted { p.centered("Hidden", thumb, p.px(14), HUD_MUTED) }
+    else if e.layer is .Some(image) {
+        // The frame that comes next has this z too, but no pixel in common.
+        if clip_rect(picture, p.area) == picture && picture.w != 0 && picture.h != 0 { p.views.push(LayerView { image, rect: picture, z: back + 1 }) }
+    }
+    else if e.buffer_id != 0 { p.texture(picture, e.buffer_id) }
+    else if e.icon_tex is .Some(icon) { p.texture(center_in(thumb, p.px(48), p.px(48)), icon) }
+    p.frame(thumb, 1, HUD_BORDER)
+    let line = at_offset(card, inner, 2 * inner + g.thumb_h, g.thumb_w, p.px(20))
+    if e.redacted { p.text("Hidden window", line, p.px(16), HUD_MUTED); return }
+    if e.anr {
+        let strip = at_offset(thumb, 0, thumb.h - p.px(22), thumb.w, p.px(22))
+        p.solid(strip, HUD_ACCENT)
+        p.centered("Not responding", strip, p.px(14), HUD_INK)
+    }
+    if e.icon_tex is .Some(icon) {
+        p.texture(PixelRect { w: p.px(20), h: p.px(20), ..line }, icon)
+        let skip = p.px(26)
+        line = at_offset(line, skip, 0, line.w - skip, line.h)
+    }
+    if e.title_tex is .Some((id, w, h)) && w != 0 && h != 0 {
+        p.texture(PixelRect { x: line.x, ..contain(w, h, line) }, id)
+        return
+    }
+    p.text(if e.title.trim().is_empty() { e.app_id } else { e.title }, line, p.px(16), if selected { HUD_INK } else { HUD_MUTED })
+}
+
+priv fn draw_screenshot(mut p: HudPainter, kind: ScreenshotKind, chosen: Option<PixelRect>) {
+    let area = p.area
+    let hole = if chosen is .Some(r) { clip_rect(r, area) } else { PixelRect { x: 0, y: 0, w: 0, h: 0 } }
+    let ready = hole.w != 0 && hole.h != 0
+    if !ready { p.solid(area, HUD_DIM) } else {
+        let below = hole.y.to_u32() + hole.h
+        let beside = hole.x.to_u32() + hole.w
+        p.solid(PixelRect { h: hole.y.to_u32(), ..area }, HUD_DIM)
+        p.solid(at_offset(area, 0, below, area.w, area.h - below), HUD_DIM)
+        p.solid(at_offset(area, 0, hole.y.to_u32(), hole.x.to_u32(), hole.h), HUD_DIM)
+        p.solid(at_offset(area, beside, hole.y.to_u32(), area.w - beside, hole.h), HUD_DIM)
+        p.frame(hole, p.px(2), HUD_ACCENT)
+        let label = "${hole.w} × ${hole.h}"
+        let tag = keep_in(at_offset(hole, p.px(8), p.px(8), p.button_width(label), p.px(26)), area)
+        p.card(tag, HUD_SURFACE, HUD_BORDER, p.px(1), p.px(6))
+        p.centered(label, tag, p.px(14), HUD_INK)
+    }
+    let help = if ready { "Enter captures · Esc cancels" } else if kind == .Region { "Drag to select a region" } else { "Point at a window" }
+    let items: Vec<(str, HudButton, HudHitAction)> = [
+        ("1 Region", if kind == .Region { .Selected } else { .Plain }, .ScreenshotMode { kind: .Region }),
+        ("2 Window", if kind == .Window { .Selected } else { .Plain }, .ScreenshotMode { kind: .Window }),
+        ("3 Output", if kind == .Output { .Selected } else { .Plain }, .ScreenshotMode { kind: .Output }),
+        ("Capture", if ready { .Danger } else { .Plain }, .ScreenshotConfirm),
+        ("Cancel", .Plain, .ScreenshotCancel),
+    ]
+    let room = p.buttons_width([i.0.clone() for i in items])
+    let bar = keep_in(center_in(area, room + p.px(16), p.px(76)), area)
+    bar = keep_in(PixelRect { y: layout_px(area.h.to_i64() - p.px(100).to_i64()), ..bar }, area)
+    p.card(bar, HUD_SURFACE, HUD_BORDER, p.px(1), p.px(10))
+    p.buttons(at_offset(bar, p.px(8), p.px(8), room, p.px(32)), items)
+    p.centered(help, at_offset(bar, 0, p.px(46), bar.w, p.px(22)), p.px(14), HUD_MUTED)
+}
+
+priv fn draw_picker(mut p: HudPainter, x: i32, y: i32, rgba8: u32, loupe: Vec<u8>, size: u32) {
+    let area = p.area
+    p.hit(area, .ColorPickConfirm)
+    let n = std.num.clamp(size, 1, 33)
+    let cell = std.num.max(1, p.px(132) / n)
+    let side = cell * n
+    let pad = p.px(10)
+    let w = std.num.max(side, p.px(170)) + 2 * pad
+    let h = side + 3 * pad + p.px(40)
+    // Beside the cursor, on the side that has room.
+    let gap = p.px(24).to_i64()
+    let left = if x.to_i64() + gap + w.to_i64() <= area.w.to_i64() { x.to_i64() + gap } else { x.to_i64() - gap - w.to_i64() }
+    let top = if y.to_i64() + gap + h.to_i64() <= area.h.to_i64() { y.to_i64() + gap } else { y.to_i64() - gap - h.to_i64() }
+    let panel = keep_in(PixelRect { x: layout_px(left), y: layout_px(top), w, h }, area)
+    p.card(panel, HUD_SURFACE, HUD_BORDER, p.px(1), p.px(10))
+    let grid = at_offset(panel, (w - side) / 2, pad, side, side)
+    p.solid(grid, HUD_CARD)
+    let ready = loupe.len() == n.to_u64() * n.to_u64() * 4
+    if ready {
+        for i in 0..n * n {
+            let k = i.to_u64() * 4
+            if loupe[k + 3] == 0 { continue }
+            let tint = loupe[k].to_u32() << 24 | loupe[k + 1].to_u32() << 16 | loupe[k + 2].to_u32() << 8 | 255
+            p.solid(at_offset(grid, i % n * cell, i / n * cell, cell, cell), tint)
+        }
+        // A light and a dark frame, so that one of them stands out from any color.
+        let mid = at_offset(grid, n / 2 * cell, n / 2 * cell, cell, cell)
+        p.frame(mid, 1, 0xffffffff)
+        p.frame(at_offset(mid, 1, 1, cell.saturating_sub(2), cell.saturating_sub(2)), 1, 0x000000ff)
+    }
+    p.frame(grid, 1, HUD_BORDER)
+    let swatch = p.px(40)
+    let row = at_offset(panel, pad, side + 2 * pad, w - 2 * pad, swatch)
+    p.card(PixelRect { w: swatch, ..row }, if ready { rgba8 | 255 } else { HUD_CARD }, HUD_BORDER, p.px(1), p.px(6))
+    if ready {
+        let words = at_offset(row, swatch + p.px(8), 0, row.w - swatch - p.px(8), p.px(20))
+        p.text(color_hex(rgba8), words, p.px(16), HUD_INK)
+        p.text(color_rgb(rgba8), at_offset(words, 0, p.px(20), words.w, words.h), p.px(13), HUD_MUTED)
+    }
+    let help = "Click or Enter copies · Arrows move by a pixel"
+    let text_w = msdf_measure_width(help, p.px(14))
+    let cancel = p.button_width("Cancel")
+    // Out of the way of the loupe and of the pixels that are looked at.
+    let bar_y = if y.to_i64() > area.h.to_i64() / 2 { p.px(24).to_i64() } else { area.h.to_i64() - p.px(72).to_i64() }
+    let bar = keep_in(PixelRect { y: layout_px(bar_y), ..center_in(area, text_w + cancel + p.px(28), p.px(48)) }, area)
+    p.card(bar, HUD_SURFACE, HUD_BORDER, p.px(1), p.px(10))
+    p.text(help, at_offset(bar, p.px(12), 0, text_w, bar.h), p.px(14), HUD_MUTED)
+    p.button("Cancel", at_offset(bar, text_w + p.px(20), p.px(8), cancel, p.px(32)), .Plain, .ColorPickCancel)
+}
+
+priv fn draw_exit(mut p: HudPainter, windows: u32, selected_exit: bool) {
+    p.solid(p.area, HUD_DIM)
+    p.hit(p.area, .ExitCancel)
+    let card = center_in(p.area, p.px(420), p.px(164))
+    let pad = p.px(24)
+    let room = card.w - 2 * pad
+    p.card(card, HUD_SURFACE, HUD_BORDER, p.px(1), p.px(12))
+    p.text("End this session?", at_offset(card, pad, p.px(20), room, p.px(28)), p.px(22), HUD_INK)
+    let note = if windows == 0 { "No windows are open." } else if windows == 1 { "1 open window will close." } else { "$windows open windows will close." }
+    p.text(note, at_offset(card, pad, p.px(54), room, p.px(22)), p.px(16), HUD_MUTED)
+    let w = p.buttons_width(["Cancel", "End session"])
+    let items: Vec<(str, HudButton, HudHitAction)> = [
+        ("Cancel", if selected_exit { .Plain } else { .Selected }, .ExitCancel),
+        ("End session", if selected_exit { .Danger } else { .Plain }, .ExitConfirm),
+    ]
+    p.buttons(at_offset(card, (card.w - pad).saturating_sub(w), p.px(108), w, p.px(36)), items)
+}
+
+priv fn draw_pills(mut p: HudPainter, pills: Vec<AnrPill>) {
+    let taken: Vec<PixelRect> = []
+    for pill in pills {
+        if pill.output != p.output { continue }
+        let seen = clip_rect(pill.rect, p.area)
+        if seen.w == 0 || seen.h == 0 { continue }
+        // The atlas has no glyphs for some scripts. The place of the pill then says which window it is.
+        let title = if pill.title.trim().is_empty() || !msdf_can_render(pill.title) { "This window" } else { fit_text(pill.title, p.px(16), p.px(240)) }
+        let text = "$title is not responding"
+        let text_w = msdf_measure_width(text, p.px(16))
+        let room = p.buttons_width(["Wait", "Kill"])
+        let r = PixelRect { y: layout_px(seen.y.to_i64() + p.px(12).to_i64()), ..center_in(seen, text_w + room + p.px(32), p.px(44)) }
+        r = keep_in(r, p.area)
+        // Windows can overlap. Their pills must not, as long as there is room below.
+        for other in taken {
+            let both = clip_rect(r, other)
+            if both.w != 0 && both.h != 0 { r = keep_in(PixelRect { y: layout_px(other.y.to_i64() + other.h.to_i64() + p.px(8).to_i64()), ..r }, p.area) }
+        }
+        taken.push(r)
+        p.card(r, HUD_SURFACE, HUD_BORDER, p.px(1), p.px(10))
+        p.text(text, at_offset(r, p.px(14), 0, text_w, r.h), p.px(16), HUD_INK)
+        let items: Vec<(str, HudButton, HudHitAction)> = [
+            ("Wait", .Plain, .WaitAnr { win_id: pill.win_id }),
+            ("Kill", .Danger, .KillAnr { win_id: pill.win_id }),
+        ]
+        p.buttons(at_offset(r, text_w + p.px(26), p.px(6), room, p.px(32)), items)
+    }
+}
+
+priv fn draw_hint(mut p: HudPainter) {
+    let text_w = msdf_measure_width(FIRST_BOOT_HINT, p.px(16))
+    let r = center_in(p.area, text_w + p.px(32), p.px(40))
+    r = keep_in(PixelRect { y: layout_px(p.area.h.to_i64() - p.px(64).to_i64()), ..r }, p.area)
+    p.card(r, HUD_SURFACE, HUD_BORDER, p.px(1), p.px(10))
+    p.text(FIRST_BOOT_HINT, at_offset(r, p.px(16), 0, text_w, r.h), p.px(16), HUD_INK)
+    p.hit(r, .DismissHint)
+}
+
+priv fn draw_toasts(mut p: HudPainter, toasts: Vec<HudToast>, now_ns: u64) {
+    let y = p.px(16)
+    for toast in toasts {
+        if toast.expires_ns <= now_ns { continue }
+        let text = fit_text(toast.text, p.px(16), p.px(420))
+        let text_w = msdf_measure_width(text, p.px(16))
+        let w = text_w + p.px(36)
+        let r = keep_in(PixelRect { x: layout_px(p.area.w.to_i64() - (w + p.px(16)).to_i64()), y: y.to_i32(), w, h: p.px(40) }, p.area)
+        p.card(r, HUD_SURFACE, HUD_BORDER, p.px(1), p.px(8))
+        p.solid(at_offset(r, p.px(10), p.px(12), p.px(3), p.px(16)), toast.accent_rgba8)
+        p.text(text, at_offset(r, p.px(22), 0, text_w, r.h), p.px(16), HUD_INK)
+        y += p.px(48)
+    }
+}
+
+// ---- shortcuts
+
+/// A heading has no chord.
+@derive(std.Eq, std.Show)
+priv struct HotkeyRow { priv chord: str = "", priv text: str }
+
+priv fn chord_text(chord: KeyChord) -> str {
+    let out = ""
+    let names: [(u8, str); 4] = [(MOD_SUPER, "Super+"), (MOD_CTRL, "Ctrl+"), (MOD_ALT, "Alt+"), (MOD_SHIFT, "Shift+")]
+    for (bit, name) in names { if (chord.mods.bits & bit) != 0 { out.push(name) } }
+    let key = match std.text.ascii_lower_str(chord.key) {
+        "slash" => "/",
+        "equal" => "=",
+        "minus" => "-",
+        "comma" => ",",
+        "period" => ".",
+        "bracketleft" => "[",
+        "bracketright" => "]",
+        "return" => "Enter",
+        _ => if chord.key.len() == 1 { std.text.ascii_upper_str(chord.key) } else { chord.key.clone() },
+    }
+    out.push(key)
+    out
+}
+
+/// What a bind does, with the argument that tells it from its neighbors.
+priv fn bind_text(action: BleedAction) -> str {
+    match action {
+        .Spawn { argv, .. } if !argv.is_empty() => return "Start ${argv[0]}",
+        .EnterSubmap { name } => return "Enter keymap $name",
+        .FocusWorkspace { index } => return "Show workspace $index",
+        .FocusWorkspaceNamed { name } => return "Show workspace $name",
+        .ToggleScratch { name } => return "Show or hide scratchpad $name",
+        .SwitchVt { vt } => return "Switch to VT $vt",
+        .Chain { actions } if !actions.is_empty() => {
+            let more = actions.len() - 1
+            return if more == 0 { bind_text(actions[0]) } else { "${bind_text(actions[0])} (+$more)" }
+        }
+        _ => (),
+    }
+    let text = action_spec(action).description
+    if text.ends_with(".") { text = text[0..text.len() - 1].clone() }
+    let dir: Option<Direction> = match action {
+        .FocusDirection { dir } | .MoveDirection { dir } | .FocusDirectionOrMonitor { dir } | .FocusDirectionOrWorkspace { dir } |
+        .MoveDirectionOrMonitor { dir } | .ConsumeOrExpel { dir } => .Some(dir),
+        _ => .None,
+    }
+    if dir is .Some(d) { "${direction_wire_name(d)}: $text" } else { text }
+}
+
+/// The live keymap by category, and after it what works in spite of any keymap.
+priv fn hotkey_rows(config: BleedConfig) -> Vec<HotkeyRow> {
+    let groups: [(str, str); 10] = [("session", "Session"), ("process", "Programs"), ("window", "Windows"), ("layout", "Layout"), ("view", "View"),
+        ("capture", "Capture"), ("history", "History"), ("input", "Input"), ("agent", "Agents"), ("composition", "Combined")]
+    let kinds = [action_spec(b.action).category.clone() for b in config.binds]
+    let rows: Vec<HotkeyRow> = []
+    for (category, heading) in groups {
+        if !kinds.contains(category) { continue }
+        rows.push(HotkeyRow { text: heading.clone() })
+        for i in 0..kinds.len() {
+            if kinds[i] == category { rows.push(HotkeyRow { chord: chord_text(config.binds[i].chord), text: bind_text(config.binds[i].action) }) }
+        }
+    }
+    rows.push(HotkeyRow { text: "Always" })
+    rows.push(HotkeyRow { chord: "Ctrl+Alt+Shift+Escape", text: "Leave any overlay or keymap" })
+    let free: Vec<u32> = []
+    for vt in 1u32..=12 { if !names_chord(config.binds, ModMask { bits: MOD_CTRL | MOD_ALT }, "F$vt") { free.push(vt) } }
+    if free.len() == 12 { rows.push(HotkeyRow { chord: "Ctrl+Alt+F1…F12", text: "Switch virtual terminal" }) }
+    else { for vt in free { rows.push(HotkeyRow { chord: "Ctrl+Alt+F$vt", text: "Switch to VT $vt" }) } }
+    rows
+}
+
+@derive(Copy)
+priv struct HotkeyGrid { priv columns: u32, priv rows: u32, priv panel: PixelRect, priv scroll_max: u32 }
+
+priv fn hotkey_grid(at: HudViewport, count: u64) -> HotkeyGrid {
+    let unit = hud_unit(at)
+    let column = hud_px(unit, 560)
+    let line = hud_px(unit, 24)
+    let columns = std.num.clamp(at.width.saturating_sub(hud_px(unit, 64)) / column, 1, 3)
+    let most = std.num.max(1, at.height.saturating_sub(hud_px(unit, 132)) / line)
+    let n = std.num.min(count, 100_000).to_u32()
+    let rows = std.num.clamp((n + columns - 1) / columns, 1, most)
+    let panel = center_in(PixelRect { x: 0, y: 0, w: at.width, h: at.height }, columns * column + hud_px(unit, 32), rows * line + hud_px(unit, 84))
+    HotkeyGrid { columns, rows, panel, scroll_max: n.saturating_sub(columns * rows) }
+}
+
+priv fn hotkey_scroll_limit(config: BleedConfig, at: HudViewport) -> u32 { hotkey_grid(at, hotkey_rows(config).len()).scroll_max }
+
+priv fn draw_hotkeys(mut p: HudPainter, at: HudViewport, config: BleedConfig, scroll: u32) {
+    let rows = hotkey_rows(config)
+    let g = hotkey_grid(at, rows.len())
+    let pad = p.px(16)
+    let line = p.px(24)
+    let room = g.panel.w - 2 * pad
+    let column = room / g.columns
+    p.solid(p.area, HUD_DIM)
+    p.hit(p.area, .DismissHotkeys)
+    p.card(g.panel, HUD_SURFACE, HUD_BORDER, p.px(1), p.px(12))
+    p.text("Keyboard shortcuts", at_offset(g.panel, pad, p.px(12), room, p.px(28)), p.px(20), HUD_INK)
+    let from = std.num.min(scroll, g.scroll_max)
+    let shown = std.num.min(rows.len(), (from + g.columns * g.rows).to_u64())
+    for i in from.to_u64()..shown {
+        let k = (i - from.to_u64()).to_u32()
+        let cell = at_offset(g.panel, pad + k / g.rows * column, p.px(48) + k % g.rows * line, column.saturating_sub(pad), line)
+        let row: view HotkeyRow = rows[i]
+        if row.chord.is_empty() { p.text(row.text, cell, p.px(16), HUD_INK); continue }
+        p.text(row.chord, PixelRect { w: p.px(200), ..cell }, p.px(14), HUD_INK)
+        p.text(row.text, at_offset(cell, p.px(208), 0, cell.w.saturating_sub(p.px(208)), line), p.px(14), HUD_MUTED)
+    }
+    let help = if g.scroll_max == 0 { "Esc closes" } else { "Up and Down scroll · Esc closes · ${from + 1} to $shown of ${rows.len()}" }
+    p.text(help, at_offset(g.panel, pad, g.panel.h.saturating_sub(p.px(32)), room, line), p.px(14), HUD_MUTED)
+}
+
+// ---- PNG
+
+/// Tight straight-alpha RGBA8. With a path the file appears there whole or not at all.
+pub struct ScreenshotEncodeJob {
+    pub id: u64
+    pub width: u32
+    pub height: u32
+    pub rgba: Vec<u8>
+    pub save_path: Option<str> = .None
+}
+
+/// A file that could not be written leaves the PNG for the clipboard and says why.
+pub struct ScreenshotEncodeDone {
+    pub id: u64
+    pub width: u32
+    pub height: u32
+    pub png: Option<Vec<u8>> = .None
+    pub saved_path: Option<str> = .None
+    pub error: Option<str> = .None
+}
+
+priv struct EncodeRequest { priv job: ScreenshotEncodeJob, priv event: i32 }
+
+priv linear struct EncodeReceiver {
+    priv jobs: std.sync.Channel<EncodeRequest>
+    priv done: std.sync.Sink<ScreenshotEncodeDone>
+}
+
+/// Compresses screenshots on a thread of its own, so the compositor never waits for one.
+pub linear struct ScreenshotWorker {
+    priv jobs: std.sync.Sink<EncodeRequest>
+    priv done: std.sync.Channel<ScreenshotEncodeDone>
+    priv worker: std.sys.Thread<()>
+    /// The eventfd of each job that is out, the oldest first.
+    priv events: Vec<i32> = []
+}
+
+/// A 4K frame has 33 MB. More than this many do not queue up.
+priv const ENCODE_QUEUE: u64 = 4
+
+priv fn save_png(path: str, png: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folder = std.path.parent(path) ?? ""
+    if !folder.is_empty() { std.sys.Fs.make_dir_all(folder)? }
+    std.sys.Fs.write(path, png)?
+}
+
+priv fn encode_job(move job: ScreenshotEncodeJob) -> ScreenshotEncodeDone needs { std.sys.Fs } {
+    let ScreenshotEncodeJob { id, width, height, rgba, save_path } = move job
+    let out = ScreenshotEncodeDone { id, width, height }
+    if width == 0 || height == 0 || rgba.len() != width.to_u64() * height.to_u64() * 4 {
+        out.error = .Some("the frame is not $width × $height RGBA8")
+        return out
+    }
+    let png = image.png_encode(image.Image { w: width, h: height, pixels: move rgba }) ?? []
+    if png.is_empty() {
+        out.error = .Some("PNG encoding failed")
+        return out
+    }
+    if save_path is .Some(path) {
+        if (try save_png(path, png)) is .Err(e) { out.error = .Some("cannot save $path: $e") } else { out.saved_path = .Some(path.clone()) }
+    }
+    out.png = .Some(move png)
+    out
+}
+
+priv fn encode_worker(move rx: EncodeReceiver) needs { std.sys.Fs, BleedHw } {
+    loop {
+        let next = rx.jobs.recv() ?? break
+        let EncodeRequest { job, event } = move next
+        let _ = rx.done.send(encode_job(move job))
+        BleedHw.eventfd_signal(event, 1)
+    }
+    let EncodeReceiver { jobs, done } = move rx
+    std.sync.Channel.release(move jobs)
+    std.sync.Sink.release(move done)
+}
+
+pub fn ScreenshotWorker.open() -> ScreenshotWorker needs { std.sys.Threads, std.sys.ProcSys, std.sys.Fs, BleedHw } fails { std.sys.IoError } {
+    let jobs = std.sync.Channel.new<EncodeRequest>(ENCODE_QUEUE)
+    // A bound here could hold the worker while close waits for it.
+    let done = std.sync.Channel.unbounded<ScreenshotEncodeDone>()
+    let tx = jobs.sink()
+    let rx = EncodeReceiver { jobs: move jobs, done: done.sink() }
+    // The thread inherits the mask. The signals of the session belong to the main thread.
+    let prior = std.sys.SigSet { words: [0; 16] }
+    let all = std.sys.SigSet { words: [std.u64.MAX; 16] }
+    let _ = std.sys.ProcSys.sigmask(std.sys.SIG_BLOCK, mut all, mut prior)
+    let spawned = std.sys.Thread.spawn(move rx, { move arg => encode_worker(move arg) })
+    let _ = std.sys.ProcSys.sigmask(std.sys.SIG_SETMASK, mut prior, mut all)
+    let worker = match move spawned {
+        .Ok(t) => move t,
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, error } = move e
+            let EncodeReceiver { jobs: queue, done: notify } = move arg
+            std.sync.Channel.release(move queue)
+            std.sync.Sink.release(move notify)
+            std.sync.Sink.release(move tx)
+            std.sync.Channel.release(move done)
+            fail error
+        }
+    }
+    ScreenshotWorker { jobs: move tx, done: move done, worker: move worker }
+}
+
+/// Never waits. Whether the worker took the job: it does not while its queue is full.
+pub fn ScreenshotWorker.submit(mut w: ScreenshotWorker, move job: ScreenshotEncodeJob) -> bool needs { BleedHw } {
+    let event = BleedHw.eventfd_new()
+    if event < 0 { return false }
+    if w.jobs.try_send(EncodeRequest { job, event }).is_err() {
+        BleedHw.fd_close(event)
+        return false
+    }
+    w.events.push(event)
+    true
+}
+
+/// Never waits. The next finished job, if there is one.
+pub fn ScreenshotWorker.try_recv(mut w: ScreenshotWorker) -> Option<ScreenshotEncodeDone> needs { BleedHw } {
+    // The signal comes after the result, and jobs end in the order they came in. A result whose
+    // signal is still on its way is left for the next call, or the worker could write to a closed fd.
+    let event = w.events.get_cloned(0) ?? return .None
+    if !BleedHw.fd_poll(event, 0) { return .None }
+    BleedHw.fd_close(event)
+    w.events.drop_front(1)
+    w.done.try_recv().ok()
+}
+
+/// The eventfds to poll. try_recv has something once the first one is readable.
+pub fn ScreenshotWorker.wake_fds(w: ScreenshotWorker) -> Vec<i32> { w.events.clone() }
+
+/// Finishes and saves what was taken, and joins the thread.
+pub fn ScreenshotWorker.close(move w: ScreenshotWorker) needs { BleedHw } {
+    let ScreenshotWorker { jobs, done, worker, events } = move w
+    jobs.close()
+    std.sys.Thread.join(move worker)
+    std.sync.Sink.release(move jobs)
+    std.sync.Channel.release(move done)
+    for event in events { BleedHw.fd_close(event) }
+}

@@ -201,8 +201,15 @@ priv fn super_bind(key: str, move action: BleedAction, shift: bool) -> KeybindEn
     KeybindEntry { chord: KeyChord { mods: ModMask { bits }, key: key.clone() }, action }
 }
 
+/// A held key opens an overlay one time. A toggle must not flicker.
+priv fn once(move bind: KeybindEntry) -> KeybindEntry {
+    bind.flags.repeat = false
+    bind
+}
+
 /// The default keymap is used only when [binds] is absent. An explicit empty
 /// table disables it; a partial user keymap never inherits surprise shortcuts.
+/// Only the emergency escape and the VT switches of KeyMachine outlive that.
 pub fn default_bleed_config() -> BleedConfig {
     BleedConfig { binds: [
         super_bind("Return", .Spawn { argv: ["foot"] }, false),
@@ -220,6 +227,14 @@ pub fn default_bleed_config() -> BleedConfig {
         super_bind("0", .ZoomReset, false),
         super_bind("Z", .LayoutUndo, false),
         super_bind("Z", .LayoutRedo, true),
+        KeybindEntry { chord: KeyChord { mods: ModMask { bits: MOD_ALT }, key: "Tab" }, action: .AltTabNext },
+        KeybindEntry { chord: KeyChord { mods: ModMask { bits: MOD_ALT | MOD_SHIFT }, key: "Tab" }, action: .AltTabPrev },
+        once(KeybindEntry { chord: KeyChord { mods: ModMask {}, key: "Print" }, action: .ScreenshotUi }),
+        once(super_bind("S", .ScreenshotUi, true)),
+        once(super_bind("Slash", .ToggleHotkeyOverlay, false)),
+        once(super_bind("F1", .ToggleHotkeyOverlay, false)),
+        once(super_bind("C", .OpenColorPicker, true)),
+        once(super_bind("E", .RequestExit, true)),
     ] }
 }
 
@@ -823,7 +838,7 @@ priv fn config_command(tag: str, value: toml.Value, path: str) -> BleedAction fa
             return .Spawn { world_id, argv }
         }
         let field = match command {
-            "stage-add" | "stage-remove" => "win_id",
+            "stage-add" | "stage-remove" | "kill-unresponsive" => "win_id",
             "freeze-world" | "thaw-world" => "world_id",
             "move-column-to-output" => "output_id",
             "switch-vt" => "vt",
@@ -847,6 +862,7 @@ priv fn config_command(tag: str, value: toml.Value, path: str) -> BleedAction fa
     match command {
         "stage-add" => .StageAdd { win_id: action_id(value,path)? },
         "stage-remove" => .StageRemove { win_id: action_id(value,path)? },
+        "kill-unresponsive" => .KillUnresponsive { win_id: .Some(action_id(value,path)?) },
         "freeze-world" | "thaw-world" => {
             let world_id = action_id(value,path)?
             if world_id < 2 { fail config_problem(path,"expected an Agent World") }
@@ -1025,6 +1041,7 @@ priv fn config_binds(value: toml.Value, path: str) -> Vec<KeybindEntry> fails { 
         if (binds.any { b => b.chord.mods == chord.mods && std.text.eq_ignore_ascii_case(b.chord.key, chord.key) }) {
             fail config_problem(p, "duplicate key chord")
         }
+        if is_emergency_escape(chord.mods, chord.key) { fail config_problem(p, "this chord is the emergency escape and takes no bind") }
         let bind = config_bind(move chord, e.value, p)?
         if path != "binds" && bind.chord.mods.bits == 0 && std.text.eq_ignore_ascii_case(bind.chord.key, "Escape") {
             if !(bind.action is .ExitSubmap) { fail config_problem(p, "plain Escape is reserved for exit-submap") }
@@ -1112,6 +1129,8 @@ priv fn validate_submap_refs(action: BleedAction, maps: Vec<SubmapConfig>, path:
 /// A bind key can be MouseLeft, MouseRight, MouseMiddle or WheelUp, WheelDown,
 /// WheelLeft, WheelRight. submap_universal = true keeps a bind of [binds] alive
 /// inside every submap that has none of its own for the chord.
+/// Ctrl+Alt+Shift+Escape always leaves the submap and takes no bind. Ctrl+Alt+F1 to
+/// F12 switch the VT unless [binds] or the active submap gives the chord a meaning.
 /// Spawn strings split on whitespace, never via a shell. Use an argv array for
 /// exact argument boundaries. An omitted gesture direction is a wildcard.
 pub fn parse_bleed_config(toml_text: str) -> BleedConfig fails { ConfigError } {

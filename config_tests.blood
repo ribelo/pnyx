@@ -6,7 +6,7 @@ test "human defaults only apply when the binds table is absent" {
     assert cfg.agents.default_policy == .Allow
     assert cfg.agents.policy_table.human_clipboard == .Ask
     assert cfg.fullscreen_float_policy == .KeepPinned
-    assert cfg.binds.len() == 15
+    assert cfg.binds.len() == 23
     assert cfg.binds[0].chord.key == "Return"
     assert cfg.binds[0].action is .Spawn { argv, .. } && argv == ["foot"]
     assert cfg.binds[1].action is .CloseWindow
@@ -23,6 +23,47 @@ test "human defaults only apply when the binds table is absent" {
     assert cfg.binds[11].action is .ZoomOut
     assert cfg.binds[12].action is .ZoomReset
     assert parse_bleed_config("[binds]")?.binds.is_empty()
+}
+
+test "a first boot without configuration has the switcher, screenshots, help, the picker and the way out" {
+    let keys: [(u8, str, BleedAction); 8] = [(MOD_ALT, "Tab", .AltTabNext), (MOD_ALT | MOD_SHIFT, "Tab", .AltTabPrev), (0, "Print", .ScreenshotUi),
+        (MOD_SUPER | MOD_SHIFT, "S", .ScreenshotUi), (MOD_SUPER, "slash", .ToggleHotkeyOverlay), (MOD_SUPER, "F1", .ToggleHotkeyOverlay),
+        (MOD_SUPER | MOD_SHIFT, "C", .OpenColorPicker), (MOD_SUPER | MOD_SHIFT, "E", .RequestExit)]
+    let cfg = parse_bleed_config("")?
+    let bare = parse_bleed_config("[binds]")?
+    for (bits, key, action) in keys {
+        let engine = KeyMachine.new()
+        assert engine.on_key(cfg, ModMask { bits }, key, .Press) is .Consumed { actions, .. } && actions == [action.clone()]
+        // Only the switcher goes on while the key is held.
+        assert (engine.on_key(cfg, ModMask { bits }, key, .Repeat) is .Consumed { .. }) == (key == "Tab")
+        let empty = KeyMachine.new()
+        assert empty.on_key(bare, ModMask { bits }, key, .Press) is .PassToClient
+    }
+    for i in 0..cfg.binds.len() {
+        for j in 0..i { assert cfg.binds[i].chord.mods != cfg.binds[j].chord.mods || !std.text.eq_ignore_ascii_case(cfg.binds[i].chord.key, cfg.binds[j].chord.key) }
+    }
+}
+
+test "M17 HUD actions parse from binds, and only the kill takes an argument" {
+    let binds = parse_bleed_config("""
+        [binds]
+        A = 'screenshot-ui'
+        B = 'screenshot_output'
+        C = 'screenshot-window'
+        D = ['alt-tab-next', 'alt-tab-prev']
+        E = 'toggle-hotkey-overlay'
+        F = 'open-color-picker'
+        G = 'request-exit'
+        H = 'kill-unresponsive'
+        I = 'kill-unresponsive 7'
+        J = { kill_unresponsive = { win_id = 7 } }
+        """)?.binds
+    let expected: Vec<BleedAction> = [.ScreenshotUi, .ScreenshotOutput, .ScreenshotWindow, .Chain { actions: [.AltTabNext, .AltTabPrev] }, .ToggleHotkeyOverlay,
+        .OpenColorPicker, .RequestExit, .KillUnresponsive {}, .KillUnresponsive { win_id: .Some(7) }, .KillUnresponsive { win_id: .Some(7) }]
+    assert [b.action.clone() for b in binds] == expected
+    for bad in ["kill-unresponsive = 0", "kill-unresponsive = { world_id = 7 }", "request-exit = 1", "screenshot-ui = 'region'"] {
+        assert (try parse_bleed_config("[binds]\nX = { $bad }")).is_err()
+    }
 }
 
 test "TOML maps to ordered rules, per-output settings, input and named modes" {
