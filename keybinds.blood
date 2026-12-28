@@ -48,6 +48,7 @@ priv struct DeferredBind {
 
 pub struct KeyMachine {
     pub now_ms: u64 = 0
+    /// The surface with the keyboard asks for the shortcuts. `inhibits` says whether it gets them.
     pub inhibited: bool = false
     priv trigger: BindTrigger = .Key
     priv held_signals: Vec<(str, str)> = []
@@ -66,8 +67,42 @@ pub struct KeyMachine {
     priv repeating: Option<KeyChord> = .None
     /// An overlay of the HUD is open. Of the keymap only what is bound for a locked screen gets past it.
     pub overlay: bool = false
+    /// The compositor runs in a window of another one, where Mod is mod_key_nested.
+    pub nested: bool = false
+    /// Windows whose claim on the shortcuts the Human switched off, the last one at the end.
+    priv released: Vec<WinId> = []
     /// The emergency escape was pressed. Whoever closes overlays and grabs clears it.
     pub emergency_escape: bool = false
+}
+
+/// The modifier that [input] makes of Mod.
+priv fn logical_mod(config: BleedConfig, nested: bool) -> u8 {
+    mod_bit(if nested { config.input.mod_key_nested } else { config.input.mod_key }) ?? MOD_SUPER
+}
+
+/// The modifiers that are down when a chord is pressed.
+priv fn chord_mods(chord: KeyChord, logical: u8) -> ModMask {
+    if (chord.mods.bits & MOD_LOGICAL) == 0 { return chord.mods }
+    ModMask { bits: (chord.mods.bits - MOD_LOGICAL) | logical }
+}
+
+/// Whether the surface with the keyboard keeps the shortcuts that allow it.
+pub fn KeyMachine.inhibits(engine: KeyMachine) -> bool {
+    engine.inhibited && !(engine.forwarded_to is .Some(id) && engine.released.contains(id))
+}
+
+/// Takes the shortcuts back from the surface with the keyboard, or gives them to it again. The choice
+/// stays with its window. Does nothing for one that never asked for them.
+pub fn KeyMachine.toggle_inhibiting(mut engine: KeyMachine) {
+    let .Some(id) = engine.forwarded_to else { engine.inhibited = false; return }
+    if engine.released.contains(id) {
+        engine.released.retain { w => w != id }
+        engine.inhibited = true
+    } else if engine.inhibited {
+        if engine.released.len() >= 64 { engine.released.drop_front(1) }
+        engine.released.push(id)
+        engine.inhibited = false
+    }
 }
 
 /// Ctrl+Alt+Shift+Escape leaves any submap whatever is configured, locked or inhibited.
@@ -196,6 +231,7 @@ priv fn consume_bind(mut engine: KeyMachine, config: BleedConfig, key: str, acti
                 entered_submap = .None
                 engine.active_submap = .None
             },
+            .ToggleKeyboardShortcutsInhibit => engine.toggle_inhibiting(),
             _ => {},
         }
     }
@@ -204,33 +240,34 @@ priv fn consume_bind(mut engine: KeyMachine, config: BleedConfig, key: str, acti
 
 /// The first bind for the chord. A keysym never holds a space, so the parts of
 /// an id cannot run into each other.
-priv fn find_bind(binds: Vec<KeybindEntry>, trigger: BindTrigger, mods: ModMask, key: str, universal: bool) -> Option<u64> {
-    binds.find_index { b => b.trigger == trigger && b.chord.mods == mods && (b.flags.submap_universal || !universal) &&
+priv fn find_bind(binds: Vec<KeybindEntry>, trigger: BindTrigger, mods: ModMask, key: str, universal: bool, logical: u8) -> Option<u64> {
+    binds.find_index { b => b.trigger == trigger && chord_mods(b.chord, logical) == mods && (b.flags.submap_universal || !universal) &&
         (b.flags.catchall || std.text.eq_ignore_ascii_case(b.chord.key, key)) }
 }
 
 /// A bind that names the very chord. A catchall names none.
-priv fn names_chord(binds: Vec<KeybindEntry>, mods: ModMask, key: str) -> bool {
-    binds.any { b => b.trigger == .Key && b.chord.mods == mods && !b.flags.catchall && std.text.eq_ignore_ascii_case(b.chord.key, key) }
+priv fn names_chord(binds: Vec<KeybindEntry>, mods: ModMask, key: str, logical: u8) -> bool {
+    binds.any { b => b.trigger == .Key && chord_mods(b.chord, logical) == mods && !b.flags.catchall && std.text.eq_ignore_ascii_case(b.chord.key, key) }
 }
 
 /// The bind that a key means: one of the submap or a submap_universal one of [binds], and without a submap any of [binds].
-priv fn bind_in_force(config: BleedConfig, submap: Option<str>, mods: ModMask, key: str) -> Option<KeybindEntry> {
+priv fn bind_in_force(config: BleedConfig, submap: Option<str>, mods: ModMask, key: str, nested: bool) -> Option<KeybindEntry> {
+    let logical = logical_mod(config, nested)
     let map: Option<u64> = if submap is .Some(name) { config.submaps.find_index { m => m.name == name } } else { .None }
-    if map is .Some(i) && find_bind(config.submaps[i].binds, .Key, mods, key, false) is .Some(k) { return .Some(config.submaps[i].binds[k].clone()) }
-    let i = find_bind(config.binds, .Key, mods, key, map.is_some()) ?? return .None
+    if map is .Some(i) && find_bind(config.submaps[i].binds, .Key, mods, key, false, logical) is .Some(k) { return .Some(config.submaps[i].binds[k].clone()) }
+    let i = find_bind(config.binds, .Key, mods, key, map.is_some(), logical) ?? return .None
     .Some(config.binds[i].clone())
 }
 
 /// Whether the seat keeps the bind from running, whatever its cooldown.
 priv fn is_barred(engine: KeyMachine, flags: BindFlags) -> bool {
-    (engine.locked || engine.overlay) && !flags.allow_when_locked || engine.inhibited && flags.allow_inhibiting
+    (engine.locked || engine.overlay) && !flags.allow_when_locked || engine.inhibits() && flags.allow_inhibiting
 }
 
 /// Whether a bind that names the chord itself would run now. One that only cools down still owns its chord.
 priv fn chord_taken(engine: KeyMachine, config: BleedConfig, mods: ModMask, key: str) -> bool {
     let submap: Option<str> = if engine.locked { .None } else { engine.active_submap }
-    bind_in_force(config, submap, mods, key) is .Some(b) && !b.flags.catchall && !is_barred(engine, b.flags)
+    bind_in_force(config, submap, mods, key, engine.nested) is .Some(b) && !b.flags.catchall && !is_barred(engine, b.flags)
 }
 
 priv fn bind_id(entry: KeybindEntry, submap: str) -> str {
@@ -268,7 +305,7 @@ priv fn press_bind(mut engine: KeyMachine, config: BleedConfig, entry: KeybindEn
     if flags.cooldown_ms != 0 { engine.last_fire.insert(move id, engine.now_ms) }
     // Only keys repeat. A click leaves the timer of a held key alone.
     if phase == .Press && flags.repeat && engine.trigger == .Key {
-        engine.repeating = .Some(KeyChord { mods: entry.chord.mods, key: key.clone() })
+        engine.repeating = .Some(KeyChord { mods: chord_mods(entry.chord, logical_mod(config, engine.nested)), key: key.clone() })
     }
     let result = consume_bind(mut engine, config, key, entry.action)
     if flags.non_consuming {
@@ -283,7 +320,7 @@ priv fn press_bind(mut engine: KeyMachine, config: BleedConfig, entry: KeybindEn
 /// shortcuts, or a twin of the bind fired, while the key was down.
 priv fn release_deferred(mut engine: KeyMachine, config: BleedConfig, bind: DeferredBind, key: str) -> KeyMatchOutcome {
     let result = KeyMatchOutcome.SwallowedRelease
-    if !(engine.inhibited && bind.allow_inhibiting) && !cooling(engine, bind.id, bind.cooldown_ms) {
+    if !(engine.inhibits() && bind.allow_inhibiting) && !cooling(engine, bind.id, bind.cooldown_ms) {
         if bind.cooldown_ms != 0 { engine.last_fire.insert(bind.id.clone(), engine.now_ms) }
         result = consume_bind(mut engine, config, key, bind.action)
     }
@@ -341,6 +378,7 @@ pub fn KeyMachine.on_trigger(mut engine: KeyMachine, config: BleedConfig, trigge
 
 priv fn match_trigger(mut engine: KeyMachine, config: BleedConfig, mods: ModMask, key: str, phase: KeyPhase) -> KeyMatchOutcome {
     let trigger = engine.trigger
+    let logical = logical_mod(config, engine.nested)
     let held = is_held(engine.swallowed_keys, trigger, key)
     if phase == .Release {
         if trigger == .Key && engine.repeating is .Some(chord) && std.text.eq_ignore_ascii_case(chord.key, key) { engine.repeating = .None }
@@ -376,10 +414,10 @@ priv fn match_trigger(mut engine: KeyMachine, config: BleedConfig, mods: ModMask
             if trigger == .Key && mods.bits == 0 && std.text.eq_ignore_ascii_case(key, "Escape") {
                 return consume_bind(mut engine, config, key, .ExitSubmap)
             }
-            if find_bind(m.binds, trigger, mods, key, false) is .Some(i) {
+            if find_bind(m.binds, trigger, mods, key, false, logical) is .Some(i) {
                 return press_bind(mut engine, config, m.binds[i], m.name, key, phase)
             }
-            if find_bind(config.binds, trigger, mods, key, true) is .Some(i) {
+            if find_bind(config.binds, trigger, mods, key, true, logical) is .Some(i) {
                 return press_bind(mut engine, config, config.binds[i], "", key, phase)
             }
             return if phase == .Repeat { .SwallowedRelease } else { .PassToClient }
@@ -389,7 +427,7 @@ priv fn match_trigger(mut engine: KeyMachine, config: BleedConfig, mods: ModMask
         engine.repeating = .None
         if phase == .Repeat { return .SwallowedRelease }
     }
-    if find_bind(config.binds, trigger, mods, key, false) is .Some(i) {
+    if find_bind(config.binds, trigger, mods, key, false, logical) is .Some(i) {
         return press_bind(mut engine, config, config.binds[i], "", key, phase)
     }
     if phase == .Repeat { .SwallowedRelease } else { .PassToClient }

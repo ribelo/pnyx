@@ -281,3 +281,86 @@ test "live files: a linked configuration keeps its neighbours, and links do not 
         assert (try load_config_bundle("$dir/none.toml")) is .Err(e) && e.message == "no such file"
     }
 }
+
+test "M26 included files share the desktop sections key by key, and startup programs add up" {
+    let c = load_tree([
+        ("/c/main.toml", """
+            include = ['base.toml']
+            spawn_at_startup = [['bar', '--top']]
+            spawn_sh_at_startup = ['echo own']
+            screenshot_path = '~/own-%H.png'
+            [layout]
+            struts = { right = 4 }
+            tab_indicator = { width = 9 }
+            default_column_width = { fixed = 640 }
+            [overview]
+            workspace_shadow = { spread = 9 }
+            [cursor]
+            hide_when_typing = true
+            [hotkey_overlay]
+            hide_not_bound = true
+            [environment]
+            A = 'own'
+            C = 'c'
+            [input]
+            warp_mouse_mode = 'off'
+            [[output]]
+            description = 'ACME Corp A27 1'
+            mode = '1920x1080'
+            [[output]]
+            make = 'Other'
+            """),
+        ("/c/base.toml", """
+            prefer_no_csd = true
+            spawn_at_startup = ['agent']
+            spawn_sh_at_startup = ['echo base']
+            screenshot_path = '~/base.png'
+            [layout]
+            gaps = 3
+            struts = { left = 2, right = 2 }
+            tab_indicator = { gap = 1, width = 1 }
+            default_column_width = { proportion = 0.5 }
+            [overview]
+            zoom = 0.4
+            workspace_shadow = { softness = 7, spread = 1 }
+            [cursor]
+            xcursor_theme = 'Adwaita'
+            [hotkey_overlay]
+            skip_at_startup = true
+            [environment]
+            A = 'base'
+            B = 'b'
+            [input]
+            warp_mouse_to_focus = true
+            mod_key = 'Alt'
+            [[output]]
+            description = 'Acme Corp A27 1'
+            mode = '3840x2160@60'
+            width = 2560
+            height = 1440
+            scale = 1.5
+            """),
+    ])?.config
+    assert c.prefer_no_csd && c.screenshot_path == .Some("~/own-%H.png") && c.spawn_at_startup == [["agent"], ["bar", "--top"]] && c.spawn_sh_at_startup == ["echo base", "echo own"]
+    assert c.layout.gaps == 3 && c.layout.struts == StrutsConfig { left: 2, right: 4 } && c.layout.tab_indicator.gap == 1 && c.layout.tab_indicator.width == 9
+    assert c.layout.default_column_width == .Some(.FixedPx { px: 640 })
+    assert c.overview.zoom == 0.4 && c.overview.workspace_shadow == .Some(ShadowConfig { softness: 7, spread: 9 })
+    assert c.cursor == CursorConfig { xcursor_theme: .Some("Adwaita"), hide_when_typing: true } && c.hotkey_overlay == HotkeyOverlayConfig { skip_at_startup: true, hide_not_bound: true }
+    assert c.environment.len() == 3 && c.environment.lookup("A") == .Some("own") && c.environment.lookup("B") == .Some("b")
+    assert c.input.warp_mouse_mode == .Off && !c.input.warp_mouse_to_focus && c.input.mod_key == "Alt"
+    // A mode replaces the size that a file before it gave, whichever way that was written.
+    assert c.outputs.len() == 2 && c.outputs[0].width == .Some(1920) && c.outputs[0].height == .Some(1080) && c.outputs[0].refresh_mhz.is_none() && c.outputs[0].scale_x120 == .Some(180)
+    assert c.outputs[1].make == .Some("Other")
+}
+
+test "M26 which chords are one depends on the Mod that any of the files names" {
+    let base = "[binds]\n'Mod+Q' = 'focus-next'"
+    let same = load_tree([("/c/main.toml", "include = ['b.toml']\nbinds.'Super+q' = 'close-window'"), ("/c/b.toml", base.clone())])?.config
+    assert same.binds.len() == 1 && same.binds[0].action is .CloseWindow
+    let apart = load_tree([("/c/main.toml", "include = ['b.toml']\nbinds.'Super+q' = 'close-window'\ninput.mod_key = 'Alt'"), ("/c/b.toml", base.clone())])?.config
+    assert apart.binds.len() == 2
+    let moved = load_tree([("/c/main.toml", "include = ['b.toml']\nbinds.'Alt+q' = 'close-window'\ninput.mod_key = 'Alt'"), ("/c/b.toml", base.clone())])?.config
+    assert moved.binds.len() == 1 && moved.binds[0].action is .CloseWindow
+    let twice = tree_error([("/c/main.toml", "include = ['b.toml']"), ("/c/b.toml", "$base\n'Super+q' = 'close-window'")])
+    assert twice.path == "/c/b.toml: binds.Super+q" && twice.message == "duplicate key chord"
+}

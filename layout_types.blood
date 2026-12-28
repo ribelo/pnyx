@@ -32,6 +32,48 @@ pub enum ColumnWidthSpec {
     FixedPx { px: i32 }
 }
 
+/// Room kept free at the edges of an output, in its pixels. Only tiled windows leave it.
+@derive(Copy, std.Eq, std.Show)
+pub struct StrutsConfig {
+    pub left: u32 = 0
+    pub right: u32 = 0
+    pub top: u32 = 0
+    pub bottom: u32 = 0
+}
+
+/// Whether a new column shows its windows as a stack or as tabs.
+@derive(Copy, std.Eq, std.Show)
+pub enum ColumnDisplayMode { Normal, Tabbed }
+
+/// When the focused column goes to the middle of the screen. OnOverflow centers one that
+/// was not wholly in view and has no room beside the column that the focus came from.
+@derive(Copy, std.Eq, std.Show)
+pub enum CenterMode { Never, Always, OnOverflow }
+
+@derive(Copy, std.Eq, std.Show)
+pub struct ShadowConfig {
+    pub enabled: bool = true
+    pub offset_x: i32 = 0
+    pub offset_y: i32 = 6
+    pub softness: u32 = 24
+    pub spread: i32 = 2
+    pub color: u32 = 0x00000066
+    /// Without focus. None is `color` as well.
+    pub inactive_color: Option<u32> = .None
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum FloatAnchor { TopLeft, TopRight, BottomLeft, BottomRight, Center }
+
+/// Where a floating window opens. x and y lead from the named corner into the output,
+/// and from Center to the right and down.
+@derive(Copy, std.Eq, std.Show)
+pub struct FloatingPosition {
+    pub relative_to: FloatAnchor = .TopLeft
+    pub x: i32 = 0
+    pub y: i32 = 0
+}
+
 @derive(Copy, std.Eq, std.Show)
 pub struct PixelRect {
     pub x: i32
@@ -100,7 +142,12 @@ pub fn WindowPredicate.matches(p: WindowPredicate, info: WindowMatchInfo) -> boo
 pub struct WindowRule {
     pub matcher: WindowPredicate
     pub default_width: Option<ColumnWidthSpec> = .None
+    /// The height a window opens with, in pixels.
     pub default_height: Option<u32> = .None
+    /// The same, also as a share of the output. The later of the two counts.
+    pub default_window_height: Option<ColumnWidthSpec> = .None
+    /// The place of a floating window by its corner. The later of this and the next two counts.
+    pub default_floating_position: Option<FloatingPosition> = .None
     pub default_float_x: Option<i32> = .None
     pub default_float_y: Option<i32> = .None
     pub open_floating: Option<bool> = .None
@@ -112,23 +159,49 @@ pub struct WindowRule {
     pub floating: bool = false
     pub pinned: bool = false
     pub block_out: Vec<BlockOut> = []
+    pub shadow: Option<ShadowConfig> = .None
+    pub border_active_color: Option<u32> = .None
+    pub border_inactive_color: Option<u32> = .None
+    pub tab_active_color: Option<u32> = .None
+    pub tab_inactive_color: Option<u32> = .None
+    pub corner_radius_px: Option<f32> = .None
+    pub clip_to_geometry: Option<bool> = .None
+    pub draw_border_with_background: Option<bool> = .None
+}
+
+/// How the matching rules want a window drawn. None leaves it to the configuration.
+@derive(std.Eq, std.Show)
+priv struct WindowLook {
+    priv shadow: Option<ShadowConfig> = .None
+    priv border_active_color: Option<u32> = .None
+    priv border_inactive_color: Option<u32> = .None
+    priv tab_active_color: Option<u32> = .None
+    priv tab_inactive_color: Option<u32> = .None
+    priv corner_radius_px: Option<f32> = .None
+    priv clip_to_geometry: Option<bool> = .None
+    priv draw_border_with_background: Option<bool> = .None
 }
 
 /// A tag that an action set or took away. No rule changes it after that.
 @derive(std.Eq, std.Show)
 priv struct TagPin { priv name: str, priv on: bool }
 
-/// What the matching rules say together. The tags and the first three fields hold
+/// What the matching rules say together. The tags, the look and the first three fields hold
 /// for as long as the rules match, the others only for the moment the window maps.
 priv struct RuleOutcome {
     priv tags: Vec<str> = []
     priv floating: bool = false
     priv pinned: bool = false
     priv blocked: Vec<BlockOut> = []
+    priv look: WindowLook = WindowLook {}
     priv open_floating: Option<bool> = .None
     priv open_focused: Option<bool> = .None
     priv width: Option<ColumnWidthSpec> = .None
+    /// `window_height` where that is a number of pixels.
     priv height: Option<u32> = .None
+    priv window_height: Option<ColumnWidthSpec> = .None
+    /// Present only where it is not simply x and y.
+    priv position: Option<FloatingPosition> = .None
     priv x: Option<i32> = .None
     priv y: Option<i32> = .None
     priv to_output: Option<OutputId> = .None
@@ -158,9 +231,30 @@ priv fn rule_outcome(rules: [WindowRule], info: WindowMatchInfo) -> RuleOutcome 
         if rule.open_floating.is_some() { out.open_floating = rule.open_floating }
         if rule.open_focused.is_some() { out.open_focused = rule.open_focused }
         if rule.default_width.is_some() { out.width = rule.default_width }
-        if rule.default_height.is_some() { out.height = rule.default_height }
-        if rule.default_float_x.is_some() { out.x = rule.default_float_x }
-        if rule.default_float_y.is_some() { out.y = rule.default_float_y }
+        if rule.default_height is .Some(px) {
+            out.height = .Some(px)
+            out.window_height = .Some(.FixedPx { px: layout_px(px.to_i64()) })
+        }
+        if rule.default_window_height is .Some(spec) {
+            out.window_height = .Some(spec)
+            out.height = if spec is .FixedPx { px } { .Some(std.num.max(px, 1).to_u32()) } else { .None }
+        }
+        if rule.default_floating_position is .Some(place) {
+            let plain = place.relative_to == .TopLeft
+            out.position = if plain { .None } else { .Some(place) }
+            out.x = if plain { .Some(place.x) } else { .None }
+            out.y = if plain { .Some(place.y) } else { .None }
+        }
+        if rule.default_float_x.is_some() { out.x = rule.default_float_x; out.position = .None }
+        if rule.default_float_y.is_some() { out.y = rule.default_float_y; out.position = .None }
+        if rule.shadow.is_some() { out.look.shadow = rule.shadow }
+        if rule.border_active_color.is_some() { out.look.border_active_color = rule.border_active_color }
+        if rule.border_inactive_color.is_some() { out.look.border_inactive_color = rule.border_inactive_color }
+        if rule.tab_active_color.is_some() { out.look.tab_active_color = rule.tab_active_color }
+        if rule.tab_inactive_color.is_some() { out.look.tab_inactive_color = rule.tab_inactive_color }
+        if rule.corner_radius_px.is_some() { out.look.corner_radius_px = rule.corner_radius_px }
+        if rule.clip_to_geometry.is_some() { out.look.clip_to_geometry = rule.clip_to_geometry }
+        if rule.draw_border_with_background.is_some() { out.look.draw_border_with_background = rule.draw_border_with_background }
         if rule.target_output.is_some() { out.to_output = rule.target_output }
         if rule.target_workspace.is_some() { out.to_workspace = rule.target_workspace }
     }
@@ -208,6 +302,9 @@ pub struct Tile {
     pub restore_width: Option<ColumnWidthSpec> = .None
     /// Its share of a stacked column. Tiles without one split what is left.
     pub height: Option<ColumnWidthSpec> = .None
+    /// It covers the output, without gaps and struts, while it is the window that its column
+    /// shows. Unlike a fullscreen one it keeps its slot, and its client is not told.
+    pub to_edges: bool = false
     /// The client is told that it is fullscreen and stays in its slot.
     pub windowed_fullscreen: bool = false
     pub block_out: Vec<BlockOut> = []

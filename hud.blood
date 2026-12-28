@@ -224,6 +224,8 @@ pub struct HudState {
     pub anr: AnrTracker = AnrTracker {}
     pub toasts: Vec<HudToast> = []
     pub hint: FirstBootHint = FirstBootHint {}
+    /// As in KeyMachine: it decides what Mod is.
+    pub nested: bool = false
     priv locked: bool = false
     priv dragging: bool = false
     /// Buttons whose press an overlay took. As long as it is open it takes their release too.
@@ -376,8 +378,8 @@ priv fn color_rgb(rgba8: u32) -> str { "rgb(${rgba8 >> 24}, ${rgba8 >> 16 & 255}
 @derive(Copy, std.Eq)
 priv enum HudNav { Next, Prev, Up, Down, Left, Right, Confirm, Cancel, Pick(u32) }
 
-priv fn same_chord(b: KeybindEntry, mods: ModMask, key: str) -> bool {
-    b.trigger == .Key && b.chord.mods == mods && std.text.eq_ignore_ascii_case(b.chord.key, key)
+priv fn same_chord(b: KeybindEntry, mods: ModMask, key: str, logical: u8) -> bool {
+    b.trigger == .Key && chord_mods(b.chord, logical) == mods && std.text.eq_ignore_ascii_case(b.chord.key, key)
 }
 
 /// The chord that opened an overlay also drives or closes it, whatever the keymap calls it.
@@ -424,12 +426,12 @@ pub fn hud_key_action(mut hud: HudState, config: BleedConfig, at: HudViewport, m
     }
     let nav = key_nav(mods, key)
     let bound: Option<HudNav> = .None
-    if bind_in_force(config, submap, mods, key) is .Some(b) && !b.flags.catchall {
+    if bind_in_force(config, submap, mods, key, hud.nested) is .Some(b) && !b.flags.catchall {
         if b.flags.allow_when_locked { return HudReply { redraw: hinted } }
         bound = bound_nav(hud.mode, b.action)
     }
     // An overlay that [binds] opened stays theirs to close, also once a submap is on.
-    if bound.is_none() && config.binds.find_index({ b => same_chord(b, mods, key) }) is .Some(i) { bound = bound_nav(hud.mode, config.binds[i].action) }
+    if bound.is_none() && config.binds.find_index({ b => same_chord(b, mods, key, logical_mod(config, hud.nested)) }) is .Some(i) { bound = bound_nav(hud.mode, config.binds[i].action) }
     // Any other bind of the chord cannot run now, so it does not keep the VT switch from it.
     if bound.is_some() { nav = bound } else if emergency_vt(mods, key).is_some() { return HudReply { redraw: hinted } }
     let reply = HudReply {}
@@ -486,7 +488,7 @@ priv fn hud_nav(mut hud: HudState, config: BleedConfig, at: HudViewport, nav: Hu
             return hud_apply(mut hud, .ScreenshotMode { kind: kinds[next] }, at.now_ns)
         }
         .HotkeyOverlay { scroll } => {
-            let limit = hotkey_scroll_limit(config, at)
+            let limit = hotkey_scroll_limit(config, at, hud.nested)
             let from = std.num.min(scroll, limit)
             let to = match nav {
                 .Down | .Right | .Next => std.num.min(from + 1, limit),
@@ -898,7 +900,7 @@ pub fn build_hud_overlay(hud: HudState, config: BleedConfig, at: HudViewport, mu
             }
             draw_screenshot(mut p, kind, chosen)
         }
-        .HotkeyOverlay { scroll } if at.focused => draw_hotkeys(mut p, at, config, scroll),
+        .HotkeyOverlay { scroll } if at.focused => draw_hotkeys(mut p, at, config, scroll, hud.nested),
         .ColorPicker { output_id, x, y, rgba8, loupe_rgba, loupe_size } if output_id == at.output =>
             draw_picker(mut p, x, y, rgba8, loupe_rgba, loupe_size),
         .ExitConfirm { window_count, selected_exit } if at.focused => draw_exit(mut p, window_count, selected_exit),
@@ -1139,10 +1141,11 @@ priv fn draw_toasts(mut p: HudPainter, toasts: Vec<HudToast>, now_ns: u64) {
 @derive(std.Eq, std.Show)
 priv struct HotkeyRow { priv chord: str = "", priv text: str }
 
-priv fn chord_text(chord: KeyChord) -> str {
+priv fn chord_text(chord: KeyChord, logical: u8) -> str {
     let out = ""
     let names: [(u8, str); 4] = [(MOD_SUPER, "Super+"), (MOD_CTRL, "Ctrl+"), (MOD_ALT, "Alt+"), (MOD_SHIFT, "Shift+")]
-    for (bit, name) in names { if (chord.mods.bits & bit) != 0 { out.push(name) } }
+    let mods = chord_mods(chord, logical)
+    for (bit, name) in names { if (mods.bits & bit) != 0 { out.push(name) } }
     let key = match std.text.ascii_lower_str(chord.key) {
         "slash" => "/",
         "equal" => "=",
@@ -1165,6 +1168,7 @@ priv fn bind_text(action: BleedAction) -> str {
         .EnterSubmap { name } => return "Enter keymap $name",
         .FocusWorkspace { index } => return "Show workspace $index",
         .FocusWorkspaceNamed { name } => return "Show workspace $name",
+        .MoveColumnToWorkspace { index } => return "Take this column to workspace $index",
         .ToggleScratch { name } => return "Show or hide scratchpad $name",
         .SwitchVt { vt } => return "Switch to VT $vt",
         .Chain { actions } if !actions.is_empty() => {
@@ -1177,29 +1181,47 @@ priv fn bind_text(action: BleedAction) -> str {
     if text.ends_with(".") { text = text[0..text.len() - 1].clone() }
     let dir: Option<Direction> = match action {
         .FocusDirection { dir } | .MoveDirection { dir } | .FocusDirectionOrMonitor { dir } | .FocusDirectionOrWorkspace { dir } |
-        .MoveDirectionOrMonitor { dir } | .ConsumeOrExpel { dir } => .Some(dir),
+        .MoveDirectionOrMonitor { dir } | .ConsumeOrExpel { dir } | .MoveColumn { dir } | .FocusMonitor { dir } | .MoveColumnToMonitor { dir } |
+        .MoveWorkspaceToMonitor { dir } | .MoveWindowOrWorkspace { dir } => .Some(dir),
         _ => .None,
     }
     if dir is .Some(d) { "${direction_wire_name(d)}: $text" } else { text }
 }
 
-/// The live keymap by category, and after it what works in spite of any keymap.
-priv fn hotkey_rows(config: BleedConfig) -> Vec<HotkeyRow> {
+/// What anyone may look for in the list, bound or not.
+priv fn essential_actions() -> Vec<BleedAction> {
+    [.ToggleHotkeyOverlay, .CloseWindow, .ToggleOverview, .ToggleFullscreen, .MaximizeColumn, .ToggleFloating,
+        .SwitchFocusBetweenFloatingAndTiling, .ScreenshotUi, .RequestExit]
+}
+
+/// The live keymap by category without what hides from the list, then the essentials that no bind has
+/// unless hide_not_bound, and what works in spite of any keymap.
+priv fn hotkey_rows(config: BleedConfig, nested: bool) -> Vec<HotkeyRow> {
     let groups: [(str, str); 10] = [("session", "Session"), ("process", "Programs"), ("window", "Windows"), ("layout", "Layout"), ("view", "View"),
         ("capture", "Capture"), ("history", "History"), ("input", "Input"), ("agent", "Agents"), ("composition", "Combined")]
-    let kinds = [action_spec(b.action).category.clone() for b in config.binds]
+    let kinds = [if b.hide_in_hotkey_overlay { "" } else { action_spec(b.action).category.clone() } for b in config.binds]
+    let logical = logical_mod(config, nested)
     let rows: Vec<HotkeyRow> = []
     for (category, heading) in groups {
         if !kinds.contains(category) { continue }
         rows.push(HotkeyRow { text: heading.clone() })
         for i in 0..kinds.len() {
-            if kinds[i] == category { rows.push(HotkeyRow { chord: chord_text(config.binds[i].chord), text: bind_text(config.binds[i].action) }) }
+            if kinds[i] != category { continue }
+            let bind: view KeybindEntry = config.binds[i]
+            rows.push(HotkeyRow { chord: chord_text(bind.chord, logical), text: bind.hotkey_overlay_title.clone() ?? bind_text(bind.action) })
         }
+    }
+    if !config.hotkey_overlay.hide_not_bound {
+        let bound: Vec<BleedAction> = []
+        for b in config.binds { flatten_bind(b.action, mut bound) }
+        let missing = essential_actions().filter { a => !bound.contains(a) }
+        if !missing.is_empty() { rows.push(HotkeyRow { text: "Without a shortcut" }) }
+        for a in missing { rows.push(HotkeyRow { chord: "not bound", text: bind_text(a) }) }
     }
     rows.push(HotkeyRow { text: "Always" })
     rows.push(HotkeyRow { chord: "Ctrl+Alt+Shift+Escape", text: "Leave any overlay or keymap" })
     let free: Vec<u32> = []
-    for vt in 1u32..=12 { if !names_chord(config.binds, ModMask { bits: MOD_CTRL | MOD_ALT }, "F$vt") { free.push(vt) } }
+    for vt in 1u32..=12 { if !names_chord(config.binds, ModMask { bits: MOD_CTRL | MOD_ALT }, "F$vt", logical) { free.push(vt) } }
     if free.len() == 12 { rows.push(HotkeyRow { chord: "Ctrl+Alt+F1…F12", text: "Switch virtual terminal" }) }
     else { for vt in free { rows.push(HotkeyRow { chord: "Ctrl+Alt+F$vt", text: "Switch to VT $vt" }) } }
     rows
@@ -1220,10 +1242,10 @@ priv fn hotkey_grid(at: HudViewport, count: u64) -> HotkeyGrid {
     HotkeyGrid { columns, rows, panel, scroll_max: n.saturating_sub(columns * rows) }
 }
 
-priv fn hotkey_scroll_limit(config: BleedConfig, at: HudViewport) -> u32 { hotkey_grid(at, hotkey_rows(config).len()).scroll_max }
+priv fn hotkey_scroll_limit(config: BleedConfig, at: HudViewport, nested: bool = false) -> u32 { hotkey_grid(at, hotkey_rows(config, nested).len()).scroll_max }
 
-priv fn draw_hotkeys(mut p: HudPainter, at: HudViewport, config: BleedConfig, scroll: u32) {
-    let rows = hotkey_rows(config)
+priv fn draw_hotkeys(mut p: HudPainter, at: HudViewport, config: BleedConfig, scroll: u32, nested: bool) {
+    let rows = hotkey_rows(config, nested)
     let g = hotkey_grid(at, rows.len())
     let pad = p.px(16)
     let line = p.px(24)

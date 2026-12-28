@@ -23,7 +23,20 @@ pub struct OutputConfig {
     pub vrr: VrrMode = .Off
     pub icc_profile: Option<str> = .None
     pub night_light_kelvin: u32 = 6500
+    /// The connector. Empty where the monitor is named by what it says of itself.
     pub name: str
+    /// Make, model and serial in one, or one by one. All that are present must fit.
+    pub description: Option<str> = .None
+    pub make: Option<str> = .None
+    pub model: Option<str> = .None
+    pub serial: Option<str> = .None
+    /// The output that has the focus when the session starts.
+    pub focus_at_startup: bool = false
+    /// normal, 90, 180 or 270 degrees counterclockwise, or flipped and then turned: flipped-90 and so on.
+    pub transform: str = "normal"
+    /// Where the output stands among the others.
+    pub x: Option<i32> = .None
+    pub y: Option<i32> = .None
     pub scale_x120: Option<u32> = .None
     pub axis: Option<ScrollAxis> = .None
     pub width: Option<u32> = .None
@@ -31,10 +44,32 @@ pub struct OutputConfig {
     pub refresh_mhz: Option<u32> = .None
 }
 
+/// What is known of a monitor when the configuration is asked about it.
+pub struct OutputIdentity {
+    pub name: str = ""
+    pub description: str = ""
+    pub make: str = ""
+    pub model: str = ""
+    pub serial: str = ""
+}
+
+/// Whether an [[output]] is about this monitor. Its description may also be 'make model serial'.
+priv fn output_selects(cfg: OutputConfig, id: OutputIdentity) -> bool {
+    let named = cfg.name.is_empty() || cfg.name == id.name
+    let said = if cfg.description is .Some(text) {
+        std.text.eq_ignore_ascii_case(text, id.description) || std.text.eq_ignore_ascii_case(text, "${id.make} ${id.model} ${id.serial}")
+    } else { true }
+    named && said && field_fits(cfg.make, id.make) && field_fits(cfg.model, id.model) && field_fits(cfg.serial, id.serial)
+}
+
+priv fn field_fits(want: Option<str>, own: str) -> bool { if want is .Some(text) { std.text.eq_ignore_ascii_case(text, own) } else { true } }
+
 pub const MOD_SHIFT: u8 = 1
 pub const MOD_CTRL: u8 = 2
 pub const MOD_ALT: u8 = 4
 pub const MOD_SUPER: u8 = 8
+/// Mod in a chord. [input] mod_key and mod_key_nested say which of the others it is.
+pub const MOD_LOGICAL: u8 = 16
 
 @derive(Copy, std.Eq, std.Show)
 pub struct ModMask { pub bits: u8 = 0 }
@@ -49,6 +84,9 @@ pub struct KeybindEntry {
     pub action: BleedAction
     pub trigger: BindTrigger = .Key
     pub flags: BindFlags = BindFlags {}
+    /// What the list of shortcuts says of it instead of what the action does.
+    pub hotkey_overlay_title: Option<str> = .None
+    pub hide_in_hotkey_overlay: bool = false
 }
 
 pub struct SubmapConfig {
@@ -77,6 +115,9 @@ pub struct DecorationConfig {
     pub active_border_color_b: u32 = 0xcba6f7ff
     pub active_border_angle_deg: f32 = 45.0
     pub inactive_border_color: u32 = 0x45475aff
+    /// None: a ring where it has a width.
+    pub focus_ring_enabled: Option<bool> = .None
+    pub border_urgent_color: Option<u32> = .None
     pub focus_ring_width_px: f32 = 0.0
     pub focus_ring_color: u32 = 0x98b5caff
     pub shadow_radius_px: f32 = 0.0
@@ -97,8 +138,32 @@ pub struct ShaderConfig {
     pub budget_ms: f32 = 4.0
 }
 
+/// The edge of a tabbed column that its indicator is on.
+@derive(Copy, std.Eq, std.Show)
+pub enum TabIndicatorPosition { Left, Right, Top, Bottom }
+
+/// [layout.tab_indicator] is the row of marks beside a tabbed column, one for each window.
+/// Without a color of its own a mark has that of the border.
+@derive(Copy, std.Eq, std.Show)
+pub struct TabIndicatorConfig {
+    pub enabled: bool = true
+    pub hide_when_single_tab: bool = false
+    /// Take the room from the column rather than from the gap.
+    pub place_within_column: bool = false
+    pub gap: i32 = 5
+    pub width: u32 = 4
+    /// The share of the column that all marks take together.
+    pub length_proportion: f32 = 0.5
+    pub position: TabIndicatorPosition = .Left
+    pub gaps_between_tabs: u32 = 0
+    pub corner_radius: f32 = 0.0
+    pub active_color: Option<u32> = .None
+    pub inactive_color: Option<u32> = .None
+    pub urgent_color: Option<u32> = .None
+}
+
 /// The presets are what the cycle-width and cycle-height actions step through, in
-/// this order, as shares of the output.
+/// this order, as shares of the output. Lengths are pixels of the output.
 @derive(std.Eq, std.Show)
 pub struct LayoutConfig {
     pub default_layout: LayoutKind = .Scrolling
@@ -111,7 +176,18 @@ pub struct LayoutConfig {
     pub column_width_presets: Vec<f32> = [0.3333, 0.5, 0.6667]
     pub window_height_presets: Vec<f32> = [0.3333, 0.5, 0.6667]
     /// focus-workspace of the workspace on show goes to the one before it.
-    pub workspace_back_and_forth: bool = false
+    pub workspace_auto_back_and_forth: bool = false
+    /// Between windows, and between them and the edges.
+    pub gaps: u32 = 8
+    pub struts: StrutsConfig = StrutsConfig {}
+    /// None leaves a new column at half of the output.
+    pub default_column_width: Option<ColumnWidthSpec> = .None
+    pub default_column_display: ColumnDisplayMode = .Normal
+    pub center_focused_column: CenterMode = .Never
+    /// Where a dragged window would land.
+    pub insert_hint_color: Option<u32> = .None
+    pub background_color: Option<u32> = .None
+    pub tab_indicator: TabIndicatorConfig = TabIndicatorConfig {}
 }
 
 /// [[layer-rule]] for bars, launchers and other layer surfaces. Without a
@@ -120,6 +196,8 @@ pub struct LayerRule {
     pub namespace_regex: Option<RuleRegex> = .None
     pub block_out: Vec<BlockOut> = []
     pub blur: Option<bool> = .None
+    /// The surface lies behind the workspaces of the Overview instead of in each of them.
+    pub place_within_backdrop: bool = false
 }
 
 priv fn layer_rule_matches(rule: LayerRule, name: str) -> bool {
@@ -127,7 +205,7 @@ priv fn layer_rule_matches(rule: LayerRule, name: str) -> bool {
 }
 
 /// [[workspace]] names a workspace that outlives its windows. `output` is where
-/// it lives while that output is connected.
+/// it lives while that output is connected, by its connector or its description.
 @derive(std.Eq, std.Show)
 pub struct NamedWorkspaceConfig {
     pub name: str
@@ -170,7 +248,45 @@ pub struct SpectacleConfig {
     pub permission_pulse: bool = true
 }
 
+/// [overview] draws the workspaces at this share of their size, before `backdrop_color`.
+@derive(Copy, std.Eq, std.Show)
+pub struct OverviewConfig {
+    pub zoom: f32 = 0.55
+    pub backdrop_color: u32 = 0x1e2326ff
+    pub workspace_shadow: Option<ShadowConfig> = .None
+}
+
+/// [cursor]. hide_after_inactive_ms = 0 never hides it.
+@derive(std.Eq, std.Show)
+pub struct CursorConfig {
+    pub xcursor_theme: Option<str> = .None
+    pub xcursor_size: u32 = 24
+    pub hide_when_typing: bool = false
+    pub hide_after_inactive_ms: u32 = 0
+}
+
+/// [hotkey_overlay] is the list of shortcuts.
+@derive(Copy, std.Eq, std.Show)
+pub struct HotkeyOverlayConfig {
+    pub skip_at_startup: bool = false
+    /// Leave out the essential actions that no bind has.
+    pub hide_not_bound: bool = false
+}
+
 pub struct BleedConfig {
+    /// Ask clients to leave the frame of their windows to the compositor.
+    pub prefer_no_csd: bool = false
+    /// Where screenshots go: a path with the fields of strftime, and ~ for the home directory.
+    pub screenshot_path: Option<str> = .None
+    /// Programs with their arguments, started once with the session.
+    pub spawn_at_startup: Vec<Vec<str>> = []
+    /// Command lines for sh, started the same way.
+    pub spawn_sh_at_startup: Vec<str> = []
+    /// Variables of every program that the compositor starts.
+    pub environment: Map<str, str> = Map.new()
+    pub overview: OverviewConfig = OverviewConfig {}
+    pub cursor: CursorConfig = CursorConfig {}
+    pub hotkey_overlay: HotkeyOverlayConfig = HotkeyOverlayConfig {}
     pub spectacle: SpectacleConfig = SpectacleConfig {}
     pub stage: StageConfig = StageConfig {}
     pub dvr: DvrConfig = DvrConfig {}
@@ -293,7 +409,8 @@ priv fn effect_number(value: toml.Value, path: str, low: f64, high: f64) -> f32 
 priv fn effect_color(value: toml.Value, path: str) -> u32 fails { ConfigError } {
     if value is .Int(_) { return config_uint(value,path,0,std.u32.MAX)? }
     let text = config_text(value,path)?
-    if !text.starts_with("#") || (text.len() != 7 && text.len() != 9) { fail config_problem(path,"expected #RRGGBB or #RRGGBBAA") }
+    if text == "transparent" { return 0 }
+    if !text.starts_with("#") || (text.len() != 7 && text.len() != 9) { fail config_problem(path,"expected #RRGGBB, #RRGGBBAA or transparent") }
     let rgba: u32 = 0
     for i in 1..text.len() {
         let .Some(n) = std.enc.hex_nibble(text.byte(i)) else { fail config_problem(path,"expected hex digit") }
@@ -332,6 +449,8 @@ priv fn parse_decoration(value: toml.Value, mut d: DecorationConfig) fails { Con
             "active_border_color_b" => d.active_border_color_b = effect_color(e.value,path)?,
             "active_border_angle_deg" => d.active_border_angle_deg = effect_number(e.value,path,-360.0,360.0)?,
             "inactive_border_color" => d.inactive_border_color = effect_color(e.value,path)?,
+            "focus_ring_enabled" => d.focus_ring_enabled = .Some(config_bool(e.value,path)?),
+            "border_urgent_color" => d.border_urgent_color = .Some(effect_color(e.value,path)?),
             "focus_ring_width_px" => d.focus_ring_width_px = effect_number(e.value,path,0.0,4096.0)?,
             "focus_ring_color" => d.focus_ring_color = effect_color(e.value,path)?,
             "shadow_radius_px" => d.shadow_radius_px = effect_number(e.value,path,0.0,4096.0)?,
@@ -464,12 +583,79 @@ priv fn config_agents(value: toml.Value) -> AgentsConfig fails { ConfigError } {
     cfg
 }
 
+/// '2560x1440', '3840x2160@60' or '1920x1080@59.94', in pixels and Hz.
+priv fn config_mode(value: toml.Value, path: str, mut out: OutputConfig) fails { ConfigError } {
+    let text = config_name(value, path)?
+    let rate = std.text.split_once(text, "@") ?? std.text.Pair { before: text.clone(), after: "" }
+    let size = std.text.split_once(rate.before, "x") ?? fail config_problem(path, "expected WIDTHxHEIGHT or WIDTHxHEIGHT@HZ")
+    let sides: Vec<u32> = []
+    for side in [size.before, size.after] {
+        let n = std.num.parse_u64(side) ?? 0
+        if n < 1 || n > MAX_OUTPUT_PX.to_u64() { fail config_problem(path, "expected sides of 1..$MAX_OUTPUT_PX pixels") }
+        sides.push(n.to_u32())
+    }
+    let mhz: Option<u32> = .None
+    if text.contains("@") {
+        let hz = std.num.parse_f64(rate.after) ?? 0.0
+        if !(hz >= 1.0 && hz <= 1000.0) { fail config_problem(path, "expected a refresh rate of 1..1000 Hz") }
+        mhz = .Some((hz * 1000.0).round().to_u32())
+    }
+    out.width = .Some(sides[0])
+    out.height = .Some(sides[1])
+    out.refresh_mhz = mhz
+}
+
+/// { x = -1920, y = 0 }. A side that is left out is 0.
+priv fn config_point(value: toml.Value, path: str) -> (i32, i32) fails { ConfigError } {
+    let (x, y) = (0i32, 0i32)
+    for e in config_table(value, path)? {
+        let p = "$path.${e.key}"
+        match e.key {
+            "x" => x = config_int(e.value, p)?,
+            "y" => y = config_int(e.value, p)?,
+            _ => fail unknown_field(p),
+        }
+    }
+    (x, y)
+}
+
+priv fn config_choice(value: toml.Value, path: str, choices: Vec<str>) -> str fails { ConfigError } {
+    let name = config_name(value, path)?
+    if !choices.contains(name) { fail config_problem(path, "expected ${std.text.join(choices, ", ")}") }
+    name
+}
+
+/// An [[output]] by the connector, else by what the monitor says of itself.
+priv fn output_key(cfg: OutputConfig) -> str {
+    if !cfg.name.is_empty() { return "name ${cfg.name}" }
+    std.text.ascii_lower_str("${cfg.description ?? ""}\n${cfg.make ?? ""}\n${cfg.model ?? ""}\n${cfg.serial ?? ""}")
+}
+
 priv fn config_output(value: toml.Value, path: str, name: Option<str>, mut outputs: Vec<OutputConfig>) fails { ConfigError } {
     let out = OutputConfig { name: name.clone() ?? "" }
     for e in config_table(value, path)? {
         let p = "$path.${e.key}"
         match e.key {
             "name" if name.is_none() => out.name = config_name(e.value, p)?,
+            "description" => out.description = .Some(config_name(e.value, p)?),
+            "make" => out.make = .Some(config_name(e.value, p)?),
+            "model" => out.model = .Some(config_name(e.value, p)?),
+            "serial" => out.serial = .Some(config_name(e.value, p)?),
+            "focus_at_startup" => out.focus_at_startup = config_bool(e.value, p)?,
+            "transform" => out.transform = config_choice(e.value, p, ["normal", "90", "180", "270", "flipped", "flipped-90", "flipped-180", "flipped-270"])?,
+            "mode" => config_mode(e.value, p, mut out)?,
+            "position" => {
+                let (x, y) = config_point(e.value, p)?
+                out.x = .Some(x)
+                out.y = .Some(y)
+            }
+            "x" => out.x = .Some(config_int(e.value, p)?),
+            "y" => out.y = .Some(config_int(e.value, p)?),
+            "scale" => {
+                let steps = (config_number(e.value, p)? * 120.0).round()
+                if !(steps >= 1.0 && steps <= 7680.0) { fail config_problem(p, "expected a scale up to 64") }
+                out.scale_x120 = .Some(steps.to_u32())
+            }
             "hdr" => out.hdr = config_bool(e.value, p)?,
             "bit_depth" => {
                 let bits = config_uint(e.value, p, 8, 16)?
@@ -509,12 +695,34 @@ priv fn config_output(value: toml.Value, path: str, name: Option<str>, mut outpu
         }
     }
     if out.hdr { out.blend_space = .Linear }
-    if out.name.trim().is_empty() || out.name.contains("\0") { fail config_problem(path, "expected a non-empty output name") }
-    if (outputs.any { other => other.name == out.name }) { fail config_problem(path, "duplicate output '${out.name}'") }
+    let described = out.description.is_some() || out.make.is_some() || out.model.is_some() || out.serial.is_some()
+    if out.name.contains("\0") || out.name.trim().is_empty() && (name.is_some() || !described) { fail config_problem(path, "expected a name, or a description, make, model or serial") }
+    let key = output_key(out)
+    if (outputs.any { other => output_key(other) == key }) { fail config_problem(path, "duplicate output '${if out.name.is_empty() { out.description ?? "" } else { out.name }}'") }
     outputs.push(move out)
 }
 
-priv fn config_input(value: toml.Value) -> DeviceInputConfig fails { ConfigError } {
+priv fn mod_bit(name: str) -> Option<u8> {
+    match name { "Super" => .Some(MOD_SUPER), "Alt" => .Some(MOD_ALT), "Ctrl" => .Some(MOD_CTRL), "Shift" => .Some(MOD_SHIFT), _ => .None }
+}
+
+priv fn config_mod_key(value: toml.Value, path: str) -> str fails { ConfigError } {
+    match std.text.ascii_lower_str(config_name(value, path)?) {
+        "super" => "Super", "alt" => "Alt", "ctrl" | "control" => "Ctrl", "shift" => "Shift",
+        _ => fail config_problem(path, "expected Super, Alt, Ctrl or Shift"),
+    }
+}
+
+/// 30 or '30%'.
+priv fn config_percent(value: toml.Value, path: str) -> u32 fails { ConfigError } {
+    let .Str(text) = value else { return config_uint(value, path, 0, 100)? }
+    let n = if text.ends_with("%") { std.num.parse_u64(text[0..text.len() - 1]) ?? 101 } else { 101u64 }
+    if n > 100 { fail config_problem(path, "expected 0..100 or '0%'..'100%'") }
+    n.to_u32()
+}
+
+/// workspace_auto_back_and_forth is a matter of the layout, wherever it is written.
+priv fn config_input(value: toml.Value, mut layout: LayoutConfig) -> DeviceInputConfig fails { ConfigError } {
     let cfg = DeviceInputConfig {}
     for e in config_table(value, "input")? {
         let p = "input.${e.key}"
@@ -531,18 +739,35 @@ priv fn config_input(value: toml.Value) -> DeviceInputConfig fails { ConfigError
             "xkb_layout" => cfg.xkb_layout = .Some(config_name(e.value, p)?),
             "xkb_variant" => cfg.xkb_variant = .Some(config_text(e.value, p)?),
             "focus_follows_mouse" => cfg.focus_follows_mouse = config_bool(e.value, p)?,
-            "warp_mouse_to_focus" => cfg.warp_mouse_to_focus = config_bool(e.value, p)?,
+            "xkb_model" => cfg.xkb_model = .Some(config_text(e.value, p)?),
+            "xkb_rules" => cfg.xkb_rules = .Some(config_text(e.value, p)?),
+            "xkb_options" => cfg.xkb_options = .Some(config_text(e.value, p)?),
+            "tap_button_map" => cfg.tap_button_map = .Some(config_choice(e.value, p, ["left-right-middle", "left-middle-right"])?),
+            "dwt" => cfg.dwt = .Some(config_bool(e.value, p)?),
+            "focus_follows_mouse_max_scroll_pct" => cfg.focus_follows_mouse_max_scroll_pct = .Some(config_percent(e.value, p)?),
+            "warp_mouse_to_focus" => {
+                cfg.warp_mouse_to_focus = config_bool(e.value, p)?
+                cfg.warp_mouse_mode = if cfg.warp_mouse_to_focus { .CenterXY } else { .Off }
+            }
+            "warp_mouse_mode" => {
+                cfg.warp_mouse_mode = match config_choice(e.value, p, ["off", "center-xy", "center-window"])? { "off" => .Off, "center-xy" => .CenterXY, _ => .CenterWindow }
+                cfg.warp_mouse_to_focus = !(cfg.warp_mouse_mode is .Off)
+            }
+            "mod_key" => cfg.mod_key = config_mod_key(e.value, p)?,
+            "mod_key_nested" => cfg.mod_key_nested = config_mod_key(e.value, p)?,
+            "track_layout" => cfg.track_layout = config_choice(e.value, p, ["global", "window"])?,
+            "workspace_auto_back_and_forth" => layout.workspace_auto_back_and_forth = config_bool(e.value, p)?,
             _ => fail unknown_field(p),
         }
     }
     cfg
 }
 
-/// A bare integer is short for fixed_px.
+/// A bare integer is short for fixed, which may also be spelled fixed_px.
 priv fn config_width(value: toml.Value, path: str) -> ColumnWidthSpec fails { ConfigError } {
     if value is .Int(_) { return .FixedPx { px: config_uint(value, path, 1, std.i32.MAX.to_u32())?.to_i32() } }
     let fields = config_table(value, path)?
-    if fields.len() != 1 { fail config_problem(path, "set exactly one of proportion or fixed_px") }
+    if fields.len() != 1 { fail config_problem(path, "set exactly one of proportion or fixed") }
     let e = fields[0]
     let p = "$path.${e.key}"
     match e.key {
@@ -553,7 +778,7 @@ priv fn config_width(value: toml.Value, path: str) -> ColumnWidthSpec fails { Co
             }
             .Proportion { ratio: share.to_f32() }
         },
-        "fixed_px" => .FixedPx { px: config_uint(e.value, p, 1, std.i32.MAX.to_u32())?.to_i32() },
+        "fixed" | "fixed_px" => .FixedPx { px: config_uint(e.value, p, 1, std.i32.MAX.to_u32())?.to_i32() },
         _ => fail unknown_field(p),
     }
 }
@@ -607,6 +832,7 @@ priv fn config_layer(value: toml.Value, path: str) -> LayerRule fails { ConfigEr
             "namespace_regex" => rule.namespace_regex = .Some(config_regex(e.value, p)?),
             "block_out" => rule.block_out = config_block_out(e.value, p)?,
             "blur" => rule.blur = .Some(config_bool(e.value, p)?),
+            "place_within_backdrop" => rule.place_within_backdrop = config_bool(e.value, p)?,
             _ => fail unknown_field(p),
         }
     }
@@ -619,7 +845,7 @@ priv fn config_workspace(value: toml.Value, path: str) -> NamedWorkspaceConfig f
         let p = "$path.${e.key}"
         match e.key {
             "name" => ws.name = config_name(e.value, p)?,
-            "output" => ws.output = .Some(config_name(e.value, p)?),
+            "output" | "open_on_output" => ws.output = .Some(config_name(e.value, p)?),
             _ => fail unknown_field(p),
         }
     }
@@ -627,31 +853,103 @@ priv fn config_workspace(value: toml.Value, path: str) -> NamedWorkspaceConfig f
     ws
 }
 
+/// Takes a key that says which windows a rule is about. False for any other key.
+priv fn config_selector(key: str, value: toml.Value, p: str, mut selectors: Vec<WindowPredicate>) -> bool fails { ConfigError } {
+    match key {
+        "app_id" => selectors.push(.AppId { exact: config_name(value, p)? }),
+        "app_id_prefix" => selectors.push(.AppIdPrefix { prefix: config_name(value, p)? }),
+        "title_contains" => selectors.push(.TitleContains { needle: config_name(value, p)? }),
+        "output" => selectors.push(.Output { name: config_name(value, p)? }),
+        "spawn_token" => selectors.push(.SpawnToken { token: config_name(value, p)? }),
+        "app_id_regex" => selectors.push(.AppIdRegex { regex: config_regex(value, p)? }),
+        "title_regex" => selectors.push(.TitleRegex { regex: config_regex(value, p)? }),
+        "match_tags" => { for item in config_array(value, p)? { selectors.push(.Tag { name: config_tag(config_name(item, p)?, p)? }) } }
+        "is_floating" => selectors.push(.IsFloating { expected: config_bool(value, p)? }),
+        "is_window_cast_target" => selectors.push(.IsWindowCastTarget { expected: config_bool(value, p)? }),
+        _ => return false,
+    }
+    true
+}
+
+/// matches = [{ app_id_regex = 'a', title_regex = 'b' }, { app_id = 'c' }]: any of the tables, and all of what one of them says.
+priv fn config_matches(value: toml.Value, path: str) -> WindowPredicate fails { ConfigError } {
+    let clauses: Vec<WindowPredicate> = []
+    for item in config_array(value, path)? {
+        let at = "$path[${clauses.len()}]"
+        let all: Vec<WindowPredicate> = []
+        for e in config_table(item, at)? {
+            if !config_selector(e.key, e.value, "$at.${e.key}", mut all)? { fail unknown_field("$at.${e.key}") }
+        }
+        clauses.push(.AllOf { items: all })
+    }
+    if clauses.is_empty() { fail config_problem(path, "expected at least one match") }
+    .AnyOf { items: clauses }
+}
+
+/// true and false stand for the default shadow and for none.
+priv fn config_shadow(value: toml.Value, path: str) -> ShadowConfig fails { ConfigError } {
+    let shadow = ShadowConfig {}
+    if value is .Bool(on) { shadow.enabled = on; return shadow }
+    for e in config_table(value, path)? {
+        let p = "$path.${e.key}"
+        match e.key {
+            "enabled" => shadow.enabled = config_bool(e.value, p)?,
+            "offset" => { let (x, y) = config_point(e.value, p)?; shadow.offset_x = x; shadow.offset_y = y }
+            "offset_x" => shadow.offset_x = config_int(e.value, p)?,
+            "offset_y" => shadow.offset_y = config_int(e.value, p)?,
+            "softness" => shadow.softness = config_uint(e.value, p, 0, 1024)?,
+            "spread" => shadow.spread = config_int(e.value, p)?,
+            "color" => shadow.color = effect_color(e.value, p)?,
+            "inactive_color" => shadow.inactive_color = .Some(effect_color(e.value, p)?),
+            _ => fail unknown_field(p),
+        }
+    }
+    shadow
+}
+
+priv fn config_float_position(value: toml.Value, path: str) -> FloatingPosition fails { ConfigError } {
+    let place = FloatingPosition {}
+    for e in config_table(value, path)? {
+        let p = "$path.${e.key}"
+        match e.key {
+            "x" => place.x = config_int(e.value, p)?,
+            "y" => place.y = config_int(e.value, p)?,
+            "relative_to" => place.relative_to = match config_name(e.value, p)? {
+                "top-left" => .TopLeft, "top-right" => .TopRight, "bottom-left" => .BottomLeft, "bottom-right" => .BottomRight, "center" => .Center,
+                _ => fail config_problem(p, "expected top-left, top-right, bottom-left, bottom-right or center"),
+            },
+            _ => fail unknown_field(p),
+        }
+    }
+    place
+}
+
+/// What one table says of windows must all hold, `matches` included.
 priv fn config_window(value: toml.Value, path: str) -> WindowRule fails { ConfigError } {
     let selectors: Vec<WindowPredicate> = []
     let rule = WindowRule { matcher: .AllOf { items: [] } }
     for e in config_table(value, path)? {
         let p = "$path.${e.key}"
+        if config_selector(e.key, e.value, p, mut selectors)? { continue }
         match e.key {
-            "app_id" => selectors.push(.AppId { exact: config_name(e.value, p)? }),
-            "app_id_prefix" => selectors.push(.AppIdPrefix { prefix: config_name(e.value, p)? }),
-            "title_contains" => selectors.push(.TitleContains { needle: config_name(e.value, p)? }),
-            "output" => selectors.push(.Output { name: config_name(e.value, p)? }),
-            "spawn_token" => selectors.push(.SpawnToken { token: config_name(e.value, p)? }),
-            "app_id_regex" => selectors.push(.AppIdRegex { regex: config_regex(e.value, p)? }),
-            "title_regex" => selectors.push(.TitleRegex { regex: config_regex(e.value, p)? }),
-            "match_tags" => {
-                for item in config_array(e.value, p)? { selectors.push(.Tag { name: config_tag(config_name(item, p)?, p)? }) }
-            }
-            "is_floating" => selectors.push(.IsFloating { expected: config_bool(e.value, p)? }),
-            "is_window_cast_target" => selectors.push(.IsWindowCastTarget { expected: config_bool(e.value, p)? }),
+            "matches" => selectors.push(config_matches(e.value, p)?),
             "tags" => config_tag_changes(e.value, p, mut rule)?,
             "open_floating" => rule.open_floating = .Some(config_bool(e.value, p)?),
             "open_focused" => rule.open_focused = .Some(config_bool(e.value, p)?),
             "default_height" => rule.default_height = .Some(config_uint(e.value, p, 1, std.i32.MAX.to_u32())?),
             "default_float_x" => rule.default_float_x = .Some(config_int(e.value, p)?),
             "default_float_y" => rule.default_float_y = .Some(config_int(e.value, p)?),
-            "default_width" => rule.default_width = .Some(config_width(e.value, p)?),
+            "default_width" | "default_column_width" => rule.default_width = .Some(config_width(e.value, p)?),
+            "default_window_height" => rule.default_window_height = .Some(config_width(e.value, p)?),
+            "default_floating_position" => rule.default_floating_position = .Some(config_float_position(e.value, p)?),
+            "shadow" => rule.shadow = .Some(config_shadow(e.value, p)?),
+            "border_active_color" => rule.border_active_color = .Some(effect_color(e.value, p)?),
+            "border_inactive_color" => rule.border_inactive_color = .Some(effect_color(e.value, p)?),
+            "tab_active_color" => rule.tab_active_color = .Some(effect_color(e.value, p)?),
+            "tab_inactive_color" => rule.tab_inactive_color = .Some(effect_color(e.value, p)?),
+            "corner_radius_px" => rule.corner_radius_px = .Some(effect_number(e.value, p, 0.0, 4096.0)?),
+            "clip_to_geometry" => rule.clip_to_geometry = .Some(config_bool(e.value, p)?),
+            "draw_border_with_background" => rule.draw_border_with_background = .Some(config_bool(e.value, p)?),
             "floating" => rule.floating = config_bool(e.value, p)?,
             "pinned" => rule.pinned = config_bool(e.value, p)?,
             "block_out" => rule.block_out = config_block_out(e.value, p)?,
@@ -674,12 +972,16 @@ priv fn config_chord(text: str, path: str) -> KeyChord fails { ConfigError } {
             "shift" => MOD_SHIFT,
             "ctrl" | "control" => MOD_CTRL,
             "alt" => MOD_ALT,
-            "super" | "mod" => MOD_SUPER,
+            "super" => MOD_SUPER,
+            "mod" => MOD_LOGICAL,
             _ => fail config_problem(path, "unknown modifier '$part'"),
         }
         if (bits & bit) != 0 { fail config_problem(path, "duplicate modifier '$part'") }
         bits = bits | bit
     }
+    // Also by the names that other compositors give a wheel.
+    let turn = if std.text.ascii_lower_str(key).starts_with("wheelscroll") { "Wheel${key[11..]}" } else { "" }
+    if WHEEL_KEYS.any({ w => std.text.eq_ignore_ascii_case(w, turn) }) { key = turn }
     KeyChord { mods: ModMask { bits }, key }
 }
 
@@ -710,6 +1012,29 @@ priv fn config_presets(value: toml.Value, path: str) -> Vec<f32> fails { ConfigE
     presets
 }
 
+priv fn config_tab_indicator(value: toml.Value, path: str, mut tabs: TabIndicatorConfig) fails { ConfigError } {
+    for e in config_table(value, path)? {
+        let p = "$path.${e.key}"
+        match e.key {
+            "enabled" => tabs.enabled = config_bool(e.value, p)?,
+            "hide_when_single_tab" => tabs.hide_when_single_tab = config_bool(e.value, p)?,
+            "place_within_column" => tabs.place_within_column = config_bool(e.value, p)?,
+            "gap" => tabs.gap = config_int(e.value, p)?,
+            "width" => tabs.width = config_uint(e.value, p, 0, 4096)?,
+            "length_proportion" => tabs.length_proportion = effect_number(e.value, p, 0.0, 1.0)?,
+            "position" => tabs.position = match config_choice(e.value, p, ["left", "right", "top", "bottom"])? {
+                "left" => .Left, "right" => .Right, "top" => .Top, _ => .Bottom,
+            },
+            "gaps_between_tabs" => tabs.gaps_between_tabs = config_uint(e.value, p, 0, 4096)?,
+            "corner_radius" => tabs.corner_radius = effect_number(e.value, p, 0.0, 4096.0)?,
+            "active_color" => tabs.active_color = .Some(effect_color(e.value, p)?),
+            "inactive_color" => tabs.inactive_color = .Some(effect_color(e.value, p)?),
+            "urgent_color" => tabs.urgent_color = .Some(effect_color(e.value, p)?),
+            _ => fail unknown_field(p),
+        }
+    }
+}
+
 priv fn parse_layout(value: toml.Value, mut layout: LayoutConfig) fails { ConfigError } {
     for e in config_table(value, "layout")? {
         let path = "layout.${e.key}"
@@ -727,7 +1052,29 @@ priv fn parse_layout(value: toml.Value, mut layout: LayoutConfig) fails { Config
             "window_swallow" => layout.window_swallow = config_bool(e.value, path)?,
             "default_pseudotile_width" => layout.default_pseudotile_width = config_uint(e.value, path, 1, std.u32.MAX)?,
             "default_pseudotile_height" => layout.default_pseudotile_height = config_uint(e.value, path, 1, std.u32.MAX)?,
-            "workspace_back_and_forth" => layout.workspace_back_and_forth = config_bool(e.value, path)?,
+            "workspace_auto_back_and_forth" => layout.workspace_auto_back_and_forth = config_bool(e.value, path)?,
+            "gaps" => layout.gaps = config_uint(e.value, path, 0, MAX_OUTPUT_PX)?,
+            "struts" => {
+                for side in config_table(e.value, path)? {
+                    let p = "$path.${side.key}"
+                    let px = config_uint(side.value, p, 0, MAX_OUTPUT_PX)?
+                    match side.key {
+                        "left" => layout.struts.left = px,
+                        "right" => layout.struts.right = px,
+                        "top" => layout.struts.top = px,
+                        "bottom" => layout.struts.bottom = px,
+                        _ => fail unknown_field(p),
+                    }
+                }
+            }
+            "default_column_width" => layout.default_column_width = .Some(config_width(e.value, path)?),
+            "default_column_display" => layout.default_column_display = if config_choice(e.value, path, ["normal", "tabbed"])? == "tabbed" { .Tabbed } else { .Normal },
+            "center_focused_column" => layout.center_focused_column = match config_choice(e.value, path, ["never", "always", "on-overflow"])? {
+                "never" => .Never, "always" => .Always, _ => .OnOverflow,
+            },
+            "insert_hint_color" => layout.insert_hint_color = .Some(effect_color(e.value, path)?),
+            "background_color" => layout.background_color = .Some(effect_color(e.value, path)?),
+            "tab_indicator" => config_tab_indicator(e.value, path, mut layout.tab_indicator)?,
             "column_width_presets" => layout.column_width_presets = config_presets(e.value, path)?,
             "window_height_presets" => layout.window_height_presets = config_presets(e.value, path)?,
             _ => fail unknown_field(path),
@@ -781,8 +1128,66 @@ priv fn config_blood(command: str, value: toml.Value, path: str) -> BleedAction 
     .TriggerBloodPulse { win_id }
 }
 
+/// An action by a name of niri: ours, and the direction that is part of theirs. Any other name stays as it is.
+priv fn action_alias(name: str) -> (str, str) {
+    for (prefix, own) in [("focus-monitor-", "focus-monitor"), ("move-column-to-monitor-", "move-column-to-monitor"), ("move-workspace-to-monitor-", "move-workspace-to-monitor"),
+        ("focus-column-or-monitor-", "focus-direction-or-monitor"), ("consume-or-expel-window-", "consume-or-expel"), ("focus-window-or-workspace-", "focus-direction-or-workspace")] {
+        if !name.starts_with(prefix) { continue }
+        let dir: str = name[prefix.len()..].clone()
+        if dir == "left" || dir == "right" || dir == "up" || dir == "down" { return (own.clone(), dir) }
+    }
+    let (own, dir) = match name {
+        "focus-column-left" => ("focus-direction", "left"),
+        "focus-column-right" => ("focus-direction", "right"),
+        "move-column-left" => ("move-column", "left"),
+        "move-column-right" => ("move-column", "right"),
+        "move-column-left-or-to-monitor-left" => ("move-direction-or-monitor", "left"),
+        "move-column-right-or-to-monitor-right" => ("move-direction-or-monitor", "right"),
+        "move-window-up-or-to-workspace-up" => ("move-window-or-workspace", "up"),
+        "move-window-down-or-to-workspace-down" => ("move-window-or-workspace", "down"),
+        "focus-workspace-up" => ("workspace-prev", ""),
+        "focus-workspace-down" => ("workspace-next", ""),
+        "fullscreen-window" => ("toggle-fullscreen", ""),
+        "toggle-window-floating" => ("toggle-floating", ""),
+        "toggle-column-tabbed-display" => ("toggle-column-tabbed", ""),
+        "consume-window-into-column" => ("consume-into-column", ""),
+        "expel-window-from-column" => ("expel-from-column", ""),
+        "switch-preset-column-width" => ("cycle-column-width", ""),
+        "switch-preset-column-width-back" => ("cycle-column-width-back", ""),
+        "switch-preset-window-height" => ("cycle-window-height", ""),
+        "set-column-width" => ("adjust-column-width", ""),
+        "set-window-width" => ("adjust-window-width", ""),
+        "set-window-height" => ("adjust-window-height", ""),
+        "show-hotkey-overlay" => ("toggle-hotkey-overlay", ""),
+        "screenshot" => ("screenshot-ui", ""),
+        "screenshot-screen" => ("screenshot-output", ""),
+        "quit" => ("request-exit", ""),
+        _ => (name.clone(), ""),
+    }
+    (own.clone(), dir.clone())
+}
+
+/// Percentage points: 10, '+10', '-10' or '+10%'. The set- names of niri also take a size to set, which has
+/// no sign, or pixels, which have no %. Neither is a change by points.
+priv fn config_points(value: toml.Value, path: str, exact: bool) -> i32 fails { ConfigError } {
+    let n: i64 = 101
+    if value is .Int(v) { n = v }
+    if value is .Str(raw) {
+        let text = raw.trim()
+        let signed = text.starts_with("+") || text.starts_with("-")
+        if exact && !(signed && text.ends_with("%")) { fail config_problem(path, "expected a change such as +10% or -10%") }
+        if text.ends_with("%") { text = text[0..text.len() - 1].clone() }
+        if text.starts_with("+") { text = text[1..].clone() }
+        n = std.num.parse_i64(text) catch { _ => fail config_problem(path, "expected a signed number of percentage points") }
+    }
+    if n < -100 || n > 100 { fail config_problem(path, "expected -100..100 percentage points") }
+    n.to_i32()
+}
+
 priv fn config_command(tag: str, value: toml.Value, path: str) -> BleedAction fails { ConfigError } {
-    let command = tag.replace("_", "-")
+    let given = tag.replace("_", "-")
+    let (command, side) = action_alias(given)
+    if !side.is_empty() { fail config_problem(path, "'$given' takes no argument") }
     if command == "trigger-blood-pulse" || command == "demo-blood-explosion" { return config_blood(command,value,path)? }
     if command == "dvr-scrub" {
         let .Some(id) = value.get("world_id") else { fail config_problem(path,"expected world_id") }
@@ -846,10 +1251,11 @@ priv fn config_command(tag: str, value: toml.Value, path: str) -> BleedAction fa
             "set-workspace-layout" => "layout",
             "set-spectacle-preset" => "preset",
             "focus-direction" | "move-direction" | "focus-direction-or-monitor" | "focus-direction-or-workspace" |
-            "move-direction-or-monitor" | "consume-or-expel" => "dir",
-            "focus-workspace" => "index",
+            "move-direction-or-monitor" | "consume-or-expel" | "move-column" | "focus-monitor" | "move-column-to-monitor" |
+            "move-workspace-to-monitor" | "move-window-or-workspace" => "dir",
+            "focus-workspace" | "move-column-to-workspace" => "index",
             "focus-workspace-named" => "name",
-            "adjust-column-width" => "delta_pct",
+            "adjust-column-width" | "adjust-window-width" | "adjust-window-height" => "delta_pct",
             "tag-add" | "tag-remove" | "tag-toggle" => "tag",
             "inc-master-count" | "group-cycle" => "delta",
             "zoom-set" | "set-master-factor" => "factor",
@@ -857,7 +1263,7 @@ priv fn config_command(tag: str, value: toml.Value, path: str) -> BleedAction fa
             _ => fail config_problem(path, "unexpected argument table"),
         }
         if entries.len() != 1 || entries[0].key != field { fail config_problem(path, "expected $field") }
-        return config_command(command, entries[0].value, path)?
+        return config_command(given, entries[0].value, path)?
     }
     match command {
         "stage-add" => .StageAdd { win_id: action_id(value,path)? },
@@ -887,12 +1293,14 @@ priv fn config_command(tag: str, value: toml.Value, path: str) -> BleedAction fa
         },
         "set-workspace-layout" => .SetWorkspaceLayout { layout: config_kind(value, path)? },
         "focus-workspace" => .FocusWorkspace { index: action_id(value, path)? },
+        "move-column-to-workspace" => .MoveColumnToWorkspace { index: action_id(value, path)? },
         "focus-workspace-named" => .FocusWorkspaceNamed { name: config_name(value, path)? },
         "tag-add" => .TagAdd { tag: config_tag(config_name(value, path)?, path)? },
         "tag-remove" => .TagRemove { tag: config_tag(config_name(value, path)?, path)? },
         "tag-toggle" => .TagToggle { tag: config_tag(config_name(value, path)?, path)? },
         "focus-direction" | "move-direction" | "focus-direction-or-monitor" | "focus-direction-or-workspace" |
-        "move-direction-or-monitor" | "consume-or-expel" => {
+        "move-direction-or-monitor" | "consume-or-expel" | "move-column" | "focus-monitor" | "move-column-to-monitor" |
+        "move-workspace-to-monitor" | "move-window-or-workspace" => {
             let dir: Direction = match config_name(value, path)? {
                 "left" | "Left" => .Left, "right" | "Right" => .Right,
                 "up" | "Up" => .Up, "down" | "Down" => .Down,
@@ -904,20 +1312,29 @@ priv fn config_command(tag: str, value: toml.Value, path: str) -> BleedAction fa
                 "focus-direction-or-workspace" => .FocusDirectionOrWorkspace { dir },
                 "move-direction-or-monitor" => .MoveDirectionOrMonitor { dir },
                 "consume-or-expel" => .ConsumeOrExpel { dir },
+                "move-column" => .MoveColumn { dir },
+                "focus-monitor" => .FocusMonitor { dir },
+                "move-column-to-monitor" => .MoveColumnToMonitor { dir },
+                "move-workspace-to-monitor" => .MoveWorkspaceToMonitor { dir },
+                "move-window-or-workspace" => .MoveWindowOrWorkspace { dir },
                 _ => .MoveDirection { dir },
             }
         },
-        "inc-master-count" | "group-cycle" | "adjust-column-width" => {
+        "adjust-column-width" | "adjust-window-width" | "adjust-window-height" => {
+            let delta_pct = config_points(value, path, given != command)?
+            match command {
+                "adjust-window-width" => .AdjustWindowWidth { delta_pct },
+                "adjust-window-height" => .AdjustWindowHeight { delta_pct },
+                _ => .AdjustColumnWidth { delta_pct },
+            }
+        },
+        "inc-master-count" | "group-cycle" => {
             let n = match value {
                 .Int(v) => v,
                 .Str(raw) => std.num.parse_i64(if raw.trim().starts_with("+") { raw.trim()[1..].clone() } else { raw.trim() }) catch { _ => fail config_problem(path, "expected signed delta") },
                 _ => fail config_problem(path, "expected signed delta"),
             }
             if n < std.i32.MIN.to_i64() || n > std.i32.MAX.to_i64() { fail config_problem(path, "delta out of range") }
-            if command == "adjust-column-width" {
-                if n < -100 || n > 100 { fail config_problem(path, "expected -100..100 percentage points") }
-                return .AdjustColumnWidth { delta_pct: n.to_i32() }
-            }
             if command == "group-cycle" { return .GroupCycle { delta: n.to_i32() } }
             .IncMasterCount { delta: n.to_i32() }
         },
@@ -977,7 +1394,8 @@ priv fn config_action(value: toml.Value, path: str) -> BleedAction fails { Confi
             if pair.before != v {
                 return config_command(pair.before, .Str(pair.after.trim()), path)?
             }
-            let tag = v.replace("_", "-")
+            let (tag, side) = action_alias(v.replace("_", "-"))
+            if !side.is_empty() { return config_command(tag, .Str(side), path)? }
             for example in move action_examples() {
                 let meta = action_spec(example)
                 if meta.bind == tag && meta.args_schema.required.is_empty() { return example }
@@ -1000,17 +1418,34 @@ priv fn chord_trigger(key: str) -> BindTrigger {
     .Key
 }
 
+priv fn frees_shortcuts(action: BleedAction) -> bool {
+    match action { .ToggleKeyboardShortcutsInhibit => true, .Chain { actions } => actions.any { a => frees_shortcuts(a) }, _ => false }
+}
+
+/// The way out of a window that keeps the shortcuts runs in spite of it, and one time for each press.
+priv fn new_bind(move chord: KeyChord, trigger: BindTrigger, move action: BleedAction) -> KeybindEntry {
+    let frees = frees_shortcuts(action)
+    KeybindEntry { chord, trigger, action, flags: BindFlags { repeat: !frees, allow_inhibiting: !frees } }
+}
+
 priv fn config_bind(move chord: KeyChord, value: toml.Value, path: str) -> KeybindEntry fails { ConfigError } {
     let trigger = chord_trigger(chord.key)
     if value.get("action") is .Some(action) {
-        let bind = KeybindEntry { chord, trigger, action: config_action(action, "$path.action")? }
+        let bind = new_bind(move chord, trigger, config_action(action, "$path.action")?)
         for e in config_table(value, path)? {
             let p = "$path.${e.key}"
             match e.key {
                 "action" => {},
                 "allow_when_locked" => bind.flags.allow_when_locked = config_bool(e.value, p)?,
                 "on_release" => bind.flags.on_release = config_bool(e.value, p)?,
-                "allow_inhibiting" => bind.flags.allow_inhibiting = config_bool(e.value, p)?,
+                "allow_inhibiting" => bind.flags.allow_inhibiting = config_bool(e.value, p)? && !frees_shortcuts(bind.action),
+                // TOML has no null: false and '' leave the bind out of the list.
+                "hotkey_overlay_title" => {
+                    let title = if e.value is .Bool(false) { "" } else { config_text(e.value, p)? }
+                    bind.hide_in_hotkey_overlay = title.trim().is_empty()
+                    bind.hotkey_overlay_title = if bind.hide_in_hotkey_overlay { .None } else { .Some(title) }
+                }
+                "hide_in_hotkey_overlay" | "hide_hotkey_overlay" => bind.hide_in_hotkey_overlay = config_bool(e.value, p)?,
                 "non_consuming" => bind.flags.non_consuming = config_bool(e.value, p)?,
                 "catchall" => bind.flags.catchall = config_bool(e.value, p)?,
                 "submap_universal" if path.starts_with("binds.") => bind.flags.submap_universal = config_bool(e.value, p)?,
@@ -1030,7 +1465,37 @@ priv fn config_bind(move chord: KeyChord, value: toml.Value, path: str) -> Keybi
         }
         return bind
     }
-    KeybindEntry { chord, trigger, action: config_action(value, path)? }
+    new_bind(move chord, trigger, config_action(value, path)?)
+}
+
+/// Mod and the key that it stands for are one modifier. While nested they may be two, and the first bind of a chord counts.
+priv fn check_chords(cfg: BleedConfig, mod_key: str) fails { ConfigError } {
+    let logical = mod_bit(mod_key) ?? MOD_SUPER
+    check_keymap(cfg.binds, logical, "binds")?
+    for m in cfg.submaps { check_keymap(m.binds, logical, "submaps.${m.name}")? }
+}
+
+priv fn check_keymap(binds: Vec<KeybindEntry>, logical: u8, path: str) fails { ConfigError } {
+    for i in 0..binds.len() {
+        let chord: view KeyChord = binds[i].chord
+        let mods = chord_mods(chord, logical)
+        let at = "$path.${chord_name(chord)}"
+        if (chord.mods.bits & MOD_LOGICAL) != 0 && (chord.mods.bits & logical) != 0 { fail config_problem(at, "Mod is the same modifier here") }
+        if is_emergency_escape(mods, chord.key) { fail config_problem(at, "this chord is the emergency escape and takes no bind") }
+        for j in 0..i {
+            if chord_mods(binds[j].chord, logical) == mods && std.text.eq_ignore_ascii_case(binds[j].chord.key, chord.key) { fail config_problem(at, "duplicate key chord") }
+        }
+    }
+}
+
+/// As a configuration may write it.
+priv fn chord_name(chord: KeyChord) -> str {
+    let out = ""
+    for (bit, name) in [(MOD_LOGICAL, "Mod+"), (MOD_SUPER, "Super+"), (MOD_CTRL, "Ctrl+"), (MOD_ALT, "Alt+"), (MOD_SHIFT, "Shift+")] {
+        if (chord.mods.bits & bit) != 0 { out.push(name) }
+    }
+    out.push(chord.key)
+    out
 }
 
 priv fn config_binds(value: toml.Value, path: str) -> Vec<KeybindEntry> fails { ConfigError } {
@@ -1041,7 +1506,6 @@ priv fn config_binds(value: toml.Value, path: str) -> Vec<KeybindEntry> fails { 
         if (binds.any { b => b.chord.mods == chord.mods && std.text.eq_ignore_ascii_case(b.chord.key, chord.key) }) {
             fail config_problem(p, "duplicate key chord")
         }
-        if is_emergency_escape(chord.mods, chord.key) { fail config_problem(p, "this chord is the emergency escape and takes no bind") }
         let bind = config_bind(move chord, e.value, p)?
         if path != "binds" && bind.chord.mods.bits == 0 && std.text.eq_ignore_ascii_case(bind.chord.key, "Escape") {
             if !(bind.action is .ExitSubmap) { fail config_problem(p, "plain Escape is reserved for exit-submap") }
@@ -1102,6 +1566,16 @@ priv fn validate_submap_refs(action: BleedAction, maps: Vec<SubmapConfig>, path:
 ///   'Mod+BracketLeft' = 'consume-or-expel left'
 ///   'Mod+equal' = 'adjust-column-width +10'
 ///   'Mod+WheelDown' = { action = 'workspace-next', cooldown_ms = 150 }
+///   'Mod+Ctrl+3' = 'move-column-to-workspace 3'
+///   'Mod+Escape' = 'toggle-keyboard-shortcuts-inhibit'
+///   'Mod+D' = { action = { spawn = ['fuzzel'] }, hotkey_overlay_title = 'Launcher' }
+///   XF86AudioMute = { action = 'spawn mute', hotkey_overlay_title = false }
+///   [environment]
+///   NIXOS_OZONE_WL = '1'
+///   [layout]
+///   struts = { left = 4, right = 4 }
+///   default_column_width = { proportion = 0.5 }
+///   center_focused_column = 'on-overflow'
 ///   [spectacle]
 ///   preset = 'crimson'
 ///   map_surge = false
@@ -1120,13 +1594,21 @@ priv fn validate_submap_refs(action: BleedAction, maps: Vec<SubmapConfig>, path:
 ///   tags = ['+desk', '-new']
 ///   open_focused = false
 ///   default_width = 900
+///   [[window-rule]]
+///   matches = [{ app_id = 'mpv' }, { app_id_regex = '^firefox', title_regex = '^Picture' }]
+///   default_window_height = { proportion = 0.4 }
+///   default_floating_position = { relative_to = 'bottom-right', x = 24, y = 24 }
 ///   [[layer-rule]]
 ///   namespace_regex = '^waybar$'
 ///   blur = true
 ///   [[workspace]]
 ///   name = 'chat'
 ///   output = 'DP-1'
-/// A bind key can be MouseLeft, MouseRight, MouseMiddle or WheelUp, WheelDown,
+///   [[output]]
+///   description = 'Dell Inc. U2720Q ABC123'
+///   mode = '3840x2160@60'
+///   position = { x = -1920, y = 0 }
+/// Mod is [input] mod_key, or mod_key_nested in a window of another compositor. A bind key can be MouseLeft, MouseRight, MouseMiddle or WheelUp, WheelDown,
 /// WheelLeft, WheelRight. submap_universal = true keeps a bind of [binds] alive
 /// inside every submap that has none of its own for the chord.
 /// Ctrl+Alt+Shift+Escape always leaves the submap and takes no bind. Ctrl+Alt+F1 to
@@ -1145,6 +1627,7 @@ pub fn parse_bleed_config(toml_text: str) -> BleedConfig fails { ConfigError } {
 priv fn config_whole(root: toml.Value) -> BleedConfig fails { ConfigError } {
     let cfg = config_part(root)?
     if root.get("binds").is_none() { cfg.binds = default_bleed_config().binds }
+    check_chords(cfg, cfg.input.mod_key)?
     // Resolve only after everything is known. Forward references and
     // cycles between named submaps are valid, dangling targets are not.
     for b in cfg.binds { validate_submap_refs(b.action, cfg.submaps, "binds.${b.chord.key}")? }
@@ -1160,6 +1643,56 @@ priv fn config_part(root: toml.Value) -> BleedConfig fails { ConfigError } {
     for e in config_table(root, "root")? {
         match e.key {
             "layout" => parse_layout(e.value, mut cfg.layout)?,
+            "prefer_no_csd" => cfg.prefer_no_csd = config_bool(e.value, e.key)?,
+            "screenshot_path" => cfg.screenshot_path = .Some(config_name(e.value, e.key)?),
+            "spawn_at_startup" => {
+                for item in config_array(e.value, e.key)? {
+                    if config_command("spawn", item, "spawn_at_startup[${cfg.spawn_at_startup.len()}]")? is .Spawn { argv, .. } { cfg.spawn_at_startup.push(argv) }
+                }
+            }
+            "spawn_sh_at_startup" => {
+                for item in config_array(e.value, e.key)? { cfg.spawn_sh_at_startup.push(config_name(item, "spawn_sh_at_startup[${cfg.spawn_sh_at_startup.len()}]")?) }
+            }
+            "environment" => {
+                for item in config_table(e.value, e.key)? {
+                    let path = "environment.${item.key}"
+                    if item.key.is_empty() || item.key.contains("=") || item.key.contains("\0") { fail config_problem(path, "expected the name of a variable") }
+                    cfg.environment.insert(item.key.clone(), config_text(item.value, path)?)
+                }
+            }
+            "overview" => {
+                for item in config_table(e.value, e.key)? {
+                    let path = "overview.${item.key}"
+                    match item.key {
+                        "zoom" => cfg.overview.zoom = effect_number(item.value, path, 0.05, 1.0)?,
+                        "backdrop_color" => cfg.overview.backdrop_color = effect_color(item.value, path)?,
+                        "workspace_shadow" => cfg.overview.workspace_shadow = .Some(config_shadow(item.value, path)?),
+                        _ => fail unknown_field(path),
+                    }
+                }
+            }
+            "cursor" => {
+                for item in config_table(e.value, e.key)? {
+                    let path = "cursor.${item.key}"
+                    match item.key {
+                        "xcursor_theme" => cfg.cursor.xcursor_theme = .Some(config_name(item.value, path)?),
+                        "xcursor_size" => cfg.cursor.xcursor_size = config_uint(item.value, path, 1, 512)?,
+                        "hide_when_typing" => cfg.cursor.hide_when_typing = config_bool(item.value, path)?,
+                        "hide_after_inactive_ms" => cfg.cursor.hide_after_inactive_ms = config_uint(item.value, path, 0, std.u32.MAX)?,
+                        _ => fail unknown_field(path),
+                    }
+                }
+            }
+            "hotkey_overlay" => {
+                for item in config_table(e.value, e.key)? {
+                    let path = "hotkey_overlay.${item.key}"
+                    match item.key {
+                        "skip_at_startup" => cfg.hotkey_overlay.skip_at_startup = config_bool(item.value, path)?,
+                        "hide_not_bound" => cfg.hotkey_overlay.hide_not_bound = config_bool(item.value, path)?,
+                        _ => fail unknown_field(path),
+                    }
+                }
+            }
             "decoration" => parse_decoration(e.value,mut cfg.decoration)?,
             "shader" => parse_shader(e.value,mut cfg.shader)?,
             "spectacle" => parse_spectacle(e.value,mut cfg.spectacle)?,
@@ -1199,7 +1732,7 @@ priv fn config_part(root: toml.Value) -> BleedConfig fails { ConfigError } {
                 }
             }
             "agents" => cfg.agents = config_agents(e.value)?,
-            "input" => cfg.input = config_input(e.value)?,
+            "input" => cfg.input = config_input(e.value, mut cfg.layout)?,
             "output" if e.value is .Table(_) => config_output(e.value, e.key, .None, mut cfg.outputs)?,
             "output" => {
                 let items = config_array(e.value, e.key)?

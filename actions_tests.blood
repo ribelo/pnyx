@@ -17,7 +17,11 @@ priv fn cases_for_undo() -> Vec<BleedAction> {
         .TogglePinned, .ToggleScratch { name: "pad" }, .FocusDirectionOrMonitor { dir: .Right }, .MoveDirectionOrMonitor { dir: .Right },
         .FocusWorkspace { index: 2 }, .FocusWorkspaceNamed { name: "new" }, .ConsumeOrExpel { dir: .Left }, .CycleColumnWidth,
         .AdjustColumnWidth { delta_pct: 10 }, .CycleWindowHeight, .MaximizeColumn, .ToggleWindowedFullscreen, .CenterColumn,
-        .FocusWorkspacePrevious, .FocusWindowPrevious, .FocusDirectionOrWorkspace { dir: .Right }, .CenterVisibleColumns, .Chain { actions: [.ConsumeIntoColumn, .ToggleColumnTabbed] }]
+        .FocusWorkspacePrevious, .FocusWindowPrevious, .FocusDirectionOrWorkspace { dir: .Right }, .CenterVisibleColumns,
+        .MoveColumnToWorkspace { index: 2 }, .MoveColumnToWorkspaceDown, .MoveWorkspaceToMonitor { dir: .Right }, .FocusColumnFirst, .FocusColumnLast,
+        .MoveColumn { dir: .Right }, .MoveColumnToFirst, .MoveColumnToLast, .CycleColumnWidthBack, .MaximizeWindowToEdges, .AdjustWindowWidth { delta_pct: 10 },
+        .AdjustWindowHeight { delta_pct: -10 }, .FocusMonitor { dir: .Right }, .MoveColumnToMonitor { dir: .Right }, .MoveWindowOrWorkspace { dir: .Down },
+        .Chain { actions: [.ConsumeIntoColumn, .ToggleColumnTabbed] }]
 }
 
 /// One edge per action x desk size x release boundary. Every edge runs the
@@ -116,7 +120,7 @@ priv fn broken_action(fault: str) -> verify.Proof<u64> {
 
 test "Plane A verifies undo redo rebase preview and key ownership at all release boundaries" {
     let graph = verify.spec<ActionModel, ProofCase, u64>(ActionModel {}).explore(.{ name: "actions" })
-    assert graph.is_exhausted() && graph.states_len() == 4 + 3 * 28
+    assert graph.is_exhausted() && graph.states_len() == 4 + 3 * 43
 }
 
 test "Plane A proofs detect corrupt undo rebase dry run and key ownership" {
@@ -145,7 +149,7 @@ test "rebase across unplug and newly connected output retains the live inventory
 
 test "action catalog and canonical wire cover every bind spelling" {
     let specs = bleed_action_specs()
-    assert specs.len() == 89
+    assert specs.len() == 115
     let names: Set<str> = Set.new()
     for action in action_examples() {
         let meta = action_spec(action)
@@ -654,7 +658,7 @@ test "M15 verbs that move the Human or change tags are the Human's alone, and ta
     }
     for bad in ["focus-workspace 0", "focus-workspace", "adjust-column-width 101", "tag-add +x", "consume-or-expel in"] { assert (try parse_bleed_config("binds.X = '$bad'")).is_err() }
     let wired = LayoutState.new()
-    apply_layout_config(mut wired, parse_bleed_config("[layout]\nworkspace_back_and_forth = true\ncolumn_width_presets = [0.25]")?.layout)?
+    apply_layout_config(mut wired, parse_bleed_config("[layout]\nworkspace_auto_back_and_forth = true\ncolumn_width_presets = [0.25]")?.layout)?
     assert wired.settings.back_and_forth && wired.settings.width_presets == [0.25f32]
     assert parse_bleed_config("binds.X = { focus-workspace = { index = 4 } }")?.binds[0].action == .FocusWorkspace { index: 4 }
 }
@@ -678,4 +682,96 @@ test "M17 HUD actions are in the catalog, survive JSON and leave the desk alone"
     assert std.json.encode(BleedAction.AltTabNext) == "\"AltTabNext\""
     assert std.json.decode<BleedAction>(r#"{"KillUnresponsive":{}}"#)? == .KillUnresponsive {}
     assert std.json.encode(kill_spec().args_schema).contains(r#""win_id":{"type":"integer","minimum":1}"#)
+}
+
+priv fn parity_actions() -> Vec<BleedAction> {
+    [.MoveColumnToWorkspace { index: 3 }, .MoveColumnToWorkspaceUp, .MoveColumnToWorkspaceDown, .MoveWorkspaceToMonitor { dir: .Left }, .MoveWorkspaceUp, .MoveWorkspaceDown,
+        .FocusColumnFirst, .FocusColumnLast, .MoveColumn { dir: .Left }, .MoveColumnToFirst, .MoveColumnToLast, .CycleColumnWidthBack, .ExpandColumnToAvailableWidth,
+        .MaximizeWindowToEdges, .ResetWindowHeight, .AdjustWindowWidth { delta_pct: -10 }, .AdjustWindowHeight { delta_pct: 10 }, .FocusMonitor { dir: .Up },
+        .MoveColumnToMonitor { dir: .Right }, .MoveWindowOrWorkspace { dir: .Down }, .SwitchFocusBetweenFloatingAndTiling,
+        .SetDynamicCastWindow, .SetDynamicCastMonitor, .ClearDynamicCastTarget, .PowerOffMonitors, .ToggleKeyboardShortcutsInhibit]
+}
+
+test "M26 every new verb survives JSON, parses from its bind and knows whose it is" {
+    let own: Vec<str> = ["FocusColumnFirst", "FocusColumnLast", "MoveColumn", "MoveColumnToFirst", "MoveColumnToLast", "CycleColumnWidthBack", "ExpandColumnToAvailableWidth",
+        "MaximizeWindowToEdges", "ResetWindowHeight", "AdjustWindowWidth", "AdjustWindowHeight"]
+    assert parity_actions().len() == 26
+    for action in parity_actions() {
+        assert std.json.decode<BleedAction>(std.json.encode(action))? == action
+        let meta = action_spec(action)
+        let words = match action {
+            .MoveColumnToWorkspace { index } => " $index",
+            .MoveWorkspaceToMonitor { dir } | .MoveColumn { dir } | .FocusMonitor { dir } | .MoveColumnToMonitor { dir } | .MoveWindowOrWorkspace { dir } => " ${direction_wire_name(dir)}",
+            .AdjustWindowWidth { delta_pct } | .AdjustWindowHeight { delta_pct } => " $delta_pct%",
+            _ => "",
+        }
+        assert parse_bleed_config("binds.X = '${meta.bind}$words'")?.binds[0].action == action
+        check_action_principal(1, [action.clone()])?
+        let refused = try check_action_principal(2, [.ToggleOverview, action.clone()])
+        assert if own.contains(meta.name) { refused.is_ok() } else { refused is .Err(.BackendFailed { detail }) && detail == "human control required" }
+    }
+    for verb in [BleedAction.SetDynamicCastWindow, .SetDynamicCastMonitor, .ClearDynamicCastTarget, .PowerOffMonitors, .ToggleKeyboardShortcutsInhibit] {
+        let d = sample_desk()?
+        assert !act(mut d, verb)? && !action_spec(verb).undoable
+    }
+}
+
+test "M26 columns go to workspaces and monitors with the Human, and stop at the ends" {
+    let d = sample_desk()?
+    assert act(mut d, .MoveColumnToWorkspace { index: 9 })? && shown_name(d) == "screen-1/2/" && d.focus == .Some(wid(2)) && order(d) == [[1], [3]]
+    assert act(mut d, .FocusWorkspacePrevious)? && act(mut d, .MoveColumnToWorkspaceDown)?
+    assert shown_name(d) == "screen-1/2/" && d.layout.outputs[0].workspaces[1].columns.len() == 2
+    assert act(mut d, .MoveColumnToWorkspaceUp)? && shown_name(d) == "screen-1/1/" && !act(mut d, .MoveColumnToWorkspaceUp)?
+    assert !act(mut d, .MoveColumnToWorkspace { index: 1 })? && (try act(mut d, .MoveColumnToWorkspace { index: 0 })).is_err()
+    let moved = d.focus
+    for dir in [Direction.Up, .Down, .Left] { assert !act(mut d, .MoveColumnToMonitor { dir })? && !act(mut d, .FocusMonitor { dir })? && !act(mut d, .MoveWorkspaceToMonitor { dir })? }
+    assert act(mut d, .MoveColumnToMonitor { dir: .Right })? && shown_name(d) == "screen-2/1/" && d.focus == moved
+    assert act(mut d, .FocusMonitor { dir: .Left })? && shown_name(d) == "screen-1/1/"
+    // A stack goes whole, tabs and all, and a fullscreen window stays fullscreen.
+    let s = sample_desk()?
+    let _ = act(mut s, .Chain { actions: [.ConsumeIntoColumn, .ToggleColumnTabbed, .MoveColumnToWorkspaceDown] })?
+    let col = focused_col(s)
+    assert col.tabbed && [w.win_id.raw for w in col.windows] == [2u64, 3]
+    let _ = act(mut s, .Chain { actions: [.ToggleFullscreen, .MoveColumnToMonitor { dir: .Right }] })?
+    assert s.layout.outputs[1].workspaces[0].columns[0].windows[0].fullscreen && desk_members(s).len() == 4
+}
+
+test "M26 floating windows go along, and the focus changes between the layers" {
+    let d = sample_desk()?
+    assert !act(mut d, .SwitchFocusBetweenFloatingAndTiling)?
+    let _ = act(mut d, .ToggleFloating)?
+    assert act(mut d, .SwitchFocusBetweenFloatingAndTiling)? && d.focus == .Some(wid(1))
+    assert act(mut d, .SwitchFocusBetweenFloatingAndTiling)? && d.focus == .Some(wid(2))
+    let before = d.floats.windows[0].rect
+    assert act(mut d, .AdjustWindowHeight { delta_pct: -10 })? && d.floats.windows[0].rect.h + 60 == before.h
+    assert act(mut d, .AdjustWindowWidth { delta_pct: 10 })? && (d.floats.windows[0].rect.w.to_i64() - before.w.to_i64() - 90).abs() <= 1
+    for idle in [BleedAction.MoveColumn { dir: .Left }, .MoveColumnToLast, .ResetWindowHeight, .ExpandColumnToAvailableWidth] { assert !act(mut d, idle)? }
+    assert act(mut d, .MoveWindowOrWorkspace { dir: .Down })? && shown_name(d) == "screen-1/2/" && d.focus == .Some(wid(2))
+    assert order(d) == [[1], [3]] && !act(mut d, .MoveWindowOrWorkspace { dir: .Left })?
+    // Alone on its workspace it has no tile to hand the focus to.
+    assert !act(mut d, .SwitchFocusBetweenFloatingAndTiling)?
+    assert act(mut d, .MoveColumnToMonitor { dir: .Right })? && shown_name(d) == "screen-2/1/" && d.floats.windows[0].output_id == oid(2)
+    let _ = act(mut d, .TogglePinned)?
+    assert act(mut d, .MoveColumnToMonitor { dir: .Left })? && d.floats.windows[0].pinned && d.floats.windows[0].output_id == oid(1) && d.focus == .Some(wid(2))
+    assert !act(mut d, .MoveColumnToWorkspace { index: 1 })?
+    // Edges are for tiles, so it becomes one.
+    assert act(mut d, .MaximizeWindowToEdges)? && d.floats.windows.is_empty() && at(d, 2).1 == PixelRect { x: 0, y: 0, w: 900, h: 600 }
+}
+
+test "M26 a window goes to the edges and back, and a new width takes it off them" {
+    let d = sample_desk()?
+    let start = d.clone()
+    let whole = PixelRect { x: 0, y: 0, w: 900, h: 600 }
+    configure_columns(mut d.layout, LayoutConfig { struts: StrutsConfig { left: 20, right: 40, top: 5, bottom: 7 } })
+    let slot = at(d, 2).1
+    assert slot.x >= 30 && slot.y == 15 && slot.h == 600 - 12 - 20
+    assert act(mut d, .MaximizeWindowToEdges)? && at(d, 2).1 == whole && !focused_col(d).windows[0].fullscreen
+    assert act(mut d, .MaximizeWindowToEdges)? && at(d, 2).1 == slot
+    for back in [BleedAction.MaximizeColumn, .CycleColumnWidth, .AdjustColumnWidth { delta_pct: 10 }] {
+        let _ = act(mut d, .MaximizeWindowToEdges)?
+        assert act(mut d, back)? && at(d, 2).1 != whole && !focused_col(d).windows[0].tile.to_edges
+        d.layout = start.layout.clone()
+    }
+    let _ = act(mut d, .Chain { actions: [.ToggleFullscreen, .MaximizeWindowToEdges] })?
+    assert !focused_col(d).windows[0].fullscreen && focused_col(d).windows[0].tile.to_edges
 }

@@ -97,9 +97,13 @@ pub struct OutputState {
     pub default_layout: LayoutKind = .Scrolling
     priv orientation: MasterOrientation = .Left
     priv gap: u32 = 0
+    priv struts: StrutsConfig = StrutsConfig {}
+    priv center: CenterMode = .Never
     pub id: OutputId
     pub name: str
     pub edid_key: str
+    /// Make, model and serial as hotplug gave them. The configuration may name the output so.
+    pub description: str = ""
     pub width: u32
     pub height: u32
     /// Fractional scale in 1/120ths, as in `wp_fractional_scale_v1`.
@@ -120,6 +124,7 @@ pub struct OutputState {
 pub struct MonitorInfo {
     pub name: str
     pub edid_key: str = ""
+    pub description: str = ""
     pub width: u32
     pub height: u32
     pub scale_x120: u32 = 120
@@ -131,6 +136,12 @@ priv struct LayoutSettings {
     priv width_presets: Vec<f32> = [0.3333, 0.5, 0.6667]
     priv height_presets: Vec<f32> = [0.3333, 0.5, 0.6667]
     priv back_and_forth: bool = false
+    /// The width of a new column that no rule speaks of.
+    priv default_width: Option<ColumnWidthSpec> = .None
+    /// Whether a new column shows tabs.
+    priv tabbed: bool = false
+    priv struts: StrutsConfig = StrutsConfig {}
+    priv center: CenterMode = .Never
     priv workspaces: Vec<NamedWorkspaceConfig> = []
 }
 
@@ -381,10 +392,23 @@ priv fn release_saved_windows(mut ws: WorkspaceState, column: u64, fresh: Column
 
 // Geometry.
 
-priv fn viewport(o: OutputState) -> PixelRect { PixelRect { x: 0, y: 0, w: o.width, h: o.height } }
+priv fn output_bounds(o: OutputState) -> PixelRect { PixelRect { x: 0, y: 0, w: o.width, h: o.height } }
+
+/// What the struts leave of a rectangle, never less than a pixel.
+priv fn usable_rect(r: PixelRect, struts: StrutsConfig) -> PixelRect {
+    let left = std.num.min(struts.left, r.w.saturating_sub(1))
+    let top = std.num.min(struts.top, r.h.saturating_sub(1))
+    let right = std.num.min(struts.right, (r.w - left).saturating_sub(1))
+    let bottom = std.num.min(struts.bottom, (r.h - top).saturating_sub(1))
+    PixelRect { x: layout_px(r.x.to_i64() + left.to_i64()), y: layout_px(r.y.to_i64() + top.to_i64()), w: r.w - left - right, h: r.h - top - bottom }
+}
+
+/// Where the tiles of an output go.
+priv fn viewport(o: OutputState) -> PixelRect { usable_rect(output_bounds(o), o.struts) }
 
 priv fn update_viewport(mut o: OutputState, at: u64) {
     let rect = viewport(o)
+    recenter(mut o.workspaces[at].layout, o.center, o.axis is .Horizontal, rect, o.gap)
     o.workspaces[at].layout.set_viewport(rect, o.gap)
     o.workspaces[at].camera_main_px = layout_camera(o.workspaces[at].layout)
 }
@@ -412,7 +436,115 @@ priv fn cross_span(cross: i64, gap_px: i64, count: i64, slot: i64) -> MainSpan {
 }
 
 priv fn workspace_geometry(o: OutputState, ws: WorkspaceState, gap_px: u32) -> Vec<(WinId, PixelRect)> {
-    [(t.win_id, t.rect) for t in ws.layout.arrange(viewport(o), gap_px)]
+    [(t.win_id, t.rect) for t in tiles_in(o, ws, output_bounds(o), gap_px)]
+}
+
+priv fn axis_start(r: PixelRect, x_axis: bool) -> i64 { if x_axis { r.x.to_i64() } else { r.y.to_i64() } }
+
+/// The same rectangle with another extent along one axis.
+priv fn with_axis(r: PixelRect, x_axis: bool, start: i64, size: i64) -> PixelRect {
+    if x_axis { PixelRect { x: layout_px(start), w: size.to_u32(), ..r } } else { PixelRect { y: layout_px(start), h: size.to_u32(), ..r } }
+}
+
+/// Puts the focused column in the middle where `mode` wants it there. The stored scroll position is
+/// where the view stood before.
+priv fn recenter(mut layout: WorkspaceLayout, mode: CenterMode, x_axis: bool, area: PixelRect, gap_px: u32) {
+    if mode is .Never || !layout.uses(.Scrolling) { return }
+    if mode is .OnOverflow {
+        let focus = layout.focused_tile() ?? return
+        let tiles = layout.arrange(area, gap_px)
+        let at = tiles.find_index { t => t.tile_id == focus } ?? return
+        let scrolled = layout.camera_delta(area, gap_px, layout_camera(layout))
+        let view_px = axis_len(area, x_axis)
+        let start = axis_start(tiles[at].rect, x_axis)
+        let end = start + axis_len(tiles[at].rect, x_axis)
+        let before = start + scrolled < axis_start(area, x_axis)
+        let after = end + scrolled > axis_start(area, x_axis) + view_px
+        if before == after { return }
+        // The column beside it on the side that was in view. Both together may fit.
+        let reach: Option<i64> = .None
+        for t in tiles {
+            let own = axis_start(t.rect, x_axis)
+            if after && own < start { reach = .Some(end - own) }
+            if before && own > start && reach.is_none() { reach = .Some(own + axis_len(t.rect, x_axis) - start) }
+        }
+        let .Some(both) = reach else { return }
+        if both + 2 * gap_px.to_i64() <= view_px { return }
+    }
+    let _ = layout.center(false, area, gap_px)
+}
+
+/// The windows of a workspace on an output of this size, in strip order. Struts hold back all but a
+/// fullscreen window and one that is maximized to the edges.
+priv fn tiles_in(o: OutputState, ws: WorkspaceState, bounds: PixelRect, gap_px: u32) -> Vec<TilePlacement> {
+    let area = usable_rect(bounds, o.struts)
+    let x = o.axis is .Horizontal
+    let strip = ws.layout.uses(.Scrolling)
+    let focus = ws.layout.focused_tile()
+    // Tiles that cover the output, those of them that only the layout engine treats as fullscreen,
+    // and tabs with a height of their own.
+    let wide: Vec<TileId> = []
+    let raised: Vec<Tile> = []
+    let short: Vec<(TileId, ColumnWidthSpec)> = []
+    for col in ws.columns {
+        let shown: Option<u64> = if col.windows.get_view(col.focused_slot) is .Some(w) && !w.tile.minimized { .Some(col.focused_slot) }
+            else { col.windows.find_index { w => !w.tile.minimized } }
+        for i in 0..col.windows.len() {
+            let t = col.windows[i].tile.clone()
+            if t.minimized || !strip && focus != .Some(t.id) { continue }
+            if t.fullscreen { wide.push(t.id); break }
+            if strip && shown != .Some(i) { continue }
+            if t.to_edges {
+                wide.push(t.id)
+                t.fullscreen = true
+                raised.push(move t)
+            } else if strip && col.tabbed && t.pseudotile.is_none() && t.height is .Some(height) { short.push((t.id, height)) }
+        }
+    }
+    let layout = ws.layout.clone()
+    recenter(mut layout, o.center, x, area, gap_px)
+    for t in raised { layout.replace_tile(t.id, t, .None) }
+    let out = layout.arrange(area, gap_px)
+    for p in mut out {
+        let id = p.tile_id
+        let .Some((_, height)) = short.find { s => s.0 == id } else { continue }
+        if wide.contains(id) { continue }
+        let span = stack_spans([.Some(height)], axis_len(area, !x), outer_gap(area, gap_px, 1))[0]
+        p.rect = with_axis(p.rect, !x, axis_start(area, !x) + span.start, span.size)
+    }
+    if area != bounds && !wide.is_empty() { spread_wide(mut out, wide, focus, x, area, bounds) }
+    out
+}
+
+/// Grows the tiles that cover the usable area to the whole output, and moves their neighbours along
+/// so that nothing overlaps. What has the focus stays where it is in view.
+priv fn spread_wide(mut tiles: Vec<TilePlacement>, wide: Vec<TileId>, focus: Option<TileId>, x_axis: bool, area: PixelRect, bounds: PixelRect) {
+    let lead = axis_start(area, x_axis) - axis_start(bounds, x_axis)
+    let grown = axis_len(bounds, x_axis) - axis_len(area, x_axis)
+    let anchor = tiles.find_index { t => focus == .Some(t.tile_id) } ?? 0
+    let shift: i64 = 0
+    for i in anchor..tiles.len() {
+        let covers = wide.contains(tiles[i].tile_id)
+        let start = axis_start(tiles[i].rect, x_axis) + shift - (if covers && i == anchor { lead } else { 0i64 })
+        let size = axis_len(tiles[i].rect, x_axis)
+        if covers { shift += if i == anchor { grown - lead } else { grown } }
+        tiles[i].rect = cover(tiles[i].rect, covers, x_axis, start, if covers { size + grown } else { size }, bounds)
+    }
+    shift = if anchor < tiles.len() && wide.contains(tiles[anchor].tile_id) { lead } else { 0 }
+    let i = anchor
+    while i > 0 {
+        i -= 1
+        let covers = wide.contains(tiles[i].tile_id)
+        if covers { shift += grown }
+        let size = axis_len(tiles[i].rect, x_axis)
+        let start = axis_start(tiles[i].rect, x_axis) - shift
+        tiles[i].rect = cover(tiles[i].rect, covers, x_axis, start, if covers { size + grown } else { size }, bounds)
+    }
+}
+
+priv fn cover(r: PixelRect, covers: bool, x_axis: bool, start: i64, size: i64, bounds: PixelRect) -> PixelRect {
+    let own = with_axis(r, x_axis, start, size)
+    if covers { with_axis(own, !x_axis, axis_start(bounds, !x_axis), axis_len(bounds, !x_axis)) } else { own }
 }
 
 /// Rounds half away from zero, so a length and its negative stay the same length.
@@ -719,6 +851,9 @@ pub fn LayoutState.add_output(mut l: LayoutState, output_id: OutputId, info: Mon
         id: output_id,
         name: info.name.clone(),
         edid_key: info.edid_key.clone(),
+        description: info.description.clone(),
+        struts: l.settings.struts,
+        center: l.settings.center,
         width: info.width,
         height: info.height,
         scale_x120: info.scale_x120,
@@ -806,6 +941,7 @@ pub fn LayoutState.reconnect_output(mut l: LayoutState, info: MonitorInfo) -> Ou
     let id = l.outputs[home].id
     l.outputs[home].name = info.name.clone()
     if info.edid_key != "" { l.outputs[home].edid_key = info.edid_key.clone() }
+    if info.description != "" { l.outputs[home].description = info.description.clone() }
     l.outputs[home].width = info.width
     l.outputs[home].height = info.height
     l.outputs[home].scale_x120 = info.scale_x120
@@ -855,7 +991,7 @@ priv fn open_window(mut l: LayoutState, at: WindowPath, win_id: WinId, move bloc
     let tile = Tile { id: TileId { raw: l.next_tile }, members: [win_id], width_spec, block_out: block_out.clone() }
     l.next_tile += 1
     let win = TiledWindowState { win_id, tile, block_out }
-    let col = ColumnState { id: fresh_column(mut l), width_spec, windows: [move win] }
+    let col = ColumnState { id: fresh_column(mut l), width_spec, tabbed: l.settings.tabbed, windows: [move win] }
     let column = insert_after_focus(mut l.outputs[at.output].workspaces[at.workspace], move col)
     l.outputs[at.output].workspaces[at.workspace].focused_column = .Some(column)
     sync_columns(mut l.outputs[at.output], at.workspace)
@@ -888,7 +1024,8 @@ pub fn LayoutState.map_window_with_rules(
     l.map_window_by(default_output, win_id, rule_outcome(rules, seen), fallback_width)?
 }
 
-/// Opens a window as `rule` says. A target workspace wins over a target output, and is not
+/// Opens a window as `rule` says. Without a width there, the configured one counts, and
+/// `fallback_width` without that. A target workspace wins over a target output, and is not
 /// switched to. A target that is gone or unplugged gives way to the next best, last the default
 /// output, so a stale rule cannot lose a window. What `rule` says of floating is ignored here.
 pub fn LayoutState.map_window_by(mut l: LayoutState, default_output: OutputId, win_id: WinId, rule: RuleOutcome,
@@ -908,7 +1045,7 @@ pub fn LayoutState.map_window_by(mut l: LayoutState, default_output: OutputId, w
         at = .Some(WindowPath { output, workspace: l.outputs[output].active_workspace, column: 0, slot: 0 })
     }
     let .Some(place) = at else { fail .NoOutput }
-    open_window(mut l, place, win_id, rule.blocked.clone(), rule.width ?? fallback_width)?
+    open_window(mut l, place, win_id, rule.blocked.clone(), rule.width ?? l.settings.default_width ?? fallback_width)?
     l.outputs[place.output].id
 }
 
@@ -971,8 +1108,19 @@ pub fn LayoutState.consume_into_column(mut l: LayoutState) fails { LayoutError }
 pub fn LayoutState.expel_from_column(mut l: LayoutState) fails { LayoutError } {
     let output = focused_output_index(l)?
     let active = l.outputs[output].active_workspace
+    let count = l.outputs[output].workspaces[active].columns.len()
     l.outputs[output].workspaces[active].edit_column(.ExpelFromColumn, l.next_column)?
     sync_layout(mut l, output, active)
+    let ws: view WorkspaceState = l.outputs[output].workspaces[active]
+    if ws.columns.len() > count && ws.focused_column is .Some(f) { show_as_configured(mut l, output, active, f + 1) }
+}
+
+/// Gives a column that was just made for one window the configured display.
+priv fn show_as_configured(mut l: LayoutState, output: u64, at: u64, column: u64) {
+    if !l.settings.tabbed || !l.outputs[output].workspaces[at].layout.uses(.Scrolling) { return }
+    if l.outputs[output].workspaces[at].columns.get_view(column) is .Some(col) && (col.tabbed || col.windows.len() != 1) || column >= l.outputs[output].workspaces[at].columns.len() { return }
+    l.outputs[output].workspaces[at].columns[column].tabbed = true
+    sync_columns(mut l.outputs[output], at)
 }
 
 /// Switches the focused column between stacked and tabbed. A tabbed column shows its focused window.
@@ -1060,7 +1208,7 @@ pub fn LayoutState.compute_geometry(l: LayoutState, output_id: OutputId, gap_px:
 
 pub fn LayoutState.compute_tile_geometry(l: LayoutState, output_id: OutputId, gap_px: u32) -> Vec<TilePlacement> fails { LayoutError } {
     let o: view OutputState = l.outputs[holding_output(l, output_id)?]
-    o.workspaces[o.active_workspace].layout.arrange(viewport(o), gap_px)
+    tiles_in(o, o.workspaces[o.active_workspace], output_bounds(o), gap_px)
 }
 
 priv fn append_workspace(mut l: LayoutState, output: u64) {
@@ -1180,6 +1328,7 @@ pub fn LayoutState.try_move_direction(mut l: LayoutState, dir: Direction, via: C
         sync_layout(mut l, j, at)
         l.focused_output = .Some(l.outputs[j].id)
         l.outputs[j].active_workspace = at
+        if l.outputs[j].workspaces[at].focused_column is .Some(f) { show_as_configured(mut l, j, at, f) }
         sync_layout(mut l, i, w)
         compact_workspaces(mut l, i)
         if i != j { compact_workspaces(mut l, j) }
@@ -1285,11 +1434,16 @@ priv fn open_named(mut l: LayoutState, output: u64, name: str) -> u64 {
     place_workspace(mut l, output, move ws)
 }
 
+/// Whether the configuration means this output: by its connector, or by what the monitor says of itself.
+priv fn is_named(o: OutputState, name: str) -> bool {
+    o.name == name || !name.is_empty() && (std.text.eq_ignore_ascii_case(o.description, name) || o.edid_key == name)
+}
+
 /// Where a workspace of this name belongs: on its own output while that is there,
 /// else on the focused one.
 priv fn name_home(l: LayoutState, name: str) -> Option<u64> {
     if l.settings.workspaces.find({ cfg => cfg.name == name }) is .Some(cfg) && cfg.output is .Some(output) {
-        let own = l.outputs.find_index { o => o.connected && !o.workspaces.is_empty() && o.name == output }
+        let own = l.outputs.find_index { o => o.connected && !o.workspaces.is_empty() && is_named(o, output) }
         if own.is_some() { return own }
     }
     refuge(l, l.focused_output ?? OutputId { raw: 0 })
@@ -1307,7 +1461,7 @@ pub fn LayoutState.adopt_workspaces(mut l: LayoutState, configs: Vec<NamedWorksp
     for cfg in configs {
         let .Some(home) = name_home(l, cfg.name) else { return }
         let .Some((i, w)) = named_workspace(l, cfg.name) else { let _ = open_named(mut l, home, cfg.name); continue }
-        if i == home || cfg.output != .Some(l.outputs[home].name.clone()) || is_lent(l, l.outputs[i].workspaces[w].id) { continue }
+        if i == home || !(cfg.output is .Some(output) && is_named(l.outputs[home], output)) || is_lent(l, l.outputs[i].workspaces[w].id) { continue }
         let .Some(ws) = l.outputs[i].workspaces.try_remove(w) else { continue }
         if l.outputs[i].active_workspace > w { l.outputs[i].active_workspace -= 1 }
         let _ = place_workspace(mut l, home, move ws)
@@ -1316,12 +1470,29 @@ pub fn LayoutState.adopt_workspaces(mut l: LayoutState, configs: Vec<NamedWorksp
     for i in 0..l.outputs.len() { if !l.outputs[i].workspaces.is_empty() { compact_workspaces(mut l, i) } }
 }
 
+/// The focused output, and there the workspace of this number, from 1 on. A number past the end means the last one.
+priv fn numbered_workspace(l: LayoutState, index: u64) -> (u64, u64) fails { LayoutError } {
+    if index == 0 { fail .UnknownWorkspace { workspace_id: WorkspaceId { raw: 0 } } }
+    let i = focused_output_index(l)?
+    (i, std.num.min(index, l.outputs[i].workspaces.len()) - 1)
+}
+
+/// The focused output, and the workspace above or below the one it shows. At either end that is the same one.
+priv fn workspace_beside(l: LayoutState, delta: i32) -> (u64, u64) fails { LayoutError } {
+    let i = focused_output_index(l)?
+    (i, layout_step_index(l.outputs[i].active_workspace, delta, l.outputs[i].workspaces.len()))
+}
+
+/// The next output in this direction, and the workspace it shows.
+priv fn monitor_beside(l: LayoutState, dir: Direction) -> Option<(u64, u64)> fails { LayoutError } {
+    let i = focused_output_index(l)?
+    neighbor_workspace(l, i, l.outputs[i].active_workspace, dir, .Monitor)
+}
+
 /// Shows a workspace of the focused output by its place, from 1 on. A place past
 /// the end means the last one. The one on show already may give way to the one before it.
 pub fn LayoutState.focus_workspace(mut l: LayoutState, index: u64) fails { LayoutError } {
-    if index == 0 { fail .UnknownWorkspace { workspace_id: WorkspaceId { raw: 0 } } }
-    let i = focused_output_index(l)?
-    let at = std.num.min(index, l.outputs[i].workspaces.len()) - 1
+    let (i, at) = numbered_workspace(l, index)?
     if at == l.outputs[i].active_workspace && l.settings.back_and_forth { return l.focus_previous_workspace()? }
     l.outputs[i].active_workspace = at
 }
@@ -1501,6 +1672,15 @@ priv fn next_preset(presets: Vec<f32>, share: f32) -> f32 {
     presets.find({ p => p > share }) ?? presets[0]
 }
 
+/// The preset before this share, or the next smaller one when it is none of them.
+priv fn previous_preset(presets: Vec<f32>, share: f32) -> f32 {
+    if presets.is_empty() { return share }
+    if presets.find_index({ p => (p - share).abs() < 0.005 }) is .Some(i) { return presets[(i + presets.len() - 1) % presets.len()] }
+    let found = presets[presets.len() - 1]
+    for p in presets { if p < share { found = p } }
+    found
+}
+
 priv fn focused_column(l: LayoutState) -> Option<(u64, view ColumnState)> fails { LayoutError } {
     let i = focused_output_index(l)?
     let o: view OutputState = l.outputs[i]
@@ -1512,7 +1692,24 @@ priv fn focused_column(l: LayoutState) -> Option<(u64, view ColumnState)> fails 
 pub fn LayoutState.cycle_column_width(mut l: LayoutState) fails { LayoutError } {
     let .Some((i, col)) = focused_column(l)? else { return }
     let ratio = next_preset(l.settings.width_presets, length_share(l.outputs[i], true, col.width_spec))
-    l.layout_op(.SetColumnWidth { spec: .Proportion { ratio }, restore: .None })?
+    l.set_column_width(.Proportion { ratio }, .None)?
+}
+
+pub fn LayoutState.cycle_column_width_back(mut l: LayoutState) fails { LayoutError } {
+    let .Some((i, col)) = focused_column(l)? else { return }
+    let ratio = previous_preset(l.settings.width_presets, length_share(l.outputs[i], true, col.width_spec))
+    l.set_column_width(.Proportion { ratio }, .None)?
+}
+
+/// A width of its own ends the time of a column at the edges of the screen.
+priv fn LayoutState.set_column_width(mut l: LayoutState, spec: ColumnWidthSpec, restore: Option<ColumnWidthSpec>) fails { LayoutError } {
+    let i = focused_output_index(l)?
+    let w = l.outputs[i].active_workspace
+    if l.outputs[i].workspaces[w].focused_column is .Some(f) && l.outputs[i].workspaces[w].columns[f].windows.any({ win => win.tile.to_edges }) {
+        for win in mut l.outputs[i].workspaces[w].columns[f].windows { win.tile.to_edges = false }
+        sync_columns(mut l.outputs[i], w)
+    }
+    l.layout_op(.SetColumnWidth { spec, restore })?
 }
 
 /// Adds percentage points of the output. A column keeps 5 to 100 of them.
@@ -1522,16 +1719,19 @@ pub fn LayoutState.adjust_column_width(mut l: LayoutState, delta_pct: i32) fails
     let o: view OutputState = l.outputs[i]
     if !o.workspaces[o.active_workspace].layout.uses(.Scrolling) { return l.resize_focused(delta, 0.0)? }
     let ratio = std.num.clamp(length_share(o, true, col.width_spec) + delta, 0.05f32, 1.0f32)
-    l.layout_op(.SetColumnWidth { spec: .Proportion { ratio }, restore: .None })?
+    l.set_column_width(.Proportion { ratio }, .None)?
 }
 
 /// Gives the focused column the whole width, or the width it had before.
 pub fn LayoutState.maximize_column(mut l: LayoutState) fails { LayoutError } {
     let .Some((i, col)) = focused_column(l)? else { return }
     let was = col.width_spec
-    if length_share(l.outputs[i], true, was) < 0.999 { return l.layout_op(.SetColumnWidth { spec: .Proportion { ratio: 1.0 }, restore: .Some(was) })? }
-    let spec = col.windows[col.focused_slot].tile.restore_width ?? .Proportion { ratio: 0.5 }
-    l.layout_op(.SetColumnWidth { spec, restore: .None })?
+    // From the edges it goes back to its slot first.
+    let restore = col.windows[col.focused_slot].tile.restore_width
+    if col.windows[col.focused_slot].tile.to_edges { return l.set_column_width(was, restore)? }
+    if length_share(l.outputs[i], true, was) < 0.999 { return l.set_column_width(.Proportion { ratio: 1.0 }, .Some(was))? }
+    let spec = restore ?? .Proportion { ratio: 0.5 }
+    l.set_column_width(spec, .None)?
 }
 
 pub fn LayoutState.cycle_window_height(mut l: LayoutState) fails { LayoutError } {
@@ -1570,7 +1770,7 @@ pub fn LayoutState.consume_or_expel(mut l: LayoutState, dir: Direction) fails { 
         close_frame_slot(mut l.outputs[i].workspaces[w], source, frame)
         win.tile.height = .None
         let at = if backwards(dir) { f } else { f + 1 }
-        layout_insert_at(mut l.outputs[i].workspaces[w].columns, at, ColumnState { id: fresh, width_spec, windows: [move win] })
+        layout_insert_at(mut l.outputs[i].workspaces[w].columns, at, ColumnState { id: fresh, width_spec, tabbed: l.settings.tabbed, windows: [move win] })
         l.outputs[i].workspaces[w].focused_column = .Some(at)
     } else {
         if backwards(dir) && f == 0 || !backwards(dir) && f + 1 == l.outputs[i].workspaces[w].columns.len() { return }
@@ -1626,3 +1826,210 @@ pub fn LayoutState.swap_windows(mut l: LayoutState, a: WinId, b: WinId) fails { 
     let _ = l.outputs[p.output].workspaces[p.workspace].layout.focus(.Some(one.id))
     sync_layout(mut l, p.output, p.workspace)
 }
+
+// Monitors, ends and edges.
+
+/// Takes over what the configuration says of columns, on every output.
+priv fn configure_columns(mut l: LayoutState, config: LayoutConfig) {
+    l.settings.width_presets = config.column_width_presets.clone()
+    l.settings.height_presets = config.window_height_presets.clone()
+    l.settings.back_and_forth = config.workspace_auto_back_and_forth
+    l.settings.default_width = config.default_column_width
+    l.settings.tabbed = config.default_column_display is .Tabbed
+    l.settings.struts = config.struts
+    l.settings.center = config.center_focused_column
+    for o in mut l.outputs {
+        o.struts = config.struts
+        o.center = config.center_focused_column
+    }
+}
+
+/// Takes the focused column to a workspace, after the column that has the focus there, and shows it.
+priv fn carry_column(mut l: LayoutState, output: u64, at: u64) fails { LayoutError } {
+    let i = focused_output_index(l)?
+    let w = l.outputs[i].active_workspace
+    if i == output && w == at { return }
+    let column = l.outputs[i].workspaces[w].focused_column ?? return
+    let slot = l.outputs[i].workspaces[w].columns[column].focused_slot
+    let target = l.outputs[output].workspaces[at].id
+    detach_column(mut l, WindowPath { output: i, workspace: w, column, slot }, target)
+    let .Some(col) = take_column(mut l.outputs[i].workspaces[w], column) else { return }
+    let place = insert_after_focus(mut l.outputs[output].workspaces[at], move col)
+    l.outputs[output].workspaces[at].focused_column = .Some(place)
+    for (o, ws) in [(i, w), (output, at)] {
+        sync_columns(mut l.outputs[o], ws)
+        sync_layout(mut l, o, ws)
+    }
+    l.focused_output = .Some(l.outputs[output].id)
+    l.outputs[output].active_workspace = at
+    compact_workspaces(mut l, i)
+    if i != output { compact_workspaces(mut l, output) }
+}
+
+/// Takes the focused column to a workspace of its output by number, and goes there with it.
+pub fn LayoutState.move_column_to_workspace(mut l: LayoutState, index: u64) fails { LayoutError } {
+    let (output, at) = numbered_workspace(l, index)?
+    carry_column(mut l, output, at)?
+}
+
+/// The same with the workspace above or below.
+pub fn LayoutState.move_column_to_workspace_step(mut l: LayoutState, delta: i32) fails { LayoutError } {
+    let (output, at) = workspace_beside(l, delta)?
+    carry_column(mut l, output, at)?
+}
+
+/// Takes the focused column to the next output, and goes there with it.
+pub fn LayoutState.move_column_to_monitor(mut l: LayoutState, dir: Direction) fails { LayoutError } {
+    if monitor_beside(l, dir)? is .Some((output, at)) { carry_column(mut l, output, at)? }
+}
+
+pub fn LayoutState.focus_monitor(mut l: LayoutState, dir: Direction) fails { LayoutError } {
+    if monitor_beside(l, dir)? is .Some((output, _)) { l.focused_output = .Some(l.outputs[output].id) }
+}
+
+/// Moves the focused window in its column. From the edge it goes to the next workspace.
+pub fn LayoutState.move_window_or_workspace(mut l: LayoutState, dir: Direction) fails { LayoutError } {
+    let _ = l.try_move_direction(dir, .Workspace)?
+}
+
+/// Exchanges the workspace on show with the one above or below. The empty one that ends a dynamic stack stays last.
+pub fn LayoutState.move_workspace_step(mut l: LayoutState, delta: i32) fails { LayoutError } {
+    let (i, to) = workspace_beside(l, delta)?
+    let o: view OutputState = l.outputs[i]
+    let from = o.active_workspace
+    let places = o.workspaces.len() - (if o.workspace_policy == .Dynamic { 1u64 } else { 0u64 })
+    if from == to || from >= places || to >= places { return }
+    l.outputs[i].workspaces.swap(from, to)
+    l.outputs[i].active_workspace = to
+}
+
+/// Moves the workspace on show to the next output, where it stays on show and keeps the focus.
+pub fn LayoutState.move_workspace_to_output(mut l: LayoutState, dir: Direction) fails { LayoutError } {
+    let i = focused_output_index(l)?
+    let .Some((output, _)) = monitor_beside(l, dir)? else { return }
+    let id = l.outputs[i].workspaces[l.outputs[i].active_workspace].id
+    let target = l.outputs[output].id
+    l.assign_workspace(id, target)?
+}
+
+/// Focuses the first or the last column that has a window in view.
+priv fn focus_column_end(mut l: LayoutState, last: bool) fails { LayoutError } {
+    let i = focused_output_index(l)?
+    let w = l.outputs[i].active_workspace
+    let found: Option<u64> = .None
+    for c in 0..l.outputs[i].workspaces[w].columns.len() {
+        let col: view ColumnState = l.outputs[i].workspaces[w].columns[c]
+        if (last || found.is_none()) && col.windows.any({ win => !win.tile.minimized }) { found = .Some(c) }
+    }
+    if found.is_none() { return }
+    l.outputs[i].workspaces[w].focused_column = found
+    sync_columns(mut l.outputs[i], w)
+}
+
+pub fn LayoutState.focus_column_first(mut l: LayoutState) fails { LayoutError } { focus_column_end(mut l, false)? }
+pub fn LayoutState.focus_column_last(mut l: LayoutState) fails { LayoutError } { focus_column_end(mut l, true)? }
+
+/// Puts the focused column at a place of its strip, or at the end when that is further. Without a strip there is no order to change.
+priv fn place_column(mut l: LayoutState, to: u64) fails { LayoutError } {
+    let i = focused_output_index(l)?
+    let w = l.outputs[i].active_workspace
+    if !l.outputs[i].workspaces[w].layout.uses(.Scrolling) { return }
+    let f = l.outputs[i].workspaces[w].focused_column ?? return
+    reorder_column(mut l.outputs[i].workspaces[w], f, to)
+    sync_columns(mut l.outputs[i], w)
+}
+
+/// Exchanges the focused column with the one beside it, stopping at the ends. Does nothing across the strip.
+pub fn LayoutState.move_column(mut l: LayoutState, dir: Direction) fails { LayoutError } {
+    let i = focused_output_index(l)?
+    let o: view OutputState = l.outputs[i]
+    let ws: view WorkspaceState = o.workspaces[o.active_workspace]
+    let f = ws.focused_column ?? return
+    if lateral(dir) != (o.axis is .Horizontal) { return }
+    place_column(mut l, layout_step_index(f, if backwards(dir) { -1 } else { 1 }, ws.columns.len()))?
+}
+
+pub fn LayoutState.move_column_to_first(mut l: LayoutState) fails { LayoutError } { place_column(mut l, 0)? }
+pub fn LayoutState.move_column_to_last(mut l: LayoutState) fails { LayoutError } { place_column(mut l, std.u64.MAX)? }
+
+/// Widens the focused column into the room that the columns wholly in view leave. Alone in view, or always
+/// centered, it takes the whole width. Does nothing for a column that is not wholly in view itself.
+pub fn LayoutState.expand_column_to_available_width(mut l: LayoutState) fails { LayoutError } {
+    let .Some((i, col)) = focused_column(l)? else { return }
+    let o: view OutputState = l.outputs[i]
+    let w = o.active_workspace
+    let ws: view WorkspaceState = o.workspaces[w]
+    let own = col.windows[col.focused_slot].tile.id
+    let covers = col.windows.any { win => win.fullscreen || win.tile.to_edges }
+    if !ws.layout.uses(.Scrolling) || covers || length_share(o, true, col.width_spec) >= 0.999 { return }
+    if o.center is .Always { return l.maximize_column()? }
+    let x = o.axis is .Horizontal
+    let area = viewport(o)
+    let gap = outer_gap(area, o.gap, 1)
+    let (low, high) = (axis_start(area, x), axis_start(area, x) + axis_len(area, x))
+    let tiles = tiles_in(o, ws, output_bounds(o), o.gap)
+    let first: Option<i64> = .None
+    let taken: i64 = 0
+    let size: Option<i64> = .None
+    let count: u64 = 0
+    for c in ws.columns {
+        let .Some(p) = tiles.find { t => c.windows.any { win => win.tile.id == t.tile_id } } else { continue }
+        let (start, len) = (axis_start(p.rect, x), axis_len(p.rect, x))
+        if start < low + gap || start + len + gap > high { continue }
+        if first.is_none() { first = .Some(start) }
+        if c.windows.any({ win => win.tile.id == own }) { size = .Some(len) }
+        taken += len + gap
+        count += 1
+    }
+    let .Some(len) = size else { return }
+    let room = high - low - gap - taken
+    if room <= 0 { return }
+    if count == 1 { return l.maximize_column()? }
+    let camera = ws.camera_main_px.to_i64() + (first ?? 0) - low - gap
+    // A column that is held in the middle shares it with the others in view, or they would leave it.
+    let held = ws.layout.clone()
+    if !held.center(false, area, o.gap) { let _ = l.outputs[i].workspaces[w].layout.center(true, area, o.gap) }
+    l.set_column_width(.FixedPx { px: layout_px(len + room) }, .None)?
+    l.outputs[i].workspaces[w].camera_main_px = layout_px(camera)
+    sync_columns(mut l.outputs[i], w)
+}
+
+/// Lets a window cover its output while its column shows it, or puts it back in its slot. A fullscreen one leaves fullscreen first.
+pub fn LayoutState.maximize_window_to_edges(mut l: LayoutState, win_id: WinId) fails { LayoutError } {
+    let was = window_path(l, win_id)?
+    if l.outputs[was.output].workspaces[was.workspace].columns[was.column].windows[was.slot].fullscreen { l.toggle_fullscreen(win_id)? }
+    let p = window_path(l, win_id)?
+    let on = !l.outputs[p.output].workspaces[p.workspace].columns[p.column].windows[p.slot].tile.to_edges
+    l.outputs[p.output].workspaces[p.workspace].columns[p.column].windows[p.slot].tile.to_edges = on
+    sync_columns(mut l.outputs[p.output], p.workspace)
+}
+
+/// Gives the focused window an equal share of its column again.
+pub fn LayoutState.reset_window_height(mut l: LayoutState) fails { LayoutError } {
+    let .Some((i, col)) = focused_column(l)? else { return }
+    let slot = col.focused_slot
+    let w = l.outputs[i].active_workspace
+    let f = l.outputs[i].workspaces[w].focused_column ?? return
+    l.outputs[i].workspaces[w].columns[f].windows[slot].tile.height = .None
+    sync_columns(mut l.outputs[i], w)
+}
+
+/// Adds percentage points of the output to a side of the focused window. Along the strip that is its column.
+priv fn adjust_side(mut l: LayoutState, wide: bool, delta_pct: i32) fails { LayoutError } {
+    let .Some((i, col)) = focused_column(l)? else { return }
+    let o: view OutputState = l.outputs[i]
+    if (o.axis is .Horizontal) == wide { return l.adjust_column_width(delta_pct)? }
+    let delta = std.num.clamp(delta_pct, -100i32, 100i32).to_f32() / 100.0
+    let ws: view WorkspaceState = o.workspaces[o.active_workspace]
+    if !ws.layout.uses(.Scrolling) { return if wide { l.resize_focused(delta, 0.0)? } else { l.resize_focused(0.0, delta)? } }
+    let tile: view Tile = col.windows[col.focused_slot].tile
+    let share = if tile.height is .Some(own) { length_share(o, false, own) } else {
+        let id = tile.id
+        let .Some(p) = tiles_in(o, ws, output_bounds(o), o.gap).find { t => t.tile_id == id } else { return }
+        length_share(o, false, .FixedPx { px: axis_len(p.rect, wide).to_i32() })
+    }
+    l.layout_op(.SetTileHeight(.Proportion { ratio: std.num.clamp(share + delta, 0.05f32, 1.0f32) }))?
+}
+
+pub fn LayoutState.adjust_window_width(mut l: LayoutState, delta_pct: i32) fails { LayoutError } { adjust_side(mut l, true, delta_pct)? }
+pub fn LayoutState.adjust_window_height(mut l: LayoutState, delta_pct: i32) fails { LayoutError } { adjust_side(mut l, false, delta_pct)? }

@@ -96,8 +96,9 @@ priv enum MergeRule {
 /// The schema of merging, by path from the root. Anything unlisted is replaced.
 priv fn merge_rule(path: str) -> MergeRule {
     match path {
-        "layout" | "decoration" | "decoration.blur" | "shader" | "spectacle" | "hooks" | "stage" | "dvr" | "agents" | "input" | "submaps" => .Fields,
-        "window-rule" | "layer-rule" | "agents.rules" | "agents.allow" | "agents.ask" | "agents.deny" => .Append,
+        "layout" | "decoration" | "decoration.blur" | "shader" | "spectacle" | "hooks" | "stage" | "dvr" | "agents" | "input" | "submaps" |
+        "layout.struts" | "layout.tab_indicator" | "overview" | "overview.workspace_shadow" | "cursor" | "hotkey_overlay" | "environment" => .Fields,
+        "spawn_at_startup" | "spawn_sh_at_startup" | "window-rule" | "layer-rule" | "agents.rules" | "agents.allow" | "agents.ask" | "agents.deny" => .Append,
         "output" | "workspace" => .Named,
         "gesture" => .Gestures,
         "binds" => .Binds,
@@ -105,14 +106,19 @@ priv fn merge_rule(path: str) -> MergeRule {
     }
 }
 
-/// `mod+q` and `Super+Q` are one chord. The key has been parsed once by now.
-priv fn chord_id(key: str) -> str {
+/// `mod+q` and `Super+Q` are one chord while mod_key is Super. The key has been parsed once by now.
+priv fn chord_id(key: str, logical: u8) -> str {
     let chord = config_chord(key, "") catch { ConfigError { .. } => return key.clone() }
-    "${chord.mods.bits} ${std.text.ascii_lower_str(chord.key)}"
+    "${chord_mods(chord, logical).bits} ${std.text.ascii_lower_str(chord.key)}"
 }
 
 priv fn item_id(rule: MergeRule, item: toml.Value) -> str {
-    if rule is .Named { return item.get_str("name") ?? "" }
+    if rule is .Named {
+        // An output without a connector goes by what its monitor says of itself.
+        let name = item.get_str("name") ?? ""
+        if !name.is_empty() { return "name $name" }
+        return std.text.ascii_lower_str(std.text.join([item.get_str(k) ?? "" for k in ["description", "make", "model", "serial"]], "\n"))
+    }
     "${item.get_str("kind") ?? ""} ${item.get_str("direction") ?? ""}"
 }
 
@@ -145,19 +151,23 @@ priv fn canonical_entries(move entry: toml.Entry) -> toml.Entry {
     entry
 }
 
-priv fn merge_entry(mut into: Vec<toml.Entry>, move entry: toml.Entry, base: str) {
+/// Whether another key of the same table can say the same thing, as mode and width do. The later one counts there.
+priv fn has_twin(path: str) -> bool { path.starts_with("output.item.") || path.starts_with("workspace.item.") || path.starts_with("input.warp_mouse_") }
+
+priv fn merge_entry(mut into: Vec<toml.Entry>, move entry: toml.Entry, base: str, logical: u8) {
     let path = if base.is_empty() { entry.key } else { "$base.${entry.key}" }
     let known = if merge_rule(base) is .Binds {
-        let id = chord_id(entry.key)
-        into.find_index { old => chord_id(old.key) == id }
+        let id = chord_id(entry.key, logical)
+        into.find_index { old => chord_id(old.key, logical) == id }
     } else { into.find_index { old => old.key == entry.key } }
     let .Some(i) = known else { into.push(move entry); return }
     if merge_rule(base) is .Binds { into[i] = move entry; return }
+    if has_twin(path) { let _ = into.try_remove(i); into.push(move entry); return }
     let old = std.mem.replace(mut into[i].value, .Bool { v: false })
-    into[i].value = merge_value(move old, entry.value, path)
+    into[i].value = merge_value(move old, entry.value, path, logical)
 }
 
-priv fn merge_value(move old: toml.Value, next: toml.Value, path: str) -> toml.Value {
+priv fn merge_value(move old: toml.Value, next: toml.Value, path: str, logical: u8) -> toml.Value {
     let rule = merge_rule(path)
     match rule {
         .Replace => next,
@@ -165,7 +175,7 @@ priv fn merge_value(move old: toml.Value, next: toml.Value, path: str) -> toml.V
             let .Table(was) = old else { return next.clone() }
             let .Table(own) = next else { return next.clone() }
             let entries = was.clone()
-            for e in own { merge_entry(mut entries, e.clone(), path) }
+            for e in own { merge_entry(mut entries, e.clone(), path, logical) }
             .Table { entries }
         }
         .Append | .Named | .Gestures => {
@@ -182,7 +192,7 @@ priv fn merge_value(move old: toml.Value, next: toml.Value, path: str) -> toml.V
                 let .Table(own_fields) = item else { continue }
                 let .Table(had) = items[i] else { continue }
                 let fields = had.clone()
-                for f in own_fields { merge_entry(mut fields, f.clone(), "$path.item") }
+                for f in own_fields { merge_entry(mut fields, f.clone(), "$path.item", logical) }
                 items[i] = .Table { entries: fields }
             }
             .Array { items }
@@ -196,7 +206,8 @@ priv struct IncludeWalk {
     /// From the main file down to the one being read.
     priv open: Vec<str> = []
     priv bytes: u64 = 0
-    priv merged: Vec<toml.Entry> = []
+    /// The own keys of each file, in the order in which they count.
+    priv parts: Vec<(str, toml.Value)> = []
 }
 
 /// A directory that is missing cannot be watched, but the one it will appear in can.
@@ -242,10 +253,22 @@ priv fn include_file(mut walk: IncludeWalk, path: str, at: str) needs { FileProv
     // Alone, so that an error names the file it is in.
     let alone = toml.Value.Table { entries: own }
     let _ = config_part(alone) catch { e => fail config_problem("$real: ${e.path}", e.message) }
-    if alone is .Table(entries) {
-        for e in entries { merge_entry(mut walk.merged, canonical_entries(e.clone()), "") }
-    }
+    walk.parts.push((real, alone))
     walk.open.truncate(walk.open.len() - 1)
+}
+
+/// Any file may say what Mod is, and with that which chords are one, so this waits for all of them.
+priv fn merge_parts(parts: Vec<(str, toml.Value)>) -> Vec<toml.Entry> fails { ConfigError } {
+    let mod_key = "Super"
+    for (_, part) in parts { if part.get("input") is .Some(input) && input.get("mod_key") is .Some(key) { mod_key = config_mod_key(key, "input.mod_key")? } }
+    let logical = mod_bit(mod_key) ?? MOD_SUPER
+    let merged: Vec<toml.Entry> = []
+    for (file, part) in parts {
+        // Two spellings of one chord override each other between files, not within one.
+        try { check_chords(config_part(part)?, mod_key)? } catch { e => fail config_problem("$file: ${e.path}", e.message) }
+        if part is .Table(entries) { for e in entries { merge_entry(mut merged, canonical_entries(e.clone()), "", logical) } }
+    }
+    merged
 }
 
 /// Reads `path` and everything it includes. Any error, in any file, is the only result.
@@ -262,7 +285,7 @@ priv fn load_config_tracked(path: str, mut reached: Vec<str>) -> ResolvedConfigB
     let walked = try include_file(mut walk, path, path)
     reached = walk.watch_dirs.clone()
     if walked is .Err(e) { fail e }
-    let merged = toml.Value.Table { entries: walk.merged }
+    let merged = toml.Value.Table { entries: merge_parts(walk.parts)? }
     let config = config_whole(merged) catch { e => fail config_problem("${walk.files[0]}: ${e.path}", e.message) }
     ResolvedConfigBundle { config, files: walk.files, watch_dirs: walk.watch_dirs, merged }
 }

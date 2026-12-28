@@ -1561,3 +1561,235 @@ test "fullscreen returns to the exact stacked column after visiting all layouts"
     assert p.slot == 2 && l.outputs[0].workspaces[0].columns[p.column].id == home
     assert window_path(l, wid(2))?.column == p.column && saved_placements_hold(l)
 }
+
+/// One output of 1000x600 with windows of these shares, focused on the last one and settled.
+priv fn framed_strip(shares: Vec<f32>, config: LayoutConfig) -> LayoutState fails { LayoutError } {
+    let l = LayoutState.new()
+    configure_columns(mut l, config)
+    l.add_output(oid(1), MonitorInfo { name: "DP-1", width: 1000, height: 600 }, .Horizontal)?
+    for i in 0..shares.len() {
+        l.map_window(oid(1), wid(i + 1), .Proportion { ratio: shares[i] })?
+        l.settle_camera(oid(1), 10)?
+    }
+    l
+}
+
+priv fn strip_rect(l: LayoutState, win: u64) -> PixelRect { ((l.compute_geometry(oid(1), 10) ?? []).find({ g => g.0 == wid(win) }) ?? (wid(0), PixelRect { x: 0, y: 0, w: 0, h: 0 })).1 }
+
+priv fn is_mid(r: PixelRect) -> bool { (r.x * 2 + r.w.to_i32() - 1000).abs() <= 1 }
+priv fn first_columns(l: LayoutState) -> Vec<ColumnState> { l.outputs[0].workspaces[0].columns.clone() }
+priv fn shown_ids(l: LayoutState) -> Vec<u64> { [c.windows[0].win_id.raw for c in l.outputs[0].workspaces[l.outputs[0].active_workspace].columns] }
+priv fn third_share(l: LayoutState) -> f32 { length_share(l.outputs[0], true, l.outputs[0].workspaces[0].columns[2].width_spec) }
+
+priv fn focus_step(mut l: LayoutState, delta: i32) fails { LayoutError } {
+    l.focus_column_delta(delta)?
+    l.settle_camera(oid(1), 10)?
+}
+
+test "M26 struts hold back the tiles and what sizes them, but not fullscreen, and never leave nothing" {
+    let l = framed_strip([0.5, 0.5], LayoutConfig { struts: StrutsConfig { left: 100, right: 40, top: 30, bottom: 20 } })?
+    assert strip_rect(l, 1) == PixelRect { x: 110, y: 40, w: 415, h: 530 } && strip_rect(l, 2) == PixelRect { x: 535, y: 40, w: 415, h: 530 }
+    l.toggle_fullscreen(wid(2))?
+    l.settle_camera(oid(1), 10)?
+    assert strip_rect(l, 2) == PixelRect { x: 0, y: 0, w: 1000, h: 600 } && strip_rect(l, 1).x + strip_rect(l, 1).w.to_i32() <= 0
+    // With the focus on the neighbor nothing overlaps either.
+    focus_step(mut l, -1)?
+    assert !rects_overlap(strip_rect(l, 1), strip_rect(l, 2)) && strip_rect(l, 1).x == 110
+    for kind in [LayoutKind.Dwindle, .Master, .Monocle] {
+        let m = framed_strip([0.5, 0.5], LayoutConfig { struts: StrutsConfig { left: 100, bottom: 20 } })?
+        m.set_workspace_layout(kind)?
+        for g in m.compute_geometry(oid(1), 10)? { assert g.1.x >= 100 && g.1.y.to_i64() + g.1.h.to_i64() <= 580 }
+        m.maximize_window_to_edges(wid(2))?
+        assert m.compute_geometry(oid(1), 10)? == [(wid(2), PixelRect { x: 0, y: 0, w: 1000, h: 600 })]
+    }
+    assert usable_rect(PixelRect { x: 0, y: 0, w: 10, h: 3 }, StrutsConfig { left: std.u32.MAX, right: std.u32.MAX, top: 2, bottom: 9 }) == PixelRect { x: 9, y: 2, w: 1, h: 1 }
+}
+
+test "M26 a column that does not fit beside its neighbor is centered on the way in, and stays put otherwise" {
+    // Two halves always fit, so the strip scrolls no further than it must.
+    let halves = framed_strip([0.5, 0.5, 0.5], LayoutConfig { center_focused_column: .OnOverflow })?
+    assert strip_rect(halves, 3).x == 505 && strip_rect(halves, 2).x == 10
+    focus_step(mut halves, -1)?
+    assert strip_rect(halves, 2).x == 10
+    let l = framed_strip([0.7, 0.6, 0.3], LayoutConfig { center_focused_column: .OnOverflow })?
+    // 0.6 and 0.3 fit together.
+    assert strip_rect(l, 3).x + strip_rect(l, 3).w.to_i32() == 990 && !is_mid(strip_rect(l, 3))
+    focus_step(mut l, -1)?
+    assert !is_mid(strip_rect(l, 2)) && strip_rect(l, 2).x >= 10
+    focus_step(mut l, -1)?
+    assert is_mid(strip_rect(l, 1))
+    focus_step(mut l, 1)?
+    assert is_mid(strip_rect(l, 2))
+    let plain = l.compute_geometry(oid(1), 10)?
+    l.settle_camera(oid(1), 10)?
+    assert l.compute_geometry(oid(1), 10)? == plain
+    for mode in [CenterMode.Never, .Always] {
+        let o = framed_strip([0.7, 0.6], LayoutConfig { center_focused_column: mode })?
+        assert is_mid(strip_rect(o, 2)) == (mode is .Always)
+        focus_step(mut o, -1)?
+        assert is_mid(strip_rect(o, 1)) == (mode is .Always)
+    }
+}
+
+test "M26 new columns take the configured display and width, whichever way they come about" {
+    let l = framed_strip([0.3, 0.3], LayoutConfig { default_column_display: .Tabbed, default_column_width: .Some(.FixedPx { px: 640 }) })?
+    assert first_columns(l).all { c => c.tabbed }
+    let _ = l.map_window_by(oid(1), wid(3), RuleOutcome {}, HALF)?
+    let _ = l.map_window_by(oid(1), wid(4), RuleOutcome { width: .Some(.FixedPx { px: 99 }) }, HALF)?
+    assert first_columns(l)[2].width_spec == .FixedPx { px: 640 } && first_columns(l)[3].width_spec == .FixedPx { px: 99 }
+    l.focus_column_first()?
+    l.toggle_column_tabbed()?
+    l.consume_into_column()?
+    assert first_columns(l).len() == 3 && !first_columns(l)[0].tabbed
+    l.expel_from_column()?
+    assert first_columns(l).len() == 4 && !first_columns(l)[0].tabbed && first_columns(l)[1].tabbed
+    l.consume_into_column()?
+    l.consume_or_expel(.Right)?
+    assert first_columns(l)[1].tabbed && !first_columns(l)[0].tabbed
+    l.move_window_or_workspace(.Down)?
+    assert l.outputs[0].workspaces[1].columns.len() == 1 && l.outputs[0].workspaces[1].columns[0].tabbed
+}
+
+test "M26 the active workspace gives way to the one before it only when asked to" {
+    for on in [true, false] {
+        let l = framed_strip([0.5], LayoutConfig { workspace_auto_back_and_forth: on })?
+        let from = desk_visit(l, .None)
+        l.focus_workspace(2)?
+        note_visit(mut l, from, .None)
+        l.focus_workspace(2)?
+        assert l.outputs[0].active_workspace == (if on { 0u64 } else { 1u64 })
+    }
+}
+
+test "M26 columns reorder to either end, and workspaces keep the empty one last" {
+    let l = framed_strip([0.2, 0.2, 0.2], LayoutConfig {})?
+    l.move_column_to_first()?
+    assert shown_ids(l) == [3u64, 1, 2] && l.focused_window() == .Some(wid(3))
+    l.move_column(.Left)?
+    l.move_column(.Up)?
+    assert shown_ids(l) == [3u64, 1, 2]
+    l.move_column(.Right)?
+    assert shown_ids(l) == [1u64, 3, 2]
+    l.move_column_to_last()?
+    assert shown_ids(l) == [1u64, 2, 3] && l.focused_window() == .Some(wid(3))
+    l.set_minimized(wid(3), true)?
+    l.focus_column_first()?
+    assert l.focused_window() == .Some(wid(1))
+    l.focus_column_last()?
+    assert l.focused_window() == .Some(wid(2))
+    l.move_column_to_workspace_step(1)?
+    l.move_workspace_step(1)?
+    assert l.outputs[0].active_workspace == 1 && shown_ids(l) == [2u64]
+    l.move_workspace_step(-1)?
+    assert l.outputs[0].active_workspace == 0 && shown_ids(l) == [2u64] && l.outputs[0].workspaces.len() == 3
+    l.focus_workspace(3)?
+    l.move_workspace_step(-1)?
+    assert l.outputs[0].active_workspace == 2 && l.outputs[0].workspaces[2].columns.is_empty()
+    l.add_output(oid(2), MonitorInfo { name: "DP-2", width: 800, height: 600 }, .Horizontal)?
+    l.move_workspace_to_output(.Right)?
+    assert l.focused_output == .Some(oid(1))
+    l.focus_workspace(1)?
+    l.move_workspace_to_output(.Right)?
+    assert l.focused_output == .Some(oid(2)) && l.focused_window() == .Some(wid(2)) && l.outputs[0].workspaces.len() == 2
+}
+
+test "M26 widths step back, and a column widens into the room beside the others" {
+    let l = framed_strip([0.5, 0.2, 0.2], LayoutConfig { column_width_presets: [0.25, 0.5, 0.75] })?
+    for want in [0.75f32, 0.5, 0.25, 0.75] { l.cycle_column_width_back()?; assert third_share(l) == want }
+    assert previous_preset([0.25, 0.5], 0.4) == 0.25 && previous_preset([0.25, 0.5], 0.1) == 0.5 && previous_preset([], 0.4) == 0.4
+    let m = framed_strip([0.5, 0.2, 0.2], LayoutConfig {})?
+    m.expand_column_to_available_width()?
+    m.settle_camera(oid(1), 10)?
+    let last = strip_rect(m, 3)
+    assert strip_rect(m, 1).x == 10 && last.x + last.w.to_i32() == 990 && last.w > 200
+    let same = m.clone()
+    m.expand_column_to_available_width()?
+    assert m == same
+    // Columns that are only partly in view do not count, and the first whole one goes to the edge.
+    let n = framed_strip([0.9, 0.4, 0.4], LayoutConfig {})?
+    n.expand_column_to_available_width()?
+    n.settle_camera(oid(1), 10)?
+    assert strip_rect(n, 2).x == 10 && strip_rect(n, 3).x + strip_rect(n, 3).w.to_i32() == 990
+    let one = framed_strip([0.9, 0.4], LayoutConfig { center_focused_column: .Always })?
+    one.expand_column_to_available_width()?
+    assert one.is_maximized(wid(2))
+    let alone = framed_strip([0.4], LayoutConfig {})?
+    alone.expand_column_to_available_width()?
+    assert alone.is_maximized(wid(1))
+    alone.maximize_column()?
+    assert length_share(alone.outputs[0], true, alone.outputs[0].workspaces[0].columns[0].width_spec) == 0.4
+}
+
+test "M26 heights move by points from what is shown, in a stack and in tabs, and go back to an equal share" {
+    let l = framed_strip([0.5, 0.5], LayoutConfig {})?
+    l.focus_column_first()?
+    l.consume_into_column()?
+    let even = strip_rect(l, 1).h
+    l.adjust_window_height(10)?
+    assert (strip_rect(l, 1).h.to_i64() - even.to_i64() - 59).abs() <= 1 && strip_rect(l, 1).h + strip_rect(l, 2).h == 570
+    l.reset_window_height()?
+    assert strip_rect(l, 1).h == even
+    l.toggle_column_tabbed()?
+    assert strip_rect(l, 1).h == 580
+    l.adjust_window_height(-10)?
+    assert (strip_rect(l, 1).h.to_i64() - 521).abs() <= 1 && strip_rect(l, 1).y == 10
+    l.adjust_window_width(-10)?
+    assert strip_rect(l, 1).w < 400
+    // Down the strip of a turned output a height is that of the column.
+    let v = LayoutState.new()
+    v.add_output(oid(1), MonitorInfo { name: "DP-1", width: 600, height: 1000 }, .Vertical)?
+    v.map_window(oid(1), wid(1), HALF)?
+    v.adjust_window_height(10)?
+    assert (length_share(v.outputs[0], true, v.outputs[0].workspaces[0].columns[0].width_spec) - 0.6).abs() < 0.001
+    v.adjust_window_width(-20)?
+    assert strip_rect(v, 1).w < 480
+}
+
+test "M26 an output goes by its connector or by what its monitor says" {
+    let l = LayoutState.new()
+    l.add_output(oid(1), MonitorInfo { name: "DP-1", width: 900, height: 600 }, .Horizontal)?
+    l.add_output(oid(2), MonitorInfo { name: "DP-2", description: "Acme Corp A27 0042", width: 900, height: 600 }, .Horizontal)?
+    l.adopt_workspaces([NamedWorkspaceConfig { name: "far", output: .Some("acme corp a27 0042") }])
+    assert named_workspace(l, "far") == .Some((1, 0))
+    let same = l.clone()
+    l.adopt_workspaces([NamedWorkspaceConfig { name: "far", output: .Some("acme corp a27 0042") }])
+    assert l == same && !is_named(l.outputs[0], "")
+}
+
+test "M26 struts, edges, tabs and centering never make tiles overlap or hide the focus" {
+    verify.property(.{ name: "framed_tiles", seed: 26001, trials: 1500 }) { mut tape =>
+        let modes = [CenterMode.Never, .Always, .OnOverflow]
+        let struts = StrutsConfig { left: tape.pick(120).to_u32(), right: tape.pick(120).to_u32(), top: tape.pick(90).to_u32(), bottom: tape.pick(90).to_u32() }
+        let l = LayoutState.new()
+        configure_columns(mut l, LayoutConfig { struts, center_focused_column: modes[tape.pick(3)], default_column_display: if tape.pick(2) == 0 { .Tabbed } else { .Normal } })
+        let axis = test_axis(tape.pick(2) + 1)
+        l.add_output(oid(1), MonitorInfo { name: "DP-1", width: 1000, height: 700 }, axis) ?? ()
+        for i in 1..=tape.pick(5) + 1 {
+            l.map_window(oid(1), wid(i), .Proportion { ratio: (tape.pick(9) + 1).to_f32() / 10.0 }) ?? ()
+            l.settle_camera(oid(1), 10) ?? ()
+        }
+        let good = true
+        for _ in 0..tape.pick(8) {
+            let focus = l.focused_window() ?? wid(1)
+            match tape.pick(8) {
+                0 => l.consume_into_column() ?? (),
+                1 => l.maximize_window_to_edges(focus) ?? (),
+                2 => l.toggle_fullscreen(focus) ?? (),
+                3 => l.adjust_window_height(-20) ?? (),
+                4 => l.expand_column_to_available_width() ?? (),
+                5 => l.focus_window_in_column_delta(1) ?? (),
+                6 => l.move_column_to_first() ?? (),
+                _ => l.focus_column_delta(if tape.pick(2) == 0 { 1 } else { -1 }) ?? (),
+            }
+            let early = l.compute_geometry(oid(1), 10) ?? []
+            l.settle_camera(oid(1), 10) ?? ()
+            let placed = l.compute_geometry(oid(1), 10) ?? []
+            if early != placed { good = false }
+            for a in 0..placed.len() { for b in 0..a { if rects_overlap(placed[a].1, placed[b].1) { good = false } } }
+            let seen = l.focused_window()
+            let .Some((_, r)) = placed.find({ g => seen == .Some(g.0) }) else { good = false; continue }
+            if r.x < 0 || r.y < 0 || r.x.to_i64() + r.w.to_i64() > 1000 || r.y.to_i64() + r.h.to_i64() > 700 { good = false }
+        }
+        good
+    }
+}
