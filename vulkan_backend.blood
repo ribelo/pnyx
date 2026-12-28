@@ -577,8 +577,8 @@ priv fn vk_setup(mut v: VkDevice) needs { bgpu_vk.Driver, BleedHw } fails { bgpu
     v.blood_fp = vk_fragment(v,module,VK_BLOOD_SPV,fp)?
     v.sdf = vk_fragment(v, module, VK_SDF_SPV)?
     v.kawase = vk_fragment(v, module, VK_KAWASE_SPV)?
-    v.atlas = vk_image(v, VkSpec { w: 128, h: 64, format: bgpu_vk.Format.R8_UNORM }, v.nearest)?
-    vk_upload(v, v.atlas, 128, 64, vk_atlas_pixels())?
+    v.atlas = vk_image(v, VkSpec { w: MSDF_ATLAS_SIZE, h: MSDF_ATLAS_SIZE, format: bgpu_vk.Format.R8G8B8A8_UNORM }, v.bilinear)?
+    vk_upload(v, v.atlas, MSDF_ATLAS_SIZE, MSDF_ATLAS_SIZE, msdf_atlas_pixels())?
 }
 priv fn vk_rebuild(r: VkGpu, b: VkSpec, pixels: [u8]) -> VkImage needs { bgpu_vk.Driver, BleedHw } fails { bgpu_vk.Error, VkFault } {
     if b.fd >= 0 { vk_check_mod(r, b, vk_modifiers(r, b.format))? }
@@ -774,11 +774,20 @@ priv fn vk_record(v: VkDevice, cmd: bgpu_vk.CommandBuffer, out: VkOutput, items:
         push[1] = rect.y.to_f32() * sy - 1.0
         push[2] = rect.width.to_f32() * sx
         push[3] = rect.height.to_f32() * sy
-        let g = if item.glyph <= 126 { item.glyph } else { 63 }
-        push[4] = (g % 16).to_f32() / 16.0
-        push[5] = (g / 16).to_f32() / 8.0
-        push[6] = if item.mode == 2 { 0.0625 } else { 1.0 }
-        push[7] = if item.mode == 2 { 0.125 } else { 1.0 }
+        if item.mode == 2 {
+            let g = if item.glyph < 256 { item.glyph } else { 63 }
+            let inset: f32 = 0.5 / MSDF_ATLAS_SIZE.to_f32()
+            let cell: f32 = MSDF_CELL_SIZE.to_f32() / MSDF_ATLAS_SIZE.to_f32()
+            push[4] = (g % 16).to_f32() * cell + inset
+            push[5] = (g / 16).to_f32() * cell + inset
+            push[6] = cell - 2.0 * inset
+            push[7] = cell - 2.0 * inset
+        } else {
+            push[4] = 0.0
+            push[5] = 0.0
+            push[6] = 1.0
+            push[7] = 1.0
+        }
         for k in 0..4u32 { push[8 + k.to_u64()] = ((rect.rgba8 >> (24 - k * 8)) & 255).to_f32() / 255.0 }
         if item.crop_uv {
             push[4] = rect.x.to_f32() / vp.width
@@ -1239,7 +1248,8 @@ priv fn vk_decor(v: VkDevice, item: VkDraw, style: SdfDecorStyle, shadow: bool) 
         style.shadow_offset_x,style.shadow_offset_y,style.shadow_radius_px,style.border_angle_deg*0.017453293,
         std.f32.from_bits(style.border_color_a), std.f32.from_bits(style.border_color_b),
         std.f32.from_bits(style.focus_ring_color), std.f32.from_bits(style.shadow_color),
-        style.dim_alpha, if style.clip_to_geometry { 1.0 } else { 0.0 }, if item.mode == 1 { 1.0 } else { 0.0 }, if shadow { 1.0 } else { 0.0 }]
+        if style.desaturate > 0.0 { -style.desaturate } else { style.dim_alpha },
+        if style.clip_to_geometry { 1.0 } else { 0.0 }, if item.mode == 1 { 1.0 } else { 0.0 }, if shadow { 1.0 } else { 0.0 }]
     draw
 }
 priv fn vk_filter(mut r: VkGpu, src: VkOutput, w: u32, h: u32, params: KawaseBlurParams, up: bool, finish: bool,
@@ -1297,6 +1307,8 @@ priv fn vk_graph_scene(mut r: VkGpu, graph: FrameGraph, draws: OutputDrawList, m
                 panel.params[19] = 3.0
             }
             items.push(move panel)
+        } else if item.mode == 1 && graph.desaturate_z.contains(item.rect.z) {
+            items.push(VkDraw { mode: 3, ..item })
         } else { items.push(item.clone()) }
     }
     let views = graph.views.clone()
@@ -1648,7 +1660,7 @@ priv fn vk_execute(mut r: VkGpu, graph: FrameGraph, draws: OutputDrawList, mut r
     let h = draws.header
     if !r.extent(h.width,h.height) || h.rect_count.to_u64() != draws.rects.len() || h.quad_count.to_u64() != draws.quads.len() || h.glyph_count.to_u64() != draws.glyphs.len() { fail VkFault { code: 4 } }
     if graph.user && r.device.user.is_null() { fail VkFault { code: 4 } }
-    if graph.tap == .Canonical && (!graph.spectacle_items.is_empty() || graph.blur.enabled || !graph.views.is_empty() || !graph.decor_items.is_empty() || graph.view.is_some() || graph.user || graph.decor.is_some()) { fail VkFault { code: 4 } }
+    if graph.tap == .Canonical && (!graph.desaturate_z.is_empty() || !graph.spectacle_items.is_empty() || graph.blur.enabled || !graph.views.is_empty() || !graph.decor_items.is_empty() || graph.view.is_some() || graph.user || graph.decor.is_some()) { fail VkFault { code: 4 } }
     if graph.redact.is_empty() && graph.tap == .Presented && graph.layer.is_none() && graph.tier is .Tier0DirectScanout | .Tier1Flat {
         vk_submit(mut r,h,draws.rects,draws.quads,draws.glyphs,mut result.sync_fd)?
         return

@@ -321,22 +321,21 @@ priv fn draw_workspace(
     for w in visible { draw_window(mut scene, input, buffers, w.win_id, t.apply(input.tile_rects.lookup(w.win_id) ?? w.rect), focus == .Some(w.win_id), false) }
 }
 
-/// The atlas uses ASCII codes as cell indices. Each Unicode scalar outside
-/// printable ASCII consumes one replacement cell, not one cell per UTF-8 byte.
+/// Fixed-step HUD labels keep their grid. Unsupported scalars consume one cell.
 pub fn push_hud_text(
     mut glyphs: Vec<HudGlyphQuad>, text: str, x: i32, y: i32, scale: u32, rgba8: u32, z: u32,
 ) -> i32 {
     let cell = scale.saturating_mul(8)
     let pen = x
     for c in text.chars() {
-        let glyph_index: u32 = if c >= 32 && c <= 126 { c } else { 63 }
+        let glyph_index = msdf_glyph_or_fallback(c)
         glyphs.push(HudGlyphQuad { x: pen, y, width: cell, height: cell, glyph_index, rgba8, z })
         pen = layout_px(pen.to_i64() + cell.to_i64())
     }
     pen
 }
 
-priv fn OutputDrawList.label(mut d: OutputDrawList, text: str, x: i32, y: i32, rgba8: u32, cells: u32) -> i32 {
+priv fn OutputDrawList.label(mut d: OutputDrawList, text: str, x: i32, y: i32, rgba8: u32, cells: u32, proportional: bool = false) -> i32 {
     let z = d.next_z()
     let at: u64 = 0
     for _ in 0..cells.to_u64() {
@@ -344,7 +343,11 @@ priv fn OutputDrawList.label(mut d: OutputDrawList, text: str, x: i32, y: i32, r
         at += 1
         while !text.is_char_boundary(at) { at += 1 }
     }
-    push_hud_text(mut d.glyphs, text[0..at], x, y, 2, rgba8, z)
+    let label = text[0..at]
+    if proportional && msdf_can_render(label) && msdf_measure_width(label,20) <= cells*16 {
+        return push_msdf_text(mut d.glyphs,label,x,y-2,20,rgba8,z)
+    }
+    push_hud_text(mut d.glyphs, label, x, y, 2, rgba8, z)
 }
 
 /// Wrap buttons onto new rows instead of placing hits outside the output.
@@ -358,7 +361,7 @@ priv fn draw_hud(mut scene: BuiltScene, banners: Vec<HudBannerSpec>) {
         let b: view HudBannerSpec = banners[i]
         let row = PixelRect { x: 0, y, w: width, h: 40 }
         scene.draws.solid(row, b.bg_rgba8)
-        let x = scene.draws.label(b.text, margin.to_i32(), y.saturating_add(12), b.fg_rgba8, room / 16).to_u32() + 16
+        let x = scene.draws.label(b.text, margin.to_i32(), y.saturating_add(12), b.fg_rgba8, room / 16, true).to_u32() + 16
         for j in 0..b.buttons.len() {
             let button: view HudButtonSpec = b.buttons[j]
             let w = std.num.min(room, 16u32)

@@ -1,0 +1,81 @@
+namespace bleed
+
+test "M17 MSDF scalar coverage and proportional metrics" {
+    let phrase = "Zażółć gęślą jaźń — 1920×1080 ✓"
+    assert msdf_can_render(phrase)
+    for text in ["日本語","مرحبا","🔥","עברית"] {
+        assert !msdf_can_render(text)
+        for c in text.chars() { assert msdf_glyph_or_fallback(c) == 63 }
+    }
+    for cp in 32u32..127u32 { assert msdf_glyph_index(cp) == .Some(cp) }
+    let seen: Vec<u32> = []
+    for cp in "ĄąĆćĘęŁłŃńÓóŚśŹźŻżÀÁÂÃÄÅÆÇÈÉÊËÌÍÎÏÑÒÔÕÖØÙÚÛÜÝßàáâãäåæçèéêëìíîïñòôõöøùúûüýÿČčĎďĚěŇňŘřŠšŤťŮůŽž€←→↑↓✕✓•…—×°·".chars() {
+        let g = msdf_glyph_or_fallback(cp)
+        assert g >= 128 && g < 256 && !seen.contains(g)
+        seen.push(g)
+    }
+    assert msdf_measure_width("iii",24) < msdf_measure_width("WWW",24)
+    let glyphs: Vec<HudGlyphQuad> = []
+    let pen = push_msdf_text(mut glyphs,phrase,-8,17,26,0xaabbccff,4)
+    assert pen == msdf_measure_width(phrase,26).to_i32()-8
+    assert glyphs[2].glyph_index == msdf_glyph_or_fallback(0x017c)
+    assert glyphs[2].height == 26 && glyphs[2].y == 17 && glyphs[2].z == 4
+    assert push_msdf_text(mut glyphs,"WW",std.i32.MAX,0,std.u32.MAX,0,0) == std.i32.MAX
+    assert msdf_measure_width("WW",std.u32.MAX) == std.u32.MAX
+}
+
+test "M17 MSDF atlas contours and independent true distance" {
+    provide { std.sys.Host } {
+        let start = std.sys.Clock.now()
+        let pixels = msdf_atlas_pixels()
+        let ns = std.sys.Clock.now()-start
+        std.sys.Stdio.eprintln("M17 MSDF bake ns=$ns")
+        assert pixels.len() == 1048576
+        let colored = 0u32
+        for i in 0u64..256u64 {
+            let ink = 0u32
+            let edge = 0u32
+            let chroma = 0u32
+            for y in 0u64..32u64 {
+                for x in 0u64..32u64 {
+                    let k = 4*((i/16*32+y)*512+i%16*32+x)
+                    let r = pixels[k]
+                    let g = pixels[k+1]
+                    let b = pixels[k+2]
+                    let a = pixels[k+3]
+                    let median = std.num.max(std.num.min(r,g),std.num.min(std.num.max(r,g),b))
+                    if median > 127 { ink += 1 }
+                    if median > 96 && median < 160 { edge += 1 }
+                    if r != g || g != b { chroma += 1 }
+                    assert (median > 127) == (a > 127)
+                    if x == 0 || y == 0 || x == 31 || y == 31 { assert median < 80 }
+                }
+            }
+            if i <= 32 || i == 127 { assert ink == 0 } else {
+                if ink == 0 || edge == 0 { std.sys.Stdio.eprintln("empty cell=$i ink=$ink edge=$edge") }
+                assert ink > 0 && ink < 500 && edge > 0
+                if chroma > 0 { colored += 1 }
+            }
+        }
+        assert colored > 180
+    }
+}
+
+test "M17 finite endpoint tangents and exact quadratic projection" {
+    for i in 33u64..256u64 {
+        let edges = ms_edges(i)
+        for e in edges {
+            assert (ms_dot(e.start_dir,e.start_dir)-1.0).abs() < 0.00001
+            assert (ms_dot(e.end_dir,e.end_dir)-1.0).abs() < 0.00001
+        }
+    }
+    let edge = ms_edge(MsPoint { x: 0.0,y: 0.0 },MsPoint { x: 1.0,y: 2.0 },MsPoint { x: 2.0,y: 0.0 })
+    let crest = ms_distance(edge,MsPoint { x: 1.0,y: 1.5 })
+    assert (crest.square-0.25).abs() < 0.00001 && (crest.side-0.5).abs() < 0.00001
+    // Center of curvature: the stationary cubic has one triple root.
+    let center = ms_distance(edge,MsPoint { x: 1.0,y: 0.5 })
+    assert (center.square-0.25).abs() < 0.00001
+    // Two equidistant local minima, neither at the crest nor an endpoint.
+    let below = ms_distance(edge,MsPoint { x: 1.0,y: 0.0 })
+    assert (below.square-0.75).abs() < 0.00001 && below.side < 0.0
+}

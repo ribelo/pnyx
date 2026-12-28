@@ -60,14 +60,18 @@ priv fn vk_capture(mut state: RendererState, draws: OutputDrawList, hardware: bo
     let bg = vk_pixel(frame, 0, 0)
     let red = vk_pixel(frame, 8, 8)
     let green = vk_pixel(frame, 16, 8)
-    let ink = vk_pixel(frame, 10, 8)
-    std.sys.Stdio.eprintln("$submission seals=$seals bg=$bg red=$red green=$green A=$ink")
+    std.sys.Stdio.eprintln("$submission seals=$seals bg=$bg red=$red green=$green")
     assert bg == [17, 34, 51, 255]
     assert red == [255, 0, 0, 255]
     assert green == [0, 255, 0, 255]
-    assert ink == [255, 255, 255, 255]
-    assert vk_pixel(frame, 18, 8) == ink
-    assert vk_pixel(frame, 25, 8) == ink
+    // White subpixel ink over the red/green checker adds blue in each cell.
+    for i in 0u64..3u64 {
+        let peak: u8 = 0
+        for y in 8u64..16u64 {
+            for x in 0u64..8u64 { peak = std.num.max(peak,frame[4*(80*y+8+8*i+x)+2]) }
+        }
+        assert peak > 90 && peak < 255
+    }
     assert vk_pixel(frame, 8, 16) == [0, 0, 255, 255]
     move frame
 }
@@ -82,7 +86,7 @@ priv fn vk_roundtrip(software: bool) needs { BleedVk, std.sys.Stdio } fails { Re
     let draws = vk_scene()
     provide { Renderer.Vulkan(handle) } {
         let base = Renderer.counters(state)
-        assert base.live_images == 1 && base.live_bytes >= 128 * 64
+        assert base.live_images == 1 && base.live_bytes >= 512 * 512 * 4
         assert base.live_outputs == 0 && base.live_fds == 0 && base.live_syncobjs == 0
         assert (try Renderer.submit_output(mut state, draws)) is .Err(.InvalidDescriptor)
         assert (try Renderer.import_buffer(mut state, 99, .Shm { width: 1, height: 1, pixels: [] })) is .Err(.InvalidDescriptor)
@@ -1167,5 +1171,119 @@ test "M13 R2 the surge front has no tear along its noise grid" {
         std.sys.Stdio.eprintln("M13 R2 torn pixels in twelve surges: $tears")
         assert tears < 120
         unpin_target(handle,frozen)?
+    } }
+}
+
+priv fn msdf_gpu_sizes(handle: RendererHandle) needs { BleedVk,std.sys.Stdio } fails { RendererError } {
+    for px in [14u32,24,48] {
+        let w: u32 = 768
+        let scene = graph_solid(w,px,0)
+        let pen = push_msdf_text(mut scene.glyphs,"Zażółć gęślą jaźń Æ Ů",24,0,px,0xffffffff,1)
+        // Sample an empty cell with an inked neighbor on both axes at every scale.
+        scene.glyphs.push(HudGlyphQuad { x: 700,y: 0,width: px,height: px,glyph_index: 32,rgba8: 0xffffffff,z: 1 })
+        scene.header.glyph_count = scene.glyphs.len().to_u32()
+        let layer = LayerTexKey { source: .Output(7),width: w,height: px }
+        let pixels = graph_present(handle,FramePlanInput { layer: .Some(layer) },scene)?
+        let aa = 0u32
+        let full = 0u32
+        for y in 0u64..px.to_u64() {
+            for x in 0u64..w.to_u64() {
+                let a = pixels[4*(y*w.to_u64()+x)+3]
+                if a == 255 { full += 1 }
+                if a > 0 && a < 255 { aa += 1 }
+                if x > pen.to_u64()+px.to_u64() { assert a == 0 }
+            }
+        }
+        std.sys.Stdio.eprintln("MSDF $px px: full=$full AA=$aa")
+        assert aa > 50 && full > 0
+    }
+}
+
+priv fn msdf_cards() -> ImportedBufferDesc {
+    let pixels = std.bytes.Bytes.with_capacity(128*64*4)
+    let palette = [0x367dbdu32,0x459fa3,0xe29e52,0xc35766,0x795ca4]
+    for y in 0u64..64u64 {
+        for x in 0u64..128u64 {
+            let i = (x+y/2)/32
+            pixels.push_u32_be((palette[i] << 8) | 255)
+        }
+    }
+    .Shm { width: 128,height: 64,pixels: std.bytes.Bytes.into_vec(move pixels) }
+}
+
+priv fn check_anr_color(before: [u8], after: [u8]) {
+    let chroma = std.num.max(before[0],std.num.max(before[1],before[2])) - std.num.min(before[0],std.num.min(before[1],before[2]))
+    let reduced = std.num.max(after[0],std.num.max(after[1],after[2])) - std.num.min(after[0],std.num.min(after[1],after[2]))
+    assert chroma > 60 && reduced < chroma / 5 && after[3] == before[3]
+    let luma = before[0].to_f32()*0.2126 + before[1].to_f32()*0.7152 + before[2].to_f32()*0.0722
+    let gray = after[0].to_f32()*0.2126 + after[1].to_f32()*0.7152 + after[2].to_f32()*0.0722
+    assert (gray/luma - 0.78).abs() < 0.015
+}
+
+priv fn msdf_gpu_anr(handle: RendererHandle) needs { BleedVk } fails { RendererError } {
+    let scene = graph_solid(80,80,0x14171dff)
+    scene.quads.push(DrawQuad { x: 8,y: 8,width: 64,height: 64,z: 1,buffer_id: 99,opacity: 255 })
+    scene.header.quad_count = 1
+    let plain = FramePlanInput { desaturate_z: [1] }
+    assert plan_frame(plain).tier == .Tier2Composed
+    let pass = FramePlanInput { tap: .Canonical,..plain.clone() }
+    assert plan_frame(pass).desaturate_z.is_empty()
+    let original = graph_present(handle,pass,scene)?
+    assert vk_pixel(original,40,40) == [226,158,82,255]
+    let flat = graph_present(handle,plain,scene)?
+    check_anr_color(vk_pixel(original,40,40),vk_pixel(flat,40,40))
+    for clip in [true,false] {
+        let style = SdfDecorStyle { corner_radius_px: 14.0,clip_to_geometry: clip,desaturate: 0.92 }
+        let rounded = graph_present(handle,FramePlanInput { decor: .Some(style) },scene)?
+        check_anr_color(vk_pixel(original,40,40),vk_pixel(rounded,40,40))
+        if clip { assert vk_pixel(rounded,8,8) == [20,23,29,255] }
+        else { check_anr_color(vk_pixel(original,8,8),vk_pixel(rounded,8,8)) }
+    }
+}
+
+priv fn msdf_proof(handle: RendererHandle,folder: str) needs { BleedVk,std.sys.Fs } fails { RendererError,image.Error,std.sys.IoError } {
+    let scene = graph_solid(1280,720,0x14171dff)
+    let phrase = "Zażółć gęślą jaźń · ZAŻÓŁĆ GĘŚLĄ JAŹŃ"
+    let fg: u32 = 0xedeceaff
+    let muted: u32 = 0xa2afc0ff
+    let g: Vec<HudGlyphQuad> = []
+    push_msdf_text(mut g,"bleed   /   MSDF",64,40,24,muted,3)
+    push_msdf_text(mut g,phrase,64,100,16,fg,3)
+    push_msdf_text(mut g,phrase,64,134,26,fg,3)
+    push_msdf_text(mut g,phrase,64,180,44,fg,3)
+    push_msdf_text(mut g,"←  →  ↑  ↓  ✓  ✕  •  …  —  ×  °  €",64,255,36,muted,3)
+    push_msdf_text(mut g,"Active",64,348,24,fg,3)
+    push_msdf_text(mut g,"Not responding",660,348,24,fg,3)
+    scene.glyphs = move g
+    scene.header.glyph_count = scene.glyphs.len().to_u32()
+    scene.quads = [DrawQuad { x: 64,y: 396,width: 556,height: 262,z: 1,buffer_id: 99,opacity: 255 },
+        DrawQuad { x: 660,y: 396,width: 556,height: 262,z: 2,buffer_id: 99,opacity: 255 }]
+    scene.header.quad_count = 2
+    let style = SdfDecorStyle { corner_radius_px: 24.0 }
+    let pixels = graph_present(handle,FramePlanInput { decor_items: [(1,style),(2,SdfDecorStyle { desaturate: 0.92,..style })] },scene)?
+    let file = std.path.join(folder,"slice1a-msdf-anr.png")
+    std.sys.Fs.write(file,image.png_encode(image.Image { w: 1280,h: 720,pixels })?)?
+}
+
+priv fn msdf_gpu(software: bool) needs { BleedVk,std.sys.Host } fails { RendererError,std.Malformed,image.Error,std.sys.IoError } {
+    let handle = RendererHandle.open_vulkan(software)?
+    defer RendererHandle.close_vulkan(move handle)
+    let name = handle.device_name()?
+    std.sys.Stdio.eprintln("MSDF + ANR: $name")
+    if software { assert name.contains("llvmpipe") || name.contains("lavapipe") }
+    let state = RendererState.new([])?
+    provide { Renderer.Vulkan(handle) } {
+        Renderer.import_buffer(mut state,99,msdf_cards())?
+        msdf_gpu_sizes(handle)?
+        msdf_gpu_anr(handle)?
+        if !software && std.sys.Env.var("BLEED_M17_PROOF") is .Some(folder) { msdf_proof(handle,folder)? }
+        Renderer.retire_buffer(mut state,99)?
+    }
+}
+
+test "M17 MSDF coverage and ANR desaturation on hardware and Lavapipe" {
+    provide { std.Unsafe } { provide { std.sys.Host,bgpu_vk.Driver,BleedHw,std.sys.Threads.Live,BleedVk.Pure } {
+        msdf_gpu(false)?
+        msdf_gpu(true)?
     } }
 }

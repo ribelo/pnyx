@@ -20,10 +20,25 @@ struct Vertex {
 }
 @group(0) @binding(0) var image: texture_2d<f32>;
 @group(0) @binding(1) var filtering: sampler;
+fn coverage(pixel: vec4<f32>, uv: vec2<f32>) -> f32 {
+    let m = max(min(pixel.r, pixel.g), min(max(pixel.r, pixel.g), pixel.b));
+    let sd = m - 0.5;
+    let screen_px_range = max(0.5 * dot(vec2<f32>(4.0 / 512.0), 1.0 / max(fwidth(uv), vec2<f32>(1e-5))), 1.0);
+    return clamp(sd * screen_px_range + 0.5, 0.0, 1.0);
+}
+fn unresponsive(pixel: vec4<f32>) -> vec4<f32> {
+    let luma = dot(pixel.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let desat = mix(pixel.rgb, vec3<f32>(luma * 0.76), 0.90);
+    return vec4<f32>(desat * p.tint.rgb, pixel.a * p.tint.a);
+}
 @fragment fn fragment(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
     if p.mode == 0u { return p.tint; }
     let pixel = textureSample(image, filtering, uv);
-    if p.mode == 2u { return vec4<f32>(p.tint.rgb, p.tint.a * pixel.r); }
+    if p.mode == 2u {
+        let alpha = coverage(pixel, uv);
+        return vec4<f32>(p.tint.rgb, p.tint.a * alpha);
+    }
+    if p.mode == 3u { return unresponsive(pixel); }
     return p.tint * pixel;
 }
 """
@@ -122,12 +137,18 @@ fn distance_to_edge(pt: vec2<f32>) -> f32 {
     }
     let mask = clamp(0.5 - d, 0.0, 1.0);
     let base = select(p.tint,tex * p.tint,p.settings.z > 0.5);
+    var rgb = base.rgb * (1.0 - p.settings.x);
+    if p.settings.x < 0.0 {
+        let amt = clamp(-p.settings.x, 0.0, 1.0);
+        let luma = dot(base.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+        rgb = mix(base.rgb, vec3<f32>(luma * 0.76), amt);
+    }
     let unclipped = p.settings.y < 0.5 && all(pt >= vec2<f32>(0.0)) && all(pt < p.geometry.zw);
     // Linear passes keep the client and sRGB decoration in separate draws.
     let content = (d > 0.0 && unclipped) || (d <= 0.0 && (p.shape.z <= 0.0 || d < -p.shape.z));
     if (p.settings.w == 2.0 && !content) || (p.settings.w == 3.0 && content) { return vec4<f32>(0.0); }
     if d > 0.0 && unclipped {
-        return vec4<f32>(base.rgb * (1.0 - p.settings.x), base.a);
+        return vec4<f32>(rgb, base.a);
     }
     if d > 0.0 && p.shape.w > 0.0 {
         let ring = rgba(p.colors.z);
@@ -140,7 +161,7 @@ fn distance_to_edge(pt: vec2<f32>) -> f32 {
         return vec4<f32>(srgb(mix(lab(a.rgb),lab(b.rgb),t)),mix(a.a,b.a,t) * select(mask, 1.0, unclipped));
     }
     let clip = select(mask, 1.0, unclipped);
-    return vec4<f32>(base.rgb * (1.0 - p.settings.x), base.a * clip);
+    return vec4<f32>(rgb, base.a * clip);
 }
 """
 
@@ -196,11 +217,23 @@ fn decode(x: f32) -> f32 {
     if x <= 0.04045 { return x/12.92; }
     return pow((x+0.055)/1.055,2.4);
 }
+fn coverage(pixel: vec4<f32>, uv: vec2<f32>) -> f32 {
+    let m = max(min(pixel.r, pixel.g), min(max(pixel.r, pixel.g), pixel.b));
+    let sd = m - 0.5;
+    let screen_px_range = max(0.5 * dot(vec2<f32>(4.0 / 512.0), 1.0 / max(fwidth(uv), vec2<f32>(1e-5))), 1.0);
+    return clamp(sd * screen_px_range + 0.5, 0.0, 1.0);
+}
+fn unresponsive(pixel: vec4<f32>) -> vec4<f32> {
+    let luma = dot(pixel.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let desat = mix(pixel.rgb, vec3<f32>(luma * 0.76), 0.90);
+    return vec4<f32>(desat * p.tint.rgb, pixel.a * p.tint.a);
+}
 @fragment fn fragment(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
     let pixel = textureSample(image,filtering,uv);
     var source = p.tint;
     if p.curve.w == 1.0 { source = pixel*p.tint; }
-    if p.curve.w == 2.0 { source = vec4<f32>(p.tint.rgb,p.tint.a*pixel.r); }
+    if p.curve.w == 2.0 { source = vec4<f32>(p.tint.rgb,p.tint.a*coverage(pixel, uv)); }
+    if p.curve.w == 3.0 { source = unresponsive(pixel); }
     let light = vec3<f32>(decode(source.r),decode(source.g),decode(source.b));
     return vec4<f32>(convert(light)*p.curve.z,source.a);
 }
