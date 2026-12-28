@@ -357,9 +357,10 @@ pub fn FloatingLayerState.add_modal_dialog(
 /// Forgets a window that closed or went back to tiling, along with its scratchpad, shown or not. Its
 /// dialogs stay as windows of their own.
 pub fn FloatingLayerState.remove_floating(mut f: FloatingLayerState, layout: LayoutState, win_id: WinId) fails { LayoutError } {
-    let slot = f.scratchpads.find_index { s => s.win_id == win_id }
-    if slot is .Some(at) { let _ = f.scratchpads.try_remove(at) }
-    if take_floating(mut f, layout, win_id) is .None && slot is .None { fail .UnknownWindow { win_id } }
+    let removed = take_floating(mut f, layout, win_id).is_some()
+    let before = f.scratchpads.len()
+    f.unmap_scratchpad(win_id)
+    if !removed && before == f.scratchpads.len() { fail .UnknownWindow { win_id } }
     forget_parent(mut f, win_id)
 }
 
@@ -442,9 +443,10 @@ pub fn FloatingLayerState.register_scratchpad(
     win_id: WinId,
     rect: PixelRect,
 ) fails { LayoutError } {
-    for s in f.scratchpads {
-        if s.name == name || s.win_id == win_id { fail .DuplicateWindow { win_id: s.win_id } }
+    if f.has_scratchpad(name) && f.scratchpads.find({ s => s.name == name }) is .Some(holder) {
+        fail .DuplicateWindow { win_id: holder.win_id }
     }
+    if f.scratchpads.any({ s => s.win_id == win_id }) { fail .DuplicateWindow { win_id } }
     if find_window(layout, win_id) is .Some(_) { fail .DuplicateWindow { win_id } }
     let _ = take_floating(mut f, layout, win_id)
     f.scratchpads.push(ScratchpadSlot { name: name.clone(), win_id, rect })
@@ -895,4 +897,138 @@ pub fn RectSpringTrack.sample(t: RectSpringTrack, now_ns: u64) -> PixelRect {
     if !t.is_active(now_ns) { return t.target }
     PixelRect { x: t.x.sample_px(now_ns), y: t.y.sample_px(now_ns), w: std.num.max(1, t.w.sample_px(now_ns)).to_u32(),
         h: std.num.max(1, t.h.sample_px(now_ns)).to_u32() }
+}
+
+/// The unit-mass frequency is sqrt(stiffness). Invert motion.zeta on both sides
+/// of critical damping. Epsilon belongs to the track's settle test, not the spring.
+priv fn anim_to_spring(spec: AnimSpec, slowdown: f32, enabled: bool) -> Option<motion.Spring> {
+    if !enabled || !(slowdown > 0.0) { return .None }
+    let .Spring { damping_ratio, stiffness, .. } = spec else { return .None }
+    let duration = motion.TAU / stiffness.sqrt() * slowdown
+    let bounce = if damping_ratio <= 1.0 { 1.0 - damping_ratio } else { 1.0 / damping_ratio - 1.0 }
+    .Some(motion.Spring { duration, bounce })
+}
+
+/// A unit transition. Sample from the clock, not frame count, so dropped frames do not stretch time.
+@derive(Copy)
+pub struct EasingTrack {
+    priv start_ns: u64
+    priv duration_ns: f64
+    priv ease: motion.Ease
+}
+
+priv fn start_easing(spec: AnimSpec, slowdown: f32, enabled: bool, now_ns: u64) -> EasingTrack {
+    let track = EasingTrack { start_ns: now_ns, duration_ns: 0.0, ease: .Linear }
+    if enabled && slowdown > 0.0 && spec is .Easing { duration_ms, curve } {
+        track.duration_ns = (duration_ms.to_f64() * slowdown.to_f64() * 1000000.0).round()
+        track.ease = match curve {
+            .EaseOutCubic => .CubicOut, .EaseOutExpo => .ExpoOut, .EaseOutQuad => .QuadOut, .Linear => .Linear,
+        }
+    }
+    track
+}
+
+priv fn EasingTrack.is_active(t: EasingTrack, now_ns: u64) -> bool {
+    t.duration_ns > 0.0 && (now_ns < t.start_ns || (now_ns - t.start_ns).to_f64() < t.duration_ns)
+}
+
+priv fn EasingTrack.sample(t: EasingTrack, now_ns: u64) -> f32 {
+    if !t.is_active(now_ns) { return 1.0 }
+    if now_ns <= t.start_ns { return 0.0 }
+    motion.ease_at(t.ease, ((now_ns - t.start_ns).to_f64() / t.duration_ns).to_f32())
+}
+
+/// Sample and decide whether the compositor needs another frame at the same instant.
+priv fn easing_frame(t: EasingTrack, now_ns: u64) -> (f32, bool) {
+    (t.sample(now_ns), t.is_active(now_ns))
+}
+
+priv fn scratch_extent(spec: Option<LengthSpec>, scale: u32, limit: u32) -> u32 {
+    let px = match spec {
+        .Some(.FixedPx { px }) => scale_len(scale, std.num.max(1, px).to_u32()),
+        .Some(.Proportion { ratio }) => (limit.to_f64() * ratio.to_f64()).round().to_u32(),
+        .None => (limit.to_u64() * 3 / 4).to_u32(),
+    }
+    std.num.min(limit, std.num.max(1, px))
+}
+
+/// Proportions use the physical output once. Only fixed lengths need scale conversion.
+priv fn scratchpad_rect(cfg: ScratchpadConfig, output: OutputState) -> PixelRect {
+    let w = scratch_extent(cfg.width, output.scale_x120, output.width)
+    let h = scratch_extent(cfg.height, output.scale_x120, output.height)
+    let x = if cfg.center { (output.width - w) / 2 } else { 0 }
+    let y = if cfg.center { (output.height - h) / 2 } else { 0 }
+    PixelRect { x: x.to_i32(), y: y.to_i32(), w, h }
+}
+
+pub fn FloatingLayerState.has_scratchpad(f: FloatingLayerState, name: str) -> bool {
+    f.scratchpads.any { s => s.name == name }
+}
+
+/// Forget a dead slot, even when hidden. With a live layout use remove_floating to
+/// hand on focus first; that also calls this for the slot.
+pub fn FloatingLayerState.unmap_scratchpad(mut f: FloatingLayerState, win_id: WinId) {
+    let .Some(at) = f.scratchpads.find_index { s => s.win_id == win_id } else { return }
+    let _ = f.scratchpads.try_remove(at)
+    if floating_index(f, win_id) is .Some(i) && f.windows.try_remove(i) is .Some(w) {
+        if f.focused_floating == .Some(win_id) { f.focused_floating = .None }
+        if w.workspace_id is .Some(ws) && floating_focus_on(f, w.output_id, ws).is_none() {
+            let _ = f.workspace_focus_layer.remove(ws)
+        }
+        forget_parent(mut f, win_id)
+    }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum DndEdgeAction { None, ScrollView { delta_px: f64 }, SwitchWorkspace { delta: i32 } }
+
+@derive(Copy, std.Eq)
+pub struct DndEdgeState {
+    priv workspace: bool = false
+    priv direction: i32 = 0
+    priv entered_ms: u64 = 0
+    priv last_ms: u64 = 0
+    priv switched: bool = false
+}
+
+/// Signed penetration into the nearer band. A disabled axis never wins a corner.
+priv fn edge_depth(edge: DndEdgeConfig, pos: f64, size: f64) -> f64 {
+    if !edge.enabled || edge.max_speed <= 0.0 || edge.trigger_px == 0 { return 0.0 }
+    let width = std.num.min(edge.trigger_px.to_f64(), size * 0.5)
+    if pos < width { return pos / width - 1.0 }
+    if pos > size - width { return 1.0 - (size - pos) / width }
+    0.0
+}
+
+/// Tick with logical coordinates relative to the output, including stationary frames.
+/// The deeper band wins corners. A workspace repeats only after a screen of travel
+/// at the requested speed, and never faster than the initial dwell.
+priv fn dnd_edge_tick(mut s: DndEdgeState, cfg: GesturesConfig, dragging: bool, x: f64, y: f64, width: f64, height: f64, now_ms: u64) -> DndEdgeAction {
+    if !dragging || !(x >= 0.0 && y >= 0.0 && x <= width && y <= height && width > 0.0 && height > 0.0) {
+        s = DndEdgeState {}
+        return .None
+    }
+    let dx = edge_depth(cfg.dnd_edge_view_scroll, x, width)
+    let dy = edge_depth(cfg.dnd_edge_workspace_switch, y, height)
+    let workspace = dy.abs() > dx.abs()
+    let depth = if workspace { dy } else { dx }
+    if depth == 0.0 { s = DndEdgeState {}; return .None }
+    let edge = if workspace { cfg.dnd_edge_workspace_switch } else { cfg.dnd_edge_view_scroll }
+    let direction: i32 = if depth < 0.0 { -1 } else { 1 }
+    if s.workspace != workspace || s.direction != direction || now_ms < s.last_ms {
+        s = DndEdgeState { workspace, direction, entered_ms: now_ms, last_ms: now_ms }
+    }
+    let delay = edge.delay_ms.to_u64()
+    if now_ms - s.entered_ms < delay { return .None }
+    let speed = depth * edge.max_speed.to_f64()
+    if workspace {
+        let repeat_ms = std.num.max(delay.to_f64(), height * 1000.0 / speed.abs())
+        if s.switched && (now_ms - s.last_ms).to_f64() < repeat_ms { return .None }
+        s.switched = true
+        s.last_ms = now_ms
+        return .SwitchWorkspace { delta: direction }
+    }
+    let dt = now_ms - std.num.max(s.last_ms, s.entered_ms + delay)
+    s.last_ms = now_ms
+    .ScrollView { delta_px: speed * dt.to_f64() / 1000.0 }
 }

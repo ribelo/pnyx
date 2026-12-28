@@ -328,3 +328,87 @@ test "M26 a rule alone can supply rounded focus chrome instead of the flat outli
     let scene = build_output_scene(l, f, input)?
     assert scene.windows[0].focused && !scene.draws.rects.any({ r => r.rgba8 == FOCUS_RGBA })
 }
+
+test "M27 tab marks match the reserved and outside edges of a tabbed column" {
+    let l = scene_layout()?
+    l.map_window(SCENE_OUT, wid(2), HALF)?
+    l.focus_column_first()?
+    l.consume_into_column()?
+    l.toggle_column_tabbed()?
+    let input = SceneBuildInput { output_id: SCENE_OUT, windows: [scene_meta(1), scene_meta(2)] }
+    let floats = FloatingLayerState.new()
+    for pos in [TabIndicatorPosition.Left, .Right, .Top, .Bottom] {
+        for inside in [false, true] {
+            let tabs = TabIndicatorConfig { position: pos, width: 4, gap: 6, gaps_between_tabs: 4, length_proportion: 0.5, corner_radius: 2.0, place_within_column: inside, hide_when_single_tab: true }
+            configure_columns(mut l, LayoutConfig { tab_indicator: tabs })
+            let scene = build_output_scene(l, floats, input)?
+            assert scene.windows.len() == 1 && scene.tab_marks.len() == 2
+            let r = scene.windows[0].rect
+            let a = scene.tab_marks[0].rect
+            let b = scene.tab_marks[1].rect
+            assert scene.tab_marks[0].corner_radius == 2.0
+            if pos is .Left || pos is .Right {
+                assert a.w == 4 && b.w == 4 && a.x == b.x
+                assert a.x == (if pos is .Left { r.x - 10 } else { r.x + r.w.to_i32() + 6 })
+                assert a.y == r.y + r.h.to_i32() / 4 && b.y == a.y + a.h.to_i32() + 4
+                assert a.h + b.h + 4 == r.h / 2
+            } else {
+                assert a.h == 4 && b.h == 4 && a.y == b.y
+                assert a.y == (if pos is .Top { r.y - 10 } else { r.y + r.h.to_i32() + 6 })
+                assert a.x == r.x + r.w.to_i32() / 4 && b.x == a.x + a.w.to_i32() + 4
+                assert a.w + b.w + 4 == r.w / 2
+            }
+        }
+    }
+}
+
+test "M27 master and dwindle groups share one row, cycle and prefer urgent to cast and rule colors" {
+    for kind in [LayoutKind.Master, .Dwindle] {
+        let l = scene_layout()?
+        l.set_workspace_layout(kind)?
+        let tile = l.outputs[0].workspaces[0].layout.focused_tile() ?? TileId { raw: 0 }
+        l.layout_op(.GroupAdd { target: tile, win: wid(2) })?
+        let floats = FloatingLayerState.new()
+        let input = SceneBuildInput { output_id: SCENE_OUT, windows: [scene_meta(1), scene_meta(2)] }
+        let before = build_output_scene(l, floats, input)?
+        assert before.tab_marks.len() == 2 && before.tab_marks[0].rgba8 == input.decoration.inactive_border_color && before.tab_marks[1].rgba8 == input.decoration.active_border_color_a
+        let tabs = TabIndicatorConfig { active_color: .Some(1), inactive_color: .Some(2), urgent_color: .Some(3), place_within_column: true }
+        configure_columns(mut l, LayoutConfig { tab_indicator: tabs })
+        let scene = build_output_scene(l, floats, input)?
+        assert scene.windows[0].rect.w + 9 == before.windows[0].rect.w
+        assert scene.tab_marks[0].rgba8 == 2 && scene.tab_marks[1].rgba8 == 1
+        input.windows[0].tab_active_color = .Some(4)
+        input.windows[0].tab_inactive_color = .Some(5)
+        assert build_output_scene(l, floats, input)?.tab_marks[0].rgba8 == 5
+        input.windows[0].is_cast_target = true
+        assert build_output_scene(l, floats, input)?.tab_marks[0].rgba8 == 4
+        input.windows[0].urgent = true
+        assert build_output_scene(l, floats, input)?.tab_marks[0].rgba8 == 3
+        l.layout_op(.GroupCycle { delta: 1 })?
+        input.windows[0].urgent = false
+        input.windows[0].is_cast_target = false
+        let cycled = build_output_scene(l, floats, input)?
+        assert cycled.tab_marks[0].rgba8 == 4 && cycled.tab_marks[1].rgba8 == 2
+    }
+}
+
+test "M27 hidden single tabs, disabled bars, canonical and redacted views have no marks" {
+    let l = scene_layout()?
+    l.toggle_column_tabbed()?
+    let floats = FloatingLayerState.new()
+    let input = SceneBuildInput { output_id: SCENE_OUT, windows: [scene_meta(1)] }
+    assert build_output_scene(l, floats, input)?.tab_marks.len() == 1
+    input.tap = .Canonical
+    assert build_output_scene(l, floats, input)?.tab_marks.is_empty()
+    input.tap = .Presented
+    input.redaction = .Some(.Screencast)
+    assert build_output_scene(l, floats, input)?.tab_marks.is_empty()
+    input.redaction = .None
+    input.human = false
+    assert build_output_scene(l, floats, input)?.tab_marks.is_empty()
+    input.human = true
+    for tabs in [TabIndicatorConfig { hide_when_single_tab: true }, TabIndicatorConfig { enabled: false }] {
+        configure_columns(mut l, LayoutConfig { tab_indicator: tabs })
+        assert build_output_scene(l, floats, input)?.tab_marks.is_empty()
+    }
+}

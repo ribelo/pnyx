@@ -273,6 +273,58 @@ pub struct HotkeyOverlayConfig {
     pub hide_not_bound: bool = false
 }
 
+@derive(Copy, std.Eq, std.Show)
+pub enum AnimCurve { EaseOutCubic, EaseOutExpo, EaseOutQuad, Linear }
+
+@derive(Copy, std.Eq, std.Show)
+pub enum AnimSpec {
+    Off
+    Spring { damping_ratio: f32, stiffness: f32, epsilon: f32 }
+    Easing { duration_ms: u32, curve: AnimCurve }
+}
+
+/// [animations] scales time, not distance or damping. Zero snaps to target.
+@derive(std.Eq, std.Show)
+pub struct AnimationsConfig {
+    pub enabled: bool = true
+    pub slowdown: f32 = 1.0
+    pub horizontal_view_movement: AnimSpec = .Spring { damping_ratio: 1.0, stiffness: 800.0, epsilon: 0.0001 }
+    pub overview_open_close: AnimSpec = .Spring { damping_ratio: 1.0, stiffness: 800.0, epsilon: 0.0001 }
+    pub window_open: AnimSpec = .Easing { duration_ms: 150, curve: .EaseOutExpo }
+    pub window_close: AnimSpec = .Easing { duration_ms: 150, curve: .EaseOutQuad }
+    pub window_movement: AnimSpec = .Spring { damping_ratio: 1.0, stiffness: 800.0, epsilon: 0.0001 }
+    pub window_resize: AnimSpec = .Spring { damping_ratio: 1.0, stiffness: 800.0, epsilon: 0.0001 }
+    pub workspace_switch: AnimSpec = .Spring { damping_ratio: 1.0, stiffness: 1000.0, epsilon: 0.0001 }
+    pub screenshot_ui_open: AnimSpec = .Easing { duration_ms: 200, curve: .EaseOutQuad }
+    pub config_notification_open_close: AnimSpec = .Spring { damping_ratio: 0.6, stiffness: 1000.0, epsilon: 0.001 }
+}
+
+/// [[scratchpad]]: an optional first-toggle command and a window to keep by name.
+@derive(std.Eq, std.Show)
+pub struct ScratchpadConfig {
+    pub name: str
+    pub command: Vec<str> = []
+    pub app_id: Option<str> = .None
+    pub width: Option<LengthSpec> = .None
+    pub height: Option<LengthSpec> = .None
+    pub center: bool = true
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct DndEdgeConfig {
+    pub enabled: bool = true
+    pub trigger_px: u32 = 20
+    pub delay_ms: u32 = 150
+    /// Logical pixels per second at the edge.
+    pub max_speed: f32 = 1000.0
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct GesturesConfig {
+    pub dnd_edge_view_scroll: DndEdgeConfig = DndEdgeConfig {}
+    pub dnd_edge_workspace_switch: DndEdgeConfig = DndEdgeConfig { trigger_px: 30 }
+}
+
 pub struct BleedConfig {
     /// Ask clients to leave the frame of their windows to the compositor. Counts from the next start.
     pub prefer_no_csd: bool = false
@@ -303,6 +355,9 @@ pub struct BleedConfig {
     pub binds: Vec<KeybindEntry> = []
     pub submaps: Vec<SubmapConfig> = []
     pub gestures: Vec<GestureBind> = []
+    pub edge_gestures: GesturesConfig = GesturesConfig {}
+    pub animations: AnimationsConfig = AnimationsConfig {}
+    pub scratchpads: Vec<ScratchpadConfig> = []
     pub fullscreen_float_policy: FullscreenFloatPolicy = .KeepPinned
 }
 
@@ -1639,11 +1694,146 @@ priv fn config_whole(root: toml.Value) -> BleedConfig fails { ConfigError } {
     cfg
 }
 
+/// Spring subtables and direct spring fields share a namespace, including across files.
+priv fn animation_fields(value: toml.Value, path: str) -> Vec<toml.Entry> fails { ConfigError } {
+    let fields: Vec<toml.Entry> = []
+    for e in config_table(value, path)? {
+        if e.key == "spring" {
+            let spring = config_table(e.value, "$path.spring")?
+            if spring.is_empty() { fail config_problem("$path.spring", "expected spring parameters") }
+            for f in spring {
+                let key = f.key.replace("-", "_")
+                if key != "damping_ratio" && key != "stiffness" && key != "epsilon" { fail unknown_field("$path.spring.$key") }
+                fields.push(toml.Entry { key, value: f.value.clone() })
+            }
+        } else { fields.push(toml.Entry { key: e.key.replace("-", "_"), value: e.value.clone() }) }
+    }
+    fields
+}
+
+priv fn animation_spec(value: toml.Value, path: str, base: AnimSpec) -> AnimSpec fails { ConfigError } {
+    let damping: f32 = 1.0
+    let k: f32 = 800.0
+    let eps: f32 = 0.0001
+    let duration: u32 = 150
+    let shape = AnimCurve.EaseOutCubic
+    if base is .Spring { damping_ratio, stiffness, epsilon } { damping = damping_ratio; k = stiffness; eps = epsilon }
+    if base is .Easing { duration_ms, curve } { duration = duration_ms; shape = curve }
+    let off = false
+    let spring = false
+    let easing = false
+    for e in animation_fields(value, path)? {
+        let p = "$path.${e.key}"
+        match e.key {
+            "off" => off = config_bool(e.value, p)?,
+            "damping_ratio" | "stiffness" | "epsilon" => {
+                spring = true
+                let x = effect_number(e.value, p, 0.0, std.f32.MAX.to_f64())?
+                if !(x > 0.0) { fail config_problem(p, "expected a positive spring parameter") }
+                match e.key { "damping_ratio" => damping = x, "stiffness" => k = x, _ => eps = x }
+            }
+            "duration_ms" => { easing = true; duration = config_uint(e.value, p, 0, std.u32.MAX)? }
+            "curve" => {
+                easing = true
+                shape = match config_text(e.value, p)?.replace("_", "-") {
+                    "linear" => .Linear, "ease-out-cubic" => .EaseOutCubic,
+                    "ease-out-expo" => .EaseOutExpo, "ease-out-quad" => .EaseOutQuad,
+                    _ => fail config_problem(p, "unknown easing curve"),
+                }
+            }
+            _ => fail unknown_field(p),
+        }
+    }
+    if spring && easing { fail config_problem(path, "choose a spring or an easing curve") }
+    if off { return .Off }
+    if spring { return .Spring { damping_ratio: damping, stiffness: k, epsilon: eps } }
+    if easing { return .Easing { duration_ms: duration, curve: shape } }
+    base
+}
+
+priv fn parse_animations(value: toml.Value, mut a: AnimationsConfig) fails { ConfigError } {
+    for e in config_table(value, "animations")? {
+        let p = "animations.${e.key}"
+        match e.key.replace("-", "_") {
+            "enabled" => a.enabled = config_bool(e.value, p)?,
+            "off" => a.enabled = !config_bool(e.value, p)?,
+            "slowdown" => a.slowdown = effect_number(e.value, p, 0.0, std.f32.MAX.to_f64())?,
+            "horizontal_view_movement" => a.horizontal_view_movement = animation_spec(e.value, p, a.horizontal_view_movement)?,
+            "overview_open_close" => a.overview_open_close = animation_spec(e.value, p, a.overview_open_close)?,
+            "window_open" => a.window_open = animation_spec(e.value, p, a.window_open)?,
+            "window_close" => a.window_close = animation_spec(e.value, p, a.window_close)?,
+            "window_movement" => a.window_movement = animation_spec(e.value, p, a.window_movement)?,
+            "window_resize" => a.window_resize = animation_spec(e.value, p, a.window_resize)?,
+            "workspace_switch" => a.workspace_switch = animation_spec(e.value, p, a.workspace_switch)?,
+            "screenshot_ui_open" => a.screenshot_ui_open = animation_spec(e.value, p, a.screenshot_ui_open)?,
+            "config_notification_open_close" => a.config_notification_open_close = animation_spec(e.value, p, a.config_notification_open_close)?,
+            _ => fail unknown_field(p),
+        }
+    }
+}
+
+priv fn scratch_length(value: toml.Value, path: str) -> LengthSpec fails { ConfigError } {
+    match config_width(value, path)? {
+        .Proportion { ratio } => .Proportion { ratio },
+        .FixedPx { px } => .FixedPx { px },
+    }
+}
+
+priv fn config_scratchpad(value: toml.Value, path: str) -> ScratchpadConfig fails { ConfigError } {
+    let pad = ScratchpadConfig { name: "" }
+    for e in config_table(value, path)? {
+        let p = "$path.${e.key}"
+        match e.key {
+            "name" => pad.name = config_name(e.value, p)?,
+            "command" => if config_command("spawn", e.value, p)? is .Spawn { argv, .. } { pad.command = argv },
+            "app_id" => pad.app_id = .Some(config_name(e.value, p)?),
+            "width" => pad.width = .Some(scratch_length(e.value, p)?),
+            "height" => pad.height = .Some(scratch_length(e.value, p)?),
+            "center" => pad.center = config_bool(e.value, p)?,
+            _ => fail unknown_field(p),
+        }
+    }
+    if pad.name.is_empty() { fail config_problem("$path.name", "missing name") }
+    pad
+}
+
+priv fn parse_edge(value: toml.Value, path: str, mut edge: DndEdgeConfig) fails { ConfigError } {
+    for e in config_table(value, path)? {
+        let p = "$path.${e.key}"
+        match e.key.replace("-", "_") {
+            "enabled" => edge.enabled = config_bool(e.value, p)?,
+            "trigger_px" | "trigger_width" | "trigger_height" => edge.trigger_px = config_uint(e.value, p, 0, std.u32.MAX)?,
+            "delay_ms" => edge.delay_ms = config_uint(e.value, p, 0, std.u32.MAX)?,
+            "max_speed" => edge.max_speed = effect_number(e.value, p, 0.0, std.f32.MAX.to_f64())?,
+            _ => fail unknown_field(p),
+        }
+    }
+}
+
 priv fn config_part(root: toml.Value) -> BleedConfig fails { ConfigError } {
     let cfg = BleedConfig {}
     for e in config_table(root, "root")? {
         match e.key {
             "layout" => parse_layout(e.value, mut cfg.layout)?,
+            "animations" => parse_animations(e.value, mut cfg.animations)?,
+            "scratchpad" | "scratchpads" => {
+                for item in config_array(e.value, e.key)? {
+                    let path = "scratchpad[${cfg.scratchpads.len()}]"
+                    let pad = config_scratchpad(item, path)?
+                    if (cfg.scratchpads.any { old => old.name == pad.name }) { fail config_problem("$path.name", "duplicate scratchpad") }
+                    cfg.scratchpads.push(move pad)
+                }
+            }
+            "gestures" => {
+                for g in config_table(e.value, e.key)? {
+                    let path = "gestures.${g.key}"
+                    match g.key.replace("-", "_") {
+                        "dnd_edge_view_scroll" => parse_edge(g.value, path, mut cfg.edge_gestures.dnd_edge_view_scroll)?,
+                        "dnd_edge_workspace_switch" => parse_edge(g.value, path, mut cfg.edge_gestures.dnd_edge_workspace_switch)?,
+                        _ => fail unknown_field(path),
+                    }
+                }
+            }
             "prefer_no_csd" => cfg.prefer_no_csd = config_bool(e.value, e.key)?,
             "screenshot_path" => cfg.screenshot_path = .Some(config_name(e.value, e.key)?),
             "spawn_at_startup" => {

@@ -2,6 +2,10 @@
 namespace bleed
 
 pub struct WindowRenderMeta {
+    pub urgent: bool = false
+    pub tab_active_color: Option<u32> = .None
+    pub tab_inactive_color: Option<u32> = .None
+    pub is_cast_target: bool = false
     pub win_id: WinId
     pub buffer_id: u64
     pub world_id: WorldId
@@ -38,6 +42,9 @@ pub struct GhostCursorSpec {
 }
 
 pub struct SceneBuildInput {
+    pub tap: CaptureTap = .Presented
+    pub human: bool = true
+    pub decoration: DecorationConfig = DecorationConfig {}
     pub sdf: bool = false
     pub output_id: OutputId
     /// Sampled position of the viewport in the active strip, not a delta.
@@ -81,7 +88,15 @@ pub struct WindowBand {
     pub opacity: u32
 }
 
+@derive(Copy, std.Eq, std.Show)
+pub struct TabIndicatorMark {
+    pub rect: PixelRect
+    pub rgba8: u32
+    pub corner_radius: f32
+}
+
 pub struct BuiltScene {
+    pub tab_marks: Vec<TabIndicatorMark> = []
     priv agent_bands: Vec<(WinId,u32)> = []
     priv film_views: Vec<LayerView> = []
     /// The styles of the HUD cards. Like the views, only a Presented frame of the Human has any.
@@ -334,6 +349,45 @@ priv fn draw_card(mut scene: BuiltScene, input: SceneBuildInput, o: OutputState,
     }
 }
 
+/// A cast rule can highlight an inactive member. Urgency wins even over that rule.
+priv fn tab_color(tabs: TabIndicatorConfig, input: SceneBuildInput, buffers: SceneBuffers, id: WinId, active: bool) -> u32 {
+    let normal = if active { tabs.active_color ?? input.decoration.active_border_color_a } else { tabs.inactive_color ?? input.decoration.inactive_border_color }
+    let .Some(i) = buffers.indices.lookup(id) else { return normal }
+    let m: view WindowRenderMeta = input.windows[i]
+    if m.urgent {
+        if tabs.urgent_color is .Some(color) { return color }
+        if input.decoration.border_urgent_color is .Some(color) { return color }
+    }
+    if active || m.is_cast_target { m.tab_active_color ?? normal } else { m.tab_inactive_color ?? normal }
+}
+
+/// The rect is the content *after* reservation. The same calculation therefore
+/// puts a bar into the reserved inset or outside the column, without a second offset.
+priv fn tab_indicator_marks(tabs: TabIndicatorConfig, scale: u32, rect: PixelRect, members: [WinId], active: WinId,
+    input: SceneBuildInput, buffers: SceneBuffers, t: SceneTransform, mut marks: Vec<TabIndicatorMark>) {
+    let x = tab_vertical(tabs)
+    let width = scale_len(scale, tabs.width).to_i64()
+    let inset = tab_inset(tabs, scale)
+    let outer = axis_start(rect, x) + (if tab_leading(tabs) { -inset } else { axis_len(rect, x) + inset - width })
+    let full = axis_len(rect, !x)
+    let span = (full.to_f64() * tabs.length_proportion.to_f64()).round().to_i64()
+    let count = members.len().to_i64()
+    if count == 0 || span < count || width == 0 { return }
+    let gap = std.num.min(scale_len(scale, tabs.gaps_between_tabs).to_i64(), (span - count) / std.num.max(1i64, count - 1))
+    let free = span - gap * (count - 1)
+    let start = axis_start(rect, !x) + (full - span) / 2
+    let line = with_axis(rect, x, outer, width)
+    let radius = tabs.corner_radius * scale.to_f32() / 120.0 * t.scale.to_f32()
+    for i in 0..members.len() {
+        let slot = i.to_i64()
+        let offset = slot * (free / count + gap) + std.num.min(slot, free % count)
+        let size = free / count + (if slot < free % count { 1 } else { 0 })
+        let r = t.apply(with_axis(line, !x, start + offset, size))
+        let id = members[i]
+        marks.push(TabIndicatorMark { rect: r, rgba8: tab_color(tabs, input, buffers, id, id == active), corner_radius: radius })
+    }
+}
+
 priv fn draw_workspace(
     mut scene: BuiltScene, layout: LayoutState, floats: FloatingLayerState, input: SceneBuildInput,
     buffers: SceneBuffers, o: OutputState, index: u64,
@@ -358,6 +412,17 @@ priv fn draw_workspace(
         if floats.focus_layer_for(ws.id) is .Floating && !visible.is_empty() {
             focus = .Some(visible[visible.len() - 1].win_id)
             if visible.any({ w => floats.focused_floating == .Some(w.win_id) }) { focus = floats.focused_floating }
+        }
+    }
+    if input.human && input.tap == .Presented && input.redaction.is_none() && input.redactions.is_empty() && fullscreen.is_none() && o.tabs.enabled {
+        let rows = tab_rows(ws, o.tabs)
+        if !rows.is_empty() {
+            for (id, rect) in tiles {
+                let .Some(members) = rows.get_view(id) else { continue }
+                let .Some(i) = buffers.indices.lookup(id) else { continue }
+                if input.windows[i].is_agent_world { continue }
+                tab_indicator_marks(o.tabs, o.scale_x120, rect, members.view_of(), id, input, buffers, t, mut scene.tab_marks)
+            }
         }
     }
     for (id, rect) in tiles { draw_window(mut scene, input, buffers, id, t.apply(rect), focus == .Some(id), fullscreen is .Some(f) && f.win_id == id) }

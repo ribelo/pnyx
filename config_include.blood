@@ -99,10 +99,11 @@ priv fn merge_rule(path: str) -> MergeRule {
         "layout" | "decoration" | "decoration.blur" | "shader" | "spectacle" | "hooks" | "stage" | "dvr" | "agents" | "input" | "submaps" |
         "layout.struts" | "layout.tab_indicator" | "overview" | "overview.workspace_shadow" | "cursor" | "hotkey_overlay" | "environment" => .Fields,
         "spawn_at_startup" | "spawn_sh_at_startup" | "window-rule" | "layer-rule" | "agents.rules" | "agents.allow" | "agents.ask" | "agents.deny" => .Append,
-        "output" | "workspace" => .Named,
+        "output" | "workspace" | "scratchpad" => .Named,
+        "animations" | "gestures" | "gestures.dnd_edge_workspace_switch" | "gestures.dnd_edge_view_scroll" => .Fields,
         "gesture" => .Gestures,
         "binds" => .Binds,
-        _ => if path.starts_with("submaps.") { .Binds } else { .Replace },
+        _ => if path.starts_with("submaps.") { .Binds } else if path.starts_with("animations.") { .Fields } else { .Replace },
     }
 }
 
@@ -123,8 +124,28 @@ priv fn item_id(rule: MergeRule, item: toml.Value) -> str {
 }
 
 /// Two spellings of one key are one entry from here on: [outputs.X] is an [[output]].
-priv fn canonical_entries(move entry: toml.Entry) -> toml.Entry {
+priv fn canonical_entries(move entry: toml.Entry) -> toml.Entry fails { ConfigError } {
     match entry.key {
+        "scratchpads" => entry.key = "scratchpad",
+        "animations" | "gestures" => {
+            let fields: Vec<toml.Entry> = []
+            for f in config_table(entry.value, entry.key)? {
+                let key = f.key.replace("-", "_")
+                if f.value is .Table(own) {
+                    let entries: Vec<toml.Entry> = []
+                    if entry.key == "animations" { entries = animation_fields(f.value, key)? } else {
+                        for g in own {
+                            let name = g.key.replace("-", "_")
+                            entries.push(toml.Entry { key: if name == "trigger_width" || name == "trigger_height" { "trigger_px" } else { name }, value: g.value.clone() })
+                        }
+                    }
+                    fields.push(toml.Entry { key, value: .Table { entries } })
+                } else if key == "off" && f.value is .Bool(v) {
+                    fields.push(toml.Entry { key: "enabled", value: .Bool { v: !v } })
+                } else { fields.push(toml.Entry { key, value: f.value.clone() }) }
+            }
+            entry.value = .Table { entries: fields }
+        }
         "window_rule" => entry.key = "window-rule",
         "layer_rule" => entry.key = "layer-rule",
         "output" if entry.value is .Table(_) => entry.value = .Array { items: [entry.value] },
@@ -167,6 +188,14 @@ priv fn merge_entry(mut into: Vec<toml.Entry>, move entry: toml.Entry, base: str
     into[i].value = merge_value(move old, entry.value, path, logical)
 }
 
+priv fn animation_kind(fields: [toml.Entry]) -> u8 {
+    for e in fields {
+        if e.key == "duration_ms" || e.key == "curve" { return 1 }
+        if e.key != "off" { return 2 }
+    }
+    0
+}
+
 priv fn merge_value(move old: toml.Value, next: toml.Value, path: str, logical: u8) -> toml.Value {
     let rule = merge_rule(path)
     match rule {
@@ -174,6 +203,12 @@ priv fn merge_value(move old: toml.Value, next: toml.Value, path: str, logical: 
         .Fields | .Binds => {
             let .Table(was) = old else { return next.clone() }
             let .Table(own) = next else { return next.clone() }
+            // A switch of animation kind replaces the previous kind's parameters.
+            if path.starts_with("animations.") {
+                let a = animation_kind(was)
+                let b = animation_kind(own)
+                if a != 0 && b != 0 && a != b { return next.clone() }
+            }
             let entries = was.clone()
             for e in own { merge_entry(mut entries, e.clone(), path, logical) }
             .Table { entries }
@@ -266,7 +301,7 @@ priv fn merge_parts(parts: Vec<(str, toml.Value)>) -> Vec<toml.Entry> fails { Co
     for (file, part) in parts {
         // Two spellings of one chord override each other between files, not within one.
         try { check_chords(config_part(part)?, mod_key)? } catch { e => fail config_problem("$file: ${e.path}", e.message) }
-        if part is .Table(entries) { for e in entries { merge_entry(mut merged, canonical_entries(e.clone()), "", logical) } }
+        if part is .Table(entries) { for e in entries { merge_entry(mut merged, canonical_entries(e.clone())?, "", logical) } }
     }
     merged
 }

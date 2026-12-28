@@ -101,6 +101,7 @@ pub struct OutputState {
     /// In logical units, as configured.
     priv struts: StrutsConfig = StrutsConfig {}
     priv center: CenterMode = .Never
+    priv tabs: TabIndicatorConfig = TabIndicatorConfig {}
     pub id: OutputId
     pub name: str
     pub edid_key: str
@@ -146,6 +147,7 @@ priv struct LayoutSettings {
     priv tabbed: bool = false
     priv struts: StrutsConfig = StrutsConfig {}
     priv center: CenterMode = .Never
+    priv tabs: TabIndicatorConfig = TabIndicatorConfig {}
     priv workspaces: Vec<NamedWorkspaceConfig> = []
 }
 
@@ -533,6 +535,57 @@ priv fn recenter(mut layout: WorkspaceLayout, mode: CenterMode, x_axis: bool, ar
 
 /// The windows of a workspace on an output of this size, in strip order. Struts hold back all but a
 /// fullscreen window and one that is maximized to the edges.
+/// Key each row by the one visible member. A group inside a tabbed column
+/// contributes its members to the column, never a second bar on the same edge.
+priv fn tab_rows(ws: WorkspaceState, tabs: TabIndicatorConfig) -> Map<WinId, Vec<WinId>> {
+    let rows: Map<WinId, Vec<WinId>> = Map.new()
+    if !tabs.enabled || tabs.width == 0 || tabs.length_proportion <= 0.0 { return rows }
+    let scrolling = ws.layout.uses(.Scrolling)
+    for col in ws.columns {
+        if scrolling && col.tabbed {
+            let members: Vec<WinId> = []
+            let active: Option<WinId> = .None
+            for i in 0..col.windows.len() {
+                let tile: view Tile = col.windows[i].tile
+                if tile.minimized || tile.fullscreen { continue }
+                if active.is_none() || i == col.focused_slot { active = tile.active_window() }
+                members.append_cloned(tile.members)
+            }
+            if active is .Some(id) && (!tabs.hide_when_single_tab || members.len() > 1) { rows.insert(id, move members) }
+        } else {
+            for w in col.windows {
+                if !w.tile.minimized && !w.tile.fullscreen && w.tile.members.len() > 1 && w.tile.active_window() is .Some(id) {
+                    rows.insert(id, w.tile.members.clone())
+                }
+            }
+        }
+    }
+    rows
+}
+
+priv fn tab_vertical(tabs: TabIndicatorConfig) -> bool { tabs.position is .Left || tabs.position is .Right }
+priv fn tab_leading(tabs: TabIndicatorConfig) -> bool { tabs.position is .Left || tabs.position is .Top }
+priv fn tab_inset(tabs: TabIndicatorConfig, scale: u32) -> i64 {
+    std.num.max(0i64, scale_px(scale, tabs.width.to_i64() + tabs.gap.to_i64()))
+}
+
+priv fn reserve_tabs(mut out: Vec<TilePlacement>, o: OutputState, ws: WorkspaceState) {
+    let tabs = o.tabs
+    if !tabs.enabled || !tabs.place_within_column { return }
+    let inset = tab_inset(tabs, o.scale_x120)
+    if inset == 0 { return }
+    let rows = tab_rows(ws, tabs)
+    if rows.is_empty() { return }
+    let x = tab_vertical(tabs)
+    for p in mut out {
+        if !rows.contains(p.win_id) { continue }
+        let size = axis_len(p.rect, x)
+        let take = std.num.min(inset, std.num.max(0i64, size - 1))
+        let start = axis_start(p.rect, x) + (if tab_leading(tabs) { take } else { 0 })
+        p.rect = with_axis(p.rect, x, start, size - take)
+    }
+}
+
 priv fn tiles_in(o: OutputState, ws: WorkspaceState, bounds: PixelRect, gap_px: u32) -> Vec<TilePlacement> {
     let area = usable_rect(bounds, own_struts(o))
     let x = o.axis is .Horizontal
@@ -570,6 +623,7 @@ priv fn tiles_in(o: OutputState, ws: WorkspaceState, bounds: PixelRect, gap_px: 
         p.rect = with_axis(p.rect, !x, axis_start(area, !x) + span.start, span.size)
     }
     if area != bounds && !wide.is_empty() { spread_wide(mut out, wide, focus, x, area, bounds) }
+    reserve_tabs(mut out, o, ws)
     out
 }
 
@@ -911,6 +965,7 @@ pub fn LayoutState.add_output(mut l: LayoutState, output_id: OutputId, info: Mon
         description: info.description.clone(),
         struts: l.settings.struts,
         center: l.settings.center,
+        tabs: l.settings.tabs,
         width: info.width,
         height: info.height,
         scale_x120: info.scale_x120,
@@ -1909,9 +1964,11 @@ priv fn configure_columns(mut l: LayoutState, config: LayoutConfig) {
     l.settings.tabbed = config.default_column_display is .Tabbed
     l.settings.struts = config.struts
     l.settings.center = config.center_focused_column
+    l.settings.tabs = config.tab_indicator
     for o in mut l.outputs {
         o.struts = config.struts
         o.center = config.center_focused_column
+        o.tabs = config.tab_indicator
     }
 }
 
