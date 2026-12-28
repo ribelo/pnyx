@@ -924,3 +924,233 @@ test "M17 proofs: each built-in overlay over real windows, as the Human sees it"
         } } }
     } }
 }
+
+@timeout(secs: 120)
+test "M17 R1 live: a pill older than the recovery and the process of others kill nobody, a program that bleed started can be ended" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Input.Scripted } { provide { Display.KmsTest(true), KmsIo.Scripted } { provide { VirtualDriver } {
+            let rig = open_rig(handle, dir, "[spectacle]\npreset = 'off'\n", false)?
+            defer close_rig(move rig)
+            hang_after(mut rig.r, 60_000_000, 500_000_000)
+            hud_open(mut rig, "stuck", "stuck", solid_paint("0xffe0a010"), """
+                stage('stuck',60)
+                live('awake')
+                assert not [1 for w,e,b in log if (w,e)==(12,1)], 'asked to close'
+                live('shared')
+                assert len([1 for w,e,b in log if (w,e)==(12,1)])==3, 'not asked to close'
+                live('last')
+                """)?
+            let stuck = app_window(rig.r, "stuck").id
+            await_hang(mut rig, stuck, true)?
+            let old = rig.r.hud_hits.clone()
+            assert old.any { h => h.action == (HudHitAction.KillAnr { win_id: stuck }) }
+            std.sys.write_text("$dir/stuck.ok", "")?
+            await_hang(mut rig, stuck, false)?
+            // The click lands on the picture from before.
+            rig.r.hud_hits = move old
+            hud_press(mut rig.r, .KillAnr { win_id: stuck })?
+            hud_reply(mut rig.r, HudReply { effect: .Some(.KillClient { win_id: stuck }) })
+            turns(mut rig, 5)?
+            assert rig.r.children[0].try_wait()?.is_none() && rig.r.windows.len() == 1 && rig.r.hud_state.toasts.is_empty()
+            std.sys.write_text("$dir/awake.ok", "")?
+            serve(mut rig, "shared")?
+            // The X server of a World, the guard and the text-helper: asked, and the Human is told why.
+            let .Some(snap) = rig.r.c.window_snapshot(surface_of(stuck)) else { assert false; return }
+            let pid = snap.pid.to_u32()
+            assert pid == rig.r.children[0].pid() && !is_shared_process(rig.r, pid) && is_shared_process(rig.r, std.os.current_pid())
+            for owner in ["satellite", "guard", "helper"] {
+                match owner {
+                    "satellite" => rig.r.satellites[0].child.push_linear(move rig.r.children.pop_linear()?),
+                    "guard" => rig.r.guard.push_linear(move rig.r.children.pop_linear()?),
+                    _ => rig.r.text_shaper.child.push_linear(move rig.r.children.pop_linear()?),
+                }
+                rig.r.hud_state.toasts.clear()
+                assert is_shared_process(rig.r, pid)
+                kill_client(mut rig.r, stuck)
+                assert rig.r.hud_state.toasts.len() == 1 && rig.r.hud_state.toasts[0].text.contains("Asked the window to close")
+                match owner {
+                    "satellite" => rig.r.children.push_linear(move rig.r.satellites[0].child.pop_linear()?),
+                    "guard" => rig.r.children.push_linear(move rig.r.guard.pop_linear()?),
+                    _ => rig.r.children.push_linear(move rig.r.text_shaper.child.pop_linear()?),
+                }
+                turns(mut rig, 3)?
+                assert rig.r.children[0].try_wait()?.is_none() && rig.r.windows.len() == 1
+            }
+            rig.r.satellites[0].state.pid = .Some(pid)
+            assert is_shared_process(rig.r, pid)
+            rig.r.satellites[0].state.pid = .None
+            std.sys.write_text("$dir/shared.ok", "")?
+            serve(mut rig, "last")?
+            // What a bind or an Agent started hangs as often as anything else.
+            kill_client(mut rig.r, stuck)
+            let until = std.sys.Clock.now() + 8_000_000_000
+            while !rig.r.windows.is_empty() || !rig.r.children.is_empty() { assert std.sys.Clock.now() < until; desk_turn(mut rig)? }
+        } } }
+    } }
+}
+
+@timeout(secs: 120)
+test "M17 R1 live: a lock drops a screenshot at every stage and leaves clipboard, disk, toasts and fds alone" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Input.Scripted } { provide { Display.KmsTest(true), KmsIo.Scripted } { provide { VirtualDriver } {
+            let rig = open_rig(handle, dir, HUD_RULES, false)?
+            defer close_rig(move rig)
+            hud_open(mut rig, "plain", "plain", solid_paint("0xff2080c0"))?
+            let _ = runtime_action(mut rig.r, .ScreenshotOutput, false, false)?
+            let _ = paste_png(mut rig)?
+            rig.r.hud_state.toasts.clear()
+            rig.r.screenshot_dir = .Some("$dir/shots")
+            turns(mut rig, 3)?
+            let fds = open_fds()?
+            for stage in ["asked", "copied", "encoded"] {
+                // A large picture keeps the thread busy, so that the one that matters is still in the queue.
+                if stage == "encoded" { assert encode_shot(mut rig.r.screenshot_worker, ScreenshotEncodeJob { id: 900, width: 3840, height: 2160, rgba: Vec.filled(3840 * 2160 * 4, 9) }, mut rig.poller) }
+                let _ = runtime_action(mut rig.r, .ScreenshotOutput, false, false)?
+                if stage != "asked" {
+                    rig.r.hud_captures.push(start_shot(mut rig.r, rig.r.hud_shots[0])?)
+                    rig.r.hud_shots.clear()
+                }
+                if stage == "encoded" {
+                    let until = std.sys.Clock.now() + 8_000_000_000
+                    while !rig.r.hud_captures.is_empty() { assert std.sys.Clock.now() < until; hud_screenshots(mut rig.r, mut rig.poller) }
+                    assert rig.r.screenshot_worker[0].wake_fds().len() == 2
+                }
+                let _ = shell_event(mut rig.r, .SessionLockRequested { world: HUMAN, client: bwl.ClientId { raw: 9999 } })
+                assert rig.r.hud_shots.is_empty() && rig.r.hud_captures.is_empty()
+                // Whatever still gets in while it is locked goes the same way.
+                rig.r.hud_shots.push(HudShot { kind: .Output, output: DESKTOP })
+                rig.r.hud_sample = .Some(HudSample { output: DESKTOP, x: 9, y: 9, copy: true })
+                turns(mut rig, 2)?
+                assert rig.r.hud_shots.is_empty() && rig.r.hud_sample.is_none()
+                // Unlocked before the thread is done, and still nobody gets it.
+                let _ = shell_event(mut rig.r, .SessionUnlocked { world: HUMAN })
+                let until = std.sys.Clock.now() + 20_000_000_000
+                while !rig.r.screenshot_worker[0].wake_fds().is_empty() { assert std.sys.Clock.now() < until; desk_turn(mut rig)? }
+                turns(mut rig, 3)?
+                assert rig.r.c.get_world_clipboard(HUMAN, "image/png").is_none() && pasted(rig.r).is_empty() && rig.r.hud_state.toasts.is_empty()
+                assert !std.sys.Fs.exists("$dir/shots")? && open_fds()? == fds
+            }
+            let _ = runtime_action(mut rig.r, .ScreenshotOutput, false, false)?
+            assert paste_png(mut rig)?.w == 1280 && std.sys.Fs.list("$dir/shots")?.len() == 1
+        } } }
+    } }
+}
+
+@timeout(secs: 90)
+test "M17 R1 live: Capture in Window mode takes the window that was pointed at before the toolbar" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Input.Scripted } { provide { Display.KmsTest(true), KmsIo.Scripted } { provide { VirtualDriver } {
+            let rig = open_rig(handle, dir, HUD_RULES, false)?
+            defer close_rig(move rig)
+            hud_open(mut rig, "plain", "plain", solid_paint("0xff2080c0"))?
+            hud_open(mut rig, "other", "other", solid_paint("0xff30b050"))?
+            turns(mut rig, 2)?
+            hud_tap(mut rig.r, 99)
+            hud_tap(mut rig.r, 3)
+            let (x, y) = center_of(rig.r, "plain")
+            glide(mut rig.r, x.to_f64(), y.to_f64())
+            turns(mut rig, 1)?
+            let .Some(button) = rig.r.hud_hits.find({ h => h.action is .ScreenshotConfirm }) else { assert false; return }
+            // It lies over the other window.
+            assert window_at(rig.r, PointerPos { x: button.rect.x.to_f64() + 2.0, y: button.rect.y.to_f64() + 2.0 }) is .Some((under, _)) && under == app_window(rig.r, "other").id
+            hud_press(mut rig.r, .ScreenshotConfirm)?
+            assert !rig.r.hud_state.is_open()
+            let shot = paste_png(mut rig)?
+            assert shot.w == 632 && shot.h == 784 && count_rgb(shot.pixels, PLAIN.0, PLAIN.1, PLAIN.2) == 632 * 784
+        } } }
+    } }
+}
+
+@timeout(secs: 120)
+test "M17 R1 live: a question of an Agent and the banners of bleed are on the screen and in no screenshot, loupe, recording or picture for an Agent" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Input.Scripted } { provide { Display.KmsTest(true), KmsIo.Scripted } { provide { VirtualDriver } {
+            let rig = open_rig(handle, dir, "[agents]\nenabled = true\nworlds = ['a']\n[spectacle]\npreset = 'off'\n[submaps.resize]\nH = 'focus-next'\n", false)?
+            defer close_rig(move rig)
+            hud_open(mut rig, "one", "one", solid_paint("0xff2080c0"))?
+            let calm = rig.present_at(rig.r.now)?
+            let agent = canonical_shot(mut rig.r, .Some(.Agent))?
+            let film = screencast(mut rig.r)?
+            let _ = runtime_action(mut rig.r, .ScreenshotOutput, false, false)?
+            let shot = paste_png(mut rig)?
+            rig.r.config_error = .Some(config_banner("a broken file"))
+            rig.r.shader_error = .Some(config_banner("a broken shader"))
+            rig.r.keys.active_submap = .Some("resize")
+            rig.r.config.agents.policy_table.human_mutation = .Ask
+            rig.r.agents.caller = 2
+            assert (try gate_action(mut rig.r, .ManageHumanWindow, .Some(app_window(rig.r, "one").id), "test")) is .Err(.PendingPermission { .. })
+            rig.r.agents.caller = 1
+            let shown = rig.present_at(rig.r.now)?
+            assert shown != calm && rig.r.hud.len() == 5
+            assert canonical_shot(mut rig.r)? != agent
+            assert canonical_shot(mut rig.r, .Some(.Agent))? == agent && screencast(mut rig.r)? == film
+            let _ = runtime_action(mut rig.r, .ScreenshotOutput, false, false)?
+            assert paste_png(mut rig)?.pixels == shot.pixels
+            // The picker over a button of the question sees what is behind it.
+            let rect = rig.r.hud[0].rect
+            let (x, y) = (rect.x + 3, rect.y + 3)
+            assert rgb_at(shown, x, y) != rgb_at(shot.pixels, x, y)
+            glide(mut rig.r, x.to_f64(), y.to_f64())
+            let _ = runtime_action(mut rig.r, .OpenColorPicker, false, false)?
+            hud_look(mut rig.r)
+            let grid = loupe_pixels(rig.r)
+            assert grid.len() == 484 && (grid[240], grid[241], grid[242]) == rgb_at(shot.pixels, x, y)
+            rig.r.hud_state.close()
+        } } }
+    } }
+}
+
+priv fn hangs_in(r: BleedRuntime, since: u64, caller: u64) -> Vec<ControlEvent> { events_since(r.events, since, caller).events.filter({ e => e is .WindowAnr { .. } }) }
+
+@timeout(secs: 120)
+test "M17 R1 live: a World that freezes and thaws with a hung window tells of no recovery and no second hang" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        provide { CgroupFreezer.Test("$dir/cg"), Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Input.Scripted } { provide { Display.KmsTest(true), KmsIo.Scripted } { provide { VirtualDriver } {
+            let rig = open_rig(handle, dir, "[agents]\nenabled = true\nworlds = ['a']\n[spectacle]\npreset = 'off'\n", false)?
+            defer close_rig(move rig)
+            rig.r.freezer_available = CgroupFreezer.probe_available()
+            let _ = fake_slice("$dir/cg", std.os.current_pid(), 2, "")?
+            hang_after(mut rig.r, 60_000_000, 400_000_000)
+            std.sys.Fs.create_dir("$dir/w")?
+            std.sys.Fs.symlink("$dir/a", "$dir/w/human")?
+            rig.r.children.push_linear(hud_client("$dir/w", "stuck", "stuck", solid_paint("0xffe0a010"), "stage('stuck',60)\nlive('awake')")?)
+            serve(mut rig, "w/stuck")?
+            let id = app_window(rig.r, "stuck").id
+            let since = rig.r.events.seq
+            await_hang(mut rig, id, true)?
+            let hang: ControlEvent = .WindowAnr { win_id: id.raw, world_id: 2, unresponsive: true }
+            for _ in 0..2 {
+                for freeze in [true, false] {
+                    let _ = change_freeze(mut rig.r, 2, freeze)?
+                    // Longer than it takes to ping again and to miss the deadline again.
+                    let until = std.sys.Clock.now() + 900_000_000
+                    while std.sys.Clock.now() < until { desk_turn(mut rig)?; assert rig.r.hud_state.anr.is_unresponsive(id) }
+                    assert hangs_in(rig.r, since, 2) == [hang.clone()]
+                }
+            }
+            std.sys.write_text("$dir/w/stuck.ok", "")?
+            await_hang(mut rig, id, false)?
+            assert hangs_in(rig.r, since, 2) == [hang.clone(), .WindowAnr { win_id: id.raw, world_id: 2, unresponsive: false }]
+        } } }
+    } }
+}

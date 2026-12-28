@@ -175,17 +175,22 @@ priv fn regular_coords(b: [u8], fvar: u64, avar: Option<u64>) -> Vec<f64> {
     move coords
 }
 
+/// How large the tables of a variation store and of GSUB may be. No real font comes near, and a broken one claims 65535.
+priv const FONT_AXES: u32 = 64
+priv const FONT_TABLES: u32 = 256
+priv const FONT_LOOKUPS: u32 = 512
+
 priv fn variation_scalars(b: [u8], store: u64, coords: Vec<f64>) -> Vec<Vec<f64>> {
     let regions = store + font_u32(b, store + 2).to_u64()
     let axes = font_u16(b, regions).to_u64()
     let out: Vec<Vec<f64>> = []
-    for i in 0..font_u16(b, store + 6).to_u64() {
+    for i in 0..std.num.min(font_u16(b, store + 6), FONT_TABLES).to_u64() {
         let data = store + font_u32(b, store + 8 + 4 * i).to_u64()
         let row: Vec<f64> = []
-        for k in 0..std.num.min(font_u16(b, data + 4), 512).to_u64() {
+        for k in 0..std.num.min(font_u16(b, data + 4), FONT_TABLES).to_u64() {
             let area = regions + 4 + font_u16(b, data + 6 + 2 * k).to_u64() * axes * 6
             let scalar = 1.0
-            for a in 0..axes {
+            for a in 0..std.num.min(axes, FONT_AXES.to_u64()) {
                 let at = area + 6 * a
                 let (start, peak, end) = (font_2dot14(b, at), font_2dot14(b, at + 2), font_2dot14(b, at + 4))
                 let v = coords.get_cloned(a) ?? 0.0
@@ -223,18 +228,22 @@ priv fn font_ligatures(b: [u8], gsub: u64) -> Vec<u64> {
     let lookups = gsub + font_u16(b, gsub + 8).to_u64()
     let seen: Vec<u32> = []
     let out: Vec<u64> = []
-    for i in 0..font_u16(b, features).to_u64() {
+    let left = FONT_LOOKUPS * 8
+    for i in 0..std.num.min(font_u16(b, features), FONT_LOOKUPS).to_u64() {
         let feature = features + font_u16(b, features + 6 + 6 * i).to_u64()
-        for k in 0..font_u16(b, feature + 2).to_u64() {
+        for k in 0..std.num.min(font_u16(b, feature + 2), FONT_LOOKUPS).to_u64() {
+            // Many features can name the same few lookups over and over.
+            if left == 0 || seen.len() >= FONT_TABLES.to_u64() { return out }
+            left -= 1
             let id = font_u16(b, feature + 4 + 2 * k)
-            if seen.contains(id) || seen.len() >= 256 { continue }
+            if seen.contains(id) { continue }
             seen.push(id)
             let lookup = lookups + font_u16(b, lookups + 2 + 2 * id.to_u64()).to_u64()
-            for j in 0..font_u16(b, lookup + 4).to_u64() {
+            for j in 0..std.num.min(font_u16(b, lookup + 4), FONT_TABLES).to_u64() {
                 let sub = lookup + font_u16(b, lookup + 6 + 2 * j).to_u64()
                 let kind = font_u16(b, lookup)
                 if kind == 7 { kind = font_u16(b, sub + 2); sub += font_u32(b, sub + 4).to_u64() }
-                if kind == 4 { out.push(sub) }
+                if kind == 4 && out.len() < FONT_LOOKUPS.to_u64() { out.push(sub) }
             }
         }
     }
@@ -1105,9 +1114,11 @@ priv struct ShapeEntry {
     priv until_ns: u64 = std.u64.MAX
 }
 
-/// How long a line that broke two helpers, and any new line after it, wait for the next try.
+/// How long a line that no helper drew, and any new line after it, wait for the next try.
 priv const SHAPE_LINE_REST_NS: u64 = 30_000_000_000
 priv const SHAPE_REST_NS: u64 = 1_000_000_000
+/// How often a full pipe is tried again.
+priv const SHAPE_POLL_NS: u64 = 2_000_000
 
 /// The compositor's end. The helper starts with the first line the atlas cannot draw. A broken,
 /// slow or missing helper gives .None, never a fault: draw with push_msdf_text then.
@@ -1117,7 +1128,7 @@ pub linear struct TextShaperClient {
     priv cache: std.OrderedMap<ShapeKey, ShapeEntry>
     priv sequence: u32 = 0
     priv rest_until_ns: u64 = 0
-    /// One try. A line takes at most two of them.
+    /// The longest that one line may take, with the writing, the start of a helper and a second try.
     pub timeout_ns: u64 = 1_000_000_000
 }
 
@@ -1139,7 +1150,8 @@ pub fn TextShaperClient.close(move client: TextShaperClient) needs { std.sys.Pro
 }
 
 /// The line as an image, or .None to draw it with the atlas: when the atlas covers it, when it
-/// cannot be drawn, and when the helper fails twice. A new line waits for the helper, a line
+/// cannot be drawn, and when the helper fails. One that died gets a successor at once, one that is late or
+/// answers nonsense does not. A new line waits for the helper, a line
 /// asked before comes from the cache.
 pub fn TextShaperClient.shape(mut client: TextShaperClient, text: str, px_height: u32, fg_rgba8: u32, max_width: u32) -> Option<ShapedBitmap> needs { std.sys.Process, std.sys.Clock } {
     if !shape_in_range(text, px_height, max_width) || msdf_can_render(text) { return .None }
@@ -1154,9 +1166,12 @@ pub fn TextShaperClient.shape(mut client: TextShaperClient, text: str, px_height
     }
     if now < client.rest_until_ns { return .None }
     let entry = ShapeEntry { bitmap: .None, until_ns: now.saturating_add(SHAPE_LINE_REST_NS) }
+    let deadline = now.saturating_add(client.timeout_ns)
     for _ in 0..2 {
-        if client.ask(key) is .Some(bitmap) { entry = ShapeEntry { bitmap }; break }
+        let answer = client.ask(key, deadline)
+        if answer is .Line(bitmap) { entry = ShapeEntry { bitmap: bitmap.clone() }; break }
         drop_text_helper(mut client)
+        if !(answer is .Died) || std.sys.Clock.now() >= deadline { break }
     }
     if entry.until_ns != std.u64.MAX { client.rest_until_ns = std.sys.Clock.now().saturating_add(SHAPE_REST_NS) }
     if client.cache.len() >= SHAPER_CACHE { if (try client.cache.key_at(0)) is .Ok(oldest) { let _ = client.cache.remove(oldest) } }
@@ -1183,32 +1198,67 @@ priv fn drop_text_helper(mut client: TextShaperClient) needs { std.sys.Process }
     if (try client.child.pop_linear()) is .Ok(child) { std.sys.IoChild.abort(move child) }
 }
 
-/// .None when the helper did not answer as agreed. .Some(.None) when it cannot draw the line.
-priv fn TextShaperClient.ask(mut client: TextShaperClient, key: ShapeKey) -> Option<Option<ShapedBitmap>> needs { std.sys.Process, std.sys.Clock } {
+priv enum ShapeAnswer {
+    /// None when the helper cannot draw it.
+    Line(Option<ShapedBitmap>)
+    /// The pipe broke or ended.
+    Died
+    /// It is late, does not start or does not keep to the protocol.
+    Failed
+}
+
+/// Adds what the helper writes within the time. Some when it is of no use to wait on.
+priv fn helper_wait(mut child: std.sys.IoChild, mut reply: std.bytes.Bytes, wait_ns: u64) -> Option<ShapeAnswer> {
+    let got = try child.read_stdout_within(mut reply, wait_ns)
+    match got {
+        .Ok(n) => if n == 0 { .Some(.Died) } else { .None },
+        .Err(e) => if e.kind is .TimedOut { .None } else { .Some(.Died) },
+    }
+}
+
+/// Never waits for room in the pipe beyond the deadline: a helper that reads nothing leaves it full.
+priv fn helper_tell(mut child: std.sys.IoChild, request: [u8], mut reply: std.bytes.Bytes, deadline: u64) -> Option<ShapeAnswer> needs { std.sys.Clock } {
+    let sent: u64 = 0
+    while sent < request.len() {
+        let step = try child.write_some(request[sent..])
+        match step {
+            .Ok(n) => sent += n,
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { return .Some(.Died) }
+                let now = std.sys.Clock.now()
+                if now >= deadline { return .Some(.Failed) }
+                let end = helper_wait(mut child, mut reply, std.num.min(deadline - now, SHAPE_POLL_NS))
+                if end.is_some() { return end }
+            }
+        }
+    }
+    .None
+}
+
+priv fn TextShaperClient.ask(mut client: TextShaperClient, key: ShapeKey, deadline: u64) -> ShapeAnswer needs { std.sys.Process, std.sys.Clock } {
     if client.child.is_empty() {
         client.child.push_linear(std.sys.spawn_io(std.sys.argv_command(client.argv),
-            std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: true }) ?? return .None)
+            std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: true }) ?? return .Failed)
     }
     client.sequence = client.sequence.wrapping_add(1)
-    let deadline = std.sys.Clock.now().saturating_add(client.timeout_ns)
     let request = shape_request(client.sequence, key.text, key.px, key.fg, key.max_width)
     let reply = std.bytes.Bytes.new()
-    client.child[0].write_all(request) ?? return .None
+    if helper_tell(mut client.child[0], request, mut reply, deadline) is .Some(end) { return end }
     loop {
         let b = reply.view_of()
         let size = font_u32(b, 0).to_u64()
-        if b.len() >= 4 && (size < 16 || size > 16 + SHAPER_MAX_RGBA || b.len() > 4 + size) { return .None }
+        if b.len() >= 4 && (size < 16 || size > 16 + SHAPER_MAX_RGBA || b.len() > 4 + size) { return .Failed }
         if b.len() >= 20 && b.len() == 4 + size { break }
         let now = std.sys.Clock.now()
-        if now >= deadline { return .None }
-        if (client.child[0].read_stdout_within(mut reply, deadline - now) ?? return .None) == 0 { return .None }
+        if now >= deadline { return .Failed }
+        if helper_wait(mut client.child[0], mut reply, deadline - now) is .Some(end) { return end }
     }
     let b = reply.view_of()
     let (w, h) = (font_u32(b, 12), font_u32(b, 16))
-    if font_u32(b, 4) != SHAPE_REPLY || font_u32(b, 8) != client.sequence { return .None }
-    if w == 0 && h == 0 && b.len() == 20 { return .Some(.None) }
-    if w == 0 || w > key.max_width || h != key.px || b.len() != 20 + 4 * w.to_u64() * h.to_u64() { return .None }
+    if font_u32(b, 4) != SHAPE_REPLY || font_u32(b, 8) != client.sequence { return .Failed }
+    if w == 0 && h == 0 && b.len() == 20 { return .Line(.None) }
+    if w == 0 || w > key.max_width || h != key.px || b.len() != 20 + 4 * w.to_u64() * h.to_u64() { return .Failed }
     let rgba: Vec<u8> = Vec.with_capacity(b.len() - 20)
     rgba.push_bytes(b[20..])
-    .Some(.Some(ShapedBitmap { width: w, height: h, rgba: move rgba }))
+    .Line(.Some(ShapedBitmap { width: w, height: h, rgba: move rgba }))
 }

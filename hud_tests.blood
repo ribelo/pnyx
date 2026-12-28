@@ -625,3 +625,148 @@ test "every overlay draws on the GPU with its card styles and live layers" {
         provide { Renderer.Vulkan(handle) } { draw_gallery(handle, mut state, std.sys.Env.var("BLEED_M17_PROOF"))? }
     } }
 }
+
+test "M17 R1 a pill older than the recovery kills nobody" {
+    let at = HudViewport { now_ns: 50, ..hud_port(1280, 800) }
+    let hud = hung(at)
+    let old = overlay(hud, BleedConfig {}, at)
+    let _ = hud.anr.tick([AnrWindow { win_id: wid(2), output: at.output, rect: PixelRect { x: 0, y: 0, w: 9, h: 9 } }], 60)
+    assert !hud.anr.is_unresponsive(wid(2))
+    assert click(mut hud, old, at, .KillAnr { win_id: wid(2) })?.is_none()
+}
+
+test "M17 R1 the way to the Capture button keeps the window that was pointed at" {
+    let cfg = default_bleed_config()
+    for (w, h, scale) in [(1280u32, 800u32, 120u32), (640, 480, 120), (3840, 2160, 240)] {
+        let at = HudViewport { scale_x120: scale, ..hud_port(w, h) }
+        let below = (wid(5), PixelRect { x: 0, y: h.to_i32() / 2, w, h: h / 2 })
+        let windows = [(wid(4), PixelRect { x: 10, y: 10, w: 90, h: 80 }), below]
+        let hud = HudState {}
+        hud.open_screenshot(at.output)
+        let _ = press(mut hud, at, 0, "2")
+        assert hud_pointer_move(mut hud, windows, at, 20, 20).redraw
+        let o = overlay(hud, cfg, at)
+        let bar = viewport_bar(at)
+        for action in [HudHitAction.ScreenshotMode { kind: .Region }, .ScreenshotConfirm, .ScreenshotCancel] { assert clip_rect(hit_of(o, action)?, bar) == hit_of(o, action)? }
+        let button = hit_of(o, .ScreenshotConfirm)?
+        for (x, y) in [(bar.x, bar.y), (button.x + 3, button.y + 3)] {
+            assert hud_pointer_move(mut hud, windows, at, x, y) == HudReply { consumed: true }
+            assert hud.mode is .Screenshot { hovered_win, hovered_rect, .. } && hovered_win == .Some(wid(4)) && hovered_rect == .Some(windows[0].1)
+        }
+        // The bar itself is no window and no button.
+        assert hud_pointer_button(mut hud, o.hits, at, bar.x, bar.y, 272, true) == HudReply { consumed: true } && hud.is_open()
+        assert click(mut hud, o, at, .ScreenshotConfirm)? == .Some(.Capture { kind: .Window, output: at.output, rect: .None, win_id: .Some(wid(4)) })
+        hud.open_screenshot(at.output)
+        let _ = press(mut hud, at, 0, "2")
+        let _ = hud_pointer_move(mut hud, windows, at, 20, 20)
+        let _ = hud_pointer_move(mut hud, windows, at, 1, bar.y)
+        assert hud.mode is .Screenshot { hovered_win, .. } && hovered_win == .Some(wid(5))
+    }
+}
+
+test "M17 R1 a button that an overlay took is forgotten when it closes, the seat locks or the mouse goes" {
+    let at = hud_port(1280, 800)
+    for how in ["close", "lock", "unlock", "gone"] {
+        let hud = HudState {}
+        hud.open_screenshot(at.output)
+        assert hud_pointer_button(mut hud, [], at, 300, 200, 272, true).consumed && hud.dragging
+        match how {
+            "close" => hud.close(),
+            "lock" => hud.set_locked(true),
+            "unlock" => hud.set_locked(false),
+            _ => { assert hud.release_buttons() && !hud.release_buttons() }
+        }
+        assert !hud.dragging && hud.buttons.is_empty() && !hud_pointer_button(mut hud, [], at, 300, 200, 272, false).consumed
+        assert hud.is_open() == (how == "unlock" || how == "gone")
+    }
+}
+
+test "M17 R1 a frozen window keeps its hang without a pill, and only an answer after the thaw ends it" {
+    let t = AnrTracker {}
+    let calm = AnrTransitions {}
+    let w = AnrWindow { win_id: wid(1), output: OutputId { raw: 1 }, rect: PixelRect { x: 0, y: 0, w: 500, h: 400 }, unresponsive: true, asked: true }
+    assert t.tick([w.clone()], 0).became_unresponsive == [wid(1)]
+    for answers in [false, true] {
+        // The freeze drops the ping, and so does the thaw.
+        let ice = AnrWindow { suspended: true, unresponsive: false, asked: false, ..w.clone() }
+        assert t.tick([ice], 1) == calm && t.pills.is_empty() && t.is_unresponsive(wid(1))
+        let thawed = AnrWindow { unresponsive: false, asked: false, ..w.clone() }
+        assert t.tick([thawed.clone()], 2) == calm && t.pills.len() == 1 && t.is_unresponsive(wid(1))
+        assert t.tick([AnrWindow { asked: true, ..thawed.clone() }], 3) == calm && t.is_unresponsive(wid(1))
+        if answers { assert t.tick([thawed], 4) == AnrTransitions { recovered: [wid(1)] } && !t.is_unresponsive(wid(1)) } else { assert t.tick([w.clone()], 4) == calm && t.is_unresponsive(wid(1)) }
+    }
+    // One that answered before the freeze has nothing to keep.
+    assert t.tick([AnrWindow { suspended: true, ..w }], 5) == calm && !t.is_unresponsive(wid(1)) && t.pills.is_empty()
+}
+
+test "M17 R1 an open overlay lets the VT switch through whatever else its chord is bound to" {
+    let at = hud_port(1280, 800)
+    let vt = ModMask { bits: MOD_CTRL | MOD_ALT }
+    let cfg = parse_bleed_config("[binds]\n'Ctrl+Alt+F1' = 'close-window'\n'Ctrl+Alt+F2' = 'request-exit'\n[submaps.m]\n'Ctrl+Alt+F3' = 'close-window'")?
+    let keys = KeyMachine.new()
+    for (_, shown) in gallery(at) {
+        if !shown.is_open() { continue }
+        for (key, number) in [("F1", 1u32), ("F3", 3)] {
+            let hud = shown.clone()
+            assert !hud_key_action(mut hud, cfg, at, vt, key, .Press, .Some("m")).consumed && hud.is_open()
+            keys.active_submap = .Some("m")
+            keys.overlay = hud.is_open()
+            assert keys.on_key(cfg, vt, key, .Press) is .Consumed { actions, .. } && actions == [BleedAction.SwitchVt { vt: number }]
+            let _ = keys.on_key(cfg, vt, key, .Release)
+        }
+    }
+    // It can run: it closes the question that it opened.
+    let hud = HudState {}
+    hud.open_exit(1)
+    assert hud_key_action(mut hud, cfg, at, vt, "F2", .Press).consumed && !hud.is_open()
+}
+
+test "M17 R1 a chord of the active submap drives and closes the overlay that it opened" {
+    let at = hud_port(1280, 800)
+    let sup = ModMask { bits: MOD_SUPER }
+    let cfg = parse_bleed_config("""
+        [binds]
+        'Super+J' = 'close-window'
+        'Super+U' = 'toggle-hotkey-overlay'
+        F9 = { action = 'spawn mute', allow_when_locked = true }
+        [submaps.m]
+        'Super+J' = 'alt-tab-next'
+        'Super+H' = 'toggle-hotkey-overlay'
+        'Super+L' = { action = 'spawn light', allow_when_locked = true }
+        """)?
+    let hud = alt_tab(4)
+    assert hud_key_action(mut hud, cfg, at, sup, "j", .Press, .Some("m")).consumed && chosen(hud) == .Some(2)
+    assert hud_key_action(mut hud, cfg, at, sup, "j", .Press).consumed && chosen(hud) == .Some(2)
+    for key in ["H", "U"] {
+        hud.toggle_hotkeys()
+        assert hud_key_action(mut hud, cfg, at, sup, "H", .Press).consumed && hud.is_open()
+        assert hud_key_action(mut hud, cfg, at, sup, key, .Press, .Some("m")).consumed && !hud.is_open()
+    }
+    hud.toggle_hotkeys()
+    assert !hud_key_action(mut hud, cfg, at, sup, "L", .Press, .Some("m")).consumed && hud_key_action(mut hud, cfg, at, sup, "L", .Press).consumed
+    // The submap hides it, so it is no way past the overlay either.
+    assert hud_key_action(mut hud, cfg, at, ModMask {}, "F9", .Press, .Some("m")).consumed && !hud_key_action(mut hud, cfg, at, ModMask {}, "F9", .Press).consumed
+}
+
+test "M17 R1 dropped PNG jobs write no file, hand out no picture and leave no fd" {
+    provide { std.sys.Host, BleedHw, std.sys.ProcSys, std.sys.Threads.Live } {
+        let base = std.path.join(std.sys.Env.var("MR_ROBOT_SCRATCH") ?? std.sys.Env.var("TMPDIR") ?? "/tmp", "bleed-drop-${std.sys.Clock.now()}")
+        let fds = open_fds()?
+        let w = ScreenshotWorker.open()?
+        let sent = w.submit(ScreenshotEncodeJob { id: 1, width: 3840, height: 2160, rgba: Vec.filled(3840 * 2160 * 4, 7) }) &&
+            w.submit(ScreenshotEncodeJob { id: 2, width: 64, height: 48, rgba: Vec.filled(64 * 48 * 4, 7), save_path: .Some("$base/no.png") })
+        w.drop_jobs()
+        let after = w.submit(ScreenshotEncodeJob { id: 3, width: 64, height: 48, rgba: Vec.filled(64 * 48 * 4, 7), save_path: .Some("$base/yes.png") })
+        let got: Vec<u64> = []
+        for _ in 0..3 {
+            let ready = BleedHw.fd_poll(w.wake_fds()[0], 20_000)
+            if w.try_recv() is .Some(done) { got.push(done.id) }
+            sent = sent && ready
+        }
+        let idle = w.wake_fds().is_empty()
+        ScreenshotWorker.close(move w)
+        assert sent && after && idle && got == [3] && open_fds()? == fds
+        assert std.sys.Fs.exists("$base/yes.png")? && !std.sys.Fs.exists("$base/no.png")?
+        std.sys.Fs.remove_tree(base)?
+    }
+}

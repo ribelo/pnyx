@@ -64,6 +64,8 @@ pub struct KeyMachine {
     // The seat has one repeat timer. A mode or lock transition cancels its
     // ownership, even if the destination has a binding for the very same key.
     priv repeating: Option<KeyChord> = .None
+    /// An overlay of the HUD is open. Of the keymap only what is bound for a locked screen gets past it.
+    pub overlay: bool = false
     /// The emergency escape was pressed. Whoever closes overlays and grabs clears it.
     pub emergency_escape: bool = false
 }
@@ -212,11 +214,23 @@ priv fn names_chord(binds: Vec<KeybindEntry>, mods: ModMask, key: str) -> bool {
     binds.any { b => b.trigger == .Key && b.chord.mods == mods && !b.flags.catchall && std.text.eq_ignore_ascii_case(b.chord.key, key) }
 }
 
-/// Whether the keymap in force, [binds] or the active submap, gives the chord a meaning.
+/// The bind that a key means: one of the submap or a submap_universal one of [binds], and without a submap any of [binds].
+priv fn bind_in_force(config: BleedConfig, submap: Option<str>, mods: ModMask, key: str) -> Option<KeybindEntry> {
+    let map: Option<u64> = if submap is .Some(name) { config.submaps.find_index { m => m.name == name } } else { .None }
+    if map is .Some(i) && find_bind(config.submaps[i].binds, .Key, mods, key, false) is .Some(k) { return .Some(config.submaps[i].binds[k].clone()) }
+    let i = find_bind(config.binds, .Key, mods, key, map.is_some()) ?? return .None
+    .Some(config.binds[i].clone())
+}
+
+/// Whether the seat keeps the bind from running, whatever its cooldown.
+priv fn is_barred(engine: KeyMachine, flags: BindFlags) -> bool {
+    (engine.locked || engine.overlay) && !flags.allow_when_locked || engine.inhibited && flags.allow_inhibiting
+}
+
+/// Whether a bind that names the chord itself would run now. One that only cools down still owns its chord.
 priv fn chord_taken(engine: KeyMachine, config: BleedConfig, mods: ModMask, key: str) -> bool {
-    if names_chord(config.binds, mods, key) { return true }
-    let .Some(name) = engine.active_submap else { return false }
-    config.submaps.any { m => m.name == name && names_chord(m.binds, mods, key) }
+    let submap: Option<str> = if engine.locked { .None } else { engine.active_submap.clone() }
+    bind_in_force(config, submap, mods, key) is .Some(b) && !b.flags.catchall && !is_barred(engine, b.flags)
 }
 
 priv fn bind_id(entry: KeybindEntry, submap: str) -> str {
@@ -231,7 +245,7 @@ priv fn cooling(engine: KeyMachine, id: str, cooldown_ms: u32) -> bool {
 priv fn press_bind(mut engine: KeyMachine, config: BleedConfig, entry: KeybindEntry, submap: str,
                    key: str, phase: KeyPhase) -> KeyMatchOutcome {
     let flags = entry.flags
-    if engine.locked && !flags.allow_when_locked || engine.inhibited && flags.allow_inhibiting {
+    if is_barred(engine, flags) {
         return if phase == .Repeat { .SwallowedRelease } else { .PassToClient }
     }
     if phase == .Repeat && (!flags.repeat || flags.on_release) { return .SwallowedRelease }
@@ -281,8 +295,8 @@ priv fn release_deferred(mut engine: KeyMachine, config: BleedConfig, bind: Defe
 }
 
 /// Lookup is modal: inside a submap only its own binds and the submap_universal ones
-/// of [binds] count, in that order. The emergency escape and, where the keymap leaves them
-/// free, the VT switches come before all of it. The seat supplies the same base keysym on
+/// of [binds] count, in that order. The emergency escape comes before all of it, and so do
+/// the VT switches, unless a bind that can run now names their chord. The seat supplies the same base keysym on
 /// down and up, even if a modifier changed. Unclaimed input goes to the seat's
 /// current client (the lock surface while locked).
 pub fn KeyMachine.on_key(mut engine: KeyMachine, config: BleedConfig, mods: ModMask, key: str,

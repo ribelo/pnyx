@@ -465,7 +465,9 @@ priv fn agent_scene(r: BleedRuntime, move input: SceneBuildInput) -> BuiltScene 
     if !r.config.agents.enabled || r.keys.locked { return desktop_scene(r, move input)? }
     let o: view OutputState = r.layout.outputs[holding_output(r.layout, input.output_id)?]
     let slots = agent_slots(r, o)
-    let banners = hud_banners(r.agents.queue)
+    // Questions and errors are for the Human at the screen, and in no picture of it.
+    let shown = input.redaction.is_none()
+    let banners = if shown { hud_banners(r.agents.queue) } else { [] }
     for banner in mut banners {
         if banner.evidence is .Some(ev) && !(r.windows.any { w => w.id.raw == ev.win_id && w.buffer != 0 }) { banner.evidence = .None }
     }
@@ -480,7 +482,7 @@ priv fn agent_scene(r: BleedRuntime, move input: SceneBuildInput) -> BuiltScene 
         for w in r.windows {
             if w.world != world || w.buffer == 0 || v.focus != .Some(w.id) { continue }
             if agent_client(r, w.id) is .Some(client) { locked = peek_pointer_allowed(r.agents.controller, client) }
-            let blocked = (input.redaction is .Some(kind) && w.blocked.contains(kind)) || hidden_for(r.layout,w.id,w.blocked,input.redactions)
+            let blocked = (input.redaction is .Some(kind) && ghost_policy(r,w).contains(kind)) || hidden_for(r.layout,w.id,w.blocked,input.redactions)
             if blocked {
                 scene.draws.rects.push(DrawRect { x: slot.x, y: slot.y, width: slot.w, height: slot.h, rgba8: BLOCKED_RGBA, z: z })
             } else {
@@ -514,7 +516,7 @@ priv fn agent_scene(r: BleedRuntime, move input: SceneBuildInput) -> BuiltScene 
             }
         }
     }
-    draw_hud(mut scene, banners)
+    if shown { draw_hud(mut scene, banners) }
     scene.draws.header.rect_count = scene.draws.rects.len().to_u32()
     scene.draws.header.quad_count = scene.draws.quads.len().to_u32()
     scene.draws.header.glyph_count = scene.draws.glyphs.len().to_u32()
@@ -1005,6 +1007,7 @@ priv fn agent_call(mut r: BleedRuntime, req: jsonrpc.Request, mut out: std.bytes
                 check_action_principal(caller, steps)?
                 // Before the first gate: no step may ask for or use up a grant in a chain that cannot run.
                 if steps.any({ s => s is .Spawn { .. } }) { require_awake(r,caller)? }
+                for step in steps { if step is .KillUnresponsive { win_id } { let _ = hung_window(r,win_id)? } }
                 let _ = check_lease_steps(r, steps)?
                 for step in steps {
                     if step is .LeaseAcquire { win_id, .. } {
@@ -1014,10 +1017,12 @@ priv fn agent_call(mut r: BleedRuntime, req: jsonrpc.Request, mut out: std.bytes
                         continue
                     } else if step is .Spawn { .. } {
                         gate_action(mut r, .Spawn, .None, std.json.encode(step), p.dry_run)?
+                    } else if step is .KillUnresponsive { win_id } {
+                        // The consent is for the window that dies, and a later request of the same words may mean another.
+                        let id = hung_window(r,win_id)?
+                        gate_action(mut r, .ManageHumanWindow, .Some(id), std.json.encode(BleedAction.KillUnresponsive { win_id: .Some(id.raw) }), p.dry_run)?
                     } else {
-                        // A kill names its window, so the consent is for that one.
-                        let focus: Option<WinId> = if step is .KillUnresponsive { win_id: .Some(raw) } { .Some(WinId { raw }) } else { r.focus }
-                        gate_action(mut r, .ManageHumanWindow, focus, std.json.encode(step), p.dry_run)?
+                        gate_action(mut r, .ManageHumanWindow, r.focus, std.json.encode(step), p.dry_run)?
                     }
                 }
                 return false

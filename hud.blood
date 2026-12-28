@@ -79,6 +79,10 @@ pub struct AnrWindow {
     pub unresponsive: bool = false
     /// Off for a window on a workspace that is not shown. It keeps its state but has no pill.
     pub visible: bool = true
+    /// Its World is frozen. Whether it answers is not known until it thaws, so what was known stays.
+    pub suspended: bool = false
+    /// A ping is out. After a thaw only an answer to a new one says that the window recovered.
+    pub asked: bool = false
 }
 
 @derive(std.Eq, std.Show)
@@ -95,8 +99,16 @@ pub struct AnrTransitions {
     pub recovered: Vec<WinId> = []
 }
 
+@derive(Copy, std.Eq)
+priv enum AnrProof { Known, Frozen, Asked }
+
 @derive(Copy)
-priv struct AnrMark { priv win_id: WinId, priv snoozed_until: u64 = 0 }
+priv struct AnrMark {
+    priv win_id: WinId
+    priv snoozed_until: u64 = 0
+    /// How far a window that hung when its World froze is on the way to showing how it is now.
+    priv proof: AnrProof = .Known
+}
 
 pub struct AnrTracker {
     priv marks: Vec<AnrMark> = []
@@ -111,14 +123,21 @@ pub fn AnrTracker.tick(mut t: AnrTracker, windows: [AnrWindow], now_ns: u64) -> 
     t.pills.clear()
     for w in windows {
         let at = t.marks.find_index { m => m.win_id == w.win_id }
-        if !w.unresponsive {
-            if at.is_some() {
-                out.recovered.push(w.win_id)
-                t.marks.retain { m => m.win_id != w.win_id }
-            }
+        if w.suspended {
+            if at is .Some(i) { t.marks[i].proof = .Frozen }
             continue
         }
-        if at.is_none() {
+        if at is .Some(i) {
+            // A freeze and a thaw drop the ping that was out, which alone is no answer.
+            if w.unresponsive { t.marks[i].proof = .Known }
+            else if t.marks[i].proof != .Known && w.asked { t.marks[i].proof = .Asked }
+            else if t.marks[i].proof != .Frozen {
+                out.recovered.push(w.win_id)
+                t.marks.retain { m => m.win_id != w.win_id }
+                continue
+            }
+        } else {
+            if !w.unresponsive { continue }
             out.became_unresponsive.push(w.win_id)
             t.marks.push(AnrMark { win_id: w.win_id })
         }
@@ -207,7 +226,7 @@ pub struct HudState {
     pub hint: FirstBootHint = FirstBootHint {}
     priv locked: bool = false
     priv dragging: bool = false
-    /// Buttons whose press an overlay took. It takes their release too.
+    /// Buttons whose press an overlay took. As long as it is open it takes their release too.
     priv buttons: Vec<u32> = []
 }
 
@@ -215,13 +234,19 @@ pub fn HudState.is_open(hud: HudState) -> bool { !(hud.mode is .None) }
 
 pub fn HudState.close(mut hud: HudState) {
     hud.mode = .None
-    hud.dragging = false
+    let _ = hud.release_buttons()
+}
+
+/// The release of what is held may never come, as when the mouse is gone. Whether that ended a drag.
+pub fn HudState.release_buttons(mut hud: HudState) -> bool {
+    hud.buttons.clear()
+    std.mem.replace(mut hud.dragging, false)
 }
 
 /// Nothing of the HUD shows on or acts through a lock screen.
 pub fn HudState.set_locked(mut hud: HudState, locked: bool) {
     hud.locked = locked
-    if locked { hud.close() }
+    if locked { hud.close() } else { let _ = hud.release_buttons() }
 }
 
 /// The entries come in MRU order. The first Alt+Tab goes to the window before this one.
@@ -386,8 +411,9 @@ priv fn key_nav(mods: ModMask, key: str) -> Option<HudNav> {
 
 /// A key while an overlay may be open. Ask before the keymap. An open overlay takes every
 /// press but the emergency escape, the VT switches and what is bound for a locked screen.
-/// It leaves releases alone: KeyMachine owes them to whoever had the press.
-pub fn hud_key_action(mut hud: HudState, config: BleedConfig, at: HudViewport, mods: ModMask, key: str, phase: KeyPhase) -> HudReply {
+/// It leaves releases alone: KeyMachine owes them to whoever had the press. The submap is the active one.
+pub fn hud_key_action(mut hud: HudState, config: BleedConfig, at: HudViewport, mods: ModMask, key: str, phase: KeyPhase,
+    submap: Option<str> = .None) -> HudReply {
     if hud.locked || phase == .Release { return HudReply {} }
     let hinted = hud.hint.visible
     hud.hint.visible = false
@@ -397,11 +423,15 @@ pub fn hud_key_action(mut hud: HudState, config: BleedConfig, at: HudViewport, m
         return HudReply { redraw: true }
     }
     let nav = key_nav(mods, key)
-    if config.binds.find_index({ b => same_chord(b, mods, key) }) is .Some(i) {
-        if config.binds[i].flags.allow_when_locked { return HudReply { redraw: hinted } }
-        let bound = bound_nav(hud.mode, config.binds[i].action)
-        if bound.is_some() { nav = bound }
-    } else if emergency_vt(mods, key).is_some() { return HudReply { redraw: hinted } }
+    let bound: Option<HudNav> = .None
+    if bind_in_force(config, submap, mods, key) is .Some(b) && !b.flags.catchall {
+        if b.flags.allow_when_locked { return HudReply { redraw: hinted } }
+        bound = bound_nav(hud.mode, b.action)
+    }
+    // An overlay that [binds] opened stays theirs to close, also once a submap is on.
+    if bound.is_none() && config.binds.find_index({ b => same_chord(b, mods, key) }) is .Some(i) { bound = bound_nav(hud.mode, config.binds[i].action) }
+    // Any other bind of the chord cannot run now, so it does not keep the VT switch from it.
+    if bound.is_some() { nav = bound } else if emergency_vt(mods, key).is_some() { return HudReply { redraw: hinted } }
     let reply = HudReply {}
     if nav is .Some(step) {
         // The chord that opened the overlay is still down. Its repeat must not close it.
@@ -520,7 +550,8 @@ priv fn hud_apply(mut hud: HudState, action: HudHitAction, now_ns: u64) -> HudRe
     let effect: Option<HudEffect> = .None
     match action {
         .WaitAnr { win_id } => hud.anr.snooze(win_id, now_ns),
-        .KillAnr { win_id } => effect = .Some(.KillClient { win_id }),
+        // The pill can be older than the answer of the client.
+        .KillAnr { win_id } => if hud.anr.is_unresponsive(win_id) { effect = .Some(.KillClient { win_id }) },
         .AltTabPick { index } => {
             let .AltTab { entries, .. } = hud.mode else { return HudReply {} }
             if index < entries.len() { effect = .Some(.FocusWindow { win_id: entries[index].win_id }) }
@@ -580,6 +611,8 @@ pub fn hud_pointer_move(mut hud: HudState, windows: [(WinId, PixelRect)], at: Hu
         hud.mode = .Screenshot { kind, drag_start, drag_now: .Some(clamp_point(at, x.to_i64(), y.to_i64())), hovered_win: .None, hovered_rect: .None, output_id }
         return HudReply { consumed: true, redraw: true }
     }
+    // On its way to a button the pointer chooses no other window.
+    if !moved && holds_point(viewport_bar(at), x, y) { return HudReply { consumed: true } }
     let win: Option<WinId> = .None
     let rect: Option<PixelRect> = .None
     for (id, r) in windows {
@@ -631,7 +664,9 @@ priv fn hit_lives(mode: HudMode, action: HudHitAction) -> bool {
 priv fn press_outside(mut hud: HudState, at: HudViewport, x: i32, y: i32, button: u32) -> HudReply {
     if button != 272 && button != 273 { return HudReply { consumed: true } }
     if hud.mode is .AltTab { .. } { return hud_nav(mut hud, BleedConfig {}, at, .Cancel) }
-    if button == 272 && hud.mode is .Screenshot { kind, hovered_win, hovered_rect, .. } {
+    if button == 272 && hud.mode is .Screenshot { kind, hovered_win, hovered_rect, output_id, .. } {
+        // Beside the buttons of the bar is nothing to choose.
+        if output_id == at.output && holds_point(viewport_bar(at), x, y) { return HudReply { consumed: true } }
         if kind != .Region { return hud_apply(mut hud, .ScreenshotConfirm, at.now_ns) }
         let start: Option<(i32, i32)> = .Some(clamp_point(at, x.to_i64(), y.to_i64()))
         hud.dragging = true
@@ -808,7 +843,15 @@ priv fn HudPainter.hit(mut p: HudPainter, r: PixelRect, action: HudHitAction) {
 @derive(Copy, std.Eq)
 priv enum HudButton { Plain, Selected, Danger }
 
-priv fn HudPainter.button_width(p: HudPainter, label: str) -> u32 { msdf_measure_width(label, p.px(16)) + p.px(22) }
+priv fn button_width(unit: u32, label: str) -> u32 { msdf_measure_width(label, hud_px(unit, 16)) + hud_px(unit, 22) }
+
+priv fn buttons_width(unit: u32, labels: [str]) -> u32 {
+    let w: u32 = 0
+    for label in labels { w += button_width(unit, label) + hud_px(unit, 8) }
+    w.saturating_sub(hud_px(unit, 8))
+}
+
+priv fn HudPainter.button_width(p: HudPainter, label: str) -> u32 { button_width(p.unit, label) }
 
 priv fn HudPainter.button(mut p: HudPainter, label: str, r: PixelRect, look: HudButton, action: HudHitAction) {
     let fill = if look == .Danger { HUD_ACCENT } else { HUD_CARD }
@@ -828,11 +871,7 @@ priv fn HudPainter.buttons(mut p: HudPainter, r: PixelRect, items: [(str, HudBut
     }
 }
 
-priv fn HudPainter.buttons_width(p: HudPainter, labels: [str]) -> u32 {
-    let w: u32 = 0
-    for label in labels { w += p.button_width(label) + p.px(8) }
-    w.saturating_sub(p.px(8))
-}
+priv fn HudPainter.buttons_width(p: HudPainter, labels: [str]) -> u32 { buttons_width(p.unit, labels) }
 
 /// Appends what the HUD shows on this output to a scene, above all that is in it. The card
 /// styles, live layers and hits go to the lists that the frame plan and the pointer use.
@@ -931,6 +970,16 @@ priv fn draw_window_card(mut p: HudPainter, g: AltTabGrid, card: PixelRect, e: A
     p.text(if e.title.trim().is_empty() { e.app_id } else { e.title }, line, p.px(16), if selected { HUD_INK } else { HUD_MUTED })
 }
 
+priv const SHOT_LABELS: [str; 5] = ["1 Region", "2 Window", "3 Output", "Capture", "Cancel"]
+
+/// Where the buttons of the screenshot overlay are. The painter and the pointer both go by this.
+priv fn screenshot_bar(unit: u32, area: PixelRect) -> PixelRect {
+    let bar = keep_in(center_in(area, buttons_width(unit, SHOT_LABELS) + hud_px(unit, 16), hud_px(unit, 76)), area)
+    keep_in(PixelRect { y: layout_px(area.h.to_i64() - hud_px(unit, 100).to_i64()), ..bar }, area)
+}
+
+priv fn viewport_bar(at: HudViewport) -> PixelRect { screenshot_bar(hud_unit(at), PixelRect { x: 0, y: 0, w: at.width, h: at.height }) }
+
 priv fn draw_screenshot(mut p: HudPainter, kind: ScreenshotKind, chosen: Option<PixelRect>) {
     let area = p.area
     let hole = if chosen is .Some(r) { clip_rect(r, area) } else { PixelRect { x: 0, y: 0, w: 0, h: 0 } }
@@ -950,15 +999,14 @@ priv fn draw_screenshot(mut p: HudPainter, kind: ScreenshotKind, chosen: Option<
     }
     let help = if ready { "Enter captures · Esc cancels" } else if kind == .Region { "Drag to select a region" } else { "Point at a window" }
     let items: Vec<(str, HudButton, HudHitAction)> = [
-        ("1 Region", if kind == .Region { .Selected } else { .Plain }, .ScreenshotMode { kind: .Region }),
-        ("2 Window", if kind == .Window { .Selected } else { .Plain }, .ScreenshotMode { kind: .Window }),
-        ("3 Output", if kind == .Output { .Selected } else { .Plain }, .ScreenshotMode { kind: .Output }),
-        ("Capture", if ready { .Danger } else { .Plain }, .ScreenshotConfirm),
-        ("Cancel", .Plain, .ScreenshotCancel),
+        (SHOT_LABELS[0], if kind == .Region { .Selected } else { .Plain }, .ScreenshotMode { kind: .Region }),
+        (SHOT_LABELS[1], if kind == .Window { .Selected } else { .Plain }, .ScreenshotMode { kind: .Window }),
+        (SHOT_LABELS[2], if kind == .Output { .Selected } else { .Plain }, .ScreenshotMode { kind: .Output }),
+        (SHOT_LABELS[3], if ready { .Danger } else { .Plain }, .ScreenshotConfirm),
+        (SHOT_LABELS[4], .Plain, .ScreenshotCancel),
     ]
-    let room = p.buttons_width([i.0.clone() for i in items])
-    let bar = keep_in(center_in(area, room + p.px(16), p.px(76)), area)
-    bar = keep_in(PixelRect { y: layout_px(area.h.to_i64() - p.px(100).to_i64()), ..bar }, area)
+    let room = p.buttons_width(SHOT_LABELS)
+    let bar = screenshot_bar(p.unit, area)
     p.card(bar, HUD_SURFACE, HUD_BORDER, p.px(1), p.px(10))
     p.buttons(at_offset(bar, p.px(8), p.px(8), room, p.px(32)), items)
     p.centered(help, at_offset(bar, 0, p.px(46), bar.w, p.px(22)), p.px(14), HUD_MUTED)
@@ -1220,11 +1268,19 @@ pub struct ScreenshotEncodeDone {
     pub error: Option<str> = .None
 }
 
-priv struct EncodeRequest { priv job: ScreenshotEncodeJob, priv event: i32 }
+priv struct EncodeRequest { priv job: ScreenshotEncodeJob, priv event: i32, priv ticket: u64 }
 
 priv linear struct EncodeReceiver {
     priv jobs: std.sync.Channel<EncodeRequest>
     priv done: std.sync.Sink<ScreenshotEncodeDone>
+    priv dropped: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+priv fn EncodeReceiver.release(move rx: EncodeReceiver) {
+    let EncodeReceiver { jobs, done, dropped } = move rx
+    std.sync.Channel.release(move jobs)
+    std.sync.Sink.release(move done)
+    std.sync.Shared.release_atomic(move dropped)
 }
 
 /// Compresses screenshots on a thread of its own, so the compositor never waits for one.
@@ -1234,7 +1290,12 @@ pub linear struct ScreenshotWorker {
     priv worker: std.sys.Thread<()>
     /// The eventfd of each job that is out, the oldest first.
     priv events: Vec<i32> = []
+    /// How many jobs it was ever given, and up to which of them nobody wants the picture any more.
+    priv sent: u64 = 0
+    priv dropped: std.sync.Shared<std.sync.Atomic<u64>>
 }
+
+priv fn is_dropped(dropped: std.sync.Shared<std.sync.Atomic<u64>>, ticket: u64) -> bool { ticket <= std.sync.Shared.with(dropped) { a => a.load(.Acquire) } }
 
 /// A 4K frame has 33 MB. More than this many do not queue up.
 priv const ENCODE_QUEUE: u64 = 4
@@ -1245,9 +1306,10 @@ priv fn save_png(path: str, png: Vec<u8>) needs { std.sys.Fs } fails { std.sys.I
     std.sys.Fs.write(path, png)?
 }
 
-priv fn encode_job(move job: ScreenshotEncodeJob) -> ScreenshotEncodeDone needs { std.sys.Fs } {
+priv fn encode_job(move job: ScreenshotEncodeJob, dropped: std.sync.Shared<std.sync.Atomic<u64>>, ticket: u64) -> ScreenshotEncodeDone needs { std.sys.Fs } {
     let ScreenshotEncodeJob { id, width, height, rgba, save_path } = move job
     let out = ScreenshotEncodeDone { id, width, height }
+    if is_dropped(dropped, ticket) { return out }
     if width == 0 || height == 0 || rgba.len() != width.to_u64() * height.to_u64() * 4 {
         out.error = .Some("the frame is not $width × $height RGBA8")
         return out
@@ -1257,7 +1319,8 @@ priv fn encode_job(move job: ScreenshotEncodeJob) -> ScreenshotEncodeDone needs 
         out.error = .Some("PNG encoding failed")
         return out
     }
-    if save_path is .Some(path) {
+    // Encoding takes a while. It could have been dropped since.
+    if save_path is .Some(path) && !is_dropped(dropped, ticket) {
         if (try save_png(path, png)) is .Err(e) { out.error = .Some("cannot save $path: $e") } else { out.saved_path = .Some(path.clone()) }
     }
     out.png = .Some(move png)
@@ -1267,63 +1330,73 @@ priv fn encode_job(move job: ScreenshotEncodeJob) -> ScreenshotEncodeDone needs 
 priv fn encode_worker(move rx: EncodeReceiver) needs { std.sys.Fs, BleedHw } {
     loop {
         let next = rx.jobs.recv() ?? break
-        let EncodeRequest { job, event } = move next
-        let _ = rx.done.send(encode_job(move job))
+        let EncodeRequest { job, event, ticket } = move next
+        let _ = rx.done.send(encode_job(move job, rx.dropped, ticket))
         BleedHw.eventfd_signal(event, 1)
     }
-    let EncodeReceiver { jobs, done } = move rx
-    std.sync.Channel.release(move jobs)
-    std.sync.Sink.release(move done)
+    EncodeReceiver.release(move rx)
 }
 
 pub fn ScreenshotWorker.open() -> ScreenshotWorker needs { std.sys.Threads, std.sys.ProcSys, std.sys.Fs, BleedHw } fails { std.sys.IoError } {
+    // The thread inherits the mask. The signals of the session belong to the main thread.
+    let prior = std.sys.SigSet { words: [0; 16] }
+    let all = std.sys.SigSet { words: [std.u64.MAX; 16] }
+    if std.sys.ProcSys.sigmask(std.sys.SIG_BLOCK, mut all, mut prior) != 0 { fail std.sys.io_of(std.os.EIO, "sigmask") }
     let jobs = std.sync.Channel.new<EncodeRequest>(ENCODE_QUEUE)
     // A bound here could hold the worker while close waits for it.
     let done = std.sync.Channel.unbounded<ScreenshotEncodeDone>()
     let tx = jobs.sink()
-    let rx = EncodeReceiver { jobs: move jobs, done: done.sink() }
-    // The thread inherits the mask. The signals of the session belong to the main thread.
-    let prior = std.sys.SigSet { words: [0; 16] }
-    let all = std.sys.SigSet { words: [std.u64.MAX; 16] }
-    let _ = std.sys.ProcSys.sigmask(std.sys.SIG_BLOCK, mut all, mut prior)
+    let dropped = std.sync.Shared.new_atomic<u64>(0)
+    let rx = EncodeReceiver { jobs: move jobs, done: done.sink(), dropped: dropped.share() }
     let spawned = std.sys.Thread.spawn(move rx, { move arg => encode_worker(move arg) })
-    let _ = std.sys.ProcSys.sigmask(std.sys.SIG_SETMASK, mut prior, mut all)
+    let restored = std.sys.ProcSys.sigmask(std.sys.SIG_SETMASK, mut prior, mut all) == 0
     let worker = match move spawned {
         .Ok(t) => move t,
         .Err(e) => {
             let std.sys.Thread.SpawnError { arg, error } = move e
-            let EncodeReceiver { jobs: queue, done: notify } = move arg
-            std.sync.Channel.release(move queue)
-            std.sync.Sink.release(move notify)
+            EncodeReceiver.release(move arg)
             std.sync.Sink.release(move tx)
             std.sync.Channel.release(move done)
+            std.sync.Shared.release_atomic(move dropped)
             fail error
         }
     }
-    ScreenshotWorker { jobs: move tx, done: move done, worker: move worker }
+    let made = ScreenshotWorker { jobs: move tx, done: move done, worker: move worker, dropped: move dropped }
+    // This thread would hear no signal any more.
+    if !restored {
+        ScreenshotWorker.close(move made)
+        fail std.sys.io_of(std.os.EIO, "sigmask")
+    }
+    made
 }
 
 /// Never waits. Whether the worker took the job: it does not while its queue is full.
 pub fn ScreenshotWorker.submit(mut w: ScreenshotWorker, move job: ScreenshotEncodeJob) -> bool needs { BleedHw } {
     let event = BleedHw.eventfd_new()
     if event < 0 { return false }
-    if w.jobs.try_send(EncodeRequest { job, event }).is_err() {
+    if w.jobs.try_send(EncodeRequest { job, event, ticket: w.sent + 1 }).is_err() {
         BleedHw.fd_close(event)
         return false
     }
+    w.sent += 1
     w.events.push(event)
     true
 }
 
-/// Never waits. The next finished job, if there is one.
+/// Nobody gets to see the jobs that are out: no file is written for them from now on, and try_recv throws them away.
+pub fn ScreenshotWorker.drop_jobs(w: ScreenshotWorker) { std.sync.Shared.with(w.dropped) { a => a.store(w.sent, .Release) } }
+
+/// Never waits. The next finished job, if there is one and it was not dropped.
 pub fn ScreenshotWorker.try_recv(mut w: ScreenshotWorker) -> Option<ScreenshotEncodeDone> needs { BleedHw } {
     // The signal comes after the result, and jobs end in the order they came in. A result whose
     // signal is still on its way is left for the next call, or the worker could write to a closed fd.
     let event = w.events.get_cloned(0) ?? return .None
     if !BleedHw.fd_poll(event, 0) { return .None }
     BleedHw.fd_close(event)
+    let ticket = w.sent + 1 - w.events.len()
     w.events.drop_front(1)
-    w.done.try_recv().ok()
+    let done = w.done.try_recv().ok()
+    if is_dropped(w.dropped, ticket) { .None } else { done }
 }
 
 /// The eventfds to poll. try_recv has something once the first one is readable.
@@ -1331,10 +1404,11 @@ pub fn ScreenshotWorker.wake_fds(w: ScreenshotWorker) -> Vec<i32> { w.events.clo
 
 /// Finishes and saves what was taken, and joins the thread.
 pub fn ScreenshotWorker.close(move w: ScreenshotWorker) needs { BleedHw } {
-    let ScreenshotWorker { jobs, done, worker, events } = move w
+    let ScreenshotWorker { jobs, done, worker, events, dropped, .. } = move w
     jobs.close()
     std.sys.Thread.join(move worker)
     std.sync.Sink.release(move jobs)
     std.sync.Channel.release(move done)
+    std.sync.Shared.release_atomic(move dropped)
     for event in events { BleedHw.fd_close(event) }
 }

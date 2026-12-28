@@ -375,3 +375,74 @@ test "M17 cut and scrambled fonts are refused or drawn wrong, never a fault" {
         }
     }
 }
+
+test "M17 R1 a hung text-helper costs one timeout, and only one that died is asked again" {
+    provide { std.sys.Host } {
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        for (i, end, starts) in [(0u64, "exec sleep 30", 1u64), (1, "exit 1", 2), (2, "head -c 4 >/dev/null; exit 0", 2), (3, "printf garbage; exec sleep 30", 1), (4, "sleep 0.2; exit 1", 2)] {
+            let log = "$dir/starts$i"
+            let client = TextShaperClient.with_command(["sh", "-c", "echo x >> $log; $end"])
+            defer TextShaperClient.close(move client)
+            client.timeout_ns = 300_000_000
+            let start = std.sys.Clock.now()
+            assert client.shape("日本語", 24, SHAPE_FG, 100).is_none() && client.child.is_empty()
+            let took = std.sys.Clock.now() - start
+            // Both tries share the one deadline, so also a helper that dies late does not double it.
+            assert took < 500_000_000 && (i != 0 || took >= 300_000_000)
+            let lines = std.sys.Fs.read_text(log)?.lines().len()
+            assert lines == starts || (i == 4 && lines == 1)
+        }
+    }
+}
+
+test "M17 R1 a text-helper that reads nothing cannot hold the writer past the deadline" {
+    provide { std.sys.Host } {
+        let client = TextShaperClient.with_command(["sleep", "30"])
+        defer TextShaperClient.close(move client)
+        client.timeout_ns = 250_000_000
+        client.child.push_linear(std.sys.spawn_io(std.sys.argv_command(client.argv),
+            std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: true })?)
+        let filler: Vec<u8> = Vec.filled(4096, 0)
+        let full: u64 = 0
+        while (try client.child[0].write_some(filler)) is .Ok(n) { full += n }
+        assert full >= 4096
+        let start = std.sys.Clock.now()
+        assert client.shape("日本語", 24, SHAPE_FG, 100).is_none() && client.child.is_empty()
+        let took = std.sys.Clock.now() - start
+        assert took >= 250_000_000 && took < 450_000_000
+    }
+}
+
+priv fn put_u16(mut b: Vec<u8>, at: u64, v: u64) { b[at] = (v >> 8 & 255).to_u8(); b[at + 1] = (v & 255).to_u8() }
+
+test "M17 R1 font tables that claim 65535 of everything end soon and stay small" {
+    provide { std.sys.Host } {
+        let start = std.sys.Clock.now()
+        let (data, regions) = (300_000u64, 310_000u64)
+        let store: Vec<u8> = Vec.filled(500_000, 0)
+        put_u16(mut store, 2, regions >> 16)
+        put_u16(mut store, 4, regions & 65535)
+        put_u16(mut store, 6, 65535)
+        for i in 0..65535u64 { put_u16(mut store, 8 + 4 * i, data >> 16); put_u16(mut store, 10 + 4 * i, data & 65535) }
+        put_u16(mut store, data + 4, 65535)
+        put_u16(mut store, regions, 65535)
+        let rows = variation_scalars(store, 0, [0.5, 0.5])
+        assert rows.len() == 256 && rows.all({ r => r.len() == 256 })
+        for distinct in [false, true] {
+            let gsub: Vec<u8> = Vec.filled(400_000, 0)
+            put_u16(mut gsub, 6, 100)
+            put_u16(mut gsub, 8, 60_000)
+            put_u16(mut gsub, 100, 65535)
+            put_u16(mut gsub, 102, 65535)
+            if distinct { for k in 0..20_000u64 { put_u16(mut gsub, 104 + 2 * k, k & 1023) } }
+            // Every lookup is one of ligatures with 65535 subtables.
+            for k in 0..1024u64 { put_u16(mut gsub, 60_002 + 2 * k, 5000) }
+            put_u16(mut gsub, 65_000, 4)
+            put_u16(mut gsub, 65_004, 65535)
+            let found = font_ligatures(gsub, 0)
+            assert found.len() <= 512
+        }
+        assert std.sys.Clock.now() - start < 5_000_000_000
+    }
+}

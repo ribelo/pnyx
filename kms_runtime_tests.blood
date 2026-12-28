@@ -1271,3 +1271,44 @@ test "M16 R1 KMS another VT and an unplugged touchpad end a pinch as a pinch and
         }
     } }
 }
+
+@timeout(secs: 90)
+test "M17 R1 KMS another VT closes every overlay and keeps the lock of the HUD, an unplugged mouse lets go of its button" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted, Input.Scripted } {
+            let rig = open_rig(handle,dir,"[spectacle]\npreset = 'off'\n",true)?
+            defer close_rig(move rig)
+            rig.add_client("alpha","0xff2080c0",632,784)?
+            let mouse = InputDeviceId { raw: 2 }
+            let down: InputEvent = .PointerButton { device: mouse,time_us: 0,button: 272,pressed: true }
+            rig.r.pointer = PointerPos { x: 200.0,y: 200.0 }
+            let _ = runtime_action(mut rig.r,.ScreenshotUi,false,false)?
+            rig.k.input.events = [down]
+            kms_input_batch(mut rig.k,mut rig.r)?
+            assert rig.r.hud_state.dragging && rig.r.hud_state.buttons == [272] && rig.r.buttons.is_empty()
+            rig.k.input.events = [.DeviceRemoved { device: mouse }]
+            kms_input_batch(mut rig.k,mut rig.r)?
+            assert !rig.r.hud_state.dragging && rig.r.hud_state.buttons.is_empty() && rig.r.hud_state.is_open()
+            for action in [BleedAction.ScreenshotUi,.OpenColorPicker,.ToggleHotkeyOverlay,.RequestExit,.AltTabNext] {
+                rig.r.hud_state.close()
+                let _ = runtime_action(mut rig.r,action,false,false)?
+                rig.k.input.events = [down]
+                if action is .ScreenshotUi { kms_input_batch(mut rig.k,mut rig.r)? }
+                assert rig.r.hud_state.is_open() && rig.r.hud_state.dragging == (action is .ScreenshotUi)
+                // The two locks went apart. The session is open, so both have to be.
+                rig.r.hud_state.locked = true
+                rig.k.seat.events = [.Disable]
+                provide { SeatDriver(kms_test_node()) } { let _ = DisplayDriver.prepare(mut rig.k,mut rig.r)? }
+                assert rig.k.paused && !rig.r.hud_state.is_open() && !rig.r.hud_state.dragging && rig.r.hud_state.buttons.is_empty()
+                assert !rig.r.keys.locked && !rig.r.hud_state.locked
+                rig.k.seat.events = [.Enable]
+                provide { SeatDriver(kms_test_node()) } { let _ = DisplayDriver.prepare(mut rig.k,mut rig.r)? }
+                assert !rig.k.paused
+            }
+        }
+    } }
+}

@@ -1826,3 +1826,115 @@ test "M25 refusals carry the codes of the specification: principal and state -32
         }
     } }
 }
+
+@timeout(secs: 120)
+test "M17 R1 live KillUnresponsive refuses a locked seat and a frozen World, and asks for the very window that it ends" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        provide { CgroupFreezer.Test("$dir/cg"), Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+            let rig = open_rig(handle,dir,"[agents]\nenabled=true\nworlds=['robot','bare']\n[spectacle]\npreset='off'\n[[window-rule]]\napp_id='vault'\nblock_out=['agent']\n",false)?
+            defer close_rig(move rig)
+            rig.r.freezer_available = CgroupFreezer.probe_available()
+            rig.r.config.agents.policy_table.human_mutation = .Ask
+            let _ = fake_slice("$dir/cg",std.os.current_pid(),2,"")?
+            let home = solid_client(dir,"home","0xff60a040",400,300)?
+            defer std.sys.IoChild.abort(move home)
+            rig.until_file("$dir/home")?
+            let vault = solid_client(dir,"vault","0xff60a040",400,300)?
+            defer std.sys.IoChild.abort(move vault)
+            rig.until_file("$dir/vault")?
+            let bot = solid_client(dir,"bot","0xff60a040",400,300,"robot")?
+            defer std.sys.IoChild.abort(move bot)
+            rig.until_file("$dir/bot")?
+            let other = solid_client(dir,"other","0xff60a040",400,300,"bare")?
+            defer std.sys.IoChild.abort(move other)
+            rig.until_file("$dir/other")?
+            let ids = [app_window(rig.r,name).id for name in ["home","bot","other","vault"]]
+            select_human(mut rig.r,ids[0])?
+            let any = act_params(.KillUnresponsive {})
+            assert rig.agent_request("robot","action",any)?.contains("every window responds")
+            rig.r.anr_ping_interval_ns = 50_000_000
+            rig.r.anr_timeout_ns = 100_000_000
+            let until = std.sys.Clock.now() + 8_000_000_000
+            while ids.any({ id => !rig.r.hud_state.anr.is_unresponsive(id) }) { assert std.sys.Clock.now() < until; rig.turn()? }
+            assert rig.r.focus == .Some(ids[0])
+
+            rig.r.keys.set_locked(true)
+            for target in [Option<u64>.None,.Some(ids[1].raw),.Some(ids[0].raw)] {
+                let params = act_params(.KillUnresponsive { win_id: target })
+                assert rig.agent_request("robot","action",params)?.contains("session locked") && rig.ask("action",params)?.contains("session locked")
+            }
+            rig.r.keys.set_locked(false)
+            let _ = change_freeze(mut rig.r,2,true)?
+            for target in [Option<u64>.None,.Some(ids[1].raw),.Some(ids[0].raw)] {
+                assert rig.agent_request("robot","action",act_params(.KillUnresponsive { win_id: target }))?.contains("World 2 is frozen")
+            }
+            assert rig.ask("action",act_params(.KillUnresponsive { win_id: .Some(ids[1].raw) }))?.contains("World 2 is frozen")
+            let _ = change_freeze(mut rig.r,2,false)?
+            // Neither the window of another Agent nor a protected one. Nobody was asked about anything so far.
+            assert rig.agent_request("robot","action",act_params(.KillUnresponsive { win_id: .Some(ids[2].raw) }))?.contains("${ids[2].raw}")
+            assert rig.agent_request("robot","action",act_params(.KillUnresponsive { win_id: .Some(ids[3].raw) }))?.contains("permission denied")
+            assert rig.agent_request("robot","action",std.json.encode(ControlActionParams { action: .KillUnresponsive {}, dry_run: true }))?.contains("permission required")
+            assert rig.r.agents.queue.pending.is_empty()
+
+            // The Human uses another window, which hangs too. The question is about the one of the Agent.
+            let named: BleedAction = .KillUnresponsive { win_id: .Some(ids[1].raw) }
+            assert rig.agent_request("robot","action",any)?.contains("error") && rig.r.agents.queue.pending.len() == 1
+            let ask = rig.r.agents.queue.pending[0].clone()
+            assert ask.request.win_id == .Some(ids[1]) && ask.request.app_id == "bot" && ask.operation == std.json.encode(named)
+            // By its name it is the same question, and the window of the Human another.
+            assert rig.agent_request("robot","action",act_params(named))?.contains("error") && rig.r.agents.queue.pending.len() == 1
+            assert rig.agent_request("robot","action",act_params(.KillUnresponsive { win_id: .Some(ids[0].raw) }))?.contains("error") && rig.r.agents.queue.pending.len() == 2
+            assert rig.r.agents.queue.pending[1].request.win_id == .Some(ids[0])
+            for child in [home.try_wait()?,vault.try_wait()?,bot.try_wait()?,other.try_wait()?] { assert child.is_none() }
+            let _ = resolve_front(mut rig.r.agents.queue,.AllowOnce)
+            let _ = resolve_front(mut rig.r.agents.queue,.Deny)
+            assert !rig.agent_request("robot","action",any)?.contains("error")
+            while bot.try_wait()?.is_none() { assert std.sys.Clock.now() < until; rig.turn()? }
+            assert bot.try_wait()? is .Some(.Signal { .. }) && home.try_wait()?.is_none() && vault.try_wait()?.is_none() && other.try_wait()?.is_none()
+        }
+    } }
+}
+
+@timeout(secs: 90)
+test "M17 R1 live: the twin of a protected window in an Agent World stays out of peek, overview, portal and thumbnails" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+            let rig = open_rig(handle,dir,"[agents]\nenabled=true\nworlds=['a']\n[spectacle]\npreset='off'\n[[window-rule]]\napp_id='vault'\nblock_out=['agent','screencast']\n",false)?
+            defer close_rig(move rig)
+            rig.r.children.push_linear(vault_twins(dir,"a")?)
+            rig.until_file("$dir/twins")?
+            let plain = app_window(rig.r,"plain")
+            assert plain.world == 2 && plain.blocked.is_empty() && plain.buffer != app_window(rig.r,"vault").buffer
+            set_agent_focus(mut rig.r,2,.Some(plain.id))
+            for sealed in [false,true] {
+                if sealed {
+                    // The protected one is gone, and only the seal remembers.
+                    for w in mut rig.r.windows { if w.id == plain.id { w.wire = .None; w.sealed = [.Agent,.Screencast] } }
+                }
+                let .Some(w) = rig.r.windows.find({ w => w.id == plain.id }) else { assert false; return }
+                assert !layer_hidden(rig.r,w,.None)
+                for overview in [false,true] {
+                    rig.r.agents.peek = if overview { .None } else { .Some(2) }
+                    rig.r.overview = overview
+                    let open = virtual_scene(rig.r,DESKTOP,.None)?
+                    assert open.draws.quads.any({ q => q.buffer_id == plain.buffer }) && count_rgb(canonical_shot(mut rig.r)?,224,208,16) > 10_000
+                    for kind in [BlockOut.Agent,.Screencast] {
+                        assert layer_hidden(rig.r,w,.Some(kind))
+                        let hidden = virtual_scene(rig.r,DESKTOP,.Some(kind))?
+                        assert !hidden.draws.quads.any({ q => q.buffer_id == plain.buffer }) && hidden.agent_bands.is_empty()
+                        assert count_rgb(canonical_shot(mut rig.r,.Some(kind))?,224,208,16) == 0
+                    }
+                    assert count_rgb(screencast(mut rig.r)?,224,208,16) == 0
+                }
+            }
+        }
+    } }
+}

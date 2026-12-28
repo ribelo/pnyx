@@ -768,7 +768,7 @@ priv fn sync_layer_keyboard(mut r: BleedRuntime) needs { bwl.SocketIo } {
     if desktop_keyboard(r) != r.last_kb_target { focus_keyboard(mut r) }
 }
 
-priv fn shell_event(mut r: BleedRuntime, event: bwl.DesktopEvent) -> bool needs { bwl.SocketIo } {
+priv fn shell_event(mut r: BleedRuntime, event: bwl.DesktopEvent) -> bool needs { bwl.SocketIo, BleedVk } {
     match event {
         .SessionLockRequested { world, .. } if world == HUMAN => {
             r.keys.set_locked(true)
@@ -1174,20 +1174,27 @@ priv fn hud_toast(mut r: BleedRuntime, move text: str, accent_rgba8: u32 = HUD_A
     r.dirty = true
 }
 
-/// Shows or takes away the HUD with the lock of the session. What it was asked to look at is not looked at any more.
-priv fn hud_lock(mut r: BleedRuntime, locked: bool) {
+/// Shows or takes away the HUD with the lock of the session. What it was asked to look at is not looked at any more,
+/// and a screenshot on its way reaches neither the clipboard nor the disk.
+priv fn hud_lock(mut r: BleedRuntime, locked: bool) needs { BleedVk } {
     r.hud_state.set_locked(locked)
     if !locked { return }
     r.hud_hits.clear()
+    drop_shots(mut r)
+}
+
+priv fn drop_shots(mut r: BleedRuntime) needs { BleedVk } {
     r.hud_shots.clear()
     r.hud_sample = .None
+    for c in std.mem.take(mut r.hud_captures) { c.cap.close_fds() }
+    if !r.screenshot_worker.is_empty() { r.screenshot_worker[0].drop_jobs() }
 }
 
 /// A key goes here before the keymap and the clients. Whether an overlay took it: its release is then nobody's.
 priv fn hud_key(mut r: BleedRuntime, key: str, phase: KeyPhase) -> bool needs { bwl.SocketIo, std.sys.Process } {
     if !r.hud_state.is_open() && !r.hud_state.hint.visible { return false }
     let .Some(at) = hud_view(r, hud_output(r)) else { r.hud_state.close(); return false }
-    let reply = hud_key_action(mut r.hud_state, r.config, at, r.mods, key, phase)
+    let reply = hud_key_action(mut r.hud_state, r.config, at, r.mods, key, phase, r.keys.active_submap)
     if reply.consumed && phase == .Press {
         drop_held(mut r.keys.forwarded_keys, .Key, key)
         claim_input(mut r.keys, key)
@@ -1209,6 +1216,16 @@ priv fn hud_mods(mut r: BleedRuntime) needs { bwl.SocketIo, std.sys.Process } {
 /// The keyboard went elsewhere, so the end of Alt-Tab will never come.
 priv fn hud_keyboard_lost(mut r: BleedRuntime) {
     if r.hud_state.mode is .AltTab { .. } { r.hud_state.close(); r.dirty = true }
+}
+
+/// The devices are gone, all of them or one: no release of a button that an overlay took may ever come.
+priv fn hud_buttons_lost(mut r: BleedRuntime) { if r.hud_state.release_buttons() { r.dirty = true } }
+
+/// Another VT has the seat. No overlay waits for the way back, and the lock is what the session says it is.
+priv fn hud_seat_lost(mut r: BleedRuntime) needs { BleedVk } {
+    if r.hud_state.is_open() { r.dirty = true }
+    r.hud_state.close()
+    hud_lock(mut r, r.keys.locked)
 }
 
 /// The Human's pointer goes here before any window. Whether the HUD took the event.
@@ -1248,7 +1265,7 @@ priv fn hud_reply(mut r: BleedRuntime, reply: HudReply) needs { bwl.SocketIo, st
         .SampleColor { output, x, y } => r.hud_sample = .Some(HudSample { output, x, y }),
         // The pointer moved and clicked before the pixel under it was looked at.
         .CopyColor { rgba8, .. } => if r.hud_sample is .Some(next) { r.hud_sample = .Some(HudSample { copy: true, ..next }) } else { copy_color(mut r, rgba8) },
-        .KillClient { win_id } => kill_client(mut r, win_id),
+        .KillClient { win_id } => if r.hud_state.anr.is_unresponsive(win_id) { kill_client(mut r, win_id) },
         .Exit => r.exit_requested = true,
     }
 }
@@ -1259,23 +1276,47 @@ priv fn copy_color(mut r: BleedRuntime, rgba8: u32) needs { bwl.SocketIo } {
     hud_toast(mut r, "$hex copied")
 }
 
-/// Asks the window to close and ends its process. A client inside this very process is only asked.
+/// Whether the process does more than this one client: this compositor, the X server of a World, the guard that thaws
+/// Worlds or the helper for titles. What the Human or an Agent started is in r.children and is none of these, or a hung
+/// program could be ended only if somebody else had started it.
+priv fn is_shared_process(r: BleedRuntime, pid: u32) -> bool {
+    if pid == std.os.current_pid() { return true }
+    for x in r.satellites {
+        if x.state.pid == .Some(pid) { return true }
+        for c in x.child { if c.pid() == pid { return true } }
+    }
+    for c in r.guard { if c.pid() == pid { return true } }
+    for c in r.text_shaper.child { if c.pid() == pid { return true } }
+    false
+}
+
+/// Asks the window to close and ends its process. A process that others need too is only asked.
 priv fn kill_client(mut r: BleedRuntime, id: WinId) needs { bwl.SocketIo, std.sys.Process } {
     let .Some(snap) = r.c.window_snapshot(surface_of(id)) else { return }
     r.c.close_window(surface_of(id)) ?? ()
-    if snap.pid <= 0 || snap.pid.to_u32() == std.os.current_pid() { return }
+    if snap.pid <= 0 { return }
+    if is_shared_process(r, snap.pid.to_u32()) {
+        hud_toast(mut r, "Asked the window to close. Ending its process would end others too.", TOAST_ERROR)
+        return
+    }
     std.sys.Process.kill(snap.pid.to_u64(), std.sys.SIGKILL) catch { std.os.Errno { code } => hud_toast(mut r, "Cannot end process ${snap.pid}: error $code", TOAST_ERROR) }
 }
 
-/// The window that kill-unresponsive is about: the one named, the one in use, or else the first that hangs.
+/// The window that kill-unresponsive would end now: the one named, the one in use in the World of the caller, or else the
+/// first there that hangs. An Agent reaches a window of the Human only by its name. Fails behind the lock and for a
+/// frozen World. The consent of the Human is about this very window, so ask for the window here first.
 priv fn hung_window(r: BleedRuntime, win_id: Option<u64>) -> WinId fails { ControlError } {
+    let caller = r.agents.caller
+    if r.keys.locked { fail .BackendFailed { detail: "session locked" } }
+    require_awake(r, caller)?
     if win_id is .Some(raw) {
-        if !(r.windows.any { w => w.id.raw == raw }) { fail .UnknownWindow { win_id: raw } }
+        let .Some(w) = r.windows.find({ w => w.id.raw == raw && (caller == 1 || w.world == 1 || w.world == caller) }) else { fail .UnknownWindow { win_id: raw } }
+        require_awake(r, w.world)?
         if !r.hud_state.anr.is_unresponsive(WinId { raw }) { fail .InvalidParams { detail: "window $raw responds" } }
         return WinId { raw }
     }
-    if r.focus is .Some(id) && r.hud_state.anr.is_unresponsive(id) { return id }
-    for w in r.windows { if w.world == r.agents.caller && r.hud_state.anr.is_unresponsive(w.id) { return w.id } }
+    if agent_focus(r, caller) is .Some(id) && r.hud_state.anr.is_unresponsive(id) { return id }
+    for w in r.windows { if w.world == caller && r.hud_state.anr.is_unresponsive(w.id) { return w.id } }
     fail .InvalidParams { detail: "every window responds" }
 }
 
@@ -1333,14 +1374,15 @@ priv fn hud_escape(mut r: BleedRuntime) {
 
 /// Compares the clients with their deadlines, tells of each change once and gives those that hang in view a pill.
 priv fn tick_anr(mut r: BleedRuntime) {
-    let late = [r.c.client_unresponsive(w.client, r.now, r.anr_timeout_ns) && !r.c.world_suspended(bwl.WorldId { raw: w.world }) for w in r.windows]
+    let late = [r.c.client_unresponsive(w.client, r.now, r.anr_timeout_ns) for w in r.windows]
     if !late.contains(true) && r.hud_state.anr.marks.is_empty() { return }
     let seen: Vec<AnrWindow> = []
     for i in 0..r.windows.len() {
         let w: view LiveWindow = r.windows[i]
         let place = on_screen(r, w.id)
         let (output, rect) = place ?? (home_output(r.layout), vk_full(0, 0))
-        seen.push(AnrWindow { win_id: w.id, output, rect, title: w.info.title.clone(), unresponsive: late[i], visible: w.world == 1 && place.is_some() })
+        seen.push(AnrWindow { win_id: w.id, output, rect, title: w.info.title.clone(), unresponsive: late[i], visible: w.world == 1 && place.is_some(),
+            suspended: r.c.world_suspended(bwl.WorldId { raw: w.world }), asked: r.c.client_unresponsive(w.client, r.now, 0) })
     }
     let before = r.hud_state.anr.pills.clone()
     let change = r.hud_state.anr.tick(seen, r.now)
@@ -1557,6 +1599,12 @@ priv fn shot_path(r: BleedRuntime, id: u64) -> Option<str> needs { std.sys.Clock
 
 /// Moves screenshots on by one step: the GPU copies, a thread encodes, the clipboard gets the PNG. Nothing here waits.
 priv fn hud_screenshots(mut r: BleedRuntime, mut poller: std.sys.Poller) needs { DesktopServices, Renderer, BleedVk, bwl.SocketIo, std.sys.Clock } {
+    if r.keys.locked {
+        drop_shots(mut r)
+        // Only to give back what the finished ones hold.
+        let _ = DesktopServices.encoded(mut r.screenshot_worker, mut poller)
+        return
+    }
     for shot in std.mem.take(mut r.hud_shots) {
         let begun = try start_shot(mut r, shot)
         match begun { .Ok(c) => r.hud_captures.push(c), .Err(e) => hud_toast(mut r, "Screenshot failed: ${control_error_message(e)}", TOAST_ERROR) }
@@ -1586,6 +1634,7 @@ priv fn hud_screenshots(mut r: BleedRuntime, mut poller: std.sys.Poller) needs {
 
 /// A few pixels are read at once, so that the loupe never shows where the pointer was before.
 priv fn hud_look(mut r: BleedRuntime) needs { Renderer, BleedVk, bwl.SocketIo } {
+    if r.keys.locked { r.hud_sample = .None; return }
     let next = r.hud_sample
     // What is under a pointer at rest can change too.
     if next.is_none() && r.dirty && r.hud_state.mode is .ColorPicker { output_id, x, y, .. } { next = .Some(HudSample { output: output_id, x, y }) }
