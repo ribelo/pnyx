@@ -108,7 +108,9 @@ Workspace {
         "pkg/mcp/stdio"
         "pkg/motion"
         "pkg/regex"
+        "pkg/svg"
         "pkg/toml"
+        "pkg/ui/tokens"
         "pkg/verify"
         "pkg/xml"
     ]
@@ -129,7 +131,9 @@ WS
               -e 's|Dep { name: "mcp\.stdio", source: \.Blood|Dep { name: "mcp.stdio", source: .Path { path: "'"$prefix"'pkg/mcp/stdio" }|g' \
               -e 's|Dep { name: "motion", source: \.Blood|Dep { name: "motion", source: .Path { path: "'"$prefix"'pkg/motion" }|g' \
               -e 's|Dep { name: "regex", source: \.Blood|Dep { name: "regex", source: .Path { path: "'"$prefix"'pkg/regex" }|g' \
+              -e 's|Dep { name: "svg", source: \.Blood|Dep { name: "svg", source: .Path { path: "'"$prefix"'pkg/svg" }|g' \
               -e 's|Dep { name: "toml", source: \.Blood|Dep { name: "toml", source: .Path { path: "'"$prefix"'pkg/toml" }|g' \
+              -e 's|Dep { name: "ui\.tokens", source: \.Blood|Dep { name: "ui.tokens", source: .Path { path: "'"$prefix"'pkg/ui/tokens" }|g' \
               -e 's|Dep { name: "verify", source: \.Blood|Dep { name: "verify", source: .Path { path: "'"$prefix"'pkg/verify" }|g' \
               -e 's|Dep { name: "xml", source: \.Blood|Dep { name: "xml", source: .Path { path: "'"$prefix"'pkg/xml" }|g' \
               -e 's|source: \.Git { url: "https://github.com/ribelo/bwl", branch: "main" }|source: .Path { path: "'"$prefix"'bwl" }|g' \

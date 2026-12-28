@@ -1,0 +1,1214 @@
+/// Titles outside the baked MSDF atlas: CJK, right-to-left scripts and color emoji.
+/// "bleed text-helper" parses the fonts in a process of its own, so a broken font or a fault
+/// there costs one title and never the session. The caller gets .None and draws with the atlas.
+namespace bleed
+
+pub const SHAPER_MAX_SCALARS: u64 = 256
+pub const SHAPER_MIN_PX: u32 = 8
+pub const SHAPER_MAX_PX: u32 = 96
+pub const SHAPER_MAX_WIDTH: u32 = 1024
+priv const SHAPER_MAX_RGBA: u64 = 1024 * 128 * 4
+priv const SHAPER_CACHE: u64 = 128
+
+/// One line of text as straight-alpha RGBA8, "height" equal to the asked pixel height. Its
+/// em and baseline are those of push_msdf_text, so both can share a row.
+pub struct ShapedBitmap {
+    pub width: u32
+    pub height: u32
+    pub rgba: Vec<u8>
+}
+
+// Reads past the end give zero: a truncated font has empty glyphs, not a trap.
+priv fn font_u16(b: [u8], at: u64) -> u32 { if at + 2 > b.len() { 0 } else { std.bytes.load_u16_be(b, at).to_u32() } }
+priv fn font_u32(b: [u8], at: u64) -> u32 { if at + 4 > b.len() { 0 } else { std.bytes.load_u32_be(b, at) } }
+priv fn font_u8(b: [u8], at: u64) -> u32 { if at >= b.len() { 0 } else { b[at].to_u32() } }
+priv fn font_i16(b: [u8], at: u64) -> f64 { font_u16(b, at).to_u16().to_i16().to_f64() }
+priv fn font_i8(b: [u8], at: u64) -> f64 { font_u8(b, at).to_u8().to_i8().to_f64() }
+priv fn font_2dot14(b: [u8], at: u64) -> f64 { font_i16(b, at) / 16384.0 }
+priv fn font_fixed(b: [u8], at: u64) -> f64 { font_u32(b, at).to_i32().to_f64() / 65536.0 }
+
+priv fn font_table(b: [u8], base: u64, tag: str) -> Option<u64> {
+    for i in 0..font_u16(b, base + 4).to_u64() {
+        let at = base + 12 + 16 * i
+        if at + 16 > b.len() { return .None }
+        if b[at..at + 4].eq(tag) {
+            let start = font_u32(b, at + 8).to_u64()
+            return if start + font_u32(b, at + 12).to_u64() <= b.len() { .Some(start) } else { .None }
+        }
+    }
+    .None
+}
+
+/// An INDEX of CFF or, with a 32-bit count, of CFF2.
+@derive(Copy)
+priv struct CffIndex {
+    priv count: u64
+    priv size: u64
+    priv offsets: u64
+    priv data: u64
+}
+
+priv fn cff_index(b: [u8], at: u64, wide: bool) -> CffIndex {
+    let count = if wide { font_u32(b, at).to_u64() } else { font_u16(b, at).to_u64() }
+    let head = at + if wide { 4 } else { 2 }
+    let size = font_u8(b, head).to_u64()
+    if count == 0 || size < 1 || size > 4 { return CffIndex { count: 0, size: 1, offsets: head, data: head } }
+    CffIndex { count, size, offsets: head + 1, data: head + (count + 1) * size }
+}
+
+priv fn CffIndex.offset(x: CffIndex, b: [u8], i: u64) -> u64 {
+    let v: u64 = 0
+    for k in 0..x.size { v = v << 8 | font_u8(b, x.offsets + i * x.size + k).to_u64() }
+    x.data + v
+}
+
+priv fn CffIndex.range(x: CffIndex, b: [u8], i: u64) -> (u64, u64) {
+    if i >= x.count { return (0, 0) }
+    let (from, to) = (x.offset(b, i), x.offset(b, i + 1))
+    if from <= to && to <= b.len() { (from, to) } else { (0, 0) }
+}
+
+/// First byte after the INDEX.
+priv fn CffIndex.end(x: CffIndex, b: [u8]) -> u64 { if x.count == 0 { x.data } else { x.offset(b, x.count) } }
+
+/// The operands of each operator. Two-byte operators are 1200 plus the second byte. Real
+/// operands read as zero: no operator used here takes one.
+priv fn cff_dict(b: [u8], from: u64, to: u64) -> Vec<(u32, Vec<u64>)> {
+    let out: Vec<(u32, Vec<u64>)> = []
+    let stack: Vec<u64> = []
+    let i = from
+    while i < to {
+        let v = font_u8(b, i)
+        i += 1
+        if v == 28 { stack.push(font_u16(b, i).to_u64()); i += 2 }
+        else if v == 29 { stack.push(font_u32(b, i).to_u64()); i += 4 }
+        else if v == 30 {
+            while i < to && font_u8(b, i) & 15 != 15 && font_u8(b, i) >> 4 != 15 { i += 1 }
+            i += 1
+            stack.push(0)
+        }
+        else if v >= 32 && v <= 246 { stack.push(v.to_u64().saturating_sub(139)) }
+        else if v >= 247 && v <= 250 { stack.push((v.to_u64() - 247) * 256 + font_u8(b, i).to_u64() + 108); i += 1 }
+        else if v >= 251 && v <= 254 { stack.push(0); i += 1 }
+        else if v != 23 {
+            let op = if v == 12 { i += 1; 1200 + font_u8(b, i - 1) } else { v }
+            out.push((op, std.mem.take(mut stack)))
+        }
+    }
+    move out
+}
+
+priv fn cff_operand(dict: Vec<(u32, Vec<u64>)>, op: u32, i: u64) -> Option<u64> {
+    for entry in dict { if entry.0 == op { return entry.1.get_cloned(i) } }
+    .None
+}
+
+priv struct CffFont {
+    priv wide: bool
+    priv glyphs: CffIndex
+    priv global: CffIndex
+    /// Local subroutines, one per font dict.
+    priv locals: Vec<CffIndex>
+    /// Zero without an FDSelect.
+    priv select: u64
+    /// Per item variation data, the weight of each delta at the chosen instance.
+    priv scalars: Vec<Vec<f64>> = []
+}
+
+priv fn cff_locals(b: [u8], base: u64, dict: Vec<(u32, Vec<u64>)>, wide: bool) -> CffIndex {
+    let none = CffIndex { count: 0, size: 1, offsets: 0, data: 0 }
+    let size = cff_operand(dict, 18, 0) ?? return none
+    let at = base + (cff_operand(dict, 18, 1) ?? return none)
+    let subrs = cff_operand(cff_dict(b, at, std.num.min(at + size, b.len())), 19, 0) ?? return none
+    cff_index(b, at + subrs, wide)
+}
+
+priv fn cff_open(b: [u8], base: u64, wide: bool, coords: Vec<f64>) -> Option<CffFont> {
+    let head = base + font_u8(b, base + 2).to_u64()
+    let (from, to, global_at) = if wide {
+        let end = head + font_u16(b, base + 3).to_u64()
+        (head, std.num.min(end, b.len()), end)
+    } else {
+        let tops = cff_index(b, cff_index(b, head, false).end(b), false)
+        let (from, to) = tops.range(b, 0)
+        (from, to, cff_index(b, tops.end(b), false).end(b))
+    }
+    let top = cff_dict(b, from, to)
+    let font = CffFont {
+        wide, glyphs: cff_index(b, base + cff_operand(top, 17, 0)?, wide), global: cff_index(b, global_at, wide), locals: [],
+        select: if cff_operand(top, 1237, 0) is .Some(at) { base + at } else { 0 },
+    }
+    if cff_operand(top, 1236, 0) is .Some(at) {
+        let dicts = cff_index(b, base + at, wide)
+        for i in 0..std.num.min(dicts.count, 256) {
+            let (from, to) = dicts.range(b, i)
+            font.locals.push(cff_locals(b, base, cff_dict(b, from, to), wide))
+        }
+    } else { font.locals.push(cff_locals(b, base, top, wide)) }
+    if cff_operand(top, 24, 0) is .Some(at) { font.scalars = variation_scalars(b, base + at + 2, coords) }
+    if font.glyphs.count == 0 { return .None }
+    .Some(font)
+}
+
+/// Normalized axis coordinates at the regular weight, every other axis at its default.
+priv fn regular_coords(b: [u8], fvar: u64, avar: Option<u64>) -> Vec<f64> {
+    let coords: Vec<f64> = []
+    let axes = fvar + font_u16(b, fvar + 4).to_u64()
+    let segment = (avar ?? 0) + 8
+    for i in 0..std.num.min(font_u16(b, fvar + 8), 64).to_u64() {
+        let at = axes + i * font_u16(b, fvar + 10).to_u64()
+        let (low, default, high) = (font_fixed(b, at + 4), font_fixed(b, at + 8), font_fixed(b, at + 12))
+        let v = if at + 4 <= b.len() && b[at..at + 4].eq("wght") { low.max(high.min(400.0)) } else { default }
+        let n = if v < default { (v - default) / (default - low) } else if v > default { (v - default) / (high - default) } else { 0.0 }
+        if avar.is_some() {
+            let pairs = font_u16(b, segment).to_u64()
+            let raw = n
+            for k in 1..pairs {
+                let p = segment + 2 + 4 * k
+                let (x0, y0, x1, y1) = (font_2dot14(b, p - 4), font_2dot14(b, p - 2), font_2dot14(b, p), font_2dot14(b, p + 2))
+                if raw >= x0 && raw <= x1 && x1 > x0 { n = y0 + (raw - x0) / (x1 - x0) * (y1 - y0) }
+            }
+            segment += 2 + 4 * pairs
+        }
+        coords.push(n)
+    }
+    move coords
+}
+
+priv fn variation_scalars(b: [u8], store: u64, coords: Vec<f64>) -> Vec<Vec<f64>> {
+    let regions = store + font_u32(b, store + 2).to_u64()
+    let axes = font_u16(b, regions).to_u64()
+    let out: Vec<Vec<f64>> = []
+    for i in 0..font_u16(b, store + 6).to_u64() {
+        let data = store + font_u32(b, store + 8 + 4 * i).to_u64()
+        let row: Vec<f64> = []
+        for k in 0..std.num.min(font_u16(b, data + 4), 512).to_u64() {
+            let area = regions + 4 + font_u16(b, data + 6 + 2 * k).to_u64() * axes * 6
+            let scalar = 1.0
+            for a in 0..axes {
+                let at = area + 6 * a
+                let (start, peak, end) = (font_2dot14(b, at), font_2dot14(b, at + 2), font_2dot14(b, at + 4))
+                let v = coords.get_cloned(a) ?? 0.0
+                if peak == 0.0 || v == peak { continue }
+                scalar *= if v <= start || v >= end { 0.0 } else if v < peak { (v - start) / (peak - start) } else { (end - v) / (end - peak) }
+            }
+            row.push(scalar)
+        }
+        out.push(move row)
+    }
+    move out
+}
+
+priv enum FontOutlines {
+    Glyf { loca: u64, glyf: u64, long: bool }
+    Cff { font: CffFont }
+    /// CBLC and CBDT.
+    Strikes { index: u64, data: u64 }
+}
+
+priv struct FontFace {
+    priv data: Vec<u8>
+    priv upem: f64
+    priv cmap: u64
+    priv cmap_wide: bool
+    priv hmtx: u64
+    priv metrics: u64
+    priv outlines: FontOutlines
+    /// Ligature subtables of GSUB, which spell flags and joined emoji.
+    priv ligatures: Vec<u64>
+}
+
+priv fn font_ligatures(b: [u8], gsub: u64) -> Vec<u64> {
+    let features = gsub + font_u16(b, gsub + 6).to_u64()
+    let lookups = gsub + font_u16(b, gsub + 8).to_u64()
+    let seen: Vec<u32> = []
+    let out: Vec<u64> = []
+    for i in 0..font_u16(b, features).to_u64() {
+        let feature = features + font_u16(b, features + 6 + 6 * i).to_u64()
+        for k in 0..font_u16(b, feature + 2).to_u64() {
+            let id = font_u16(b, feature + 4 + 2 * k)
+            if seen.contains(id) || seen.len() >= 256 { continue }
+            seen.push(id)
+            let lookup = lookups + font_u16(b, lookups + 2 + 2 * id.to_u64()).to_u64()
+            for j in 0..font_u16(b, lookup + 4).to_u64() {
+                let sub = lookup + font_u16(b, lookup + 6 + 2 * j).to_u64()
+                let kind = font_u16(b, lookup)
+                if kind == 7 { kind = font_u16(b, sub + 2); sub += font_u32(b, sub + 4).to_u64() }
+                if kind == 4 { out.push(sub) }
+            }
+        }
+    }
+    move out
+}
+
+priv fn font_open(move data: Vec<u8>, index: u32) -> Option<FontFace> {
+    let b = data.view_of()
+    if b.len() < 12 { return .None }
+    let base: u64 = if b[0..4].eq("ttcf") { if index >= font_u32(b, 8) { return .None } else { font_u32(b, 12 + 4 * index.to_u64()).to_u64() } } else { 0 }
+    let head = font_table(b, base, "head")?
+    let map = font_table(b, base, "cmap")?
+    let (cmap, best) = (0u64, 0u32)
+    for i in 0..font_u16(b, map + 2).to_u64() {
+        let platform = font_u16(b, map + 4 + 8 * i)
+        let at = map + font_u32(b, map + 8 + 8 * i).to_u64()
+        let score: u32 = match font_u16(b, at) { 12 => 2, 4 if platform == 0 || platform == 3 => 1, _ => 0 }
+        if score > best { cmap = at; best = score }
+    }
+    if best == 0 { return .None }
+    let outlines: FontOutlines = if font_table(b, base, "CBLC") is .Some(at) { .Strikes { index: at, data: font_table(b, base, "CBDT")? } }
+        else if font_table(b, base, "glyf") is .Some(at) { .Glyf { loca: font_table(b, base, "loca")?, glyf: at, long: font_u16(b, head + 50) != 0 } }
+        else if font_table(b, base, "CFF ") is .Some(at) { .Cff { font: cff_open(b, at, false, [])? } }
+        else {
+            let at = font_table(b, base, "CFF2")?
+            let coords = if font_table(b, base, "fvar") is .Some(fvar) { regular_coords(b, fvar, font_table(b, base, "avar")) } else { [] }
+            .Cff { font: cff_open(b, at, true, coords)? }
+        }
+    let upem = font_u16(b, head + 18)
+    if upem < 16 { return .None }
+    let metrics = font_u16(b, font_table(b, base, "hhea")? + 34).to_u64()
+    let hmtx = font_table(b, base, "hmtx")?
+    let ligatures = if outlines is .Strikes { .. } && font_table(b, base, "GSUB") is .Some(at) { font_ligatures(b, at) } else { [] }
+    .Some(FontFace { data: move data, upem: upem.to_f64(), cmap, cmap_wide: best == 2, hmtx, metrics, outlines: move outlines, ligatures: move ligatures })
+}
+
+/// Zero when the font has no glyph for it.
+priv fn font_glyph(f: FontFace, cp: u32) -> u32 {
+    let b = f.data.view_of()
+    if f.cmap_wide {
+        let (lo, hi) = (0u64, font_u32(b, f.cmap + 12).to_u64())
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            let at = f.cmap + 16 + 12 * mid
+            let first = font_u32(b, at)
+            if cp < first { hi = mid } else if cp > font_u32(b, at + 4) { lo = mid + 1 }
+            else { return (font_u32(b, at + 8).to_u64() + (cp - first).to_u64()).to_u32() }
+        }
+        return 0
+    }
+    if cp > 0xffff { return 0 }
+    let width = font_u16(b, f.cmap + 6).to_u64()
+    let (lo, hi) = (0u64, width / 2)
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if cp > font_u16(b, f.cmap + 14 + 2 * mid) { lo = mid + 1 } else { hi = mid }
+    }
+    let at = f.cmap + 16 + width + 2 * lo
+    let first = font_u16(b, at)
+    if lo >= width / 2 || cp < first { return 0 }
+    let delta = font_u16(b, at + width)
+    let offset = font_u16(b, at + 2 * width).to_u64()
+    if offset == 0 { return (cp + delta) & 0xffff }
+    let g = font_u16(b, at + 2 * width + offset + 2 * (cp - first).to_u64())
+    if g == 0 { 0 } else { (g + delta) & 0xffff }
+}
+
+/// In units of the em.
+priv fn font_advance(f: FontFace, gid: u32) -> f64 {
+    if f.metrics == 0 { return 0.0 }
+    font_u16(f.data, f.hmtx + 4 * std.num.min(gid.to_u64(), f.metrics - 1)).to_f64() / f.upem
+}
+
+/// The outline in font units, y up. Empty for blank and for broken glyphs.
+priv fn font_outline(f: FontFace, gid: u32) -> svg.PathBuf {
+    let path = svg.path_buf_new(64)
+    match f.outlines {
+        .Glyf { loca, glyf, long } => {
+            let budget: u32 = 64
+            glyf_outline(f.data, loca, glyf, long, gid, svg.tf_identity(), 0, mut budget, mut path)
+        }
+        .Cff { font } => cff_outline(f.data, font, gid, mut path)
+        .Strikes { .. } => {}
+    }
+    move path
+}
+
+priv fn glyf_outline(b: [u8], loca: u64, glyf: u64, long: bool, gid: u32, m: svg.Transform, depth: u32, mut budget: u32, mut path: svg.PathBuf) {
+    if depth > 6 || budget == 0 { return }
+    budget -= 1
+    let i = gid.to_u64()
+    let (from, to) = if long { (font_u32(b, loca + 4 * i).to_u64(), font_u32(b, loca + 4 * i + 4).to_u64()) }
+        else { (2 * font_u16(b, loca + 2 * i).to_u64(), 2 * font_u16(b, loca + 2 * i + 2).to_u64()) }
+    if to <= from { return }
+    let at = glyf + from
+    let contours = font_i16(b, at)
+    if contours >= 0.0 { glyf_simple(b, at + 10, contours.to_u64(), m, mut path); return }
+    let p = at + 10
+    loop {
+        let flags = font_u16(b, p)
+        let child = font_u16(b, p + 2)
+        p += 4
+        let (dx, dy) = if flags & 1 != 0 { p += 4; (font_i16(b, p - 4), font_i16(b, p - 2)) } else { p += 2; (font_i8(b, p - 2), font_i8(b, p - 1)) }
+        // Without ARGS_ARE_XY_VALUES the arguments number points to align. Such parts stay at the origin.
+        let t = if flags & 2 != 0 { svg.tf_translate(dx, dy) } else { svg.tf_identity() }
+        if flags & 8 != 0 { t.a = font_2dot14(b, p); t.d = t.a; p += 2 }
+        else if flags & 64 != 0 { t.a = font_2dot14(b, p); t.d = font_2dot14(b, p + 2); p += 4 }
+        else if flags & 128 != 0 {
+            t.a = font_2dot14(b, p); t.b = font_2dot14(b, p + 2); t.c = font_2dot14(b, p + 4); t.d = font_2dot14(b, p + 6)
+            p += 8
+        }
+        glyf_outline(b, loca, glyf, long, child, svg.tf_mul(m, t), depth + 1, mut budget, mut path)
+        if flags & 32 == 0 || budget == 0 { return }
+    }
+}
+
+@derive(Copy)
+priv struct GlyfPoint {
+    priv x: f64
+    priv y: f64
+    priv on: bool
+}
+
+priv fn glyf_mid(a: GlyfPoint, b: GlyfPoint) -> GlyfPoint { GlyfPoint { x: (a.x + b.x) * 0.5, y: (a.y + b.y) * 0.5, on: true } }
+
+/// Coordinates of one axis. "short" and "same" are its two flag bits.
+priv fn glyf_axis(b: [u8], flags: Vec<u32>, short: u32, same: u32, mut p: u64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(flags.len())
+    let v = 0.0
+    for flag in flags {
+        if flag & short != 0 { v += if flag & same != 0 { font_u8(b, p).to_f64() } else { -font_u8(b, p).to_f64() }; p += 1 }
+        else if flag & same == 0 { v += font_i16(b, p); p += 2 }
+        out.push(v)
+    }
+    move out
+}
+
+priv fn glyf_simple(b: [u8], ends: u64, contours: u64, m: svg.Transform, mut path: svg.PathBuf) {
+    if contours == 0 { return }
+    let count = font_u16(b, ends + 2 * (contours - 1)).to_u64() + 1
+    let p = ends + 2 * contours
+    p += 2 + font_u16(b, p).to_u64()
+    // Every point takes a byte of flags or shares it with at most 255 others.
+    if p >= b.len() || count > (b.len() - p) * 256 { return }
+    let flags: Vec<u32> = Vec.with_capacity(count)
+    while flags.len() < count {
+        let flag = font_u8(b, p)
+        p += 1
+        flags.push(flag)
+        if flag & 8 != 0 {
+            for _ in 0..font_u8(b, p) { if flags.len() < count { flags.push(flag) } }
+            p += 1
+        }
+    }
+    let xs = glyf_axis(b, flags, 2, 16, mut p)
+    let ys = glyf_axis(b, flags, 4, 32, mut p)
+    let start: u64 = 0
+    for i in 0..contours {
+        let end = std.num.min(font_u16(b, ends + 2 * i).to_u64() + 1, count)
+        if end <= start { continue }
+        let points = [GlyfPoint { x: svg.Transform.apply(m, xs[k], ys[k]).x, y: svg.Transform.apply(m, xs[k], ys[k]).y, on: flags[k] & 1 != 0 } for k in start..end]
+        glyf_contour(points, mut path)
+        start = end
+    }
+}
+
+priv fn glyf_contour(points: Vec<GlyfPoint>, mut path: svg.PathBuf) {
+    let n = points.len()
+    if n < 2 { return }
+    let first = points.find_index({ p => p.on })
+    let origin = if first is .Some(i) { points[i] } else { glyf_mid(points[0], points[n - 1]) }
+    let shift = if first is .Some(i) { i + 1 } else { 0 }
+    path.move_to(origin.x, origin.y)
+    let control: Option<GlyfPoint> = .None
+    for k in 0..n {
+        let p = points[(shift + k) % n]
+        if control is .Some(c) {
+            let to = if p.on { p } else { glyf_mid(c, p) }
+            path.quad_to(c.x, c.y, to.x, to.y)
+        } else if p.on { path.line_to(p.x, p.y) }
+        control = if p.on { .None } else { .Some(p) }
+    }
+    if control is .Some(c) { path.quad_to(c.x, c.y, origin.x, origin.y) }
+    path.close()
+}
+
+// Type 2 charstrings.
+priv struct CffRun {
+    priv stack: Vec<f64> = []
+    priv x: f64 = 0.0
+    priv y: f64 = 0.0
+    priv stems: u64 = 0
+    priv open: bool = false
+    priv steps: u32 = 0
+    priv variation: u64 = 0
+}
+
+priv fn CffRun.at(r: CffRun, i: u64) -> f64 { r.stack.get_cloned(i) ?? 0.0 }
+priv fn CffRun.pop(mut r: CffRun) -> f64 { r.stack.pop() ?? 0.0 }
+
+priv fn CffRun.shift(mut r: CffRun, dx: f64, dy: f64, mut path: svg.PathBuf) {
+    if r.open { path.close() }
+    r.open = true
+    r.x += dx
+    r.y += dy
+    path.move_to(r.x, r.y)
+}
+
+priv fn CffRun.line(mut r: CffRun, dx: f64, dy: f64, mut path: svg.PathBuf) {
+    r.x += dx
+    r.y += dy
+    path.line_to(r.x, r.y)
+}
+
+priv fn CffRun.curve(mut r: CffRun, d: [f64; 6], mut path: svg.PathBuf) {
+    let (ax, ay) = (r.x + d[0], r.y + d[1])
+    let (bx, by) = (ax + d[2], ay + d[3])
+    r.x = bx + d[4]
+    r.y = by + d[5]
+    path.cubic_to(ax, ay, bx, by, r.x, r.y)
+}
+
+/// Curves of six operands from "i" while they fit before "end". Returns where it stopped.
+priv fn CffRun.curves(mut r: CffRun, i: u64, end: u64, mut path: svg.PathBuf) -> u64 {
+    let k = i
+    while k + 6 <= end {
+        r.curve([r.at(k), r.at(k + 1), r.at(k + 2), r.at(k + 3), r.at(k + 4), r.at(k + 5)], mut path)
+        k += 6
+    }
+    k
+}
+
+priv fn CffRun.lines(mut r: CffRun, i: u64, end: u64, mut path: svg.PathBuf) -> u64 {
+    let k = i
+    while k + 2 <= end { r.line(r.at(k), r.at(k + 1), mut path); k += 2 }
+    k
+}
+
+/// Curves of four operands whose ends lie on an axis: along one (hhcurveto, vvcurveto), or
+/// turning at every curve (hvcurveto, vhcurveto).
+priv fn CffRun.arcs(mut r: CffRun, flat: bool, turning: bool, mut path: svg.PathBuf) {
+    let n = r.stack.len()
+    let across = flat
+    let k: u64 = 0
+    let lead = 0.0
+    if !turning && n % 4 != 0 { lead = r.at(0); k = 1 }
+    while k + 4 <= n {
+        let (a, bx, by, c) = (r.at(k), r.at(k + 1), r.at(k + 2), r.at(k + 3))
+        let tail = if turning && n - k == 5 { r.at(k + 4) } else { 0.0 }
+        let end_flat = across != turning
+        let d = [if across { a } else { lead }, if across { lead } else { a }, bx, by, if end_flat { c } else { tail }, if end_flat { tail } else { c }]
+        r.curve(d, mut path)
+        lead = 0.0
+        if turning { across = !across }
+        k += 4
+    }
+}
+
+priv fn CffRun.flex(mut r: CffRun, op: u32, mut path: svg.PathBuf) {
+    let v = [r.at(i) for i in 0..12]
+    match op {
+        34 => {
+            r.curve([v[0], 0.0, v[1], v[2], v[3], 0.0], mut path)
+            r.curve([v[4], 0.0, v[5], -v[2], v[6], 0.0], mut path)
+        }
+        35 => { let _ = r.curves(0, 12, mut path) }
+        36 => {
+            r.curve([v[0], v[1], v[2], v[3], v[4], 0.0], mut path)
+            r.curve([v[5], 0.0, v[6], v[7], v[8], -(v[1] + v[3] + v[7])], mut path)
+        }
+        37 => {
+            let dx = v[0] + v[2] + v[4] + v[6] + v[8]
+            let dy = v[1] + v[3] + v[5] + v[7] + v[9]
+            let (x, y) = if dx.abs() > dy.abs() { (v[10], -dy) } else { (-dx, v[10]) }
+            r.curve([v[0], v[1], v[2], v[3], v[4], v[5]], mut path)
+            r.curve([v[6], v[7], v[8], v[9], x, y], mut path)
+        }
+        _ => {}
+    }
+}
+
+priv fn cff_outline(b: [u8], font: CffFont, gid: u32, mut path: svg.PathBuf) {
+    let (from, to) = font.glyphs.range(b, gid.to_u64())
+    let run = CffRun {}
+    let locals = font.locals.get_cloned(cff_font_dict(b, font.select, gid)) ?? CffIndex { count: 0, size: 1, offsets: 0, data: 0 }
+    let _ = cff_exec(b, font, locals, from, to, 0, mut run, mut path)
+    if run.open { path.close() }
+}
+
+/// Which font dict holds the glyph.
+priv fn cff_font_dict(b: [u8], select: u64, gid: u32) -> u64 {
+    if select == 0 { return 0 }
+    let format = font_u8(b, select)
+    if format == 0 { return font_u8(b, select + 1 + gid.to_u64()).to_u64() }
+    let wide = format == 4
+    let (lo, hi) = (0u64, if wide { font_u32(b, select + 1).to_u64() } else { font_u16(b, select + 1).to_u64() })
+    // The last range that begins at or before the glyph.
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        let first = if wide { font_u32(b, select + 5 + 6 * mid) } else { font_u16(b, select + 3 + 3 * mid) }
+        if first <= gid { lo = mid } else { hi = mid }
+    }
+    if wide { font_u16(b, select + 9 + 6 * lo).to_u64() } else { font_u8(b, select + 5 + 3 * lo).to_u64() }
+}
+
+/// True once the glyph ended, also when a limit ended it.
+priv fn cff_exec(b: [u8], font: CffFont, locals: CffIndex, from: u64, to: u64, depth: u32, mut r: CffRun, mut path: svg.PathBuf) -> bool {
+    if depth > 10 { return true }
+    let i = from
+    while i < to {
+        r.steps += 1
+        if r.steps > 200_000 || r.stack.len() > 513 { return true }
+        let op = font_u8(b, i)
+        i += 1
+        if op == 28 { r.stack.push(font_i16(b, i)); i += 2; continue }
+        if op == 255 { r.stack.push(font_fixed(b, i)); i += 4; continue }
+        if op >= 251 { r.stack.push(-(op.to_f64() - 251.0) * 256.0 - font_u8(b, i).to_f64() - 108.0); i += 1; continue }
+        if op >= 247 { r.stack.push((op.to_f64() - 247.0) * 256.0 + font_u8(b, i).to_f64() + 108.0); i += 1; continue }
+        if op >= 32 { r.stack.push(op.to_f64() - 139.0); continue }
+        let n = r.stack.len()
+        match op {
+            1 | 3 | 18 | 23 => { r.stems += n / 2 }
+            19 | 20 => { r.stems += n / 2; i += (r.stems + 7) / 8 }
+            // An operand more than needed is the glyph width.
+            21 => if n >= 2 { r.shift(r.at(n - 2), r.at(n - 1), mut path) }
+            22 => if n >= 1 { r.shift(r.at(n - 1), 0.0, mut path) }
+            4 => if n >= 1 { r.shift(0.0, r.at(n - 1), mut path) }
+            5 => { let _ = r.lines(0, n, mut path) }
+            6 | 7 => for k in 0..n { if (k % 2 == 0) == (op == 6) { r.line(r.at(k), 0.0, mut path) } else { r.line(0.0, r.at(k), mut path) } }
+            8 => { let _ = r.curves(0, n, mut path) }
+            24 => { let k = r.curves(0, n.saturating_sub(2), mut path); let _ = r.lines(k, n, mut path) }
+            25 => { let k = r.lines(0, n.saturating_sub(6), mut path); let _ = r.curves(k, n, mut path) }
+            26 => r.arcs(false, false, mut path)
+            27 => r.arcs(true, false, mut path)
+            30 => r.arcs(false, true, mut path)
+            31 => r.arcs(true, true, mut path)
+            10 | 29 => {
+                let subrs = if op == 10 { locals } else { font.global }
+                let bias = if subrs.count < 1240 { 107.0 } else if subrs.count < 33900 { 1131.0 } else { 32768.0 }
+                let id = r.pop() + bias
+                if id < 0.0 { return true }
+                let (start, end) = subrs.range(b, id.to_u64())
+                if cff_exec(b, font, locals, start, end, depth + 1, mut r, mut path) { return true }
+                continue
+            }
+            11 => return false
+            12 => { r.flex(font_u8(b, i), mut path); i += 1 }
+            14 => return true
+            15 => { r.variation = r.pop().to_u64() }
+            16 => { cff_blend(font, mut r); continue }
+            _ => {}
+        }
+        r.stack.clear()
+    }
+    false
+}
+
+/// n defaults, then the deltas of each: leaves the n values of the chosen instance.
+priv fn cff_blend(font: CffFont, mut r: CffRun) {
+    let n = r.pop().to_u64()
+    let none: Vec<f64> = []
+    let weights = font.scalars.get_cloned(r.variation) ?? none
+    let total = n.saturating_mul(weights.len() + 1)
+    if total > r.stack.len() { r.stack.clear(); return }
+    let base = r.stack.len() - total
+    for i in 0..n {
+        let v = r.at(base + i)
+        for k in 0..weights.len() { v += r.at(base + n + i * weights.len() + k) * weights[k] }
+        r.stack[base + i] = v
+    }
+    r.stack.truncate(base + n)
+}
+
+/// Position of the glyph in a coverage table.
+priv fn coverage_index(b: [u8], at: u64, gid: u32) -> Option<u64> {
+    let ranges = font_u16(b, at) == 2
+    let (lo, hi) = (0u64, font_u16(b, at + 2).to_u64())
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let row = at + 4 + mid * if ranges { 6 } else { 2 }
+        let first = font_u16(b, row)
+        if gid < first { hi = mid }
+        else if gid > if ranges { font_u16(b, row + 2) } else { first } { lo = mid + 1 }
+        else { return .Some(if ranges { (font_u16(b, row + 4) + gid - first).to_u64() } else { mid }) }
+    }
+    .None
+}
+
+/// The ligature that begins the sequence and how many glyphs it takes.
+priv fn font_ligature(f: FontFace, glyphs: [u32]) -> Option<(u32, u64)> {
+    let b = f.data.view_of()
+    for sub in f.ligatures {
+        let i = coverage_index(b, sub + font_u16(b, sub + 2).to_u64(), glyphs[0]) ?? continue
+        let set = sub + font_u16(b, sub + 6 + 2 * i).to_u64()
+        for k in 0..font_u16(b, set).to_u64() {
+            let at = set + font_u16(b, set + 2 + 2 * k).to_u64()
+            let parts = font_u16(b, at + 2).to_u64()
+            if parts < 2 || parts > glyphs.len() { continue }
+            let same = true
+            for j in 1..parts { if font_u16(b, at + 2 + 2 * j) != glyphs[j] { same = false } }
+            if same { return .Some((font_u16(b, at), parts)) }
+        }
+    }
+    .None
+}
+
+/// The PNG of the glyph in the smallest strike that is not enlarged, or in the largest.
+priv fn font_png(f: FontFace, gid: u32, px: u32) -> Option<(u64, u64)> {
+    let .Strikes { index, data } = f.outlines else { return .None }
+    let b = f.data.view_of()
+    let (strike, size) = (0u64, 0u32)
+    for i in 0..std.num.min(font_u32(b, index + 4), 64).to_u64() {
+        let at = index + 8 + 48 * i
+        let ppem = font_u8(b, at + 45)
+        if size == 0 || (ppem >= px && (ppem < size || size < px)) || (size < px && ppem > size) { strike = at; size = ppem }
+    }
+    let tables = index + font_u32(b, strike).to_u64()
+    for i in 0..std.num.min(font_u32(b, strike + 8), 65536).to_u64() {
+        let first = font_u16(b, tables + 8 * i)
+        if gid < first || gid > font_u16(b, tables + 8 * i + 2) { continue }
+        let sub = tables + font_u32(b, tables + 8 * i + 4).to_u64()
+        let k = (gid - first).to_u64()
+        let offset = match font_u16(b, sub) {
+            1 => font_u32(b, sub + 8 + 4 * k).to_u64()
+            2 => font_u32(b, sub + 8).to_u64() * k
+            3 => font_u16(b, sub + 8 + 2 * k).to_u64()
+            4 | 5 => sparse_strike(b, sub, gid) ?? return .None
+            _ => return .None
+        }
+        let head: u64 = match font_u16(b, sub + 2) { 17 => 5, 18 => 8, 19 => 0, _ => return .None }
+        let at = data + font_u32(b, sub + 4).to_u64() + offset + head
+        let from = at + 4
+        let to = from + font_u32(b, at).to_u64()
+        return if from < to && to <= b.len() { .Some((from, to)) } else { .None }
+    }
+    .None
+}
+
+priv fn sparse_strike(b: [u8], sub: u64, gid: u32) -> Option<u64> {
+    let pairs = font_u16(b, sub) == 4
+    let list = sub + if pairs { 12 } else { 24 }
+    for i in 0..std.num.min(font_u32(b, list - 4), 65536).to_u64() {
+        let at = list + i * if pairs { 4 } else { 2 }
+        if font_u16(b, at) == gid { return .Some(if pairs { font_u16(b, at + 2).to_u64() } else { font_u32(b, sub + 8).to_u64() * i }) }
+    }
+    .None
+}
+
+/// (letter, isolated presentation form, forms). The final form follows the isolated one, then
+/// the initial and the medial. Two forms: the letter never joins the next one.
+priv const ARABIC_FORMS: [(u32, u32, u32); 50] = [
+    (0x621, 0xfe80, 1), (0x622, 0xfe81, 2), (0x623, 0xfe83, 2), (0x624, 0xfe85, 2), (0x625, 0xfe87, 2), (0x626, 0xfe89, 4),
+    (0x627, 0xfe8d, 2), (0x628, 0xfe8f, 4), (0x629, 0xfe93, 2), (0x62a, 0xfe95, 4), (0x62b, 0xfe99, 4), (0x62c, 0xfe9d, 4),
+    (0x62d, 0xfea1, 4), (0x62e, 0xfea5, 4), (0x62f, 0xfea9, 2), (0x630, 0xfeab, 2), (0x631, 0xfead, 2), (0x632, 0xfeaf, 2),
+    (0x633, 0xfeb1, 4), (0x634, 0xfeb5, 4), (0x635, 0xfeb9, 4), (0x636, 0xfebd, 4), (0x637, 0xfec1, 4), (0x638, 0xfec5, 4),
+    (0x639, 0xfec9, 4), (0x63a, 0xfecd, 4), (0x641, 0xfed1, 4), (0x642, 0xfed5, 4), (0x643, 0xfed9, 4), (0x644, 0xfedd, 4),
+    (0x645, 0xfee1, 4), (0x646, 0xfee5, 4), (0x647, 0xfee9, 4), (0x648, 0xfeed, 2), (0x649, 0xfeef, 2), (0x64a, 0xfef1, 4),
+    (0x679, 0xfb66, 4), (0x67e, 0xfb56, 4), (0x686, 0xfb7a, 4), (0x688, 0xfb88, 2), (0x691, 0xfb8c, 2), (0x698, 0xfb8a, 2),
+    (0x6a9, 0xfb8e, 4), (0x6af, 0xfb92, 4), (0x6ba, 0xfb9e, 2), (0x6be, 0xfbaa, 4), (0x6c0, 0xfba4, 2), (0x6c1, 0xfba6, 4),
+    (0x6cc, 0xfbfc, 4), (0x6d2, 0xfbae, 2),
+]
+
+priv fn arabic_form(cp: u32) -> Option<(u32, u32)> {
+    if cp < 0x621 || cp > 0x6d2 { return .None }
+    for row in ARABIC_FORMS { if row.0 == cp { return .Some((row.1, row.2)) } }
+    .None
+}
+
+// The tatweel and the zero-width joiner join on both sides.
+priv fn arabic_joins_next(cp: u32) -> bool {
+    if cp is 0x640 | 0x200d { return true }
+    if arabic_form(cp) is .Some(form) { form.1 == 4 } else { false }
+}
+priv fn arabic_joins_prev(cp: u32) -> bool {
+    if cp is 0x640 | 0x200d { return true }
+    if arabic_form(cp) is .Some(form) { form.1 > 1 } else { false }
+}
+
+/// Harakat and other marks are transparent to joining. The non-joiner is not.
+priv fn arabic_mark(cp: u32) -> bool { ui.tokens.bidi_class(cp) == ui.tokens.BIDI_NSM }
+
+/// Letters become the presentation forms of their place in the word, lam and alef one ligature.
+/// Everything else stays.
+priv fn arabic_shape(cps: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(cps.len())
+    let prev: u32 = 0
+    let i: u64 = 0
+    while i < cps.len() {
+        let cp = cps[i]
+        i += 1
+        if arabic_mark(cp) { out.push(cp); continue }
+        let k = i
+        while k < cps.len() && arabic_mark(cps[k]) { k += 1 }
+        let next = cps.get_cloned(k) ?? 0
+        let before = arabic_joins_next(prev) && arabic_joins_prev(cp)
+        let alef: u32 = if cp != 0x644 { 0 } else { match next { 0x622 => 0xfef5, 0x623 => 0xfef7, 0x625 => 0xfef9, 0x627 => 0xfefb, _ => 0 } }
+        if alef != 0 {
+            out.push(if before { alef + 1 } else { alef })
+            for mark in cps[i..k] { out.push(mark) }
+            i = k + 1
+            prev = next
+            continue
+        }
+        prev = cp
+        let .Some((isolated, forms)) = arabic_form(cp) else { out.push(cp); continue }
+        let after = forms == 4 && arabic_joins_prev(next)
+        out.push(isolated + if before && after { 3 } else if after { 2 } else if before { 1 } else { 0 })
+    }
+    move out
+}
+
+@derive(Copy, Eq, Hash)
+priv enum FontScript { Latin, Cjk, Arabic, Hebrew, Emoji }
+
+priv fn font_script(cp: u32) -> FontScript {
+    if (cp >= 0x590 && cp <= 0x5ff) || (cp >= 0xfb1d && cp <= 0xfb4f) { return .Hebrew }
+    if (cp >= 0x600 && cp <= 0x6ff) || (cp >= 0x750 && cp <= 0x77f) || (cp >= 0x8a0 && cp <= 0x8ff) || (cp >= 0xfb50 && cp <= 0xfdff) || (cp >= 0xfe70 && cp <= 0xfeff) { return .Arabic }
+    if (cp >= 0x1100 && cp <= 0x11ff) || (cp >= 0x2e80 && cp <= 0xa4cf) || (cp >= 0xa960 && cp <= 0xa97f) || (cp >= 0xac00 && cp <= 0xd7ff)
+        || (cp >= 0xf900 && cp <= 0xfaff) || (cp >= 0xfe30 && cp <= 0xfe4f) || (cp >= 0xff00 && cp <= 0xffef) || (cp >= 0x20000 && cp <= 0x3ffff) { return .Cjk }
+    .Latin
+}
+
+/// The variable that names a font file for the script, what fontconfig is asked without it, and a
+/// character any font for the script has.
+priv fn FontScript.source(s: FontScript) -> (str, str, u32) {
+    match s {
+        .Latin => ("BLEED_FONT_LATIN", "sans-serif:scalable=true:charset=104", 0x104)
+        .Cjk => ("BLEED_FONT_CJK", "sans-serif:scalable=true:charset=65e5 d55c 3042", 0x65e5)
+        .Arabic => ("BLEED_FONT_ARABIC", "sans-serif:scalable=true:charset=627 fe8e fef4 fefb", 0x627)
+        .Hebrew => ("BLEED_FONT_HEBREW", "sans-serif:scalable=true:charset=5e9", 0x5e9)
+        .Emoji => ("BLEED_FONT_EMOJI", "emoji:color=true:charset=1f525", 0x1f525)
+    }
+}
+
+/// Fonts opened so far. A script is looked up once, and so is a block no script font covers.
+priv struct FontBook {
+    priv faces: Vec<FontFace> = []
+    priv opened: Map<str, Option<u64>> = Map.new()
+    priv scripts: Map<FontScript, Option<u64>> = Map.new()
+    priv blocks: Map<u32, Option<u64>> = Map.new()
+}
+
+/// Fonts read for characters outside the script fonts, by one helper.
+priv const FONT_BLOCKS: u64 = 16
+
+priv fn FontBook.open(mut book: FontBook, path: str, index: u32) -> Option<u64> needs { std.sys.Fs } {
+    let key = "$path#$index"
+    if book.opened.get_cloned(key) is .Some(found) { return found }
+    let data = std.sys.Fs.read(path) ?? []
+    let found: Option<u64> = if font_open(move data, index) is .Some(face) { book.faces.push(face); .Some(book.faces.len() - 1) } else { .None }
+    book.opened.insert(key, found)
+    found
+}
+
+/// The first of fontconfig's choices this parser can read and that has the character.
+priv fn FontBook.match_font(mut book: FontBook, pattern: str, cp: u32) -> Option<u64> needs { std.sys.Fs, std.sys.Process } {
+    let command = std.sys.argv_command(["fc-match", "-s", "-f", "%{file}\t%{index}\n", pattern.clone()])
+    command.stdout = .Capture
+    command.stderr = .Null
+    command.timeout_ns = 2_000_000_000
+    let answer = std.sys.Process.run(command) ?? return .None
+    let tries: u64 = 0
+    for line in answer.stdout.lines() {
+        let parts = line.split("\t")
+        // The high half of the index is a named instance. Variable fonts open at the regular weight.
+        let index = std.num.parse_u64(parts.get_cloned(1) ?? "") ?? continue
+        if book.open(parts[0], (index & 0xffff).to_u32()) is .Some(at) { if font_glyph(book.faces[at], cp) != 0 { return .Some(at) } }
+        tries += 1
+        if tries == 4 { break }
+    }
+    .None
+}
+
+priv fn FontBook.script_face(mut book: FontBook, script: FontScript) -> Option<u64> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if book.scripts.get_cloned(script) is .Some(found) { return found }
+    let (name, pattern, cp) = script.source()
+    let forced: Option<u64> = if std.sys.Env.var(name) is .Some(path) { book.open(path, 0) } else { .None }
+    let found = if forced.is_some() { forced } else { book.match_font(pattern, cp) }
+    book.scripts.insert(script, found)
+    found
+}
+
+priv fn FontBook.find(mut book: FontBook, cp: u32) -> Option<(u64, u32)> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if book.script_face(font_script(cp)) is .Some(at) {
+        let gid = font_glyph(book.faces[at], cp)
+        if gid != 0 { return .Some((at, gid)) }
+    }
+    for i in 0..book.faces.len() {
+        let gid = font_glyph(book.faces[i], cp)
+        if gid != 0 && !(book.faces[i].outlines is .Strikes { .. }) { return .Some((i, gid)) }
+    }
+    let block = cp >> 7
+    if book.blocks.get_cloned(block).is_none() && book.blocks.len() < FONT_BLOCKS {
+        let pattern = std.bytes.of_str("sans-serif:scalable=true:charset=")
+        pattern.push_hex(cp.to_u64(), 5, .Lower)
+        book.blocks.insert(block, book.match_font(std.text.from_utf8(pattern) ?? "", cp))
+    }
+    let at = book.blocks.get_cloned(block) ?? .None
+    let i = at?
+    let gid = font_glyph(book.faces[i], cp)
+    if gid == 0 || book.faces[i].outlines is .Strikes { .. } { return .None }
+    .Some((i, gid))
+}
+
+@derive(Copy)
+priv struct ShapeGlyph {
+    priv face: u64
+    priv gid: u32
+    priv x: f64 = 0.0
+    /// Sits over the glyph before it.
+    priv mark: bool = false
+}
+
+/// What the reader sees as one character.
+priv struct ShapeCluster {
+    priv cp: u32
+    priv class: u8
+    priv advance: f64 = 0.0
+    priv glyphs: Vec<ShapeGlyph> = []
+}
+
+/// Shown as an emoji: by default, or because a variation selector or a keycap says so.
+priv fn emoji_cluster(cps: Vec<u32>) -> bool {
+    let c = cps[0]
+    if cps.contains(0xfe0e) { return false }
+    c >= 0x1f000 && c < 0x1fb00 || cps.contains(0xfe0f) || cps.contains(0x20e3) || (c >= 0x2300 && c < 0x2c00 && scalar_width(c) == 2)
+}
+
+priv fn scalar_width(cp: u32) -> u64 { if std.text.Char.check(cp) is .Some(c) { std.text.char_width(c) } else { 0 } }
+
+/// Parts of an emoji that say nothing by themselves when the font has no glyph for the whole.
+priv fn emoji_modifier(cp: u32) -> bool { cp is 0x200d | 0x20e3 || (cp >= 0x1f3fb && cp <= 0x1f3ff) || cp >= 0xe0000 }
+
+priv fn emoji_glyphs(mut book: FontBook, cps: Vec<u32>, px: u32, mut cluster: ShapeCluster) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let face = book.script_face(.Emoji) ?? return false
+    if font_glyph(book.faces[face], cps[0]) == 0 || font_png(book.faces[face], font_glyph(book.faces[face], cps[0]), px).is_none() && cps.len() == 1 { return false }
+    let shown = cps.clone()
+    shown.retain { c => c != 0xfe0f }
+    let gids = [font_glyph(book.faces[face], c) for c in shown]
+    let i: u64 = 0
+    while i < gids.len() {
+        let (gid, parts) = font_ligature(book.faces[face], gids[i..]) ?? (gids[i], 1)
+        if parts > 1 || i == 0 || !emoji_modifier(shown[i]) {
+            cluster.glyphs.push(ShapeGlyph { face, gid, x: cluster.advance })
+            cluster.advance += px.to_f64()
+        }
+        i += parts
+    }
+    true
+}
+
+priv fn scalars(text: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c: u32 in text.chars() { out.push(c) }
+    move out
+}
+
+/// The em of the atlas: 24 of the 31 texels a glyph quad spans.
+priv fn shape_em(px: u32) -> f64 { px.to_f64() * 24.0 / 31.0 }
+
+priv fn shape_clusters(mut book: FontBook, text: str, px: u32) -> Vec<ShapeCluster> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let line = std.bytes.Bytes.new()
+    for c in arabic_shape([if c < 32 || c == 127 { 32 } else { c } for c in text.chars()]) { let _ = line.push_scalar(c) }
+    let shaped = line.to_str() ?? return []
+    let out: Vec<ShapeCluster> = []
+    let at: u64 = 0
+    while at < shaped.len() {
+        let end = std.text.next_grapheme(shaped, at)
+        let cps = scalars(shaped[at..end])
+        at = end
+        let bidi = ui.tokens.BidiCluster.new()
+        for c in cps { bidi.push(c) }
+        let cluster = ShapeCluster { cp: cps[0], class: bidi.finish() }
+        // Joiners and direction marks take part in the order only.
+        if scalar_width(cps[0]) > 0 && !(emoji_cluster(cps) && emoji_glyphs(mut book, cps, px, mut cluster)) {
+            for c in cps {
+                let mark = scalar_width(c) == 0
+                let found = book.find(c)
+                if mark {
+                    if found is .Some((face, gid)) { cluster.glyphs.push(ShapeGlyph { face, gid, mark: true }) }
+                    continue
+                }
+                let .Some((face, gid)) = (if found.is_some() { found } else { book.find('?') }) else { continue }
+                cluster.glyphs.push(ShapeGlyph { face, gid, x: cluster.advance })
+                cluster.advance += font_advance(book.faces[face], gid) * shape_em(px)
+            }
+        }
+        out.push(move cluster)
+    }
+    move out
+}
+
+/// Clusters from left to right, each with whether it reads right to left.
+priv fn shape_order(clusters: Vec<ShapeCluster>) -> Vec<(u64, bool)> {
+    let levels = [c.class for c in clusters]
+    let rtl = false
+    for level in levels {
+        let class = level & ui.tokens.BIDI_CLASS_MASK
+        if class == ui.tokens.BIDI_L { break }
+        if class == ui.tokens.BIDI_R || class == ui.tokens.BIDI_AL { rtl = true; break }
+    }
+    ui.tokens.bidi_resolve_implicit_in_place(mut levels, rtl)
+    let runs: Vec<ui.tokens.BidiRun> = []
+    ui.tokens.bidi_coalesce_and_reorder(levels, mut runs)
+    let out: Vec<(u64, bool)> = Vec.with_capacity(clusters.len())
+    for run in runs { for k in 0..run.len { out.push((run.start + if run.is_rtl() { run.len - 1 - k } else { k }, run.is_rtl())) } }
+    move out
+}
+
+priv fn mirrored(cp: u32) -> u32 {
+    for pair in ["()", "[]", "{}", "<>", "«»", "‹›", "≤≥", "「」", "『』", "【】", "〈〉", "《》", "（）"] {
+        let two = scalars(pair)
+        if two[0] == cp { return two[1] }
+        if two[1] == cp { return two[0] }
+    }
+    cp
+}
+
+/// Shape and draw in this process. The helper runs exactly this. .None when nothing is visible,
+/// no font is found or a value is out of range.
+pub fn shape_text_direct(text: str, px_height: u32, fg_rgba8: u32, max_width: u32) -> Option<ShapedBitmap> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let book = FontBook {}
+    shape_line(mut book, text, px_height, fg_rgba8, max_width)
+}
+
+priv fn shape_in_range(text: str, px: u32, max_width: u32) -> bool {
+    !text.is_empty() && px >= SHAPER_MIN_PX && px <= SHAPER_MAX_PX && max_width >= 1 && max_width <= SHAPER_MAX_WIDTH
+}
+
+priv fn shape_line(mut book: FontBook, text: str, px: u32, fg: u32, max_width: u32) -> Option<ShapedBitmap> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if !shape_in_range(text, px, max_width) || text.char_count() > SHAPER_MAX_SCALARS { return .None }
+    let clusters = shape_clusters(mut book, text, px)
+    let width = 0.0
+    for c in clusters { width += c.advance }
+    // A pixel on each side for ink that leaves its advance.
+    let room = max_width.to_f64() - 2.0
+    if width > room {
+        let dots = shape_clusters(mut book, "…", px)
+        for c in dots { width += c.advance }
+        while width > room { width -= (clusters.pop() ?? break).advance }
+        clusters.append_move(move dots)
+    }
+    let w = (width.ceil() + 2.0).max(1.0).min(max_width.to_f64()).to_u32()
+    let canvas = svg.canvas_try_new(w.to_u64(), px.to_u64()) ?? return .None
+    let scratch = svg.raster_scratch_new(w.to_u64(), px.to_u64())
+    let emoji: Vec<(u32, image.Image)> = []
+    let pen = 1.0
+    let scale = shape_em(px)
+    // The baseline of the atlas glyphs: 23.75 of 31 texels.
+    let baseline = px.to_f64() * 23.75 / 31.0
+    for (i, rtl) in shape_order(clusters) {
+        let cluster = clusters.get_view(i) ?? continue
+        let below = svg.bbox_empty()
+        for glyph in cluster.glyphs {
+            let g = glyph
+            if rtl && mirrored(cluster.cp) != cluster.cp { if book.find(mirrored(cluster.cp)) is .Some((face, gid)) { g = ShapeGlyph { face, gid } } }
+            let face = book.faces.get_view(g.face) ?? continue
+            if face.outlines is .Strikes { .. } {
+                if emoji_image(face, g.gid, px) is .Some(picture) { emoji.push(((pen + g.x + 0.5).to_u32(), picture)) }
+                continue
+            }
+            let path = font_outline(face, g.gid)
+            let ink = svg.path_bbox(path)
+            let k = scale / face.upem
+            // No GPOS: a mark is centered on what it belongs to.
+            let x = if g.mark && below.valid { (below.min_x + below.max_x) * 0.5 - (ink.min_x + ink.max_x) * 0.5 * k } else { pen + g.x }
+            if !g.mark && ink.valid { below = svg.BBox { valid: true, min_x: x + ink.min_x * k, max_x: x + ink.max_x * k, min_y: 0.0, max_y: 0.0 } }
+            svg.raster_fill_solid(mut canvas, path, svg.Transform { a: k, b: 0.0, c: 0.0, d: -k, e: x, f: baseline }, .NonZero, 0xffffffff, mut scratch)
+        }
+        pen += cluster.advance
+    }
+    shape_compose(canvas, emoji, fg)
+}
+
+/// The color bitmap fitted into a square of the line height.
+priv fn emoji_image(face: FontFace, gid: u32, px: u32) -> Option<image.Image> {
+    let (from, to) = font_png(face, gid, px)?
+    image_fit(image.png_decode(face.data.view_of()[from..to], image.Caps { max_pixels: 1_048_576 }, .Libpng) ?? return .None, px)
+}
+
+/// Scaled so that the longer side is px.
+priv fn image_fit(picture: image.Image, px: u32) -> Option<image.Image> {
+    let side = std.num.max(picture.w, picture.h).to_u64()
+    if side == 0 { return .None }
+    let w = std.num.max(1, picture.w.to_u64() * px.to_u64() / side).to_u32()
+    let h = std.num.max(1, picture.h.to_u64() * px.to_u64() / side).to_u32()
+    (try image.resample(picture, w, h, .Bilinear)).ok()
+}
+
+/// Text in the asked color with coverage as alpha, emoji in their own. Clear pixels keep the
+/// text color, so a filtered sample at an edge does not darken.
+priv fn shape_compose(canvas: svg.Canvas, emoji: Vec<(u32, image.Image)>, fg: u32) -> Option<ShapedBitmap> {
+    let alpha = fg & 255
+    let out = std.bytes.Bytes.with_capacity(canvas.pixels.len())
+    let ink = false
+    for i in 0..canvas.width * canvas.height {
+        let a = (canvas.pixels[4 * i + 3].to_u32() * alpha + 127) / 255
+        if a > 0 { ink = true }
+        out.push_u32_be((fg & 0xffffff00) | a)
+    }
+    let rgba = std.bytes.Bytes.into_vec(move out)
+    for (x, picture) in emoji {
+        let left = x.to_u64() + (canvas.height - std.num.min(canvas.height, picture.w.to_u64())) / 2
+        let top = (canvas.height - std.num.min(canvas.height, picture.h.to_u64())) / 2
+        for py in 0..std.num.min(picture.h.to_u64(), canvas.height - top) {
+            for px in 0..picture.w.to_u64() {
+                if left + px >= canvas.width { break }
+                let from = 4 * (py * picture.w.to_u64() + px)
+                let a = (picture.pixels[from + 3].to_u32() * alpha + 127) / 255
+                if a == 0 { continue }
+                ink = true
+                let to = 4 * ((top + py) * canvas.width + left + px)
+                for c in 0..3u64 { rgba[to + c] = picture.pixels[from + c] }
+                rgba[to + 3] = a.to_u8()
+            }
+        }
+    }
+    if ink { .Some(ShapedBitmap { width: canvas.width.to_u32(), height: canvas.height.to_u32(), rgba: move rgba }) } else { .None }
+}
+
+// Frames in both directions: the length of the rest, then big-endian words. A request is
+// magic, sequence, height, color, widest, text. A reply is magic, sequence, width, height, RGBA8,
+// with a width of zero for a line that cannot be drawn.
+priv const SHAPE_ASK: u32 = 0x42545351
+priv const SHAPE_REPLY: u32 = 0x42545352
+
+priv fn shape_request(sequence: u32, text: str, px: u32, fg: u32, max_width: u32) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for word in [20 + text.len().to_u32(), SHAPE_ASK, sequence, px, fg, max_width] { out.push_u32_be(word) }
+    out.push_str(text)
+    move out
+}
+
+/// "bleed text-helper": answers requests until the pipe closes, so it ends with its compositor.
+priv fn run_text_helper() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let book = FontBook {}
+    let pending = std.bytes.Bytes.new()
+    loop {
+        let b = pending.view_of()
+        let size = font_u32(b, 0).to_u64()
+        if b.len() >= 4 && (size < 20 || size > 20 + 4 * SHAPER_MAX_SCALARS || (b.len() >= 8 && font_u32(b, 4) != SHAPE_ASK)) { return 1 }
+        if b.len() < 4 || b.len() < 4 + size {
+            if (std.sys.Stdio.read_in(mut pending) ?? 0) == 0 { return 0 }
+            continue
+        }
+        let text = std.bytes.to_str(b[24..4 + size]) ?? ""
+        let made = shape_line(mut book, text, font_u32(b, 12), font_u32(b, 16), font_u32(b, 20))
+        let reply = std.bytes.Bytes.new()
+        let (w, h, bytes) = if made is .Some(m) { (m.width, m.height, m.rgba.len().to_u32()) } else { (0u32, 0u32, 0u32) }
+        for word in [16 + bytes, SHAPE_REPLY, font_u32(b, 8), w, h] { reply.push_u32_be(word) }
+        if made is .Some(m) { reply.push_bytes(m.rgba) }
+        std.sys.Stdio.write_out(reply) ?? return 0
+        pending.consume(4 + size)
+    }
+}
+
+@derive(Eq, Hash)
+priv struct ShapeKey {
+    priv text: str
+    priv px: u32
+    priv fg: u32
+    priv max_width: u32
+}
+
+priv struct ShapeEntry {
+    priv bitmap: Option<ShapedBitmap>
+    /// A line that broke the helper is asked again after this.
+    priv until_ns: u64 = std.u64.MAX
+}
+
+/// How long a line that broke two helpers, and any new line after it, wait for the next try.
+priv const SHAPE_LINE_REST_NS: u64 = 30_000_000_000
+priv const SHAPE_REST_NS: u64 = 1_000_000_000
+
+/// The compositor's end. The helper starts with the first line the atlas cannot draw. A broken,
+/// slow or missing helper gives .None, never a fault: draw with push_msdf_text then.
+pub linear struct TextShaperClient {
+    priv argv: Vec<str>
+    priv child: Vec<std.sys.IoChild>
+    priv cache: std.OrderedMap<ShapeKey, ShapeEntry>
+    priv sequence: u32 = 0
+    priv rest_until_ns: u64 = 0
+    /// One try. A line takes at most two of them.
+    pub timeout_ns: u64 = 1_000_000_000
+}
+
+/// This very binary, or what BLEED_TEXT_HELPER says, split at spaces.
+pub fn TextShaperClient.new() -> TextShaperClient needs { std.sys.Env } {
+    let argv: Vec<str> = []
+    for part in (std.sys.Env.var("BLEED_TEXT_HELPER") ?? "").split(" ") { if !part.is_empty() { argv.push(part.clone()) } }
+    TextShaperClient.with_command(if argv.is_empty() { ["/proc/self/exe", "text-helper"] } else { argv })
+}
+
+pub fn TextShaperClient.with_command(argv: Vec<str>) -> TextShaperClient {
+    TextShaperClient { argv: argv.clone(), child: Vec.new_linear<std.sys.IoChild>(), cache: std.OrderedMap.new() }
+}
+
+/// Never waits for the helper to agree: it holds nothing worth keeping.
+pub fn TextShaperClient.close(move client: TextShaperClient) needs { std.sys.Process } {
+    let TextShaperClient { child, .. } = move client
+    Vec.drain_with(move child) { move c => std.sys.IoChild.abort(move c) }
+}
+
+/// The line as an image, or .None to draw it with the atlas: when the atlas covers it, when it
+/// cannot be drawn, and when the helper fails twice. A new line waits for the helper, a line
+/// asked before comes from the cache.
+pub fn TextShaperClient.shape(mut client: TextShaperClient, text: str, px_height: u32, fg_rgba8: u32, max_width: u32) -> Option<ShapedBitmap> needs { std.sys.Process, std.sys.Clock } {
+    if !shape_in_range(text, px_height, max_width) || msdf_can_render(text) { return .None }
+    let key = ShapeKey { text: shape_cut(text), px: px_height, fg: fg_rgba8, max_width }
+    let now = std.sys.Clock.now()
+    if client.cache.remove(key) is .Some(entry) {
+        if now < entry.until_ns {
+            let bitmap = entry.bitmap.clone()
+            client.cache.insert(key, entry)
+            return bitmap
+        }
+    }
+    if now < client.rest_until_ns { return .None }
+    let entry = ShapeEntry { bitmap: .None, until_ns: now.saturating_add(SHAPE_LINE_REST_NS) }
+    for _ in 0..2 {
+        if client.ask(key) is .Some(bitmap) { entry = ShapeEntry { bitmap }; break }
+        drop_text_helper(mut client)
+    }
+    if entry.until_ns != std.u64.MAX { client.rest_until_ns = std.sys.Clock.now().saturating_add(SHAPE_REST_NS) }
+    if client.cache.len() >= SHAPER_CACHE { if (try client.cache.key_at(0)) is .Ok(oldest) { let _ = client.cache.remove(oldest) } }
+    let bitmap = entry.bitmap.clone()
+    client.cache.insert(key, entry)
+    bitmap
+}
+
+/// The helper takes 256 scalars. A longer title keeps its beginning.
+priv fn shape_cut(text: str) -> str {
+    if text.char_count() <= SHAPER_MAX_SCALARS { return text.clone() }
+    let out = ""
+    let n: u64 = 1
+    for c in text.chars() {
+        if n == SHAPER_MAX_SCALARS { break }
+        std.text.push_scalar(mut out, c)
+        n += 1
+    }
+    out.push("…")
+    out
+}
+
+priv fn drop_text_helper(mut client: TextShaperClient) needs { std.sys.Process } {
+    if (try client.child.pop_linear()) is .Ok(child) { std.sys.IoChild.abort(move child) }
+}
+
+/// .None when the helper did not answer as agreed. .Some(.None) when it cannot draw the line.
+priv fn TextShaperClient.ask(mut client: TextShaperClient, key: ShapeKey) -> Option<Option<ShapedBitmap>> needs { std.sys.Process, std.sys.Clock } {
+    if client.child.is_empty() {
+        client.child.push_linear(std.sys.spawn_io(std.sys.argv_command(client.argv),
+            std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: true }) ?? return .None)
+    }
+    client.sequence = client.sequence.wrapping_add(1)
+    let deadline = std.sys.Clock.now().saturating_add(client.timeout_ns)
+    let request = shape_request(client.sequence, key.text, key.px, key.fg, key.max_width)
+    let reply = std.bytes.Bytes.new()
+    client.child[0].write_all(request) ?? return .None
+    loop {
+        let b = reply.view_of()
+        let size = font_u32(b, 0).to_u64()
+        if b.len() >= 4 && (size < 16 || size > 16 + SHAPER_MAX_RGBA || b.len() > 4 + size) { return .None }
+        if b.len() >= 20 && b.len() == 4 + size { break }
+        let now = std.sys.Clock.now()
+        if now >= deadline { return .None }
+        if (client.child[0].read_stdout_within(mut reply, deadline - now) ?? return .None) == 0 { return .None }
+    }
+    let b = reply.view_of()
+    let (w, h) = (font_u32(b, 12), font_u32(b, 16))
+    if font_u32(b, 4) != SHAPE_REPLY || font_u32(b, 8) != client.sequence { return .None }
+    if w == 0 && h == 0 && b.len() == 20 { return .Some(.None) }
+    if w == 0 || w > key.max_width || h != key.px || b.len() != 20 + 4 * w.to_u64() * h.to_u64() { return .None }
+    let rgba: Vec<u8> = Vec.with_capacity(b.len() - 20)
+    rgba.push_bytes(b[20..])
+    .Some(.Some(ShapedBitmap { width: w, height: h, rgba: move rgba }))
+}

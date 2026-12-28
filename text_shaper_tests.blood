@@ -1,0 +1,374 @@
+namespace bleed
+
+priv fn shape_words(text: str) -> Vec<ShapeCluster> {
+    let out: Vec<ShapeCluster> = []
+    for c in scalars(text) {
+        let bidi = ui.tokens.BidiCluster.new()
+        bidi.push(c)
+        out.push(ShapeCluster { cp: c, class: bidi.finish() })
+    }
+    move out
+}
+
+priv fn seen_order(text: str) -> str {
+    let clusters = shape_words(text)
+    let out = ""
+    for (i, rtl) in shape_order(clusters) { std.text.push_scalar(mut out, if rtl { mirrored(clusters[i].cp) } else { clusters[i].cp }) }
+    out
+}
+
+test "M17 Arabic letters take the form of their place and right-to-left runs are reordered" {
+    // meem initial, reh final, hah initial, beh medial, alef final.
+    assert arabic_shape(scalars("مرحبا")) == [0xfee3, 0xfeae, 0xfea3, 0xfe92, 0xfe8e]
+    assert arabic_shape(scalars("ب")) == [0xfe8f] && arabic_shape(scalars("ءب")) == [0xfe80, 0xfe8f]
+    // Lam and alef are one ligature, isolated and joined, and marks do not break a word.
+    assert arabic_shape(scalars("لا سلام")) == [0xfefb, 32, 0xfeb3, 0xfefc, 0xfee1]
+    assert arabic_shape([0x628, 0x64e, 0x628]) == [0xfe91, 0x64e, 0xfe90]
+    // The non-joiner parts letters, the joiner and the tatweel join them.
+    assert arabic_shape([0x628, 0x200c, 0x628]) == [0xfe8f, 0x200c, 0xfe8f]
+    assert arabic_shape([0x628, 0x200d]) == [0xfe91, 0x200d] && arabic_shape([0x640, 0x628]) == [0x640, 0xfe90]
+    assert arabic_shape(scalars("گچ")) == [0xfb94, 0xfb7b] && arabic_shape(scalars("Zażółć שלום")) == scalars("Zażółć שלום")
+
+    assert seen_order("שלום עולם") == "םלוע םולש"
+    assert seen_order("abc שלום 123 def") == "abc 123 םולש def"
+    assert seen_order("שלום (abc 12) עולם") == "םלוע (abc 12) םולש"
+    assert seen_order("plain, 1.5") == "plain, 1.5" && seen_order("") == ""
+}
+
+priv fn inked(b: ShapedBitmap) -> u64 {
+    let n: u64 = 0
+    for i in 0..b.width.to_u64() * b.height.to_u64() { if b.rgba[4 * i + 3] > 127 { n += 1 } }
+    n
+}
+
+priv fn colorful(b: ShapedBitmap) -> u64 {
+    let n: u64 = 0
+    for i in 0..b.width.to_u64() * b.height.to_u64() {
+        let (red, green, blue) = (b.rgba[4 * i], b.rgba[4 * i + 1], b.rgba[4 * i + 2])
+        if b.rgba[4 * i + 3] > 127 && std.num.max(red, std.num.max(green, blue)) - std.num.min(red, std.num.min(green, blue)) > 40 { n += 1 }
+    }
+    n
+}
+
+/// Ink of each column.
+priv fn columns(b: ShapedBitmap) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for x in 0..b.width.to_u64() {
+        let sum: u64 = 0
+        for y in 0..b.height.to_u64() { sum += b.rgba[4 * (y * b.width.to_u64() + x) + 3].to_u64() }
+        out.push(sum)
+    }
+    move out
+}
+
+/// Separate pieces of ink from left to right.
+priv fn pieces(b: ShapedBitmap) -> u64 {
+    let n: u64 = 0
+    let on = false
+    for c in columns(b) {
+        if c > 0 && !on { n += 1 }
+        on = c > 0
+    }
+    n
+}
+
+priv fn unlike(a: Vec<u64>, b: Vec<u64>) -> u64 {
+    let sum: u64 = 0
+    for i in 0..std.num.max(a.len(), b.len()) {
+        let (x, y) = (a.get_cloned(i) ?? 0, b.get_cloned(i) ?? 0)
+        sum += if x > y { x - y } else { y - x }
+    }
+    sum
+}
+
+priv const SHAPE_FG: u32 = 0xedeceaff
+
+priv fn drawn(mut client: TextShaperClient, text: str, px: u32 = 32) -> ShapedBitmap needs { std.sys.Process, std.sys.Clock } fails { NotFound } {
+    let .Some(b) = client.shape(text, px, SHAPE_FG, 700) else { fail NotFound {} }
+    assert b.height == px && b.rgba.len() == 4 * b.width.to_u64() * px.to_u64()
+    b
+}
+
+priv fn check_scripts(mut client: TextShaperClient) needs { std.sys.Process, std.sys.Clock } fails { NotFound } {
+    let cjk = drawn(mut client, "日本語・中文・한국어")?
+    assert inked(cjk) > 800 && pieces(cjk) >= 8 && colorful(cjk) == 0
+    // Letters laid out one by one: the word is close to the reversed row, far from the plain one.
+    let (plain, reversed) = (Vec.new<u64>(), Vec.new<u64>())
+    let letters = ["ש", "ל", "ו", "ם"]
+    for i in 0..4u64 {
+        let next = columns(drawn(mut client, letters[i].clone())?)
+        for c in next[1..next.len() - 1] { plain.push(c) }
+        let back = columns(drawn(mut client, letters[3 - i].clone())?)
+        for c in back[1..back.len() - 1] { reversed.push(c) }
+    }
+    let hebrew = columns(drawn(mut client, "שלום")?)
+    assert 2 * unlike(hebrew[1..].to_vec(), reversed) < unlike(hebrew[1..].to_vec(), plain)
+    assert inked(drawn(mut client, "שלום עולם")?) > 300
+    // Joined letters touch. The same letters held apart do not, and take more room.
+    let (joined, apart) = (drawn(mut client, "سلم")?, drawn(mut client, "س\u{200c}ل\u{200c}م")?)
+    assert pieces(joined) == 1 && pieces(apart) == 3 && apart.width > joined.width
+    assert inked(drawn(mut client, "مرحبا بالعالم")?) > 300
+    let emoji = drawn(mut client, "🩸🔥🚀")?
+    assert emoji.width == 3 * 32 + 2 && colorful(emoji) > 600
+    // A flag and a joined family are one picture each. The heart needs its selector.
+    for one in ["🇵🇱", "👍🏽", "❤️"] { let b = drawn(mut client, one)?; assert b.width == 34 && colorful(b) > 40 }
+    // Noto draws families as gray figures.
+    let family = drawn(mut client, "👨‍👩‍👧")?
+    assert family.width == 34 && inked(family) > 300
+}
+
+priv fn check_limits(mut client: TextShaperClient) needs { std.sys.Process, std.sys.Clock } fails { NotFound } {
+    assert client.shape("", 24, SHAPE_FG, 100).is_none() && client.shape("日", 7, SHAPE_FG, 100).is_none() && client.shape("日", 97, SHAPE_FG, 100).is_none()
+    assert client.shape("日", 24, SHAPE_FG, 0).is_none() && client.shape("日", 24, SHAPE_FG, 1025).is_none() && client.shape("\u{200e}\u{3000}", 24, SHAPE_FG, 99).is_none()
+    let long = ""
+    for _ in 0..400 { long.push("長") }
+    let .Some(cut) = client.shape(long, 24, SHAPE_FG, 300) else { fail NotFound {} }
+    let .Some(widest) = client.shape(long, 96, 0x11223380, 1024) else { fail NotFound {} }
+    assert cut.width <= 300 && cut.width > 260 && widest.width <= 1024 && widest.width > 900 && inked(cut) > 500
+    // Straight alpha: the color stays, the alpha of the request scales the coverage.
+    let most: u8 = 0
+    for i in 0..widest.rgba.len() / 4 { most = std.num.max(most, widest.rgba[4 * i + 3]); assert widest.rgba[4 * i] == 0x11 && widest.rgba[4 * i + 2] == 0x33 }
+    assert most == 0x80
+    let .Some(narrow) = client.shape("日本", 24, SHAPE_FG, 1) else { return }
+    assert narrow.width == 1
+}
+
+priv fn check_recovery(mut client: TextShaperClient) needs { std.sys.Process, std.sys.Clock } fails { NotFound, std.sys.IoError, std.sys.Nonzero } {
+    // Killed between two titles: a new helper draws the next one.
+    let pid = client.child[0].pid()
+    let _ = std.sys.Process.run(std.sys.argv_command(["kill", "-KILL", "$pid"]))?
+    assert inked(drawn(mut client, "再起動")?) > 100 && client.child[0].pid() != pid
+    // The cache is bounded, forgets the oldest and needs no helper.
+    let kept = drawn(mut client, "温存")?
+    for i in 0..SHAPER_CACHE - 1 { let _ = drawn(mut client, "番号$i", 8)? }
+    assert client.cache.len() == SHAPER_CACHE
+    drop_text_helper(mut client)
+    client.argv = ["false"]
+    assert drawn(mut client, "温存")?.rgba == kept.rgba && client.child.is_empty()
+    assert client.shape("新", 24, SHAPE_FG, 99).is_none() && client.cache.len() == SHAPER_CACHE && client.child.is_empty()
+}
+
+priv fn build_helper(dir: str) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let exe = "$dir/bleed"
+    let _ = std.sys.Process.run(std.sys.argv_command(["blood", "build", "--read-only-store", "--dev", "bleed.main", "-o", exe.clone()]))?
+    exe
+}
+
+priv fn with_helper(exe: str, use: (mut TextShaperClient) -> () fails E) needs { std.sys.Process } fails E {
+    let client = TextShaperClient.with_command([exe.clone(), "text-helper"])
+    defer TextShaperClient.close(move client)
+    // The test builds the helper without optimization, and it reads fonts of 30 MB and more.
+    client.timeout_ns = 20_000_000_000
+    use(mut client)?
+}
+
+/// The strip over the clear color, as the shader blends it.
+priv fn check_strip(frame: Vec<u8>, b: ShapedBitmap, x: u64, y: u64) {
+    let clear = [0x14u32, 0x17, 0x1d]
+    for i in 0..b.width.to_u64() * b.height.to_u64() {
+        let at = 4 * ((y + i / b.width.to_u64()) * 1280 + x + i % b.width.to_u64())
+        let a = b.rgba[4 * i + 3].to_u32()
+        for c in 0..3u64 {
+            let want = (b.rgba[4 * i + c].to_u32() * a + clear[c] * (255 - a) + 127) / 255
+            let got = frame[at + c].to_u32()
+            assert got <= want + 2 && want <= got + 2
+        }
+    }
+}
+
+priv fn shaper_scene(mut client: TextShaperClient, handle: RendererHandle) -> Vec<u8> needs { BleedVk, std.sys.Host } fails { RendererError, NotFound } {
+    let state = RendererState.new([])?
+    let icons = IconLoader.new()
+    let scene = graph_solid(1280, 720, 0x14171dff)
+    let (fg, muted) = (SHAPE_FG, 0x8d99a8ffu32)
+    let g: Vec<HudGlyphQuad> = []
+    let _ = push_msdf_text(mut g, "Zażółć gęślą jaźń · ZAŻÓŁĆ GĘŚLĄ JAŹŃ", 64, 40, 36, fg, 3)
+    let _ = push_msdf_text(mut g, "atlas above, text-helper below", 64, 84, 18, muted, 3)
+    let rows = [
+        ("CJK", "日本語・中文・한국어 — ターミナル"), ("Arabic", "مرحبا بالعالم — الإصدار 42 من Firefox"), ("Hebrew", "שלום עולם (bleed 17)")
+        ("Emoji", "🩸🔥🚀 🇵🇱 👨‍👩‍👧 👍🏽 ❤️"), ("Mixed", "ノート.md — שלום — Zażółć 🩸")
+    ]
+    let strips: Vec<ShapedBitmap> = []
+    let id: u64 = 200
+    provide { Renderer.Vulkan(handle) } {
+        for i in 0..rows.len() {
+            let y = 132 + 56 * i.to_i32()
+            let _ = push_msdf_text(mut g, rows[i].0, 64, y + 6, 20, muted, 3)
+            let b = drawn(mut client, rows[i].1, 36)?
+            Renderer.import_buffer(mut state, id, .Shm { width: b.width, height: b.height, pixels: b.rgba.clone() })?
+            scene.quads.push(DrawQuad { x: 200, y, width: b.width, height: b.height, z: 1, buffer_id: id, opacity: 255 })
+            strips.push(b)
+            id += 1
+        }
+        let system = "/etc/profiles/per-user/ribelo/share/icons/hicolor_apps_scalable_transmission.svg"
+        let apps = ["transmission", "Alacritty", "firefox", "google-chrome", "btop", "org.gnome.Nautilus", "org.example.Żaba", "robot"]
+        for i in 0..apps.len() {
+            let icon = if i == 0 { load_icon_from_bytes(std.sys.Fs.read(system) ?? [], true, 96) ?? icons.load_icon("transmission", 96) } else { icons.load_icon(apps[i], 96) }
+            let x = 64 + 146 * i.to_i32()
+            Renderer.import_buffer(mut state, id, .Shm { width: 96, height: 96, pixels: move icon.rgba })?
+            scene.quads.push(DrawQuad { x, y: 470, width: 96, height: 96, z: 1, buffer_id: id, opacity: 255 })
+            let kind = match icon.source { .Svg => "SVG", .Raster => "PNG", .Monogram => "letter" }
+            let parts = apps[i].split(".")
+            let last = parts[parts.len() - 1]
+            let _ = push_msdf_text(mut g, last, x, 582, 18, fg, 3)
+            let _ = push_msdf_text(mut g, kind, x, 608, 16, muted, 3)
+            id += 1
+        }
+        scene.glyphs = move g
+        scene.header.glyph_count = scene.glyphs.len().to_u32()
+        scene.header.quad_count = scene.quads.len().to_u32()
+        let frame = graph_present(handle, FramePlanInput { layer: .Some(LayerTexKey { source: .Output(7), width: 1280, height: 720 }) }, scene)?
+        for i in 0..strips.len() { check_strip(frame, strips[i], 200, 132 + 56 * i) }
+        for old in 200..id { Renderer.retire_buffer(mut state, old)? }
+        frame
+    }
+}
+
+test "M17 the real text-helper draws every script, survives its own death and reaches the GPU" {
+    provide { std.Unsafe } { provide { std.sys.Host, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let exe = build_helper(dir)?
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let before = std.sys.Fs.list("/proc/self/fd")?.len()
+        with_helper(exe) { mut client =>
+            // The atlas covers this one, so no process starts.
+            assert client.shape("Zażółć gęślą jaźń", 24, SHAPE_FG, 400).is_none() && client.child.is_empty()
+            check_scripts(mut client)?
+            check_limits(mut client)?
+            check_recovery(mut client)?
+        }?
+        assert std.sys.Fs.list("/proc/self/fd")?.len() == before
+        let frame: Vec<u8> = []
+        with_helper(exe) { mut client => frame = shaper_scene(mut client, handle)? }?
+        let name = handle.device_name()?
+        std.sys.Stdio.eprintln("M17 titles and icons on $name")
+        if std.sys.Env.var("BLEED_M17_PROOF") is .Some(folder) {
+            std.sys.Fs.write("$folder/slice1b-shaper-icons.png", image.png_encode(image.Image { w: 1280, h: 720, pixels: move frame })?)?
+        }
+
+        // A request that is no request ends the helper, and so does the end of the pipe.
+        for (bytes, code) in [("GET / HTTP/1.1", 1u8), ("\0\0\0\u{18}notashaperrequest", 1), ("", 0)] {
+            let child = std.sys.spawn_io(std.sys.argv_command([exe.clone(), "text-helper"]), std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })?
+            let told = try child.write_all(bytes)
+            let left = std.sys.IoChild.close_exit(move child)?
+            assert told.is_ok() && left == .Code { code }
+        }
+    } }
+}
+
+/// Answers every request with the words and bytes given, whatever was asked. "seq" repeats the sequence.
+priv const FAKE_HELPER: str = """
+    import struct,sys
+    n=struct.unpack('>I',sys.stdin.buffer.read(4))[0]
+    ask=sys.stdin.buffer.read(n)
+    seq=struct.unpack('>I',ask[4:8])[0]
+    sys.stdout.buffer.write(eval(sys.argv[1]))
+    sys.stdout.buffer.flush()
+    sys.stdin.buffer.read()
+    """
+
+priv fn lying_helper(reply: str) -> Vec<str> { ["python3", "-c", FAKE_HELPER, reply.clone()] }
+
+test "M17 a missing, dead, hung or lying text-helper gives none and leaves nothing behind" {
+    provide { std.sys.Host } {
+        let before = std.sys.Fs.list("/proc/self/fd")?.len()
+        let magic = "0x42545352"
+        let cases: Vec<Vec<str>> = [["/nonexistent/bleed", "text-helper"], ["false"], ["true"], ["sleep", "30"], ["sh", "-c", "kill -SEGV $$$$"], ["cat"], ["sh", "-c", "printf garbage; exec sleep 30"]]
+        for reply in ["b'\\0\\0'", "struct.pack('>5I',16,1,seq,0,0)", "struct.pack('>5I',16,$magic,seq+1,0,0)", "struct.pack('>5I',0xffffffff,$magic,seq,1,1)",
+            "struct.pack('>5I',20,$magic,seq,9,24)+b'1234'", "struct.pack('>5I',16+4*24*200,$magic,seq,200,24)+bytes(4*24*200)",
+            "struct.pack('>5I',16+4*24,$magic,seq,1,24)+bytes(4*24+1)", "struct.pack('>5I',16+4*24,$magic,seq,1,24)+bytes(9)"] { cases.push(lying_helper(reply)) }
+        for argv in cases {
+            let client = TextShaperClient.with_command(argv)
+            defer TextShaperClient.close(move client)
+            client.timeout_ns = 250_000_000
+            let got = client.shape("日本語", 24, SHAPE_FG, 100)
+            assert got.is_none() && client.child.is_empty()
+            // It rests: neither this title nor another starts a process at once.
+            let start = std.sys.Clock.now()
+            for title in ["日本語", "別の題", "日本語"] { assert client.shape(title, 24, SHAPE_FG, 100).is_none() && client.child.is_empty() }
+            assert std.sys.Clock.now() - start < 100_000_000
+            // What the caller does then.
+            let glyphs: Vec<HudGlyphQuad> = []
+            assert push_msdf_text(mut glyphs, "日本語", 0, 0, 24, SHAPE_FG, 1) > 0 && glyphs.len() == 3
+        }
+        // An honest one, to know that the liars failed for their lies.
+        for (reply, some) in [("struct.pack('>5I',16+4*24,$magic,seq,1,24)+bytes([9])*(4*24)", true), ("struct.pack('>5I',16,$magic,seq,0,0)", false)] {
+            let client = TextShaperClient.with_command(lying_helper(reply))
+            defer TextShaperClient.close(move client)
+            client.timeout_ns = 5_000_000_000
+            assert client.shape("日本語", 24, SHAPE_FG, 100).is_some() == some && client.child.len() == 1
+        }
+        assert std.sys.Fs.list("/proc/self/fd")?.len() == before
+    }
+}
+
+priv fn font_path(family: str) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let command = std.sys.argv_command(["fc-match", "-f", "%{file}", family.clone()])
+    command.stdout = .Capture
+    std.sys.Process.run(command)?.stdout.clone()
+}
+
+test "M17 fonts named by the environment: Type 2 CFF ideographs and Naskh joining" {
+    provide { std.sys.Host } {
+        let (unifont, naskh) = (font_path("Unifont:fontformat=CFF")?, font_path("Noto Naskh Arabic")?)
+        assert unifont.ends_with(".otf") && naskh.contains("Naskh")
+        let env = std.sys.EnvMap.from_in(.Exact, [("BLEED_FONT_CJK", unifont), ("BLEED_FONT_ARABIC", naskh)])?
+        let usual = [shape_text_direct(text, 32, SHAPE_FG, 600) for text in ["日本語한글かな", "سلم"]]
+        provide { std.sys.Env.Fixed(env) } {
+            let .Some(pixel) = shape_text_direct("日本語한글かな", 32, SHAPE_FG, 600) else { fail NotFound {} }
+            let .Some(hand) = shape_text_direct("سلم", 32, SHAPE_FG, 600) else { fail NotFound {} }
+            assert inked(pixel) > 600 && pieces(hand) == 1
+            let (.Some(a), .Some(b)) = (usual[0].clone(), usual[1].clone()) else { fail NotFound {} }
+            assert a.rgba != pixel.rgba && b.rgba != hand.rgba
+        }
+        assert shape_text_direct("日", 32, SHAPE_FG, 0).is_none()
+        for (value, argv) in [("/opt/bleed  text-helper ", ["/opt/bleed", "text-helper"].to_vec()), (" ", ["/proc/self/exe", "text-helper"].to_vec())] {
+            let env = std.sys.EnvMap.from_in(.Exact, [("BLEED_TEXT_HELPER", value.clone())])?
+            provide { std.sys.Env.Fixed(env) } {
+                let client = TextShaperClient.new()
+                defer TextShaperClient.close(move client)
+                assert client.argv == argv && client.child.is_empty()
+            }
+        }
+    }
+}
+
+/// Every glyph of a few characters, from a font that may be nonsense.
+priv fn poke_font(move data: Vec<u8>, index: u32) -> u64 {
+    let .Some(face) = font_open(move data, index) else { return 0 }
+    let seen: u64 = 0
+    for cp in [0x41u32, 0x17c, 0x5d0, 0x627, 0xfe8e, 0x65e5, 0x9f8d, 0xd55c, 0x1f525] {
+        let gid = font_glyph(face, cp)
+        if gid == 0 { continue }
+        let _ = font_advance(face, gid)
+        let _ = font_ligature(face, [gid, gid + 1])
+        if font_png(face, gid, 32) is .Some(_) { seen += 1 }
+        if !font_outline(face, gid).is_empty() { seen += 1 }
+    }
+    seen
+}
+
+test "M17 cut and scrambled fonts are refused or drawn wrong, never a fault" {
+    provide { std.sys.Host } {
+        for (family, least) in [("DejaVu Sans", 4u64), ("Unifont:fontformat=CFF", 6), ("Noto Color Emoji", 1), ("Noto Sans CJK JP", 4)] {
+            let whole = std.sys.Fs.read(font_path(family)?)?
+            assert poke_font(whole.clone(), 0) >= least
+            assert poke_font([], 0) == 0 && poke_font(whole.clone(), 99) == if whole[0] == 't' { 0 } else { poke_font(whole.clone(), 0) }
+            let noise: u64 = 0x9e3779b97f4a7c15
+            for round in 0..24u64 {
+                let data = if round % 4 == 0 { whole.slice(0, whole.len() / 25 * (round + 1)) } else { whole.clone() }
+                // Mostly the tables near the front: directories, maps, dicts and indexes.
+                for _ in 0..400 {
+                    noise = noise ^ (noise << 13)
+                    noise = noise ^ (noise >> 7)
+                    noise = noise ^ (noise << 17)
+                    let span = if noise % 3 == 0 { data.len() } else { std.num.min(data.len(), 65536) }
+                    if span > 300 { data[300 + (noise >> 8) % (span - 300)] = (noise >> 48).to_u8() }
+                }
+                let _ = poke_font(move data, 0)
+            }
+        }
+    }
+}

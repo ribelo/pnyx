@@ -1,0 +1,349 @@
+/// App icons by the freedesktop rules: desktop entry, icon theme, pixmaps, then a letter tile.
+namespace bleed
+
+@derive(Copy, Eq, Show)
+pub enum IconSource { Svg, Raster, Monogram }
+
+/// Straight-alpha RGBA8, square, the picture centered in it.
+pub struct IconBitmap {
+    pub width: u32
+    pub height: u32
+    pub rgba: Vec<u8>
+    pub source: IconSource
+}
+
+pub const ICON_MAX_PX: u32 = 512
+priv const ICON_FILE_MAX: u64 = 8_388_608
+priv const ICON_PIXELS_MAX: u64 = 4_194_304
+
+/// Decode one icon file and fit it into a square. .None for a broken, oversized or blank picture.
+pub fn load_icon_from_bytes(bytes: [u8], is_svg: bool, size_px: u32) -> Option<IconBitmap> {
+    if size_px == 0 || size_px > ICON_MAX_PX || bytes.is_empty() || bytes.len() > ICON_FILE_MAX { return .None }
+    let n = size_px.to_u64()
+    let rgba: Vec<u8> = if is_svg {
+        let drawn = svg.render(bytes, n, n) ?? return .None
+        if drawn.width != n || drawn.height != n { return .None }
+        move drawn.pixels
+    } else {
+        let picture = image_fit(image.decode(bytes, image.Caps { max_pixels: ICON_PIXELS_MAX }) ?? return .None, size_px)?
+        let (w, h) = (picture.w.to_u64(), picture.h.to_u64())
+        let out = Vec.filled<u8>(4 * n * n, 0)
+        for y in 0..h {
+            let to = 4 * ((y + (n - h) / 2) * n + (n - w) / 2)
+            let row = out.slice_mut(to, to + 4 * w)
+            let _ = std.slice.copy_bytes(mut row, picture.pixels.view_of()[4 * y * w..4 * (y + 1) * w])
+        }
+        move out
+    }
+    let ink = for i in 0..n * n { if rgba[4 * i + 3] > 8 { break true } } else { false }
+    if ink { .Some(IconBitmap { width: size_px, height: size_px, rgba: move rgba, source: if is_svg { .Svg } else { .Raster } }) } else { .None }
+}
+
+priv fn upper_scalar(c: u32) -> u32 {
+    if (c >= 'a' && c <= 'z') || (c >= 0xe0 && c <= 0xfe && c != 0xf7) { return c - 32 }
+    let odd = (c >= 0x100 && c <= 0x137) || (c >= 0x14a && c <= 0x177)
+    let even = (c >= 0x139 && c <= 0x148) || (c >= 0x179 && c <= 0x17e)
+    if (odd && c % 2 == 1) || (even && c % 2 == 0) { c - 1 } else { c }
+}
+
+/// First letter or digit of the name, for "org.gnome.Nautilus" of its last part.
+priv fn monogram_letter(app_id: str) -> u32 {
+    let parts = app_id.split(".")
+    let name: view str = if parts.len() > 2 && !parts[parts.len() - 1].is_empty() { parts[parts.len() - 1] } else { app_id }
+    for c: u32 in name.chars() {
+        let up = upper_scalar(c)
+        if ((up >= '0' && up <= '9') || (up >= 'A' && up <= 'Z') || (up >= 0xc0 && up < 0x180)) && msdf_glyph_index(up).is_some() { return up }
+    }
+    '?'
+}
+
+/// A quiet dark tile with the first letter of the app, drawn from the outlines of the atlas.
+pub fn monogram_icon(app_id: str, size_px: u32) -> IconBitmap {
+    let px = std.num.clamp(size_px, 1, ICON_MAX_PX)
+    let n = px.to_f64()
+    let side = px.to_u64()
+    // The clamped size is far below the canvas limit.
+    let canvas = svg.canvas_try_new(side, side) ?? svg.Canvas { width: side, height: side, pixels: Vec.filled<u8>(4 * side * side, 0) }
+    let scratch = svg.raster_scratch_new(side, side)
+    let path = svg.path_buf_new(64)
+    let line = (n / 48.0).max(1.0)
+    for (inset, color) in [(0.0f64, svg.rgba(0x3a, 0x42, 0x4d, 255)), (line, svg.rgba(0x24, 0x2a, 0x32, 255))] {
+        let radius = n * 0.22 - inset
+        svg.build_rect_path(mut path, inset, inset, n - 2.0 * inset, n - 2.0 * inset, radius, radius)
+        svg.raster_fill_solid(mut canvas, path, svg.tf_identity(), .NonZero, svg.pack_premul_rgba(color), mut scratch)
+    }
+    path.clear()
+    let last = MsPoint { x: -1.0, y: -1.0 }
+    for e in ms_edges(msdf_glyph_or_fallback(monogram_letter(app_id)).to_u64()) {
+        if e.a.x != last.x || e.a.y != last.y { path.move_to(e.a.x.to_f64(), e.a.y.to_f64()) }
+        // The edge is a + t*(b + t*c).
+        last = MsPoint { x: e.a.x + e.b.x + e.c.x, y: e.a.y + e.b.y + e.c.y }
+        path.quad_to((e.a.x + e.b.x * 0.5).to_f64(), (e.a.y + e.b.y * 0.5).to_f64(), last.x.to_f64(), last.y.to_f64())
+    }
+    let ink = svg.path_bbox(path)
+    let k = n / 35.0
+    let center = svg.Transform { a: k, b: 0.0, c: 0.0, d: k, e: n * 0.5 - (ink.min_x + ink.max_x) * 0.5 * k, f: n * 0.5 - (ink.min_y + ink.max_y) * 0.5 * k }
+    svg.raster_fill_solid(mut canvas, path, center, .NonZero, svg.pack_premul_rgba(svg.rgba(0xc6, 0xcd, 0xd6, 255)), mut scratch)
+    let drawn = svg.canvas_into_surface(move canvas)
+    IconBitmap { width: px, height: px, rgba: move drawn.pixels, source: .Monogram }
+}
+
+priv struct IconDir {
+    priv path: str
+    /// Pixels, with the scale of the directory.
+    priv size: u32
+    priv scalable: bool
+}
+
+priv struct IconTheme {
+    /// Directories that hold this theme, in the order of precedence.
+    priv roots: Vec<str> = []
+    priv dirs: Vec<IconDir> = []
+    priv parents: Vec<str> = []
+}
+
+@derive(Eq, Hash)
+priv struct IconKey {
+    priv app_id: str
+    priv size: u32
+}
+
+/// Finds and keeps icons, the least recently used leave first.
+pub struct IconLoader {
+    /// Searched before the theme that GTK is set to.
+    pub theme: str = ""
+    pub max_entries: u64 = 64
+    priv cache: std.OrderedMap<IconKey, IconBitmap> = std.OrderedMap.new()
+    priv data_dirs: Vec<str> = []
+    priv themes: Map<str, IconTheme> = Map.new()
+    /// StartupWMClass in lower case, with its icon. Read at the first app without an entry of its name.
+    priv classes: Option<Map<str, str>> = .None
+}
+
+pub fn IconLoader.new() -> IconLoader { IconLoader {} }
+
+priv fn push_new(mut list: Vec<str>, s: str) { if !s.is_empty() && !list.contains(s) { list.push(s.clone()) } }
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.of_str(s)
+    for b in mut out { if b >= 'A' && b <= 'Z' { b += 32 } }
+    std.text.from_utf8(out) ?? s.clone()
+}
+
+/// XDG data directories, then those of a NixOS and of an FHS system, which a compositor started by
+/// a bare systemd unit may not be told of.
+priv fn icon_data_dirs() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    let home = std.sys.Env.var("HOME") ?? ""
+    push_new(mut out, std.sys.Env.var("XDG_DATA_HOME") ?? "$home/.local/share")
+    for dir in (std.sys.Env.var("XDG_DATA_DIRS") ?? "/usr/local/share").split(":") { push_new(mut out, dir) }
+    if std.sys.Env.var("USER") is .Some(user) { push_new(mut out, "/etc/profiles/per-user/$user/share") }
+    push_new(mut out, "/run/current-system/sw/share")
+    push_new(mut out, "/usr/share")
+    move out
+}
+
+/// Value of a key in one group of a key file.
+priv fn key_value(text: str, group: str, key: str) -> Option<str> {
+    let inside = false
+    for line in text.lines() {
+        if line.starts_with("[") { inside = line.trim() == group; continue }
+        let at = line.find("=") ?? continue
+        if inside && line[..at].trim() == key { return .Some(line[at + 1..].trim().clone()) }
+    }
+    .None
+}
+
+/// The directories for application icons and the parents of an index.theme.
+priv fn parse_icon_theme(text: str) -> IconTheme {
+    let out = IconTheme {}
+    for parent in (key_value(text, "[Icon Theme]", "Inherits") ?? "").split(",") { push_new(mut out.parents, parent.trim()) }
+    let (name, context, kind) = ("", "", "")
+    let (size, scale) = (0u32, 1u32)
+    // The empty group at the end closes the last one.
+    for line in "$text\n[]".lines() {
+        if line.starts_with("[") {
+            if size > 0 && (context == "Applications" || (context.is_empty() && name.contains("apps"))) {
+                out.dirs.push(IconDir { path: name.clone(), size: size.saturating_mul(scale), scalable: kind == "Scalable" })
+            }
+            name = line.trim().replace("[", "").replace("]", "")
+            context = ""
+            kind = ""
+            size = 0
+            scale = 1
+            continue
+        }
+        let at = line.find("=") ?? continue
+        let value = line[at + 1..].trim()
+        match line[..at].trim() {
+            "Context" => { context = value.clone() }
+            "Type" => { kind = value.clone() }
+            "Size" => { size = std.num.min(std.num.parse_u64(value) ?? 0, 4096).to_u32() }
+            "Scale" => { scale = std.num.clamp(std.num.parse_u64(value) ?? 1, 1, 8).to_u32() }
+            _ => {}
+        }
+    }
+    move out
+}
+
+/// Regular files only: a FIFO or a device named by Icon= would block or never end.
+priv fn read_icon_file(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? return .None
+    if !(stat.kind is .File) || stat.len > ICON_FILE_MAX { return .None }
+    (try std.sys.Fs.read(path)).ok()
+}
+
+priv fn load_icon_file(path: str, size: u32) -> Option<IconBitmap> needs { std.sys.Fs } {
+    load_icon_from_bytes(read_icon_file(path)?, path.ends_with(".svg"), size)
+}
+
+/// Paint pkg/svg leaves out, which shows as black or missing parts. Shadow filters it leaves out too,
+/// but nobody misses them.
+priv fn drawing_is_partial(bytes: [u8]) -> bool {
+    for feature in ["<radialGradient", "<pattern", "<mask", "<image", "<style"] { if std.bytes.find(bytes, 0, bytes.len(), feature) < bytes.len() { return true } }
+    false
+}
+
+/// Lower is better: a scalable drawing, a drawing made for about this size, a larger picture, a
+/// smaller one.
+priv fn icon_rank(dir: IconDir, drawing: bool, want: u32) -> u32 {
+    let far = if dir.size > want { dir.size - want } else { want - dir.size }
+    if drawing { if dir.scalable { 0 } else { 10_000 + far } }
+    else if dir.size >= want { 100_000 + far }
+    else { 200_000 + far }
+}
+
+/// Reads and remembers a theme. Unknown ones have no roots.
+priv fn IconLoader.know_theme(mut loader: IconLoader, name: str) needs { std.sys.Fs, std.sys.Env } {
+    if loader.themes.contains(name) { return }
+    let theme = IconTheme {}
+    let bases = [std.path.join(dir, "icons") for dir in loader.data_dirs]
+    push_new(mut bases, std.path.join(std.sys.Env.var("HOME") ?? "", ".icons"))
+    if !name.contains("/") && !name.is_empty() {
+        for base in bases {
+            let root = std.path.join(base, name)
+            if !(std.sys.Fs.exists(root) ?? false) { continue }
+            theme.roots.push(root.clone())
+            if theme.dirs.is_empty() {
+                let index = parse_icon_theme(std.sys.Fs.read_text("$root/index.theme") ?? "")
+                theme.dirs = move index.dirs
+                theme.parents = move index.parents
+            }
+        }
+    }
+    if theme.dirs.is_empty() && !theme.roots.is_empty() {
+        theme.dirs.push(IconDir { path: "scalable/apps", size: 128, scalable: true })
+        for size in [16u32, 24, 32, 48, 64, 96, 128, 256, 512] { theme.dirs.push(IconDir { path: "${size}x$size/apps", size, scalable: false }) }
+    }
+    loader.themes.insert(name.clone(), theme)
+}
+
+/// The set theme, its ancestors, and the two every system may count on.
+priv fn IconLoader.theme_chain(mut loader: IconLoader) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let config = std.sys.Env.var("XDG_CONFIG_HOME") ?? "$home/.config"
+    let chain: Vec<str> = []
+    push_new(mut chain, loader.theme)
+    for version in ["gtk-4.0", "gtk-3.0"] {
+        push_new(mut chain, key_value(std.sys.Fs.read_text("$config/$version/settings.ini") ?? "", "[Settings]", "gtk-icon-theme-name") ?? "")
+    }
+    let i: u64 = 0
+    while i < chain.len() && i < 16 {
+        let name = chain[i].clone()
+        loader.know_theme(name)
+        let parents: Vec<str> = if loader.themes.get_view(name) is .Some(theme) { theme.parents.clone() } else { [] }
+        for parent in parents { if parent != "hicolor" { push_new(mut chain, parent) } }
+        i += 1
+    }
+    for name in ["Adwaita", "hicolor"] { loader.know_theme(name); push_new(mut chain, name) }
+    move chain
+}
+
+priv fn IconLoader.from_theme(loader: IconLoader, theme: str, name: str, size: u32) -> Option<IconBitmap> needs { std.sys.Fs } {
+    let .Some(found) = loader.themes.get_view(theme) else { return .None }
+    let tries: Vec<(u32, u64, bool)> = []
+    for i in 0..found.dirs.len() { for drawing in [true, false] { tries.push((icon_rank(found.dirs[i], drawing, size), i, drawing)) } }
+    tries.sort_by({ a, b => a.0.cmp(b.0) })
+    let broken: u64 = 0
+    // A drawing that loses paint, kept in case the theme has no picture of it.
+    let partial: Option<IconBitmap> = .None
+    for (_, i, drawing) in tries {
+        if drawing && partial.is_some() { continue }
+        for root in found.roots {
+            let dir = found.dirs[i].path
+            let path = if drawing { "$root/$dir/$name.svg" } else { "$root/$dir/$name.png" }
+            if !(std.sys.Fs.exists(path) ?? false) { continue }
+            let bytes = read_icon_file(path) ?? continue
+            if load_icon_from_bytes(bytes, drawing, size) is .Some(icon) {
+                if !drawing || !drawing_is_partial(bytes) { return .Some(icon) }
+                partial = .Some(icon)
+                break
+            }
+            broken += 1
+            if broken == 4 { return partial }
+        }
+    }
+    partial
+}
+
+/// Icon= of the entry named after the app, or of the one that claims its window class.
+priv fn IconLoader.entry_icon(mut loader: IconLoader, app_id: str) -> Option<str> needs { std.sys.Fs } {
+    let lower = ascii_lower(app_id)
+    for name in [app_id.clone(), lower.clone()] {
+        for dir in loader.data_dirs {
+            if key_value(std.sys.Fs.read_text("$dir/applications/$name.desktop") ?? "", "[Desktop Entry]", "Icon") is .Some(icon) { return .Some(icon) }
+        }
+    }
+    if loader.classes is .None {
+        let classes: Map<str, str> = Map.new()
+        for dir in loader.data_dirs {
+            for entry in (std.sys.Fs.list("$dir/applications") ?? []) {
+                let name = entry.name
+                if !name.ends_with(".desktop") || classes.len() >= 4096 { continue }
+                let text = std.sys.Fs.read_text("$dir/applications/$name") ?? continue
+                let class = ascii_lower(key_value(text, "[Desktop Entry]", "StartupWMClass") ?? "")
+                if class.is_empty() || classes.contains(class) { continue }
+                if key_value(text, "[Desktop Entry]", "Icon") is .Some(icon) { classes.insert(class, icon) }
+            }
+        }
+        loader.classes = .Some(classes)
+    }
+    let .Some(classes) = loader.classes else { return .None }
+    classes.get_cloned(lower)
+}
+
+priv fn IconLoader.search(mut loader: IconLoader, app_id: str, size: u32) -> Option<IconBitmap> needs { std.sys.Env, std.sys.Fs } {
+    // The client chose this name. It is never a path.
+    if app_id.is_empty() || app_id.len() > 255 || app_id.contains("/") || app_id.contains("\0") { return .None }
+    if loader.data_dirs.is_empty() { loader.data_dirs = icon_data_dirs() }
+    let names: Vec<str> = []
+    if loader.entry_icon(app_id) is .Some(icon) {
+        if icon.starts_with("/") { if load_icon_file(icon, size) is .Some(found) { return .Some(found) } }
+        else if !icon.contains("/") {
+            let plain = icon.len() - if icon.ends_with(".png") || icon.ends_with(".svg") || icon.ends_with(".xpm") { 4 } else { 0 }
+            push_new(mut names, icon[..plain].clone())
+        }
+    }
+    push_new(mut names, app_id)
+    push_new(mut names, ascii_lower(app_id))
+    let chain = loader.theme_chain()
+    for name in names {
+        for theme in chain { if loader.from_theme(theme, name, size) is .Some(icon) { return .Some(icon) } }
+        for dir in loader.data_dirs {
+            for kind in ["svg", "png"] { if load_icon_file("$dir/pixmaps/$name.$kind", size) is .Some(icon) { return .Some(icon) } }
+        }
+    }
+    .None
+}
+
+/// The icon of an app in the asked size, always something to draw. The first call for an app reads
+/// the disk, the next ones do not.
+pub fn IconLoader.load_icon(mut loader: IconLoader, app_id: str, size_px: u32) -> IconBitmap needs { std.sys.Env, std.sys.Fs } {
+    let size = std.num.clamp(size_px, 1, ICON_MAX_PX)
+    let key = IconKey { app_id: app_id.clone(), size }
+    let icon = if loader.cache.remove(key) is .Some(kept) { kept } else { loader.search(app_id, size) ?? monogram_icon(app_id, size) }
+    if loader.max_entries == 0 { return icon }
+    while loader.cache.len() >= loader.max_entries { let _ = loader.cache.remove(loader.cache.key_at(0) ?? break) }
+    loader.cache.insert(key, icon.clone())
+    icon
+}

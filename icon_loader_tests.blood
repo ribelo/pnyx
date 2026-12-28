@@ -1,0 +1,168 @@
+namespace bleed
+
+priv const RED_SVG: str = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10'><rect width='10' height='10' fill='#f00'/></svg>"
+
+/// One color, w by h.
+priv fn flat_png(w: u32, h: u32, rgba: u32) -> Vec<u8> fails { image.Error } {
+    let pixels = std.bytes.Bytes.new()
+    for _ in 0..w * h { pixels.push_u32_be(rgba) }
+    image.png_encode(image.Image { w, h, pixels: std.bytes.Bytes.into_vec(move pixels) })?
+}
+
+priv fn icon_pixel(icon: IconBitmap, x: u64, y: u64) -> Vec<u8> {
+    let at = 4 * (y * icon.width.to_u64() + x)
+    icon.rgba.slice(at, at + 4)
+}
+
+test "M17 icon bytes: drawings and pictures fit the square, broken ones are none" {
+    let .Some(red) = load_icon_from_bytes(RED_SVG, true, 48) else { fail NotFound {} }
+    assert red.source == .Svg && red.width == 48 && red.height == 48 && red.rgba.len() == 4 * 48 * 48
+    assert icon_pixel(red, 24, 24) == [255, 0, 0, 255] && icon_pixel(red, 0, 47) == [255, 0, 0, 255]
+    // Twice as wide as high: full width, centered, clear above and below. The same when enlarged.
+    for (w, h) in [(128u32, 64u32), (16, 8)] {
+        let .Some(wide) = load_icon_from_bytes(flat_png(w, h, 0x204060ff)?, false, 32) else { fail NotFound {} }
+        assert wide.source == .Raster && wide.rgba.len() == 4 * 32 * 32
+        assert icon_pixel(wide, 0, 16) == [0x20, 0x40, 0x60, 255] && icon_pixel(wide, 31, 8) == [0x20, 0x40, 0x60, 255] && icon_pixel(wide, 16, 23) == [0x20, 0x40, 0x60, 255]
+        assert icon_pixel(wide, 16, 7)[3] == 0 && icon_pixel(wide, 16, 24)[3] == 0
+    }
+    // Halves meet in the middle: the resize keeps places.
+    let halves = std.bytes.Bytes.new()
+    for i in 0..64u32 * 64 { halves.push_u32_be(if i % 64 < 32 { 0xff0000ff } else { 0x0000ffff }) }
+    let .Some(two) = load_icon_from_bytes(image.png_encode(image.Image { w: 64, h: 64, pixels: std.bytes.Bytes.into_vec(move halves) })?, false, 16) else { fail NotFound {} }
+    assert icon_pixel(two, 2, 8) == [255, 0, 0, 255] && icon_pixel(two, 13, 8) == [0, 0, 255, 255]
+
+    let png = flat_png(64, 64, 0xffffffff)?
+    assert load_icon_from_bytes(png, false, 0).is_none() && load_icon_from_bytes(png, false, ICON_MAX_PX + 1).is_none()
+    assert load_icon_from_bytes(png, true, 32).is_none() && load_icon_from_bytes(RED_SVG, false, 32).is_none()
+    assert load_icon_from_bytes([], true, 32).is_none() && load_icon_from_bytes(png[..60], false, 32).is_none()
+    assert load_icon_from_bytes(flat_png(8, 8, 0xffffff00)?, false, 32).is_none()
+    for text in ["<svg", "<svg/>", "no markup", "<html><body/></html>"] { assert load_icon_from_bytes(text, true, 32).is_none() }
+    // The header alone asks for 400 million pixels.
+    let huge = png.clone()
+    for i in 16..24u64 { huge[i] = if i % 4 == 2 { 78 } else { 0 } }
+    assert load_icon_from_bytes(huge, false, 32).is_none()
+
+    let noise: u64 = 0x9e3779b97f4a7c15
+    let drawing = std.bytes.of_str(RED_SVG)
+    for round in 0..400u64 {
+        let data = if round % 2 == 0 { png.clone() } else { drawing.clone() }
+        for _ in 0..1 + round % 5 {
+            noise = noise ^ (noise << 13)
+            noise = noise ^ (noise >> 7)
+            noise = noise ^ (noise << 17)
+            data[(noise >> 8) % data.len()] = (noise >> 48).to_u8()
+        }
+        if load_icon_from_bytes(data, round % 2 == 1, 24) is .Some(icon) { assert icon.rgba.len() == 4 * 24 * 24 }
+    }
+}
+
+test "M17 the letter tile is quiet, round and shows the right letter" {
+    for (app, letter) in [("firefox", 70u32), ("org.gnome.Nautilus", 'N'), ("żaba", 0x17b), ("łódź", 0x141), ("7zip", '7'), ("--x", 'X'), ("", '?'), ("日本", '?'), ("com.x", 'C')] { assert monogram_letter(app) == letter }
+    let icon = monogram_icon("firefox", 64)
+    assert icon.source == .Monogram && icon.width == 64 && icon.rgba.len() == 4 * 64 * 64
+    assert icon_pixel(icon, 0, 0)[3] == 0 && icon_pixel(icon, 32, 0) == [0x3a, 0x42, 0x4d, 255] && icon_pixel(icon, 32, 4) == [0x24, 0x2a, 0x32, 255]
+    let (ink, most) = (0u64, 0u8)
+    for i in 0..64u64 * 64 {
+        let (red, green, blue) = (icon.rgba[4 * i], icon.rgba[4 * i + 1], icon.rgba[4 * i + 2])
+        most = std.num.max(most, std.num.max(red, std.num.max(green, blue)) - std.num.min(red, std.num.min(green, blue)))
+        if red > 0x90 { ink += 1 }
+    }
+    assert ink > 150 && ink < 900 && most < 32
+    assert monogram_icon("gimp", 64).rgba != icon.rgba && monogram_icon("foot", 64).rgba == icon.rgba
+    for size in [0u32, 1, 2, 7, 16, 9999] { let b = monogram_icon("a", size); assert b.width == std.num.clamp(size, 1, ICON_MAX_PX) && b.rgba.len() == 4 * b.width.to_u64() * b.width.to_u64() }
+}
+
+/// Which of the flat colors stands in the middle.
+priv fn icon_color(icon: IconBitmap) -> u32 {
+    let p = icon_pixel(icon, icon.width.to_u64() / 2, icon.height.to_u64() / 2)
+    std.bytes.load_u32_be(p, 0) >> 8
+}
+
+priv fn put_icon(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError, NotFound } {
+    std.sys.Fs.make_dir_all(std.path.parent(path)?)?
+    std.sys.Fs.write(path, bytes)?
+}
+
+test "M17 icons are found by entry, class, theme and size, and the cache is bounded" {
+    provide { std.sys.Host } {
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let (data, user) = ("$dir/data", "$dir/user")
+        let before = std.sys.Fs.list("/proc/self/fd")?.len()
+        for (name, body) in [
+            ("org.test.Drawn", "Icon=drawn"), ("sized", "Icon = sized.png"), ("broken", "Icon=broken"), ("other", "StartupWMClass=Odd Class\nIcon=drawn")
+            ("absolute", "Icon=$dir/away.png"), ("fifo", "Icon=$dir/pipe"), ("climber", "Icon=../../away"), ("pix", "Icon=pix"), ("mine", "Icon=mine")
+        ] { put_icon("$data/applications/$name.desktop", std.bytes.of_str("[Desktop Action x]\nIcon=wrong\n[Desktop Entry]\nName=x\n$body\n"))? }
+        let _ = std.sys.Process.run(std.sys.argv_command(["mkfifo", "$dir/pipe"]))?
+        let icons = "$data/icons/hicolor"
+        put_icon("$icons/scalable/apps/drawn.svg", std.bytes.of_str(RED_SVG))?
+        put_icon("$icons/48x48/apps/drawn.png", flat_png(48, 48, 0x000001ff)?)?
+        for size in [32u32, 48, 128] { put_icon("$icons/${size}x$size/apps/sized.png", flat_png(size, size, (size << 8) | 255)?)? }
+        // What pkg/svg cannot paint gives way to a picture, and is still better than a letter.
+        for name in ["striped", "alone"] { put_icon("$icons/scalable/apps/$name.svg", std.bytes.of_str(RED_SVG.replace("<rect", "<pattern id='p'/><rect")))? }
+        put_icon("$icons/32x32/apps/striped.png", flat_png(32, 32, 0x000005ff)?)?
+        put_icon("$icons/scalable/apps/broken.svg", std.bytes.of_str("<svg><rect"))?
+        put_icon("$icons/48x48/apps/broken.png", b"\x89PNG not")?
+        put_icon("$dir/away.png", flat_png(9, 9, 0x070707ff)?)?
+        put_icon("$data/pixmaps/pix.png", flat_png(9, 9, 0x080808ff)?)?
+        // A theme with an index: only its own directories count, and it inherits.
+        put_icon("$data/icons/Dusk/index.theme", std.bytes.of_str("[Icon Theme]\nName=Dusk\nInherits=Dawn,hicolor\n[apps/48]\nContext=Applications\nSize=48\nType=Fixed\n[places/48]\nContext=Places\nSize=48\n"))?
+        put_icon("$data/icons/Dusk/places/48/mine.png", flat_png(48, 48, 0x000002ff)?)?
+        put_icon("$data/icons/Dawn/48x48/apps/mine.png", flat_png(48, 48, 0x000003ff)?)?
+        put_icon("$user/icons/Dusk/apps/48/drawn.png", flat_png(48, 48, 0x000004ff)?)?
+        put_icon("$dir/config/gtk-3.0/settings.ini", std.bytes.of_str("[Settings]\ngtk-icon-theme-name=Dusk\n"))?
+
+        let plain = std.sys.EnvMap.from_in(.Exact, [("HOME", "$dir/none"), ("XDG_DATA_HOME", user.clone()), ("XDG_DATA_DIRS", data.clone())])?
+        provide { std.sys.Env.Fixed(plain) } {
+            let loader = IconLoader.new()
+            for (app, source, color) in [
+                ("org.test.Drawn", IconSource.Svg, 0xff0000u32), ("ORG.test.drawn", .Monogram, 0), ("odd class", .Svg, 0xff0000), ("drawn", .Svg, 0xff0000), ("Drawn", .Svg, 0xff0000), ("striped", .Raster, 5), ("alone", .Svg, 0xff0000)
+                ("absolute", .Raster, 0x070707), ("pix", .Raster, 0x080808), ("broken", .Monogram, 0), ("fifo", .Monogram, 0), ("climber", .Monogram, 0)
+                ("../../away", .Monogram, 0), ("$dir/away", .Monogram, 0), ("unknown", .Monogram, 0), ("", .Monogram, 0)
+            ] {
+                let icon = loader.load_icon(app, 48)
+                assert icon.source == source && icon.width == 48 && (source == .Monogram || icon_color(icon) == color)
+            }
+            // The picture of this size, else the next larger one, else the largest.
+            for (size, made) in [(48u32, 48u32), (32, 32), (33, 48), (64, 128), (256, 128)] { assert icon_color(loader.load_icon("sized", size)) == made }
+        }
+        let themed = std.sys.EnvMap.from_in(.Exact, [("HOME", "$dir/none"), ("XDG_DATA_HOME", user.clone()), ("XDG_DATA_DIRS", data.clone()), ("XDG_CONFIG_HOME", "$dir/config")])?
+        provide { std.sys.Env.Fixed(themed) } {
+            let loader = IconLoader.new()
+            assert icon_color(loader.load_icon("drawn", 48)) == 4 && icon_color(loader.load_icon("mine", 48)) == 3
+            let set = IconLoader { theme: "Dawn", ..IconLoader.new() }
+            assert icon_color(set.load_icon("mine", 48)) == 3 && set.load_icon("mine", 0).width == 1
+
+            // Three stay. What was used last stays longest, also after its file is gone.
+            let small = IconLoader { max_entries: 3, ..IconLoader.new() }
+            for app in ["mine", "pix", "drawn", "mine", "sized"] { let _ = small.load_icon(app, 48) }
+            assert small.cache.len() == 3
+            for path in ["$data/icons/Dawn/48x48/apps/mine.png", "$data/pixmaps/pix.png"] { std.sys.Fs.remove(path)? }
+            assert small.load_icon("mine", 48).source == .Raster && small.load_icon("pix", 48).source == .Monogram && small.cache.len() == 3
+        }
+        assert std.sys.Fs.list("/proc/self/fd")?.len() == before
+    }
+}
+
+test "M17 icons of this system decode" {
+    provide { std.sys.Host } {
+        let loader = IconLoader.new()
+        let start = std.sys.Clock.now()
+        let (drawings, pictures) = (0u64, 0u64)
+        for app in ["foot", "Alacritty", "btop", "firefox", "google-chrome", "mpv", "org.remmina.Remmina", "steam", "discord", "org.gnome.Nautilus"] {
+            let icon = loader.load_icon(app, 64)
+            std.sys.Stdio.eprintln("$app: ${icon.source}")
+            match icon.source { .Svg => { drawings += 1 }, .Raster => { pictures += 1 }, .Monogram => {} }
+        }
+        let us = (std.sys.Clock.now() - start) / 1000
+        std.sys.Stdio.eprintln("ten icons in $us us")
+        assert drawings >= 1 && drawings + pictures >= 6
+        let gears = "/etc/profiles/per-user/ribelo/share/icons/hicolor_apps_scalable_transmission.svg"
+        if std.sys.Fs.exists(gears)? {
+            let .Some(icon) = load_icon_from_bytes(std.sys.Fs.read(gears)?, true, 128) else { fail NotFound {} }
+            let solid: u64 = 0
+            for i in 0..128u64 * 128 { if icon.rgba[4 * i + 3] > 200 { solid += 1 } }
+            assert icon.source == .Svg && solid > 4000
+        }
+    }
+}
