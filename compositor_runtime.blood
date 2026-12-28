@@ -17,6 +17,8 @@ pub struct RuntimeConfig {
     pub prefer_software: bool = false
     pub config_path: Option<str> = .None
     pub max_frames: Option<u64> = .None
+    /// Screenshots are saved here too, not only copied.
+    pub screenshot_dir: Option<str> = .None
 }
 
 priv const DESKTOP: OutputId = OutputId { raw: 1 }
@@ -76,6 +78,9 @@ priv struct LiveWindow {
     priv return_focus: Option<WinId> = .None
     /// The size its client chose when it opened, for a dialog to float at.
     priv natural: WindowSize = WindowSize {}
+    /// The app ID and the title that Alt-Tab is ready for.
+    priv warm_app: str = ""
+    priv warm_title: str = ""
     /// The output its client and the taskbars were last told it is on.
     priv told_output: Option<OutputId> = .None
 }
@@ -225,6 +230,26 @@ pub linear struct BleedRuntime {
     priv late_dialogs: Vec<WinId> = []
     /// Whose client gets the rest of the touchpad gesture that is going on.
     priv gesture: Option<bwl.SurfaceId> = .None
+    /// The overlays, with the order the windows were used in and those that hang.
+    priv hud_state: HudState = HudState {}
+    /// What the last frames have to click on, local to each output.
+    priv hud_hits: Vec<HudHit> = []
+    priv hud_textures: Vec<HudTexture> = []
+    priv hud_next: u64 = 0
+    /// Counts the refreshes of Alt-Tab, to tell which textures it still uses.
+    priv hud_pass: u64 = 0
+    priv hud_thumbs: Vec<HudThumb> = []
+    priv hud_shots: Vec<HudShot> = []
+    priv hud_captures: Vec<HudCapture> = []
+    priv hud_shot_id: u64 = 0
+    priv hud_sample: Option<HudSample> = .None
+    priv icon_loader: IconLoader = IconLoader.new()
+    priv text_shaper: TextShaperClient
+    /// None until the first screenshot, and never more than one.
+    priv screenshot_worker: Vec<ScreenshotWorker>
+    priv screenshot_dir: Option<str> = .None
+    /// The Human confirmed the end of the session.
+    priv exit_requested: bool = false
     priv dirty: bool = true
     priv blocked_hosts: Vec<OutputId> = []
     priv pending_hosts: Vec<OutputId> = []
@@ -414,6 +439,7 @@ priv fn reflow(mut r: BleedRuntime, batch_ms: Option<u32> = .None) needs { bwl.S
         flush_router(mut r)
         r.keys.focus_changed(focused)
         r.focus = focused
+        if focused is .Some(id) { r.hud_state.mru.touch(id) }
         r.on_demand_layer = .None
         focus_keyboard(mut r)
         let win_id = focused.map { move id => id.raw }
@@ -638,6 +664,7 @@ priv fn BleedRuntime.unmap_surface(mut r: BleedRuntime, surface: bwl.SurfaceId, 
     end_window_lease(mut r, id, .TargetGone)
     forget_stage_window(mut r,id)
     retire_handle(mut r.handles, id)
+    r.hud_state.forget_window(id)
     if !(r.windows.any { w => w.client == client && w.id != id }) { let _ = r.last_ping.remove(client.raw); r.c.reset_client_ping(client) }
     lifecycle_mark(mut r,world,.Unmap,id)
     r.windows.retain { w => w.id != id }
@@ -838,6 +865,7 @@ priv fn runtime_action(mut r: BleedRuntime, action: BleedAction, dry_run: bool, 
     if steps.is_empty() { fail .InvalidParams { detail: "empty chain" } }
     for step in steps {
         view_step(mut result, step)?
+        if check_hud(r, step)? { result.changed = true }
         if step is .SetOutputHdr { output_id, .. } && !(r.layout.outputs.any { o => o.connected && o.id.raw == output_id }) { fail .UnknownOutput { output_id } }
         if step is .SetOutputHdr { .. } | .SetNightLight { .. } { result.changed = true }
         if step is .Spawn { world_id, .. } {
@@ -936,6 +964,8 @@ priv fn runtime_action(mut r: BleedRuntime, action: BleedAction, dry_run: bool, 
                 record_event(mut r, .RouterSignal { name: name.clone(), pressed: true })
                 record_event(mut r, .RouterSignal { name: name.clone(), pressed: false })
             },
+            .ScreenshotUi | .ScreenshotOutput | .ScreenshotWindow | .AltTabNext | .AltTabPrev | .ToggleHotkeyOverlay | .OpenColorPicker |
+            .RequestExit | .KillUnresponsive { .. } => hud_action(mut r, step)?,
             _ => (),
         }
     }
@@ -958,6 +988,8 @@ priv fn evdev_name(code: u32) -> str {
         103 => return "Up", 105 => return "Left", 106 => return "Right", 108 => return "Down",
         102 => return "Home", 107 => return "End", 104 => return "Page_Up", 109 => return "Page_Down",
         111 => return "Delete", 12 => return "minus", 13 => return "equal",
+        26 => return "bracketleft", 27 => return "bracketright", 39 => return "semicolon", 40 => return "apostrophe", 41 => return "grave",
+        43 => return "backslash", 51 => return "comma", 52 => return "period", 53 => return "slash", 96 => return "KP_Enter", 99 => return "Print",
         _ => "  1234567890    QWERTYUIOP    ASDFGHJKL     ZXCVBNM",
     }
     let i = code.to_u64()
@@ -1170,6 +1202,7 @@ priv fn pointer_wheel(mut r: BleedRuntime, delta: f64, vertical: bool) -> bool
 /// over the control socket does not go through.
 priv fn human_pointer(mut r: BleedRuntime, event: bwl.ClientEvent)
     needs { bwl.SocketIo, bwl.ScmSys, std.sys.Env, std.sys.Process, BleedHw } fails { bwl.CompositorError } {
+    if hud_pointer(mut r, event) { return }
     match event {
         .PointerButton { button, pressed, .. } => if !pointer_button(mut r, button, pressed) { return },
         .PointerScroll { time_ms, dx, dy } => {
@@ -1598,6 +1631,7 @@ priv fn output_config(configs: Vec<OutputConfig>, name: str) -> OutputConfig {
 priv fn dispatch_key(mut r: BleedRuntime, key: u32, phase: KeyPhase)
     needs { BleedHw, bwl.SocketIo, bwl.ScmSys, std.sys.Env, std.sys.Process } {
     if phase == .Press { r.leases.last_human_key_ns = r.now }
+    if hud_key(mut r, evdev_name(key), phase) { return }
     if key == 1 {
         if r.agents.portal_escape { if phase == .Release { r.agents.portal_escape = false }; return }
         if phase == .Press && r.mods.bits == 0 && r.agents.portal_takeover.is_some() {
@@ -1612,6 +1646,7 @@ priv fn dispatch_key(mut r: BleedRuntime, key: u32, phase: KeyPhase)
     let before = r.focus
     let outcome = runtime_key(mut r, key, phase)
     run_outcome(mut r, outcome)
+    hud_escape(mut r)
     if r.focus != before { warp_pointer(mut r) }
     match outcome {
         .PassToClient => {
@@ -1662,10 +1697,12 @@ priv fn desktop_host_event(mut r: BleedRuntime, output_id: OutputId, event: bwl.
         .Modifiers { depressed, latched, locked, group } => {
             let mask = depressed | latched
             r.mods.bits = ((mask & 1) | ((mask & 12) >> 1) | ((mask & 64) >> 3)).to_u8()
+            hud_mods(mut r)
             seat_modifiers(mut r, bwl.ModifierState { depressed, latched, locked, group })
         }
         .KeyboardLeave => {
             r.mods.bits = 0
+            hud_keyboard_lost(mut r)
             r.host_keys.clear()
             r.keys.clear_transient()
             flush_router(mut r)
@@ -1804,6 +1841,7 @@ priv fn pump_events(mut r: BleedRuntime, mut k: KmsRuntime, mut poller: std.sys.
     sync_layer_keyboard(mut r)
     sync_rule_state(mut r)
     tick_leases(mut r)
+    tick_anr(mut r)
     sync_workspaces(mut r)
     let tracked = std.mem.replace(mut r.children, Vec.new_linear<std.sys.IoChild>())
     for child in move tracked {
@@ -1875,6 +1913,7 @@ priv fn frame_scene(mut r: BleedRuntime, output: OutputId) -> BuiltScene fails {
             }
         }
     }
+    hud_overlay(mut r, mut scene, output)
     move scene
 }
 
@@ -1907,6 +1946,7 @@ priv fn nested_pixels(mut r: BleedRuntime,output: OutputId,h: OutputDrawHeader) 
     let cap = Renderer.request_capture(mut r.renderer,request) catch {
         RendererError.DeviceLost => {
             reset_graph(mut r)?
+            hud_forget_layers(mut r)
             let handle = RendererHandle.from_raw(r.gpu_raw)
             defer RendererHandle.close_noop(move handle)
             poll_dvr(mut r,handle)
@@ -1939,7 +1979,19 @@ priv fn desktop_render(mut r: BleedRuntime, mut poller: std.sys.Poller, raw: u64
         let scene = frame_scene(mut r, output)?
         crop_laggards(mut r, mut scene)?
         spectacle_frame(mut r,mut scene,output)
-        let sub = execute_frame_graph(mut r,scene)?
+        let generation = BleedVk.generation(r.gpu_raw)
+        let sub = execute_frame_graph(mut r,scene) catch {
+            // The device was lost with the pictures of Alt-Tab in the frame.
+            RendererError.InvalidDescriptor => {
+                if BleedVk.generation(r.gpu_raw) == generation { fail RendererError.InvalidDescriptor }
+                hud_forget_layers(mut r)
+                scene = frame_scene(mut r, output)?
+                crop_laggards(mut r, mut scene)?
+                spectacle_frame(mut r,mut scene,output)
+                execute_frame_graph(mut r,scene)?
+            }
+            e => fail e,
+        }
         BleedVk.close_fd(sub.sync_fd)
         cast_touch(mut r.casts, output.raw)
         presented.push(output)
@@ -2302,17 +2354,33 @@ priv fn control_listener(path: str) -> std.os.Fd needs { std.sys.Fs, std.sys.Net
 }
 
 priv fn close_runtime(move r: BleedRuntime, mut poller: std.sys.Poller)
-    needs { DesktopServices, Renderer, std.sys.Poll, std.sys.Fs, std.sys.Net, std.sys.Process, bwl.SocketIo, bwl.DmabufBackend } {
+    needs { DesktopServices, Renderer, BleedVk, std.sys.Poll, std.sys.Fs, std.sys.Net, std.sys.Process, bwl.SocketIo, bwl.DmabufBackend } {
+    close_hud(mut r)
     for w in r.windows {
         if w.buffer != 0 && w.buffer < GPU_BASE { retire_texture(mut r.renderer, w.buffer) ?? () }
     }
     for tex in r.shell_textures { retire_texture(mut r.renderer, tex.surface.raw) ?? () }
-    let BleedRuntime { c, children, watchers, satellites, guard, .. } = move r
+    let BleedRuntime { c, children, watchers, satellites, guard, text_shaper, screenshot_worker, .. } = move r
+    TextShaperClient.close(move text_shaper)
+    DesktopServices.close_encoder(move screenshot_worker, mut poller)
     Vec.drain_with(move guard) { move child => let _ = std.sys.IoChild.close_exit(move child) catch { std.sys.IoError { .. } => .Unknown } }
     DesktopServices.close(move watchers, mut poller)
     Vec.drain_with(move satellites) { move x => close_x11(move x, mut poller) }
     bwl.Compositor.close(move c, mut poller)
     Vec.drain_with(move children) { move child => std.sys.IoChild.abort(move child) }
+}
+
+/// What to watch, also when the configuration is broken.
+priv fn config_dirs(path: str) -> Vec<str> needs { FileProvider } {
+    let reached: Vec<str> = []
+    let loaded = try load_config_tracked(path, mut reached)
+    if loaded is .Ok(bundle) { bundle.watch_dirs.clone() } else { reached }
+}
+
+priv fn startup_config(path: str) -> BleedConfig needs { FileProvider } fails { ConfigError } {
+    let config = load_config_bundle(path)?.config
+    if reserved_name(config.agents.sockets) is .Some(name) { fail ConfigError { path: "agents.worlds", message: "reserved socket '$name'" } }
+    config
 }
 
 priv fn start_runtime(cfg: RuntimeConfig, handle: RendererHandle, mut poller: std.sys.Poller, dir: str) -> BleedRuntime
@@ -2321,14 +2389,24 @@ priv fn start_runtime(cfg: RuntimeConfig, handle: RendererHandle, mut poller: st
     let watchers = Vec.new_linear<ConfigReloader>()
     errdefer { DesktopServices.close(move watchers, mut poller) }
     let config = default_bleed_config()
+    let broken: Option<ConfigError> = .None
+    let hud_state = HudState { hint: FirstBootHint { visible: true } }
     if config_file(cfg) is .Some(path) {
-        let there = cfg.config_path.is_some() || std.sys.Fs.exists(path)?
+        let there = std.sys.Fs.exists(path)?
+        if !there && cfg.config_path.is_some() { fail ConfigError { path, message: "no such file" } }
+        hud_state.hint.visible = !there
         // The first load tells what to watch. The second one misses no change.
-        let dirs = if there { provide { FileProvider.Live } { load_config_bundle(path)?.watch_dirs } } else { [] }
+        let dirs = if there { provide { FileProvider.Live } { config_dirs(path) } } else { [] }
         DesktopServices.watch(path, dirs, mut watchers, mut poller)?
-        if there { config = provide { FileProvider.Live } { load_config_bundle(path)?.config } }
+        if there {
+            let loaded = provide { FileProvider.Live } { try startup_config(path) }
+            match loaded {
+                .Ok(found) => config = found,
+                // Whoever broke the file needs a desktop to repair it on. The repair is loaded like any other change.
+                .Err(e) => { broken = .Some(e); config.binds = emergency_fallback_binds() }
+            }
+        }
     }
-    if reserved_name(config.agents.sockets) is .Some(name) { fail ConfigError { path: "agents.worlds", message: "reserved socket '$name'" } }
     let layout = LayoutState.new()
     for i in 0..cfg.outputs {
         let id = i + 1
@@ -2361,7 +2439,11 @@ priv fn start_runtime(cfg: RuntimeConfig, handle: RendererHandle, mut poller: st
     errdefer Vec.drain_with(move satellites) { move x => close_x11(move x, mut poller) }
     DesktopServices.listen(worlds, mut satellites, mut poller)?
     let r = BleedRuntime { guard: Vec.new_linear<std.sys.IoChild>(),gpu_raw: handle.raw(), c, watchers, agents, agent_base: cfg.outputs.to_u64() + 1, satellites, children: Vec.new_linear<std.sys.IoChild>(), worlds, config, renderer, layout, device_name,
+        hud_state, text_shaper: TextShaperClient.new(), screenshot_worker: Vec.new_linear<ScreenshotWorker>(), screenshot_dir: cfg.screenshot_dir.clone(),
         zoom: CameraZoomTrack.at_rest(spring, 1.0) }
+    // A title comes in some 35 ms, fonts included. The desktop stands still for a helper that hangs.
+    r.text_shaper.timeout_ns = 300_000_000
+    if broken is .Some(e) { r.config_error = .Some(config_banner("Config ${e.path}: ${e.message}")) }
     reload_colors(mut r)
     move r
 }
@@ -2395,8 +2477,8 @@ priv layer VirtualDriver: DisplayDriver needs { Renderer, BleedVk, bwl.SocketIo,
         for o in r.layout.outputs {
             if o.connected && !r.blocked_hosts.contains(o.id) && (r.dirty || r.pending_hosts.contains(o.id)) { return 0 }
         }
-        if r.spectacle_due is .Some(due) { return std.num.min(8_000_000,due.saturating_sub(r.now)) }
-        8_000_000
+        let due = std.num.min(r.spectacle_due ?? std.u64.MAX, r.hud_state.deadline_ns(r.now) ?? std.u64.MAX)
+        std.num.min(8_000_000,due.saturating_sub(r.now))
     }
     fn reload(mut k: KmsRuntime, mut r: BleedRuntime) {}
     fn configure(mut k: KmsRuntime, mut r: BleedRuntime, nested: bool) {
@@ -2455,7 +2537,7 @@ priv fn finish_present(mut r: BleedRuntime, generation: u64) needs { Renderer, B
 
 priv fn drive_desktop(cfg: RuntimeConfig, handle: RendererHandle, signals: std.sys.SignalWatcher, stop: std.sync.Atomic<bool>)
     needs { CgroupFreezer, DisplayDriver, Display, BleedHw, DesktopServices, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Signals, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process,
-        bwl.ScmSys, bwl.SocketIo, bwl.DmabufBackend, Renderer, BleedVk }
+        bwl.ScmSys, bwl.SocketIo, bwl.DmabufBackend, Renderer, BleedVk, std.sys.Threads, std.sys.ProcSys }
     fails { ConfigError, RendererError, std.sys.IoError, std.Malformed, bwl.CompositorError, bwl.ClientError, LayoutError, InputError, SessionError, DisplayError } {
     let dir = if cfg.socket_dir.is_empty() { std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/tmp" } else { cfg.socket_dir.clone() }
     let path = if cfg.control_socket.is_empty() { std.path.join(dir, "bleed-ctl.sock") } else { socket_path(dir, cfg.control_socket) }
@@ -2495,7 +2577,7 @@ priv fn drive_desktop(cfg: RuntimeConfig, handle: RendererHandle, signals: std.s
             hosts.push_linear(NestedHost { id: o.id, window: move window })
         }
     }
-    while !r.done && !stop.load(std.sync.Ordering.Acquire) {
+    while !r.done && !r.exit_requested && !stop.load(std.sync.Ordering.Acquire) {
         if cfg.max_frames is .Some(n) && r.seq >= n { break }
         if std.sys.Signals.try_recv(signals)?.is_some() { break }
         r.now = std.sys.Clock.now()
@@ -2521,6 +2603,8 @@ priv fn drive_desktop(cfg: RuntimeConfig, handle: RendererHandle, signals: std.s
         }
         deliver_handoffs(mut r)
         desktop_controls(mut r, mut k, listener, mut peers)
+        open_encoder(mut r)
+        hud_work(mut r, mut poller)
         DisplayDriver.configure(mut k, mut r, cfg.nested)
         if cfg.max_frames.is_some() { r.dirty = true }
         DisplayDriver.present(mut k, mut r, handle.raw(), mut poller, mut releases, mut hosts)?
@@ -2534,7 +2618,7 @@ priv fn drive_desktop(cfg: RuntimeConfig, handle: RendererHandle, signals: std.s
 }
 
 priv fn run_until(cfg: RuntimeConfig, stop: std.sync.Atomic<bool>)
-    needs { CgroupFreezer, BleedHw, BleedVk, bwl.ScmSys, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Signals, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process }
+    needs { CgroupFreezer, BleedHw, BleedVk, bwl.ScmSys, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Signals, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process, std.sys.Threads, std.sys.ProcSys }
     fails { ConfigError, RendererError, std.sys.IoError, std.Malformed, bwl.CompositorError, bwl.ClientError, LayoutError, InputError, SessionError, DisplayError } {
     // Linux signal masks are inherited by the threads created by the ICD.
     let signals = std.sys.Signals.open([.Int, .Term])?
@@ -2550,7 +2634,7 @@ priv fn run_until(cfg: RuntimeConfig, stop: std.sync.Atomic<bool>)
 
 /// Run until the nested host closes, SIGINT/SIGTERM arrives or max_frames is reached.
 pub fn run_bleed_compositor(cfg: RuntimeConfig)
-    needs { CgroupFreezer, BleedHw, BleedVk, bwl.ScmSys, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Signals, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process }
+    needs { CgroupFreezer, BleedHw, BleedVk, bwl.ScmSys, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Signals, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process, std.sys.Threads, std.sys.ProcSys }
     fails { ConfigError, RendererError, std.sys.IoError, std.Malformed, bwl.CompositorError, bwl.ClientError, LayoutError, InputError, SessionError, DisplayError } {
     let stop = std.sync.Atomic.new(false)
     run_until(cfg, stop)?

@@ -176,7 +176,14 @@ priv fn check_strip(frame: Vec<u8>, b: ShapedBitmap, x: u64, y: u64) {
     }
 }
 
-priv fn shaper_scene(mut client: TextShaperClient, handle: RendererHandle) -> Vec<u8> needs { BleedVk, std.sys.Host } fails { RendererError, NotFound } {
+priv fn shaper_rows() -> Vec<(str, str)> {
+    [
+        ("CJK", "日本語・中文・한국어 — ターミナル"), ("Arabic", "مرحبا بالعالم — الإصدار 42 من Firefox"), ("Hebrew", "שלום עולם (bleed 17)")
+        ("Emoji", "🩸🔥🚀 🇵🇱 👨‍👩‍👧 👍🏽 ❤️"), ("Mixed", "ノート.md — שלום — Zażółć 🩸")
+    ]
+}
+
+priv fn shaper_scene(handle: RendererHandle, strips: Vec<ShapedBitmap>) -> Vec<u8> needs { BleedVk, std.sys.Host } fails { RendererError } {
     let state = RendererState.new([])?
     let icons = IconLoader.new()
     let scene = graph_solid(1280, 720, 0x14171dff)
@@ -184,20 +191,15 @@ priv fn shaper_scene(mut client: TextShaperClient, handle: RendererHandle) -> Ve
     let g: Vec<HudGlyphQuad> = []
     let _ = push_msdf_text(mut g, "Zażółć gęślą jaźń · ZAŻÓŁĆ GĘŚLĄ JAŹŃ", 64, 40, 36, fg, 3)
     let _ = push_msdf_text(mut g, "atlas above, text-helper below", 64, 84, 18, muted, 3)
-    let rows = [
-        ("CJK", "日本語・中文・한국어 — ターミナル"), ("Arabic", "مرحبا بالعالم — الإصدار 42 من Firefox"), ("Hebrew", "שלום עולם (bleed 17)")
-        ("Emoji", "🩸🔥🚀 🇵🇱 👨‍👩‍👧 👍🏽 ❤️"), ("Mixed", "ノート.md — שלום — Zażółć 🩸")
-    ]
-    let strips: Vec<ShapedBitmap> = []
+    let rows = shaper_rows()
     let id: u64 = 200
     provide { Renderer.Vulkan(handle) } {
         for i in 0..rows.len() {
             let y = 132 + 56 * i.to_i32()
             let _ = push_msdf_text(mut g, rows[i].0, 64, y + 6, 20, muted, 3)
-            let b = drawn(mut client, rows[i].1, 36)?
+            let b: view ShapedBitmap = strips[i]
             Renderer.import_buffer(mut state, id, .Shm { width: b.width, height: b.height, pixels: b.rgba.clone() })?
             scene.quads.push(DrawQuad { x: 200, y, width: b.width, height: b.height, z: 1, buffer_id: id, opacity: 255 })
-            strips.push(b)
             id += 1
         }
         let system = "/etc/profiles/per-user/ribelo/share/icons/hicolor_apps_scalable_transmission.svg"
@@ -232,16 +234,17 @@ test "M17 the real text-helper draws every script, survives its own death and re
         let handle = RendererHandle.open_vulkan(false)?
         defer RendererHandle.close_vulkan(move handle)
         let before = std.sys.Fs.list("/proc/self/fd")?.len()
+        let strips: Vec<ShapedBitmap> = []
         with_helper(exe) { mut client =>
             // The atlas covers this one, so no process starts.
             assert client.shape("Zażółć gęślą jaźń", 24, SHAPE_FG, 400).is_none() && client.child.is_empty()
             check_scripts(mut client)?
             check_limits(mut client)?
+            for row in shaper_rows() { strips.push(drawn(mut client, row.1, 36)?) }
             check_recovery(mut client)?
         }?
         assert std.sys.Fs.list("/proc/self/fd")?.len() == before
-        let frame: Vec<u8> = []
-        with_helper(exe) { mut client => frame = shaper_scene(mut client, handle)? }?
+        let frame = shaper_scene(handle, strips)?
         let name = handle.device_name()?
         std.sys.Stdio.eprintln("M17 titles and icons on $name")
         if std.sys.Env.var("BLEED_M17_PROOF") is .Some(folder) {

@@ -108,6 +108,8 @@ priv fn telemetry(r: BleedRuntime,id: WinId,targets: Vec<WinId>,base: SdfDecorSt
     .Some(SdfDecorStyle { border_width_px: 2.0,border_color_a: color,border_color_b: color,..base })
 }
 
+priv const ANR_GRAY: f32 = 0.92
+
 priv fn build_frame_plan(r: BleedRuntime, scene: BuiltScene, tap: CaptureTap, redaction: Option<BlockOut>, move views: Vec<LayerView>) -> FramePlanInput {
     let d: view DecorationConfig = r.config.decoration
     let plan = FramePlanInput { tap, redaction, surfaces: scene.draws.header.quad_count, hud: scene.hud || !scene.portals.is_empty(), views, blur: d.blur }
@@ -135,9 +137,16 @@ priv fn build_frame_plan(r: BleedRuntime, scene: BuiltScene, tap: CaptureTap, re
         if tap == .Canonical { continue }
         let decorated = has_sdf(d) || (r.shader_gen.is_some() && r.config.shader.slot == .Decoration)
         let base = if decorated { window_style(d,w.focused) } else { SdfDecorStyle {} }
+        let style: Option<SdfDecorStyle> = .None
         if w.fullscreen && w.opacity == 255 { plan.opaque_fullscreen = true }
-        else if ambient && telemetry(r,w.win_id,targets,base) is .Some(style) { plan.decor_items.push((w.z,style)) }
-        else if decorated { plan.decor_items.push((w.z,base)) }
+        else {
+            if ambient { style = telemetry(r,w.win_id,targets,base) }
+            if style.is_none() && decorated { style = .Some(base) }
+        }
+        // A window that hangs loses its colors and nothing else: it can still be moved, closed and left.
+        let hung = r.hud_state.anr.is_unresponsive(w.win_id)
+        if style is .Some(s) { plan.decor_items.push((w.z,SdfDecorStyle { desaturate: if hung { ANR_GRAY } else { 0.0 },..s })) }
+        else if hung { plan.desaturate_z.push(w.z) }
         let requested = d.client_blur && surface_blur(r.c,surface_of(w.win_id),w.rect,w.z,mut plan)
         if !requested && d.blur.enabled && w.opacity < 255 { plan.blur_rects.push((w.z,w.rect)) }
     }
@@ -157,6 +166,8 @@ priv fn build_frame_plan(r: BleedRuntime, scene: BuiltScene, tap: CaptureTap, re
     }
     plan.blur.enabled = !plan.blur_rects.is_empty()
     plan.user = r.shader_gen.is_some() && !r.keys.locked && (r.config.shader.slot == .Post || !plan.decor_items.is_empty())
+    // After that: the HUD alone does not start a user shader for decorations.
+    if tap == .Presented && redaction.is_none() && !r.keys.locked { for item in scene.hud_decor { plan.decor_items.push(item) } }
     plan
 }
 

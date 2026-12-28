@@ -1,0 +1,926 @@
+/// The HUD of M17 over real sockets and the real GPU: scripted clients, the keys and the mouse of a nested host, and the
+/// live loop with its thread for screenshots.
+namespace bleed
+
+/// A window with something to look at. "paint" fills the buffer with rect(x, y, w, h, color) and lines(...). A client in
+/// stage() reads nothing, so it hangs; one in live() answers its pings.
+priv fn hud_client(dir: str, app: str, title: str, paint: str, script: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let source = """
+        import select
+        W,H=632,784
+        px=bytearray()
+        def fill(c):
+            px[:]=words(c)*(W*H)
+        def rect(x,y,w,h,c):
+            x,y,w,h=int(x),int(y),int(w),int(h)
+            row=words(c)*w
+            for j in range(y,min(H,y+h)): px[(j*W+x)*4:(j*W+x+w)*4]=row
+        def lines(x,y,n,step,h,colors,seed=7,edge=616):
+            for i in range(n):
+                at=x+(i*seed%3)*14
+                for k in range(2+(i*seed)%3):
+                    w=24+(i*37+k*61+seed*11)%90
+                    if at+w>edge: break
+                    rect(at,y+i*step,w,h,colors[(i+k)%len(colors)])
+                    at+=w+8
+        def show(pool,buf):
+            fd=os.memfd_create('hud-test')
+            os.write(fd,px)
+            send(5,0,pool,len(px),fd=fd)
+            os.close(fd)
+            send(pool,0,buf,0,W,H,W*4,1)
+            attach(10,buf,0,0,W,H)
+        answered=set()
+        def pongs():
+            for w,e,b in log:
+                if (w,e)==(6,0) and b not in answered:
+                    answered.add(b)
+                    send(6,3,b)
+        def live(name, limit=170):
+            pongs()
+            send(1,0,80)
+            expect(80,0)
+            pongs()
+            (root/name).touch()
+            until=time.monotonic()+limit
+            while not (root/(name+'.ok')).exists():
+                assert time.monotonic()<until,name
+                if not select.select([sock],[],[],.004)[0]: continue
+                head=sock.recv(8,socket.MSG_WAITALL)
+                if len(head)<8: sys.exit(0)
+                who,event,size=struct.unpack('<IHH',head)
+                body=sock.recv(size-8,socket.MSG_WAITALL) if size>8 else b''
+                log.append((who,event,body))
+                if (who,event)==(1,0): raise RuntimeError(body)
+                pongs()
+        def keys():
+            return [(struct.unpack_from('<I',b,8)[0],struct.unpack_from('<I',b,12)[0]) for w,e,b in log if (w,e)==(32,3)]
+        bind('wl_seat',39,5)
+        send(39,1,32)
+        window()
+        """
+    source.push("\nsend(12,3,text('$app'))\nsend(12,2,text('$title'))\n")
+    source.push(paint)
+    source.push("\nshow(20,21)\n")
+    source.push(script)
+    wire_peer(dir, source)?
+}
+
+priv fn solid_paint(argb: str) -> str { "fill($argb)" }
+
+/// Makes a client the rig's own and waits until it is drawn.
+priv fn hud_open(mut rig: LoopRig, app: str, title: str, paint: str, script: str = "")
+    needs { CgroupFreezer, DisplayDriver, DesktopServices, Display, Renderer, BleedVk, BleedHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend,
+        std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process }
+    fails { std.sys.IoError, RendererError, LayoutError, DisplayError, bwl.ClientError } {
+    rig.r.children.push_linear(hud_client(rig.dir, app, title, paint, if script.is_empty() { "live('$app')" } else { script })?)
+    serve(mut rig, app)?
+    turns(mut rig, 3)?
+}
+
+priv fn hud_down(mut r: BleedRuntime, key: u32, pressed: bool) needs { bwl.ScmSys, BleedHw, bwl.SocketIo, std.sys.Env, std.sys.Process } {
+    desktop_host_event(mut r, DESKTOP, .Key { time_ms: 0, key, pressed })
+}
+priv fn hud_tap(mut r: BleedRuntime, key: u32) needs { bwl.ScmSys, BleedHw, bwl.SocketIo, std.sys.Env, std.sys.Process } {
+    for pressed in [true, false] { hud_down(mut r, key, pressed) }
+}
+/// Holds these modifiers down as a host says it: 1 Shift, 4 Ctrl, 8 Alt, 64 Super.
+priv fn hud_hold(mut r: BleedRuntime, depressed: u32) needs { bwl.ScmSys, BleedHw, bwl.SocketIo, std.sys.Env, std.sys.Process } {
+    desktop_host_event(mut r, DESKTOP, .Modifiers { depressed, latched: 0, locked: 0, group: 0 })
+}
+priv fn hud_chord(mut r: BleedRuntime, depressed: u32, key: u32) needs { bwl.ScmSys, BleedHw, bwl.SocketIo, std.sys.Env, std.sys.Process } {
+    hud_hold(mut r, depressed)
+    hud_tap(mut r, key)
+    hud_hold(mut r, 0)
+}
+/// Clicks what the last frame has for this action.
+priv fn hud_press(mut r: BleedRuntime, action: HudHitAction) needs { bwl.ScmSys, BleedHw, bwl.SocketIo, std.sys.Env, std.sys.Process } fails { NotFound } {
+    let .Some(i) = r.hud_hits.find_index({ h => h.action == action }) else { fail NotFound {} }
+    let rect = r.hud_hits[i].rect
+    glide(mut r, rect.x.to_f64() + (rect.w / 2).to_f64(), rect.y.to_f64() + (rect.h / 2).to_f64())
+    mouse(mut r, 272, true)
+    mouse(mut r, 272, false)
+}
+
+priv fn rgb_at(pixels: Vec<u8>, x: i32, y: i32, width: u32 = 1280) -> (u8, u8, u8) {
+    let i = (y.to_u64() * width.to_u64() + x.to_u64()) * 4
+    (pixels[i], pixels[i + 1], pixels[i + 2])
+}
+priv fn count_in(pixels: Vec<u8>, area: PixelRect, rgb: (u8, u8, u8)) -> u64 {
+    let n: u64 = 0
+    for y in area.y..area.y + area.h.to_i32() { for x in area.x..area.x + area.w.to_i32() { if rgb_at(pixels, x, y) == rgb { n += 1 } } }
+    n
+}
+priv fn center_of(r: BleedRuntime, app: str) -> (i32, i32) {
+    let p = middle(r, app_window(r, app).id)
+    (p.x.to_i32(), p.y.to_i32())
+}
+
+priv fn paste_png(mut rig: LoopRig) -> image.Image
+    needs { CgroupFreezer, DisplayDriver, DesktopServices, Display, Renderer, BleedVk, BleedHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend,
+        std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process, std.sys.Threads, std.sys.ProcSys }
+    fails { std.sys.IoError, RendererError, LayoutError, DisplayError, bwl.ClientError, image.Error } {
+    open_encoder(mut rig.r)
+    let until = std.sys.Clock.now() + 20_000_000_000
+    while rig.r.c.get_world_clipboard(HUMAN, "image/png").is_none() { assert std.sys.Clock.now() < until; desk_turn(mut rig)? }
+    let png: Vec<u8> = if rig.r.c.get_world_clipboard(HUMAN, "image/png") is .Some(bytes) { bytes.to_owned() } else { [] }
+    rig.r.c.set_world_clipboard(HUMAN, "text/plain", [])
+    assert png.slice(0, 8) == [137, 80, 78, 71, 13, 10, 26, 10]
+    image.decode(png, image.Caps { max_pixels: 4_000_000 })?
+}
+
+priv fn pasted(r: BleedRuntime) -> str {
+    let .Some(bytes) = r.c.get_world_clipboard(HUMAN, "text/plain;charset=utf-8") else { return "" }
+    std.text.from_utf8_slice(bytes.view_of()) ?? ""
+}
+
+priv const HUD_RULES: str = "[spectacle]\npreset = 'off'\n[[window-rule]]\napp_id = 'secret'\nblock_out = ['screencast']\n"
+priv const PLAIN: (u8, u8, u8) = (0x20, 0x80, 0xc0)
+priv const SECRET: (u8, u8, u8) = (0xe0, 0x10, 0x60)
+
+@timeout(secs: 120)
+test "M17 live screenshots: a dragged region, a picked window and an output reach the clipboard as PNG without a protected pixel" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Input.Scripted } { provide { Display.KmsTest(true), KmsIo.Scripted } { provide { VirtualDriver } {
+            let rig = open_rig(handle, dir, HUD_RULES, false)?
+            defer close_rig(move rig)
+            rig.r.screenshot_dir = .Some("$dir/shots")
+            hud_open(mut rig, "plain", "plain", solid_paint("0xff2080c0"))?
+            hud_open(mut rig, "secret", "secret", solid_paint("0xffe01060"))?
+            let screen = rig.present_at(rig.r.now)?
+            assert count_rgb(screen, SECRET.0, SECRET.1, SECRET.2) > 100_000 && count_rgb(screen, PLAIN.0, PLAIN.1, PLAIN.2) > 100_000
+            // Print opens it. A drag over both windows, then Enter.
+            hud_tap(mut rig.r, 99)
+            assert rig.r.hud_state.mode is .Screenshot { kind: .Region, .. }
+            glide(mut rig.r, 500.0, 100.0)
+            mouse(mut rig.r, 272, true)
+            glide(mut rig.r, 700.0, 180.0)
+            glide(mut rig.r, 819.0, 299.0)
+            mouse(mut rig.r, 272, false)
+            turns(mut rig, 2)?
+            let shade = rig.present_at(rig.r.now)?
+            assert rgb_at(shade, 560, 200) == PLAIN && rgb_at(shade, 300, 400) != PLAIN
+            hud_tap(mut rig.r, 28)
+            assert !rig.r.hud_state.is_open() && rig.r.screenshot_worker.is_empty()
+            let dragged = paste_png(mut rig)?
+            assert dragged.w == 320 && dragged.h == 200 && rig.r.screenshot_worker.len() == 1
+            assert count_rgb(dragged.pixels, SECRET.0, SECRET.1, SECRET.2) == 0
+            assert rgb_at(dragged.pixels, 60, 100, 320) == PLAIN && rgb_at(dragged.pixels, 300, 100, 320) == (0x24, 0x29, 0x31)
+            // Nothing of the overlay is in it: every pixel is a window, the mask or the desk.
+            assert count_rgb(dragged.pixels, PLAIN.0, PLAIN.1, PLAIN.2) + count_rgb(dragged.pixels, 0x24, 0x29, 0x31) + count_rgb(dragged.pixels, 0x98, 0xb5, 0xca) +
+                count_rgb(dragged.pixels, 0x11, 0x15, 0x1c) == 320 * 200
+            assert rig.r.hud_state.toasts.len() == 1 && rig.r.hud_state.toasts[0].text.contains("saved to $dir/shots/bleed-")
+            let saved = std.sys.Fs.list("$dir/shots")?
+            assert saved.len() == 1 && image.decode(std.sys.Fs.read("$dir/shots/${saved[0].name}")?, image.Caps { max_pixels: 4_000_000 })?.pixels == dragged.pixels
+            rig.r.screenshot_dir = .None
+            // A click takes the window under the pointer, the protected one as a mask.
+            for (app, mask) in [("secret", true), ("plain", false)] {
+                hud_tap(mut rig.r, 99)
+                hud_tap(mut rig.r, 3)
+                let (x, y) = center_of(rig.r, app)
+                glide(mut rig.r, x.to_f64(), y.to_f64())
+                turns(mut rig, 1)?
+                mouse(mut rig.r, 272, true)
+                mouse(mut rig.r, 272, false)
+                let shot = paste_png(mut rig)?
+                assert shot.w == 632 && shot.h == 784
+                let want = if mask { (0x24u8, 0x29u8, 0x31u8) } else { PLAIN }
+                assert count_rgb(shot.pixels, want.0, want.1, want.2) == 632 * 784
+            }
+            // The whole output, first through the overlay, then by the actions that show none.
+            hud_tap(mut rig.r, 99)
+            hud_tap(mut rig.r, 4)
+            hud_tap(mut rig.r, 28)
+            let output = paste_png(mut rig)?
+            assert output.w == 1280 && output.h == 800 && count_rgb(output.pixels, SECRET.0, SECRET.1, SECRET.2) == 0 && count_rgb(output.pixels, PLAIN.0, PLAIN.1, PLAIN.2) > 100_000
+            let done = runtime_action(mut rig.r, .ScreenshotOutput, false, false)?
+            assert done.changed && !rig.r.hud_state.is_open() && paste_png(mut rig)?.pixels == output.pixels
+            let _ = runtime_action(mut rig.r, .ScreenshotWindow, false, false)?
+            assert paste_png(mut rig)?.w == 632
+            // A preview takes no picture, and behind the lock there is none to take.
+            assert runtime_action(mut rig.r, .ScreenshotOutput, true, false)?.changed && rig.r.hud_shots.is_empty()
+            hud_tap(mut rig.r, 99)
+            rig.r.hud_shots.push(HudShot { kind: .Output, output: DESKTOP })
+            let _ = shell_event(mut rig.r, .SessionLockRequested { world: HUMAN, client: bwl.ClientId { raw: 9999 } })
+            assert !rig.r.hud_state.is_open() && rig.r.hud_shots.is_empty() && rig.r.hud_hits.is_empty()
+            for action in [BleedAction.ScreenshotUi, .ScreenshotOutput, .AltTabNext, .OpenColorPicker, .RequestExit, .ToggleHotkeyOverlay] {
+                assert (try runtime_action(mut rig.r, action, false, false)).is_err()
+            }
+            assert frame_scene(mut rig.r, DESKTOP)?.draws.glyphs.is_empty()
+        } } }
+    } }
+}
+
+/// Titles that only the text-helper can draw, each with a color of its own.
+priv fn hud_apps() -> Vec<(str, str, (u8, u8, u8), str)> {
+    [("polish", "Zażółć gęślą jaźń", (0x20, 0x80, 0xc0), "0xff2080c0"), ("cjk", "日本語・中文・한국어", (0x30, 0xb0, 0x50), "0xff30b050"),
+        ("arabic", "مرحبا بالعالم", (0xd0, 0xa0, 0x20), "0xffd0a020"), ("emoji", "🩸🔥🚀 🇵🇱", (0x90, 0x50, 0xd0), "0xff9050d0")]
+}
+
+/// The debug build of the helper reads its fonts slowly.
+priv fn use_helper(mut r: BleedRuntime, dir: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let client = TextShaperClient.with_command([build_helper(dir)?, "text-helper"])
+    client.timeout_ns = 20_000_000_000
+    TextShaperClient.close(move std.mem.replace(mut r.text_shaper, move client))
+}
+
+priv fn alt_tab_open(r: BleedRuntime) -> Vec<AltTabEntry> { if r.hud_state.mode is .AltTab { entries, .. } { entries.clone() } else { [] } }
+
+@timeout(secs: 240)
+test "M17 live Alt-Tab: GPU thumbnails follow their clients, titles of every script, Alt switches, Escape stays" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Input.Scripted } { provide { Display.KmsTest(true), KmsIo.Scripted } { provide { VirtualDriver } {
+            let rig = open_rig(handle, dir, HUD_RULES, false)?
+            defer close_rig(move rig)
+            use_helper(mut rig.r, dir)?
+            for (app, title, _, argb) in hud_apps() {
+                hud_open(mut rig, app, title, solid_paint(argb), if app == "polish" { "live('polish')\nfill(0xfff0f0f0)\nshow(22,23)\nlive('polish2')" } else { "" })?
+            }
+            hud_open(mut rig, "secret", "my secret", solid_paint("0xffe01060"))?
+            let ids = [app_window(rig.r, name).id for name in ["polish", "cjk", "arabic", "emoji", "secret"]]
+            for i in 0..5u64 { select_human(mut rig.r, ids[i])? }
+            // Everything is ready before the first Alt+Tab, but nothing of it is on the GPU yet.
+            turns(mut rig, 6)?
+            assert rig.r.hud_textures.is_empty() && rig.r.hud_thumbs.is_empty() && !(rig.r.windows.any { w => w.warm_title != w.info.title })
+            let images = vk_counts(handle)
+            hud_hold(mut rig.r, 8)
+            let start = std.sys.Clock.now()
+            hud_down(mut rig.r, 15, true)
+            turns(mut rig, 1)?
+            std.sys.Stdio.eprintln("Alt-Tab with 5 windows: ${(std.sys.Clock.now() - start) / 1000} us to its first frame")
+            hud_down(mut rig.r, 15, false)
+            let entries = alt_tab_open(rig.r)
+            assert [e.win_id for e in entries] == [ids[4], ids[3], ids[2], ids[1], ids[0]] && chosen(rig.r.hud_state) == .Some(1)
+            assert entries[0].redacted && entries[0].layer.is_none() && entries[0].title_tex.is_none() && entries[0].icon_tex.is_none()
+            for i in 1..5u64 {
+                let e: view AltTabEntry = entries[i]
+                assert e.layer is .Some(image) && BleedVk.has_layer(rig.raw, image) && e.icon_tex is .Some(icon) && icon >= HUD_TEX_BASE && icon < GPU_BASE
+                // The atlas has Polish. The rest came from the helper.
+                assert e.title_tex.is_some() == (i != 4)
+            }
+            assert rig.r.hud_thumbs.len() == 4 && rig.r.hud_textures.len() == 7
+            let shown = rig.present_at(rig.r.now)?
+            let layers = vk_counts(handle).layer_targets
+            assert layers >= 4 && vk_counts(handle).live_images > images.live_images
+            for i in 1..5u64 {
+                let .Some(card) = rig.r.hud_hits.find({ h => h.action == (HudHitAction.AltTabPick { index: i }) }) else { assert false; return }
+                let color = hud_apps()[4 - i].2
+                assert count_in(shown, card.rect, color) > 8000
+            }
+            let .Some(hidden) = rig.r.hud_hits.find({ h => h.action == (HudHitAction.AltTabPick { index: 0 }) }) else { assert false; return }
+            assert count_in(shown, hidden.rect, SECRET) == 0
+            // The client draws while the overlay is open, and its card follows.
+            let old = entries[4].layer
+            std.sys.write_text("$dir/polish.ok", "")?
+            serve(mut rig, "polish2")?
+            turns(mut rig, 2)?
+            let after = rig.present_at(rig.r.now)?
+            let .Some(live) = rig.r.hud_hits.find({ h => h.action == (HudHitAction.AltTabPick { index: 4 }) }) else { assert false; return }
+            assert count_in(after, live.rect, (0xf0, 0xf0, 0xf0)) > 8000 && count_in(after, live.rect, PLAIN) == 0
+            assert alt_tab_open(rig.r)[4].layer != old && rig.r.hud_thumbs.len() == 4
+            // No client has lost the keyboard to it. Alt up takes the second in the list, which becomes the first.
+            assert rig.r.focus == .Some(ids[4]) && rig.r.last_kb_target == .Some(ids[4])
+            hud_hold(mut rig.r, 0)
+            assert !rig.r.hud_state.is_open() && rig.r.focus == .Some(ids[3]) && rig.r.last_kb_target == .Some(ids[3])
+            turns(mut rig, 2)?
+            assert rig.r.hud_thumbs.is_empty() && rig.r.hud_textures.len() == 7
+            hud_chord(mut rig.r, 8, 15)
+            assert rig.r.focus == .Some(ids[4])
+            // Held Tab goes on, Shift goes back, Escape leaves everything as it was.
+            hud_hold(mut rig.r, 8)
+            for _ in 0..3 { hud_down(mut rig.r, 15, true) }
+            assert chosen(rig.r.hud_state) == .Some(3)
+            hud_down(mut rig.r, 15, false)
+            hud_hold(mut rig.r, 9)
+            hud_tap(mut rig.r, 15)
+            assert chosen(rig.r.hud_state) == .Some(2)
+            hud_tap(mut rig.r, 1)
+            hud_hold(mut rig.r, 0)
+            assert !rig.r.hud_state.is_open() && rig.r.focus == .Some(ids[4])
+            // From an empty workspace it goes to where the window is.
+            let home = active_ws(rig.r.layout)
+            let _ = runtime_action(mut rig.r, .WorkspaceNext, false, false)?
+            assert rig.r.focus.is_none() && active_ws(rig.r.layout) != home
+            hud_chord(mut rig.r, 8, 15)
+            assert rig.r.focus == .Some(ids[4]) && active_ws(rig.r.layout) == home
+            // One that dies while it is on a card leaves it, and a lost device costs no frame.
+            hud_hold(mut rig.r, 8)
+            hud_tap(mut rig.r, 15)
+            turns(mut rig, 2)?
+            handle.inject_device_lost()
+            let again = rig.present_at(rig.r.now)?
+            assert again.len() == shown.len()
+            turns(mut rig, 2)?
+            assert alt_tab_open(rig.r)[1].layer is .Some(image) && image.device_gen == 2 && BleedVk.has_layer(rig.raw, image)
+            let healed = rig.present_at(rig.r.now)?
+            for i in 1..4u64 {
+                let .Some(card) = rig.r.hud_hits.find({ h => h.action == (HudHitAction.AltTabPick { index: i }) }) else { assert false; return }
+                let .Some(w) = rig.r.windows.find({ w => w.id == alt_tab_open(rig.r)[i].win_id }) else { assert false; return }
+                let .Some(app) = hud_apps().find({ a => a.0 == w.info.app_id }) else { assert false; return }
+                assert count_in(healed, card.rect, app.2) > 8000
+            }
+            let .Some(victim) = rig.r.windows.find({ w => w.id == ids[2] }) else { assert false; return }
+            kill_client(mut rig.r, victim.id)
+            let until = std.sys.Clock.now() + 8_000_000_000
+            while rig.r.windows.len() != 4 { assert std.sys.Clock.now() < until; desk_turn(mut rig)? }
+            assert alt_tab_open(rig.r).len() == 4 && !(alt_tab_open(rig.r).any { e => e.win_id == ids[2] })
+            hud_tap(mut rig.r, 1)
+        } } }
+    } }
+}
+
+@timeout(secs: 90)
+test "M17 live hotkey overlay shows the live keymap over Super+slash and leaks no key to the client below" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Input.Scripted } { provide { Display.KmsTest(true), KmsIo.Scripted } { provide { VirtualDriver } {
+            let rig = open_rig(handle, dir, "[spectacle]\npreset = 'off'\n[binds]\n'Super+slash' = 'toggle-hotkey-overlay'\n'Super+M' = 'toggle-fullscreen'\n", false)?
+            defer close_rig(move rig)
+            hud_open(mut rig, "typist", "typist", solid_paint("0xff2080c0"), """
+                live('typist')
+                sync()
+                got=keys()
+                assert (30,1) in got and (30,0) in got, got
+                assert not [k for k in got if k[0] in (1,53,48,108)], got
+                live('honest')
+                """)?
+            let calm = rig.present_at(rig.r.now)?
+            hud_hold(mut rig.r, 64)
+            hud_tap(mut rig.r, 53)
+            hud_hold(mut rig.r, 0)
+            turns(mut rig, 1)?
+            assert rig.r.hud_state.mode is .HotkeyOverlay { .. }
+            let o = overlay(rig.r.hud_state, rig.r.config, hud_port(1280, 800))
+            assert says(o, "Super+/") && says(o, "Super+M") && says(o, "Ctrl+Alt+Shift+Escape")
+            assert rig.present_at(rig.r.now)? != calm
+            for key in [48u32, 108, 1] { hud_tap(mut rig.r, key) }
+            assert !rig.r.hud_state.is_open()
+            turns(mut rig, 1)?
+            assert rig.present_at(rig.r.now)? == calm
+            hud_tap(mut rig.r, 30)
+            std.sys.write_text("$dir/typist.ok", "")?
+            serve(mut rig, "honest")?
+            // Evdev codes that a keymap can now name.
+            let names = [(51u32, "comma"), (52, "period"), (53, "slash"), (26, "bracketleft"), (27, "bracketright"), (39, "semicolon"), (40, "apostrophe"), (41, "grave"), (43, "backslash"), (99, "Print")]
+            for (code, name) in names { assert evdev_name(code) == name }
+        } } }
+    } }
+}
+
+@timeout(secs: 90)
+test "M17 live color picker copies the pixel under the pointer, also when it moves and clicks at once, and none of a protected window" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Input.Scripted } { provide { Display.KmsTest(true), KmsIo.Scripted } { provide { VirtualDriver } {
+            let rig = open_rig(handle, dir, HUD_RULES, false)?
+            defer close_rig(move rig)
+            hud_open(mut rig, "plain", "plain", "fill(0xff2080c0)\nrect(100,100,60,60,0xff12ab34)")?
+            hud_open(mut rig, "secret", "secret", solid_paint("0xffe01060"))?
+            let (px, py) = center_of(rig.r, "plain")
+            glide(mut rig.r, px.to_f64(), py.to_f64())
+            hud_chord(mut rig.r, 65, 46)
+            turns(mut rig, 2)?
+            assert rig.r.hud_state.mode is .ColorPicker { rgba8: 0x2080c0ff, .. }
+            let loupe = rig.present_at(rig.r.now)?
+            assert rgb_at(loupe, px, py) == PLAIN && loupe != canonical_shot(mut rig.r)?
+            hud_tap(mut rig.r, 28)
+            turns(mut rig, 1)?
+            assert pasted(rig.r) == "#2080C0" && !rig.r.hud_state.is_open() && rig.r.hud_state.toasts[0].text == "#2080C0 copied"
+            // No frame between the motion and the click: the color is still that of the new place.
+            let (x, y) = {
+                let w = app_window(rig.r, "plain").rect
+                (w.x + 130, w.y + 130)
+            }
+            hud_chord(mut rig.r, 65, 46)
+            turns(mut rig, 1)?
+            glide(mut rig.r, x.to_f64(), y.to_f64())
+            mouse(mut rig.r, 272, true)
+            mouse(mut rig.r, 272, false)
+            assert !rig.r.hud_state.is_open()
+            turns(mut rig, 1)?
+            assert pasted(rig.r) == "#12AB34"
+            // The loupe over the protected window has the mask alone, at its middle and all around.
+            let (sx, sy) = center_of(rig.r, "secret")
+            hud_chord(mut rig.r, 65, 46)
+            glide(mut rig.r, sx.to_f64(), sy.to_f64())
+            turns(mut rig, 2)?
+            assert rgb_at(rig.present_at(rig.r.now)?, sx - 40, sy - 40) == SECRET
+            let grid = loupe_pixels(rig.r)
+            assert grid.len() == 484 && count_rgb(grid, 0x24, 0x29, 0x31) == 121
+            hud_tap(mut rig.r, 28)
+            turns(mut rig, 1)?
+            assert pasted(rig.r) == "#242931"
+            // Arrows aim by a pixel, Escape copies nothing.
+            hud_chord(mut rig.r, 65, 46)
+            hud_tap(mut rig.r, 105)
+            turns(mut rig, 1)?
+            assert rig.r.hud_state.mode is .ColorPicker { x: at, .. } && at == sx - 1
+            hud_tap(mut rig.r, 1)
+            assert !rig.r.hud_state.is_open() && pasted(rig.r) == "#242931"
+        } } }
+    } }
+}
+
+/// Confirms the end of the session from inside the loop, as a key would.
+priv layer DesktopServices.Leaver: DesktopServices needs { DesktopServices, bwl.SocketIo, std.sys.Process } {
+    fn tick(mut r: BleedRuntime, events: Vec<bwl.CompositorEvent>, mut poller: std.sys.Poller) -> bool {
+        if r.seq >= 2 {
+            r.hud_state.open_exit(0)
+            assert hud_key(mut r, "Right", .Press) && !r.exit_requested && hud_key(mut r, "Return", .Press) && r.exit_requested
+        }
+        DesktopServices.tick(mut r, events, mut poller)
+    }
+    ..
+}
+
+@timeout(secs: 90)
+test "M17 live exit asks with the number of windows, Escape and a bare Enter stay, and the choice ends the loop" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Input.Scripted } { provide { Display.KmsTest(true), KmsIo.Scripted } { provide { VirtualDriver } {
+            {
+                let rig = open_rig(handle, dir, "[spectacle]\npreset = 'off'\n", false)?
+                defer close_rig(move rig)
+                hud_open(mut rig, "one", "one", solid_paint("0xff2080c0"))?
+                hud_open(mut rig, "two", "two", solid_paint("0xff30b050"))?
+                // Without [binds] the default keymap holds.
+                for (keys, exits) in [([1u32].to_vec(), false), ([28u32].to_vec(), false), ([106u32, 105, 28].to_vec(), false), ([106u32, 28].to_vec(), true)] {
+                    hud_chord(mut rig.r, 65, 18)
+                    assert rig.r.hud_state.mode is .ExitConfirm { window_count: 2, selected_exit: false }
+                    assert says(overlay(rig.r.hud_state, rig.r.config, hud_port(1280, 800)), "2 open windows will close.")
+                    turns(mut rig, 1)?
+                    for key in keys { hud_tap(mut rig.r, key) }
+                    assert !rig.r.hud_state.is_open() && rig.r.exit_requested == exits
+                }
+                rig.r.exit_requested = false
+                hud_chord(mut rig.r, 65, 18)
+                turns(mut rig, 1)?
+                hud_press(mut rig.r, .ExitConfirm)?
+                assert rig.r.exit_requested
+                // The frame with the button is still on the screen, but the question is gone.
+                rig.r.exit_requested = false
+                assert (try hud_press(mut rig.r, .ExitConfirm)).is_ok() && !rig.r.exit_requested
+            }
+            let signals = std.sys.Signals.open([.Int, .Term])?
+            defer { std.sys.Signals.close(move signals) ?? () }
+            std.sys.write_text("$dir/exit.toml", "")?
+            let cfg = RuntimeConfig { nested: false, socket_dir: dir.clone(), human_socket: "h2", control_socket: "ctl2", config_path: .Some("$dir/exit.toml"), max_frames: .Some(100_000) }
+            provide { DesktopServices.Leaver } { drive_desktop(cfg, handle, signals, std.sync.Atomic.new(false))? }
+            assert !std.sys.Fs.exists("$dir/h2")? && !std.sys.Fs.exists("$dir/ctl2")?
+        } } }
+    } }
+}
+
+priv fn hang_after(mut r: BleedRuntime, ping_ns: u64, timeout_ns: u64) { r.anr_ping_interval_ns = ping_ns; r.anr_timeout_ns = timeout_ns }
+
+priv fn hangs(r: BleedRuntime, since: u64) -> Vec<(u64, bool)> {
+    let out: Vec<(u64, bool)> = []
+    for e in events_since(r.events, since, 1).events { if e is .WindowAnr { win_id, world_id: 1, unresponsive } { out.push((win_id, unresponsive)) } }
+    out
+}
+
+priv fn await_hang(mut rig: LoopRig, id: WinId, hung: bool)
+    needs { CgroupFreezer, DisplayDriver, DesktopServices, Display, Renderer, BleedVk, BleedHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend,
+        std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process }
+    fails { std.sys.IoError, RendererError, LayoutError, DisplayError, bwl.ClientError } {
+    let until = std.sys.Clock.now() + 12_000_000_000
+    while rig.r.hud_state.anr.is_unresponsive(id) != hung { assert std.sys.Clock.now() < until; desk_turn(mut rig)? }
+    turns(mut rig, 2)?
+}
+
+@timeout(secs: 120)
+test "M17 live ANR grays the window that hangs beside a lively one, waits, recovers, and ends its process on a click" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Input.Scripted } { provide { Display.KmsTest(true), KmsIo.Scripted } { provide { VirtualDriver } {
+            for decorated in [false, true] {
+                let decor = if decorated { "[decoration]\ncorner_radius_px = 12\nborder_width_px = 2\n" } else { "" }
+                std.sys.Fs.create_dir("$dir/$decorated")?
+                let rig = open_rig(handle, "$dir/$decorated", "$decor[spectacle]\npreset = 'visceral'\nmap_surge = false\n", false)?
+                defer close_rig(move rig)
+                defer close_spectacle(mut rig.r)
+                hang_after(mut rig.r, 60_000_000, 500_000_000)
+                hud_open(mut rig, "lively", "lively", solid_paint("0xff2080c0"))?
+                let first = hud_client(rig.dir, "stuck", "Zażółć edytor", solid_paint("0xffe0a010"), "stage('stuck',60)\nlive('awake')\nstage('again',60)")?
+                defer std.sys.IoChild.abort(move first)
+                serve(mut rig, "stuck")?
+                let (lively, stuck) = (app_window(rig.r, "lively").id, app_window(rig.r, "stuck").id)
+                let (lx, ly) = center_of(rig.r, "lively")
+                let (sx, sy) = center_of(rig.r, "stuck")
+                let vivid = rig.present_at(rig.r.now)?
+                assert rgb_at(vivid, lx, ly) == PLAIN && rgb_at(vivid, sx, sy) == (0xe0, 0xa0, 0x10)
+                let since = rig.r.events.seq
+                await_hang(mut rig, stuck, true)?
+                assert hangs(rig.r, since) == [(stuck.raw, true)] && !rig.r.hud_state.anr.is_unresponsive(lively)
+                let gray = rig.present_at(rig.r.now)?
+                let (r, g, b) = rgb_at(gray, sx, sy)
+                assert std.num.max(r, std.num.max(g, b)) - std.num.min(r, std.num.min(g, b)) < 24 && rgb_at(gray, lx, ly) == PLAIN
+                // Not in what others get to see.
+                assert rgb_at(canonical_shot(mut rig.r)?, sx, sy) == (0xe0, 0xa0, 0x10)
+                // The desktop goes on: the other window takes the click and the keyboard.
+                glide(mut rig.r, lx.to_f64(), ly.to_f64())
+                mouse(mut rig.r, 272, true)
+                mouse(mut rig.r, 272, false)
+                assert rig.r.focus == .Some(lively) && !rig.r.hud_state.is_open() && rig.r.hud_state.anr.pills.len() == 1
+                turns(mut rig, 1)?
+                hud_press(mut rig.r, .WaitAnr { win_id: stuck })?
+                turns(mut rig, 3)?
+                assert rig.r.hud_state.anr.pills.is_empty() && rig.r.hud_state.anr.is_unresponsive(stuck) && !(rig.r.hud_hits.any { h => h.action is .WaitAnr { .. } })
+                let waiting = rig.present_at(rig.r.now)?
+                assert rgb_at(waiting, sx, sy) == (r, g, b)
+                assert (try runtime_action(mut rig.r, .KillUnresponsive { win_id: .Some(lively.raw) }, false, false)) is .Err(.InvalidParams { .. })
+                std.sys.write_text("${rig.dir}/stuck.ok", "")?
+                await_hang(mut rig, stuck, false)?
+                assert hangs(rig.r, since) == [(stuck.raw, true), (stuck.raw, false)] && rgb_at(rig.present_at(rig.r.now)?, sx, sy) == (0xe0, 0xa0, 0x10)
+                // It hangs again, with a pill again. One click ends the process, and the window dies as any other.
+                std.sys.write_text("${rig.dir}/awake.ok", "")?
+                await_hang(mut rig, stuck, true)?
+                assert rig.r.hud_state.anr.pills.len() == 1 && first.try_wait()?.is_none()
+                if decorated { let _ = runtime_action(mut rig.r, .KillUnresponsive {}, false, false)? } else { hud_press(mut rig.r, .KillAnr { win_id: stuck })? }
+                let until = std.sys.Clock.now() + 8_000_000_000
+                while rig.r.windows.len() != 1 { assert std.sys.Clock.now() < until; desk_turn(mut rig)? }
+                while first.try_wait()?.is_none() { assert std.sys.Clock.now() < until; desk_turn(mut rig)? }
+                assert first.try_wait()? is .Some(.Signal { .. })
+                assert rig.r.spectacle.ghosts.len() == 1 && rig.r.hud_state.anr.pills.is_empty() && !rig.r.hud_state.anr.is_unresponsive(stuck)
+                assert hangs(rig.r, since).len() == 3 && (try runtime_action(mut rig.r, .KillUnresponsive {}, false, false)).is_err()
+            }
+        } } }
+    } }
+}
+
+@timeout(secs: 60)
+test "M17 a hung client inside this process is asked to close and never killed" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Input.Scripted } { provide { Display.KmsTest(true), KmsIo.Scripted } { provide { VirtualDriver } {
+            let rig = open_rig(handle, dir, "[agents]\nenabled = true\nworlds = ['a']\n[spectacle]\npreset = 'off'\n", false)?
+            defer close_rig(move rig)
+            let stop = std.sync.Atomic.new(false)
+            scope {
+                let clients = fork { let ok: Option<()> = try hold_cast_clients("$dir/human", "$dir/a", stop); ok.is_some() }
+                defer { stop.store(true, std.sync.Ordering.Release); assert clients.join_ok() }
+                let until = std.sys.Clock.now() + 8_000_000_000
+                while rig.r.windows.len() != 3 { assert std.sys.Clock.now() < until; desk_turn(mut rig)? }
+                let robot = app_window(rig.r, "robot").id
+                let since = rig.r.events.seq
+                // Whoever does not answer at once hangs.
+                hang_after(mut rig.r, 0, 0)
+                while !rig.r.hud_state.anr.is_unresponsive(robot) { assert std.sys.Clock.now() < until; desk_turn(mut rig)? }
+                // One of an Agent World is told of, but has no pill on the Human's screen.
+                assert events_since(rig.r.events, since, 2).events.contains(.WindowAnr { win_id: robot.raw, world_id: 2, unresponsive: true })
+                assert !(rig.r.hud_state.anr.pills.any { p => p.win_id == robot })
+                let .Some(snap) = rig.r.c.window_snapshot(surface_of(robot)) else { assert false; return }
+                assert snap.pid.to_u32() == std.os.current_pid()
+                kill_client(mut rig.r, robot)
+                turns(mut rig, 5)?
+            }
+        } } }
+    } }
+}
+
+@timeout(secs: 90)
+test "M17 live emergency: the hardcoded chord ends overlay, submap, drag and overview, and a broken file leaves a keymap and gets repaired" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Input.Scripted } { provide { Display.KmsTest(true), KmsIo.Scripted } { provide { VirtualDriver } {
+            for toml in ["[binds]\n[submaps.stuck]\nQ = 'close-window'\n"] {
+                let rig = open_rig(handle, dir, toml, false)?
+                defer close_rig(move rig)
+                assert rig.r.config.binds.is_empty() && !rig.r.hud_state.hint.visible
+                hud_open(mut rig, "one", "one", solid_paint("0xff2080c0"))?
+                for overlay_first in [true, false] {
+                    rig.r.keys.active_submap = .Some("stuck")
+                    set_overview(mut rig.r, true)
+                    if overlay_first { let _ = runtime_action(mut rig.r, .ToggleHotkeyOverlay, false, true)? }
+                    start_drag(mut rig.r, app_window(rig.r, "one").id, 0, 272)
+                    hud_hold(mut rig.r, 13)
+                    hud_tap(mut rig.r, 1)
+                    hud_hold(mut rig.r, 0)
+                    assert !rig.r.hud_state.is_open() && rig.r.keys.active_submap.is_none() && rig.r.drag.is_none() && !rig.r.overview && !rig.r.keys.emergency_escape
+                }
+            }
+            std.sys.Fs.create_dir("$dir/broken")?
+            let rig = open_rig(handle, "$dir/broken", "[binds]\nQ = 'no-such-action'\n", false)?
+            defer close_rig(move rig)
+            assert rig.r.config.binds.len() == 3 && !rig.r.hud_state.hint.visible && rig.r.config_error is .Some(b) && b.text.contains("binds.Q")
+            hud_chord(mut rig.r, 64, 53)
+            assert rig.r.hud_state.mode is .HotkeyOverlay { .. } && says(overlay(rig.r.hud_state, rig.r.config, hud_port(1280, 800)), "Start foot")
+            hud_chord(mut rig.r, 64, 53)
+            hud_chord(mut rig.r, 65, 18)
+            assert rig.r.hud_state.mode is .ExitConfirm { .. }
+            hud_tap(mut rig.r, 1)
+            std.sys.write_text("$dir/broken/etc/config", "[binds]\nQ = 'close-window'\n")?
+            let until = std.sys.Clock.now() + 8_000_000_000
+            while rig.r.config.binds.len() != 1 { assert std.sys.Clock.now() < until; desk_turn(mut rig)? }
+            assert rig.r.config_error.is_none()
+        } } }
+    } }
+}
+
+@timeout(secs: 60)
+test "M17 a session without any configuration welcomes until the first key or click" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Input.Scripted } { provide { Display.KmsTest(true), KmsIo.Scripted } { provide { VirtualDriver } {
+            for clicked in [false, true] {
+                let env = std.sys.EnvMap.from_in(.Exact, [("XDG_CONFIG_HOME", "$dir/none"), ("HOME", dir.clone())])?
+                let poller = std.sys.Poll.open()?
+                defer { std.sys.Poll.close(mut poller) ?? () }
+                let cfg = RuntimeConfig { nested: false, human_socket: "h$clicked" }
+                let r = provide { std.sys.Env.Fixed(env) } { start_runtime(cfg, handle, mut poller, dir)? }
+                defer close_runtime(move r, mut poller)
+                assert r.hud_state.hint.visible && r.config.binds.len() == default_bleed_config().binds.len()
+                let bare = canonical_shot(mut r)?
+                r.dirty = true
+                let _ = desktop_render(mut r, mut poller, handle.raw(), false)?
+                let header = OutputDrawHeader { output_id: 1, width: 1280, height: 800, rect_count: 0, quad_count: 0, glyph_count: 0 }
+                assert nested_pixels(mut r, DESKTOP, header)? != bare && canonical_shot(mut r)? == bare
+                if clicked { glide(mut r, 10.0, 10.0); mouse(mut r, 272, true); mouse(mut r, 272, false) } else { hud_tap(mut r, 30) }
+                assert !r.hud_state.hint.visible && r.dirty
+                let _ = desktop_render(mut r, mut poller, handle.raw(), false)?
+                assert nested_pixels(mut r, DESKTOP, header)? == bare
+            }
+        } } }
+    } }
+}
+
+@timeout(secs: 120)
+test "M17 no overlay, pill or toast is in what Agents, Stage or a recording get" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Input.Scripted } { provide { Display.KmsTest(true), KmsIo.Scripted } { provide { VirtualDriver } {
+            let rig = open_rig(handle, dir, "[agents]\nenabled = true\nworlds = ['a']\n[spectacle]\npreset = 'off'\n", false)?
+            defer close_rig(move rig)
+            hud_open(mut rig, "one", "one", solid_paint("0xff2080c0"))?
+            hud_open(mut rig, "two", "two", solid_paint("0xff30b050"))?
+            set_stage(mut rig.r, stage_windows([app_window(rig.r, "one").id]))
+            let area = bwl.Rect { x: 0, y: 0, width: 1920, height: 1080 }
+            rig.r.hud_state.push_toast(HudToast { text: "a toast", accent_rgba8: HUD_ACCENT, expires_ns: std.u64.MAX })
+            let stage = stage_pixels(mut rig.r, area)?
+            let agent = canonical_shot(mut rig.r, .Some(.Agent))?
+            let shot = canonical_shot(mut rig.r)?
+            let film = screencast(mut rig.r)?
+            let last = rig.present_at(rig.r.now)?
+            assert last != shot
+            for action in [BleedAction.AltTabNext, .ToggleHotkeyOverlay, .OpenColorPicker, .RequestExit, .ScreenshotUi] {
+                let _ = runtime_action(mut rig.r, action, false, false)?
+                turns(mut rig, 2)?
+                assert rig.r.hud_state.is_open() && !rig.r.hud_hits.is_empty()
+                let shown = rig.present_at(rig.r.now)?
+                assert shown != last && shown != shot
+                assert stage_pixels(mut rig.r, area)? == stage && canonical_shot(mut rig.r, .Some(.Agent))? == agent && canonical_shot(mut rig.r)? == shot && screencast(mut rig.r)? == film
+                last = shown
+            }
+            hud_tap(mut rig.r, 1)
+        } } }
+    } }
+}
+
+priv fn idle_counts(handle: RendererHandle) -> RendererCounters needs { BleedVk } fails { RendererError } {
+    handle.pool_budget(0)?
+    let c = vk_counts(handle)
+    handle.pool_budget(268435456)?
+    c.device_gen = 0
+    c.last_shm_upload_bytes = 0
+    c
+}
+
+priv fn child_count() -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n: u64 = 0
+    for task in std.sys.Fs.list("/proc/self/task")? {
+        let line = std.sys.Fs.read_text("/proc/self/task/${task.name}/children") ?? ""
+        for pid in line.split(" ") { if !pid.trim().is_empty() { n += 1 } }
+    }
+    n
+}
+
+/// One round through everything that the HUD can hold on to.
+priv fn soak_round(mut rig: LoopRig, handle: RendererHandle, i: u64)
+    needs { CgroupFreezer, DisplayDriver, DesktopServices, Display, Renderer, BleedVk, BleedHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend,
+        std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process, std.sys.Threads, std.sys.ProcSys }
+    fails { std.sys.IoError, RendererError, LayoutError, DisplayError, bwl.ClientError } {
+    let small = i % 4 == 1
+    desktop_host_event(mut rig.r, DESKTOP, .Configured { serial: 0, width: if small { 1000 } else { 1280 }, height: if small { 700 } else { 800 } })
+    hud_hold(mut rig.r, 8)
+    for _ in 0..1 + i % 3 { hud_tap(mut rig.r, 15); desk_turn(mut rig)? }
+    if i % 5 == 0 { handle.inject_device_lost(); desk_turn(mut rig)? }
+    if i % 2 == 0 { hud_tap(mut rig.r, 1) }
+    hud_hold(mut rig.r, 0)
+    // The stuck client never answers: the deadline alone decides whether it hangs.
+    rig.r.anr_timeout_ns = if i % 2 == 0 { 0 } else { std.u64.MAX }
+    desk_turn(mut rig)?
+    hud_tap(mut rig.r, 99)
+    glide(mut rig.r, 100.0, 100.0)
+    mouse(mut rig.r, 272, true)
+    glide(mut rig.r, 300.0 + (i % 90).to_f64(), 260.0)
+    mouse(mut rig.r, 272, false)
+    desk_turn(mut rig)?
+    hud_tap(mut rig.r, if i % 7 == 0 { 1u32 } else { 28u32 })
+    open_encoder(mut rig.r)
+    desk_turn(mut rig)?
+    hud_chord(mut rig.r, 65, 46)
+    glide(mut rig.r, 200.0 + (i % 300).to_f64(), 300.0)
+    desk_turn(mut rig)?
+    if i % 11 == 0 { handle.inject_device_lost() }
+    hud_tap(mut rig.r, if i % 3 == 0 { 1u32 } else { 28u32 })
+    hud_chord(mut rig.r, 64, 53)
+    desk_turn(mut rig)?
+    hud_chord(mut rig.r, 65, 18)
+    desk_turn(mut rig)?
+    hud_tap(mut rig.r, 1)
+    desk_turn(mut rig)?
+    assert !rig.r.hud_state.is_open() && !rig.r.exit_requested && rig.r.hud_textures.len() <= HUD_TEX_MAX
+}
+
+priv fn soak_rest(mut rig: LoopRig, handle: RendererHandle) -> RendererCounters
+    needs { CgroupFreezer, DisplayDriver, DesktopServices, Display, Renderer, BleedVk, BleedHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend,
+        std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process }
+    fails { std.sys.IoError, RendererError, LayoutError, DisplayError, bwl.ClientError } {
+    desktop_host_event(mut rig.r, DESKTOP, .Configured { serial: 0, width: 1280, height: 800 })
+    rig.r.anr_timeout_ns = std.u64.MAX
+    let until = std.sys.Clock.now() + 30_000_000_000
+    while !rig.r.hud_captures.is_empty() || !rig.r.hud_shots.is_empty() || !rig.r.screenshot_worker[0].wake_fds().is_empty() { assert std.sys.Clock.now() < until; desk_turn(mut rig)? }
+    turns(mut rig, 4)?
+    idle_counts(handle)?
+}
+
+@timeout(secs: 400)
+test "M17 soak: 240 rounds of every overlay with captures, hangs, resizes and lost devices leave no image, fd, thread or process" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Input.Scripted } { provide { Display.KmsTest(true), KmsIo.Scripted } { provide { VirtualDriver } {
+            for round in 0..2u64 {
+                std.sys.Fs.create_dir("$dir/s$round")?
+                let rig = open_rig(handle, "$dir/s$round", "[spectacle]\npreset = 'off'\n", false)?
+                defer close_rig(move rig)
+                rig.r.anr_ping_interval_ns = 20_000_000
+                hud_open(mut rig, "one", "one", solid_paint("0xff2080c0"))?
+                hud_open(mut rig, "two", "two", solid_paint("0xff30b050"))?
+                hud_open(mut rig, "stuck", "stuck", solid_paint("0xffd0a020"), "stage('stuck',390)")?
+                for i in 0..4u64 { soak_round(mut rig, handle, i)? }
+                let base = soak_rest(mut rig, handle)?
+                let (fds, threads) = (open_fds()?, thread_count()?)
+                let start = std.sys.Clock.now()
+                let since = rig.r.events.seq
+                let rounds: u64 = if round == 0 { 20 } else { 240 }
+                for i in 0..rounds { soak_round(mut rig, handle, i)? }
+                let end = soak_rest(mut rig, handle)?
+                assert rig.r.events.seq > since
+                std.sys.Stdio.eprintln("soak $rounds rounds in ${(std.sys.Clock.now() - start) / 1_000_000} ms, ${rig.r.hud_shot_id} screenshots, device generation ${BleedVk.generation(rig.raw)}: $end")
+                assert end == base && open_fds()? == fds && thread_count()? == threads
+                assert end.layer_targets == 0 && end.live_syncobjs == 0 && end.live_staging == 0 && rig.r.screenshot_worker.len() == 1 && rig.r.windows.len() == 3
+            }
+            let end = (thread_count()?, open_fds()?, child_count()?)
+            std.sys.Stdio.eprintln("after both sessions: ${end.0} threads, ${end.1} fds, ${end.2} children")
+            assert end.2 == 0
+            let c = idle_counts(handle)?
+            assert c.layer_targets == 0 && c.live_fds == 0 && c.live_syncobjs == 0 && c.live_images == 1 + c.live_outputs
+        } } }
+    } }
+}
+
+priv fn hud_proof(name: str, pixels: Vec<u8>) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let .Some(scratch) = std.sys.Env.var("MR_ROBOT_SCRATCH") else { return }
+    std.sys.Fs.make_dir_all("$scratch/m17-proofs")?
+    let png = image.png_encode(image.Image { w: 1280, h: 800, pixels: pixels.clone() }) ?? return
+    assert png.len() > 8192
+    std.sys.Fs.write("$scratch/m17-proofs/$name.png", png)?
+}
+
+priv const EDITOR_PAINT: str = """
+    fill(0xff1b1f27)
+    rect(0,0,632,34,0xff252b36)
+    rect(0,34,150,750,0xff20252e)
+    lines(16,54,22,24,8,[0xff5b6b80,0xff7d8ca3],5,142)
+    lines(172,54,30,24,9,[0xff61afef,0xffc678dd,0xff98c379,0xffe5c07b,0xffabb2bf],7)
+    rect(150,752,482,32,0xff2f6f9f)
+    """
+priv const BROWSER_PAINT: str = """
+    fill(0xfff4f1ea)
+    rect(0,0,632,44,0xffd9d2c5)
+    rect(90,10,440,24,0xffffffff)
+    for j in range(44,284): rect(0,j,632,1,0xff000000|((40+(j-44)//3)<<16)|((110+(j-44)//4)<<8)|(170-(j-44)//5))
+    rect(420,84,120,120,0xfff2c14e)
+    lines(40,320,14,28,10,[0xff3a3a3a,0xff6a6a6a],3)
+    rect(40,720,160,36,0xffb8323e)
+    """
+priv const CHAT_PAINT: str = """
+    fill(0xff20202c)
+    rect(0,0,632,52,0xff2c2c3c)
+    for i in range(8):
+        right=i%2
+        rect(280 if right else 24,76+i*82,320,60,0xff5a4fcf if right else 0xff36364a)
+        lines(296 if right else 40,90+i*82,2,20,8,[0xffe8e8f0],i+2)
+    rect(24,732,584,34,0xff36364a)
+    """
+priv const MUSIC_PAINT: str = """
+    fill(0xff12382e)
+    rect(116,60,400,400,0xff1d6b52)
+    rect(176,120,280,280,0xfff28f3b)
+    rect(236,180,160,160,0xffc8553d)
+    for i in range(48): rect(60+i*11,620-(i*53%90),7,(i*53%90)+8,0xff9fe0c0)
+    rect(60,680,512,6,0xff2f8f6f)
+    rect(60,680,210,6,0xffffffff)
+    """
+priv const SHELL_PAINT: str = """
+    fill(0xff0c0e12)
+    lines(16,20,31,24,9,[0xff8fd18f,0xffd8d8d8,0xff7aa2f7,0xff6a6f7c],4)
+    rect(16,752,12,18,0xffd8d8d8)
+    """
+
+@timeout(secs: 300)
+test "M17 proofs: each built-in overlay over real windows, as the Human sees it" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Input.Scripted } { provide { Display.KmsTest(true), KmsIo.Scripted } { provide { VirtualDriver } {
+            let rig = open_rig(handle, dir, "[spectacle]\npreset = 'off'\n[decoration]\ncorner_radius_px = 10\nborder_width_px = 2\n", false)?
+            defer close_rig(move rig)
+            use_helper(mut rig.r, dir)?
+            hud_open(mut rig, "foot", "~/projekty · żółw", SHELL_PAINT)?
+            hud_open(mut rig, "org.gnome.Nautilus", "مرحبا بالعالم", MUSIC_PAINT)?
+            hud_open(mut rig, "transmission-gtk", "🩸🔥🚀 pobieranie", CHAT_PAINT)?
+            hud_open(mut rig, "google-chrome", "日本語のニュース — 中文", BROWSER_PAINT)?
+            hud_open(mut rig, "Alacritty", "Zażółć gęślą jaźń — bleed", EDITOR_PAINT, "stage('Alacritty',250)")?
+            turns(mut rig, 6)?
+            while animating(rig.r) { desk_turn(mut rig)? }
+            let rest = rig.r.now + 2_000_000_000
+            let desk = rig.present_at(rest)?
+            hud_proof("desk", desk)?
+            hud_hold(mut rig.r, 8)
+            hud_tap(mut rig.r, 15)
+            turns(mut rig, 2)?
+            let entries = alt_tab_open(rig.r)
+            assert entries.len() == 5 && !(entries.any { e => e.layer.is_none() || e.icon_tex.is_none() })
+            assert [e.title_tex.is_some() for e in entries] == [false, true, true, true, false]
+            hud_proof("hud-alttab", rig.present_at(rest)?)?
+            hud_tap(mut rig.r, 1)
+            hud_hold(mut rig.r, 0)
+            hud_tap(mut rig.r, 99)
+            glide(mut rig.r, 250.0, 130.0)
+            mouse(mut rig.r, 272, true)
+            glide(mut rig.r, 969.0, 579.0)
+            mouse(mut rig.r, 272, false)
+            turns(mut rig, 1)?
+            hud_proof("hud-screenshot", rig.present_at(rest)?)?
+            hud_tap(mut rig.r, 1)
+            hud_chord(mut rig.r, 64, 53)
+            turns(mut rig, 1)?
+            hud_proof("hud-hotkeys", rig.present_at(rest)?)?
+            hud_tap(mut rig.r, 1)
+            let chrome = app_window(rig.r, "google-chrome").rect
+            glide(mut rig.r, (chrome.x + 420).to_f64(), (chrome.y + 180).to_f64())
+            hud_chord(mut rig.r, 65, 46)
+            turns(mut rig, 2)?
+            assert rig.r.hud_state.mode is .ColorPicker { rgba8: 0xf2c14eff, .. }
+            hud_proof("hud-colorpicker", rig.present_at(rest)?)?
+            hud_tap(mut rig.r, 1)
+            hud_chord(mut rig.r, 65, 18)
+            hud_tap(mut rig.r, 106)
+            turns(mut rig, 1)?
+            hud_proof("hud-exit", rig.present_at(rest)?)?
+            hud_tap(mut rig.r, 1)
+            hang_after(mut rig.r, 60_000_000, 500_000_000)
+            await_hang(mut rig, app_window(rig.r, "Alacritty").id, true)?
+            assert rig.r.hud_state.anr.pills.len() == 1
+            hud_proof("hud-anr", rig.present_at(rig.r.now)?)?
+        } } }
+    } }
+}

@@ -547,6 +547,7 @@ pub fn LoopRig.turn(mut rig: LoopRig)
     sync_agent_worlds(mut rig.r, rig.cfg, rig.dir, mut rig.poller, mut rig.sockets, mut rig.peers)
     if rig.r.config.agents.enabled { accept_agents(rig.sockets, mut rig.peers) }
     desktop_controls(mut rig.r, mut rig.k, rig.listener, mut rig.peers)
+    hud_work(mut rig.r, mut rig.poller)
 }
 
 pub fn LoopRig.until_file(mut rig: LoopRig, path: str)
@@ -924,19 +925,18 @@ test "Live TOML reload adds and removes Agent Worlds while agents stay enabled" 
     } }
 }
 
-test "startup refuses the host session's socket among TOML agent worlds" {
+test "startup with the host session's socket among TOML agent worlds opens no such World and says why" {
     provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
         let dir = service_dir()?
         defer { std.sys.Fs.remove_tree(dir) ?? () }
         let handle = RendererHandle.open_vulkan(false)?
         defer RendererHandle.close_vulkan(move handle)
         provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
-            let rig = open_rig(handle, dir, "[agents]\nenabled = true\nworlds = ['a', '/run/user/1000/wayland-1']\n", true) catch {
-                ConfigError { path, message } => { assert path == "agents.worlds" && message.contains("wayland-1"); return }
-                _ => { assert false; return }
-            }
-            close_rig(move rig)
-            assert false
+            let rig = open_rig(handle, dir, "[agents]\nenabled = true\nworlds = ['a', '/run/user/1000/wayland-1']\n", true)?
+            defer close_rig(move rig)
+            assert rig.r.worlds.len() == 1 && rig.r.config.binds.len() == emergency_fallback_binds().len()
+            let .Some(banner) = rig.r.config_error else { assert false; return }
+            assert banner.text.contains("agents.worlds") && banner.text.contains("wayland-1")
         }
     } }
 }

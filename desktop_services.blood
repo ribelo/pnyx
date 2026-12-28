@@ -471,6 +471,11 @@ priv service DesktopServices {
     fn listen(worlds: Vec<ControlWorldInfo>, mut satellites: Vec<XwaylandSupervisor>, mut poller: std.sys.Poller) fails { std.sys.IoError };
     fn tick(mut r: BleedRuntime, events: Vec<bwl.CompositorEvent>, mut poller: std.sys.Poller) -> bool;
     fn close(move watchers: Vec<ConfigReloader>, mut poller: std.sys.Poller);
+    fn icon(mut icons: IconLoader, app_id: str, px: u32) -> IconBitmap;
+    /// Hands a screenshot to the thread that encodes them. Whether it took it.
+    fn encode(mut workers: Vec<ScreenshotWorker>, move job: ScreenshotEncodeJob, mut poller: std.sys.Poller) -> bool;
+    fn encoded(mut workers: Vec<ScreenshotWorker>, mut poller: std.sys.Poller) -> Vec<ScreenshotEncodeDone>;
+    fn close_encoder(move workers: Vec<ScreenshotWorker>, mut poller: std.sys.Poller);
 }
 
 priv layer LiveDesktop: DesktopServices needs { BleedHw, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Poll, bwl.SocketIo } {
@@ -483,7 +488,12 @@ priv layer LiveDesktop: DesktopServices needs { BleedHw, std.sys.Fs, std.sys.Uni
     }
     fn tick(mut r: BleedRuntime, events: Vec<bwl.CompositorEvent>, mut poller: std.sys.Poller) -> bool { service_tick(mut r, events, mut poller) }
     fn close(move watchers: Vec<ConfigReloader>, mut poller: std.sys.Poller) { Vec.drain_with(move watchers) { move w => unwatch_config(move w, mut poller) } }
+    fn icon(mut icons: IconLoader, app_id: str, px: u32) -> IconBitmap { icons.load_icon(app_id, px) }
+    fn encode(mut workers: Vec<ScreenshotWorker>, move job: ScreenshotEncodeJob, mut poller: std.sys.Poller) -> bool { encode_shot(mut workers, move job, mut poller) }
+    fn encoded(mut workers: Vec<ScreenshotWorker>, mut poller: std.sys.Poller) -> Vec<ScreenshotEncodeDone> { encoded_shots(mut workers, mut poller) }
+    fn close_encoder(move workers: Vec<ScreenshotWorker>, mut poller: std.sys.Poller) { close_shots(move workers, mut poller) }
 }
+
 
 @derive(Copy)
 priv struct ShellQuad {
@@ -762,6 +772,7 @@ priv fn shell_event(mut r: BleedRuntime, event: bwl.DesktopEvent) -> bool needs 
     match event {
         .SessionLockRequested { world, .. } if world == HUMAN => {
             r.keys.set_locked(true)
+            hud_lock(mut r, true)
             flush_router(mut r)
             r.lock_pending = true
             r.on_demand_layer = .None
@@ -772,12 +783,14 @@ priv fn shell_event(mut r: BleedRuntime, event: bwl.DesktopEvent) -> bool needs 
         }
         .SessionUnlocked { world } if world == HUMAN => {
             r.keys.set_locked(false)
+            hud_lock(mut r, false)
             r.lock_pending = false
             for id in std.mem.take(mut r.late_dialogs) { place_dialog(mut r, id) }
             focus_keyboard(mut r)
         }
         .SessionLockOrphaned { world } if world == HUMAN => {
             r.keys.set_locked(true)
+            hud_lock(mut r, true)
             flush_router(mut r)
             r.buttons.clear()
             end_drag(mut r)
@@ -1090,14 +1103,575 @@ priv fn client_gesture(mut r: BleedRuntime, gesture: bwl.PointerGesture) -> bool
     }
 }
 
-/// The window or shell surface that has the pointer. In the overview, and while something is dragged, bleed has it.
+/// The window or shell surface that has the pointer. In the overview or an overlay, and while something is dragged, bleed has it.
 priv fn gesture_target(r: BleedRuntime) -> Option<bwl.SurfaceId> {
-    if r.drag.is_some() || (r.overview && !r.keys.locked) || hud_at(r, r.pointer).is_some() { return .None }
+    if r.hud_state.is_open() || r.drag.is_some() || (r.overview && !r.keys.locked) || hud_at(r, r.pointer).is_some() { return .None }
     let which = window_at(r, r.pointer)
     if shell_target(r, which.is_some()) is .Some(shell) { return .Some(shell.surface) }
     let .Some((id, _)) = which else { return .None }
     if r.keys.locked || !(r.windows.any { w => w.id == id && w.world == 1 }) { return .None }
     .Some(surface_of(id))
+}
+
+// The HUD. What it shows is in hud.blood; this is what it takes from the desktop, the disk and the GPU.
+
+/// A client's surface has a small ID and a DMA-BUF one from GPU_BASE on. These lie between.
+priv const HUD_TEX_BASE: u64 = 0x2000_0000_0000_0000
+priv const HUD_TEX_MAX: u64 = 128
+priv const SHOT_TOKEN: std.sys.Token = std.sys.Token { raw: 0x7400_0000_0000_0004 }
+priv const SHOT_WAIT_NS: u64 = 5_000_000_000
+priv const TOAST_NS: u64 = 4_000_000_000
+priv const TOAST_ERROR: u32 = 0xc8964bff
+
+@derive(std.Eq)
+priv enum HudTexKey {
+    Icon { app_id: str, px: u32 }
+    Title { text: str, px: u32, room: u32 }
+}
+
+/// An icon or a title on the GPU. The renderer brings it back by itself after a lost device.
+priv struct HudTexture { priv id: u64, priv key: HudTexKey, priv width: u32, priv height: u32, priv used: u64 }
+
+/// The live picture of a window for Alt-Tab, pinned while the overlay is open.
+@derive(Copy)
+priv struct HudThumb { priv win: WinId, priv image: ResId, priv buffer: u64, priv seq: u64, priv room: (u32, u32) }
+
+/// A screenshot that was asked for.
+@derive(Copy)
+priv struct HudShot { priv kind: ScreenshotKind, priv output: OutputId, priv rect: Option<PixelRect> = .None, priv win_id: Option<WinId> = .None }
+
+/// One that the GPU still copies.
+@derive(Copy)
+priv struct HudCapture { priv cap: CaptureResult, priv width: u32, priv height: u32, priv since: u64 }
+
+/// The next look of the color picker. With "copy" its color goes to the clipboard and the picker is gone.
+@derive(Copy)
+priv struct HudSample { priv output: OutputId, priv x: i32, priv y: i32, priv copy: bool = false }
+
+priv fn hud_view(r: BleedRuntime, id: OutputId) -> Option<HudViewport> {
+    for o in r.layout.outputs {
+        if o.id != id || !o.connected { continue }
+        return .Some(HudViewport { output: id, width: o.width, height: o.height, scale_x120: o.scale_x120, focused: id == home_output(r.layout), now_ns: r.now })
+    }
+    .None
+}
+
+/// The output that the keys of the open overlay are about.
+priv fn hud_output(r: BleedRuntime) -> OutputId {
+    match r.hud_state.mode {
+        .Screenshot { output_id, .. } | .ColorPicker { output_id, .. } => output_id,
+        _ => home_output(r.layout),
+    }
+}
+
+/// The pointer in pixels of the output.
+priv fn hud_point(r: BleedRuntime, output: OutputId) -> (i32, i32) {
+    (layout_px(r.pointer.x.floor().to_i64() - output_origin(r.layout, output).to_i64()), layout_px(r.pointer.y.floor().to_i64()))
+}
+
+priv fn hud_toast(mut r: BleedRuntime, move text: str, accent_rgba8: u32 = HUD_ACCENT) {
+    r.hud_state.push_toast(HudToast { text, accent_rgba8, expires_ns: r.now.saturating_add(TOAST_NS) })
+    r.dirty = true
+}
+
+/// Shows or takes away the HUD with the lock of the session. What it was asked to look at is not looked at any more.
+priv fn hud_lock(mut r: BleedRuntime, locked: bool) {
+    r.hud_state.set_locked(locked)
+    if !locked { return }
+    r.hud_hits.clear()
+    r.hud_shots.clear()
+    r.hud_sample = .None
+}
+
+/// A key goes here before the keymap and the clients. Whether an overlay took it: its release is then nobody's.
+priv fn hud_key(mut r: BleedRuntime, key: str, phase: KeyPhase) -> bool needs { bwl.SocketIo, std.sys.Process } {
+    if !r.hud_state.is_open() && !r.hud_state.hint.visible { return false }
+    let .Some(at) = hud_view(r, hud_output(r)) else { r.hud_state.close(); return false }
+    let reply = hud_key_action(mut r.hud_state, r.config, at, r.mods, key, phase)
+    if reply.consumed && phase == .Press {
+        drop_held(mut r.keys.forwarded_keys, .Key, key)
+        claim_input(mut r.keys, key)
+    }
+    let taken = reply.consumed
+    let before = r.focus
+    hud_reply(mut r, reply)
+    if r.focus != before { warp_pointer(mut r) }
+    taken
+}
+
+/// Every change of the modifiers comes here: Alt-Tab ends when Alt goes up.
+priv fn hud_mods(mut r: BleedRuntime) needs { bwl.SocketIo, std.sys.Process } {
+    let before = r.focus
+    hud_reply(mut r, hud_modifiers(mut r.hud_state, r.mods))
+    if r.focus != before { warp_pointer(mut r) }
+}
+
+/// The keyboard went elsewhere, so the end of Alt-Tab will never come.
+priv fn hud_keyboard_lost(mut r: BleedRuntime) {
+    if r.hud_state.mode is .AltTab { .. } { r.hud_state.close(); r.dirty = true }
+}
+
+/// The Human's pointer goes here before any window. Whether the HUD took the event.
+priv fn hud_pointer(mut r: BleedRuntime, event: bwl.ClientEvent) -> bool needs { bwl.SocketIo, std.sys.Process } {
+    let open = r.hud_state.is_open()
+    let output = pointer_output(r.layout, r.pointer) ?? hud_output(r)
+    let .Some(at) = hud_view(r, output) else { return open }
+    let (x, y) = hud_point(r, output)
+    let reply = HudReply { consumed: open }
+    match event {
+        .PointerButton { button, pressed, .. } => reply = hud_pointer_button(mut r.hud_state, r.hud_hits, at, x, y, button, pressed),
+        .PointerScroll { dy, .. } => if r.hud_state.mode is .HotkeyOverlay { .. } && dy.raw != 0 {
+            reply = hud_key_action(mut r.hud_state, r.config, at, ModMask {}, if dy.raw > 0 { "Down" } else { "Up" }, .Press)
+        },
+        _ => if open {
+            let windows: Vec<(WinId, PixelRect)> = []
+            let origin = output_origin(r.layout, output)
+            for i in 0..r.hits.len() {
+                let (id, rect, on) = r.hits[r.hits.len() - 1 - i]
+                if on == output && r.windows.any({ w => w.id == id && w.world == 1 }) { windows.push((id, PixelRect { x: rect.x.saturating_sub(origin), ..rect })) }
+            }
+            reply = hud_pointer_move(mut r.hud_state, windows, at, x, y)
+        },
+    }
+    let taken = reply.consumed
+    if taken { r.pointer_last = r.pointer }
+    hud_reply(mut r, reply)
+    taken
+}
+
+priv fn hud_reply(mut r: BleedRuntime, reply: HudReply) needs { bwl.SocketIo, std.sys.Process } {
+    if reply.redraw { r.dirty = true }
+    let .Some(effect) = reply.effect else { return }
+    match effect {
+        .FocusWindow { win_id } => if r.focus != .Some(win_id) || is_minimized(r.layout, r.floats, win_id) { taskbar_action(mut r, win_id, .Activate) },
+        .Capture { kind, output, rect, win_id } => r.hud_shots.push(HudShot { kind, output, rect, win_id }),
+        .SampleColor { output, x, y } => r.hud_sample = .Some(HudSample { output, x, y }),
+        // The pointer moved and clicked before the pixel under it was looked at.
+        .CopyColor { rgba8, .. } => if r.hud_sample is .Some(next) { r.hud_sample = .Some(HudSample { copy: true, ..next }) } else { copy_color(mut r, rgba8) },
+        .KillClient { win_id } => kill_client(mut r, win_id),
+        .Exit => r.exit_requested = true,
+    }
+}
+
+priv fn copy_color(mut r: BleedRuntime, rgba8: u32) needs { bwl.SocketIo } {
+    let hex = color_hex(rgba8)
+    r.c.set_world_clipboard(HUMAN, "text/plain;charset=utf-8", std.bytes.of_str(hex))
+    hud_toast(mut r, "$hex copied")
+}
+
+/// Asks the window to close and ends its process. A client inside this very process is only asked.
+priv fn kill_client(mut r: BleedRuntime, id: WinId) needs { bwl.SocketIo, std.sys.Process } {
+    let .Some(snap) = r.c.window_snapshot(surface_of(id)) else { return }
+    r.c.close_window(surface_of(id)) ?? ()
+    if snap.pid <= 0 || snap.pid.to_u32() == std.os.current_pid() { return }
+    std.sys.Process.kill(snap.pid.to_u64(), std.sys.SIGKILL) catch { std.os.Errno { code } => hud_toast(mut r, "Cannot end process ${snap.pid}: error $code", TOAST_ERROR) }
+}
+
+/// The window that kill-unresponsive is about: the one named, the one in use, or else the first that hangs.
+priv fn hung_window(r: BleedRuntime, win_id: Option<u64>) -> WinId fails { ControlError } {
+    if win_id is .Some(raw) {
+        if !(r.windows.any { w => w.id.raw == raw }) { fail .UnknownWindow { win_id: raw } }
+        if !r.hud_state.anr.is_unresponsive(WinId { raw }) { fail .InvalidParams { detail: "window $raw responds" } }
+        return WinId { raw }
+    }
+    if r.focus is .Some(id) && r.hud_state.anr.is_unresponsive(id) { return id }
+    for w in r.windows { if w.world == r.agents.caller && r.hud_state.anr.is_unresponsive(w.id) { return w.id } }
+    fail .InvalidParams { detail: "every window responds" }
+}
+
+/// Whether the action is one of the HUD that would do something. Fails when it cannot run now.
+priv fn check_hud(r: BleedRuntime, action: BleedAction) -> bool fails { ControlError } {
+    match action {
+        .ScreenshotUi | .ScreenshotOutput | .ScreenshotWindow | .AltTabNext | .AltTabPrev | .ToggleHotkeyOverlay | .OpenColorPicker | .RequestExit => (),
+        .KillUnresponsive { win_id } => { let _ = hung_window(r, win_id)?; return true }
+        _ => return false,
+    }
+    if r.keys.locked { fail .BackendFailed { detail: "session locked" } }
+    if action is .ScreenshotWindow && r.focus.is_none() { fail .InvalidParams { detail: "no focused window" } }
+    !(action is .AltTabNext | .AltTabPrev) || r.windows.any({ w => w.world == 1 })
+}
+
+/// Opens an overlay, or does at once what needs none. After check_hud.
+priv fn hud_action(mut r: BleedRuntime, action: BleedAction) needs { bwl.SocketIo, std.sys.Process } fails { ControlError } {
+    let output = pointer_output(r.layout, r.pointer) ?? home_output(r.layout)
+    match action {
+        .ScreenshotUi => r.hud_state.open_screenshot(output),
+        .ScreenshotOutput => r.hud_shots.push(HudShot { kind: .Output, output: home_output(r.layout) }),
+        .ScreenshotWindow => r.hud_shots.push(HudShot { kind: .Window, output: home_output(r.layout), win_id: r.focus }),
+        .AltTabNext | .AltTabPrev => {
+            let backward = action is .AltTabPrev
+            if r.hud_state.mode is .AltTab { .. } {
+                let .Some(at) = hud_view(r, home_output(r.layout)) else { return }
+                hud_reply(mut r, hud_key_action(mut r.hud_state, BleedConfig {}, at, ModMask {}, if backward { "ISO_Left_Tab" } else { "Tab" }, .Press))
+            } else { r.hud_state.open_alt_tab(alt_tab_entries(r), r.focus, backward) }
+        }
+        .ToggleHotkeyOverlay => r.hud_state.toggle_hotkeys(),
+        .OpenColorPicker => {
+            let .Some(at) = hud_view(r, output) else { return }
+            let (x, y) = hud_point(r, output)
+            hud_reply(mut r, r.hud_state.open_color_picker(at, x, y))
+        }
+        .RequestExit => r.hud_state.open_exit(std.num.min(r.windows.len(), 100_000).to_u32()),
+        .KillUnresponsive { win_id } => kill_client(mut r, hung_window(r, win_id)?),
+        _ => return,
+    }
+    // A drag under an overlay would never hear its button.
+    if r.hud_state.is_open() { end_drag(mut r) }
+    r.dirty = true
+}
+
+/// Ctrl+Alt+Shift+Escape ends whatever has the desktop in its grip.
+priv fn hud_escape(mut r: BleedRuntime) {
+    if !r.keys.emergency_escape { return }
+    r.keys.emergency_escape = false
+    r.keys.active_submap = .None
+    r.hud_state.close()
+    end_drag(mut r)
+    if r.overview { set_overview(mut r, false) }
+    r.dirty = true
+}
+
+/// Compares the clients with their deadlines, tells of each change once and gives those that hang in view a pill.
+priv fn tick_anr(mut r: BleedRuntime) {
+    let late = [r.c.client_unresponsive(w.client, r.now, r.anr_timeout_ns) && !r.c.world_suspended(bwl.WorldId { raw: w.world }) for w in r.windows]
+    if !late.contains(true) && r.hud_state.anr.marks.is_empty() { return }
+    let seen: Vec<AnrWindow> = []
+    for i in 0..r.windows.len() {
+        let w: view LiveWindow = r.windows[i]
+        let place = on_screen(r, w.id)
+        let (output, rect) = place ?? (home_output(r.layout), vk_full(0, 0))
+        seen.push(AnrWindow { win_id: w.id, output, rect, title: w.info.title.clone(), unresponsive: late[i], visible: w.world == 1 && place.is_some() })
+    }
+    let before = r.hud_state.anr.pills.clone()
+    let change = r.hud_state.anr.tick(seen, r.now)
+    for (ids, unresponsive) in [(change.became_unresponsive, true), (change.recovered, false)] {
+        for id in ids {
+            let .Some(world_id) = window_world(r, id) else { continue }
+            record_event(mut r, .WindowAnr { win_id: id.raw, world_id, unresponsive })
+            r.dirty = true
+        }
+    }
+    if r.hud_state.anr.pills != before { r.dirty = true }
+}
+
+// Alt-Tab.
+
+/// The Human's windows in the order they were last used. One that its child swallowed is no window now.
+priv fn alt_tab_entries(r: BleedRuntime) -> Vec<AltTabEntry> {
+    let ids = [w.id for w in r.windows if w.world == 1 && (human_output(r, w.id).is_some() || is_minimized(r.layout, r.floats, w.id))]
+    let entries: Vec<AltTabEntry> = []
+    for id in r.hud_state.mru.order(ids) {
+        for w in r.windows {
+            if w.id != id { continue }
+            entries.push(AltTabEntry { win_id: id, app_id: w.info.app_id.clone(), title: w.info.title.clone(), width: w.width, height: w.height,
+                redacted: !ghost_policy(r, w).is_empty(), anr: r.hud_state.anr.is_unresponsive(id), buffer_id: w.buffer })
+        }
+    }
+    entries
+}
+
+/// How high titles are, and how much room they have beside the icon.
+priv fn title_size(at: HudViewport) -> (u32, u32) {
+    let px = hud_title_px(at)
+    (px, hud_thumb_size(at).0.saturating_sub(px * 26 / 16))
+}
+
+/// Brings the open Alt-Tab up to date with the desktop. Otherwise it only sees to it that the next one opens at once.
+priv fn hud_refresh(mut r: BleedRuntime) needs { DesktopServices, Renderer, BleedVk, std.sys.Process, std.sys.Clock } {
+    let .Some(at) = hud_view(r, home_output(r.layout)) else { return }
+    if !(r.hud_state.mode is .AltTab { .. }) {
+        drop_thumbs(mut r, [])
+        warm_window(mut r, at)
+        return
+    }
+    if !r.dirty { return }
+    let fresh = alt_tab_entries(r)
+    let gone: Vec<WinId> = []
+    if r.hud_state.mode is .AltTab { entries, .. } { for e in entries { if !(fresh.any { f => f.win_id == e.win_id }) { gone.push(e.win_id) } } }
+    for id in gone { r.hud_state.forget_window(id) }
+    let .AltTab { entries: shown, selected, original_focus } = r.hud_state.mode else { return }
+    // The cards keep their places while the overlay is open.
+    let next: Vec<AltTabEntry> = []
+    for e in shown { for f in fresh { if f.win_id == e.win_id { next.push(f.clone()) } } }
+    for f in fresh { if !(shown.any { e => e.win_id == f.win_id }) { next.push(f.clone()) } }
+    drop_thumbs(mut r, [e.win_id for e in next if !e.redacted])
+    r.hud_pass += 1
+    // A device that is lost halfway takes the pictures made before along.
+    for _ in 0..2 {
+        let generation = BleedVk.generation(r.gpu_raw)
+        for e in mut next { if !e.redacted { dress_entry(mut r, at, mut e) } }
+        if BleedVk.generation(r.gpu_raw) == generation { break }
+    }
+    r.hud_state.mode = .AltTab { entries: next, selected, original_focus }
+    hud_forget_layers(mut r)
+}
+
+priv fn dress_entry(mut r: BleedRuntime, at: HudViewport, mut e: AltTabEntry) needs { DesktopServices, Renderer, BleedVk, std.sys.Process, std.sys.Clock } {
+    let (px, room) = title_size(at)
+    let icon: HudTexKey = .Icon { app_id: e.app_id.clone(), px: 3 * px }
+    let kept = find_texture(mut r, icon)
+    if kept.is_none() {
+        let picture = DesktopServices.icon(mut r.icon_loader, e.app_id, 3 * px)
+        kept = keep_texture(mut r, icon, picture.width, picture.height, picture.rgba.clone())
+    }
+    e.icon_tex = kept.map { move t => t.0 }
+    e.title_tex = .None
+    if !msdf_can_render(e.title) {
+        let key: HudTexKey = .Title { text: e.title.clone(), px, room }
+        e.title_tex = find_texture(mut r, key)
+        if e.title_tex.is_none() && r.text_shaper.shape(e.title, px, HUD_INK, room) is .Some(line) {
+            e.title_tex = keep_texture(mut r, key, line.width, line.height, line.rgba.clone())
+        }
+    }
+    e.layer = live_thumb(mut r, e.win_id, hud_thumb_size(at))
+}
+
+/// Loads the icon and has the title shaped of one window that is new or has another name.
+priv fn warm_window(mut r: BleedRuntime, at: HudViewport) needs { DesktopServices, std.sys.Process, std.sys.Clock } {
+    let .Some(i) = r.windows.find_index({ w => w.world == 1 && (w.warm_app != w.info.app_id || w.warm_title != w.info.title) }) else { return }
+    let (app, title) = (r.windows[i].info.app_id.clone(), r.windows[i].info.title.clone())
+    let (px, room) = title_size(at)
+    if r.windows[i].warm_app != app { let _ = DesktopServices.icon(mut r.icon_loader, app, 3 * px) }
+    if r.windows[i].warm_title != title && !msdf_can_render(title) { let _ = r.text_shaper.shape(title, px, HUD_INK, room) }
+    r.windows[i].warm_app = app
+    r.windows[i].warm_title = title
+}
+
+priv fn find_texture(mut r: BleedRuntime, key: HudTexKey) -> Option<(u64, u32, u32)> {
+    let .Some(i) = r.hud_textures.find_index({ t => t.key == key }) else { return .None }
+    r.hud_textures[i].used = r.hud_pass
+    .Some((r.hud_textures[i].id, r.hud_textures[i].width, r.hud_textures[i].height))
+}
+
+/// Uploads a picture in place of the one that was not used for the longest time. None when all are in use or the GPU
+/// has no room: there is a way to draw without any of them.
+priv fn keep_texture(mut r: BleedRuntime, key: HudTexKey, width: u32, height: u32, move rgba: Vec<u8>) -> Option<(u64, u32, u32)> needs { Renderer } {
+    if r.hud_textures.len() >= HUD_TEX_MAX {
+        let oldest: u64 = 0
+        for i in 1..r.hud_textures.len() { if r.hud_textures[i].used < r.hud_textures[oldest].used { oldest = i } }
+        if r.hud_textures[oldest].used == r.hud_pass { return .None }
+        let .Some(old) = r.hud_textures.try_remove(oldest) else { return .None }
+        retire_texture(mut r.renderer, old.id) ?? ()
+    }
+    let id = HUD_TEX_BASE + r.hud_next
+    r.hud_next += 1
+    let sent: Option<()> = try import_canvas(mut r.renderer, id, bwl.PixelCanvas { width, height, rgba })
+    if sent.is_none() { return .None }
+    r.hud_textures.push(HudTexture { id, key: key.clone(), width, height, used: r.hud_pass })
+    .Some((id, width, height))
+}
+
+/// The window as it is now, on the GPU alone. It is drawn anew when its client drew or the device was lost.
+priv fn live_thumb(mut r: BleedRuntime, id: WinId, room: (u32, u32)) -> Option<ResId> needs { Renderer, BleedVk } {
+    let .Some(w) = r.windows.find({ w => w.id == id }) else { return .None }
+    if w.buffer == 0 || w.width == 0 || w.height == 0 { return .None }
+    let old = r.hud_thumbs.find { t => t.win == id }
+    if old is .Some(t) && t.seq == w.damage_seq && t.buffer == w.buffer && t.room == room && BleedVk.has_layer(r.gpu_raw, t.image) { return .Some(t.image) }
+    let handle = RendererHandle.from_raw(r.gpu_raw)
+    defer RendererHandle.close_noop(move handle)
+    let drawn = try render_thumb(r, handle, w, room)
+    if drawn is .Err(.DeviceLost) { reset_graph(mut r) ?? () }
+    let made: Option<ResId> = if drawn is .Ok(image) { .Some(image) } else { .None }
+    if old is .Some(t) { release_ghost(r, t.image); r.hud_thumbs.retain { v => v.win != id } }
+    if made is .Some(image) { r.hud_thumbs.push(HudThumb { win: id, image, buffer: w.buffer, seq: w.damage_seq, room }) }
+    made
+}
+
+/// Halves the picture for as long as it stays larger than its place, so that no pixel of it is skipped.
+priv fn render_thumb(r: BleedRuntime, handle: RendererHandle, w: LiveWindow, room: (u32, u32)) -> ResId needs { BleedVk } fails { RendererError } {
+    let want = contain(w.width, w.height, vk_full(room.0, room.1))
+    let halves: u32 = 0
+    while halves < 14 && w.width >> (halves + 1) >= want.w && w.height >> (halves + 1) >= want.h { halves += 1 }
+    let draws = build_window_offscreen_scene(OutputId { raw: READBACK_OUTPUT }, w.id, w.width, w.height, w.buffer, false) ?? fail .InvalidDescriptor
+    let plan = FramePlanInput { layer: .Some(LayerTexKey { source: .Window(w.id.raw), width: w.width, height: w.height }), mip_levels: halves, decor_z: 0 }
+    if (w.color != ColorDesc {}) { plan.surface_colors.push((0, w.color.clone())) }
+    let image = execute_gpu(r.gpu_raw, plan_frame(plan), draws)?.levels.get_cloned(halves.to_u64()) ?? fail .SubmitFailed
+    pin_target(handle, image)?
+    image
+}
+
+priv fn drop_thumbs(mut r: BleedRuntime, keep: Vec<WinId>) needs { BleedVk } {
+    if r.hud_thumbs.is_empty() { return }
+    for t in r.hud_thumbs { if !keep.contains(t.win) { release_ghost(r, t.image) } }
+    r.hud_thumbs.retain { t => keep.contains(t.win) }
+}
+
+/// Pictures of a lost device must not be in a frame. Their cards show the retained buffer until the next refresh.
+priv fn hud_forget_layers(mut r: BleedRuntime) needs { BleedVk } {
+    let generation = BleedVk.generation(r.gpu_raw)
+    if !(r.hud_thumbs.any { t => t.image.device_gen != generation }) { return }
+    r.hud_thumbs.retain { t => t.image.device_gen == generation }
+    if r.hud_state.mode is .AltTab { entries, selected, original_focus } {
+        let next = entries.clone()
+        for e in mut next { if e.layer is .Some(image) && image.device_gen != generation { e.layer = .None } }
+        r.hud_state.mode = .AltTab { entries: next, selected, original_focus }
+    }
+    r.dirty = true
+}
+
+// Screenshots and the color picker.
+
+/// An area of the output without the windows that may not be recorded. It is drawn a second time for this: what is
+/// on the screen is never read.
+priv fn redacted_capture(mut r: BleedRuntime, output: OutputId, area: PixelRect) -> CaptureResult needs { Renderer, BleedVk } fails { RendererError, LayoutError } {
+    let scene = virtual_scene(r, output, .Some(.Screencast))?
+    place_spectacle(r, mut scene, output)
+    scene.draws.header.output_id = SHOT_OUTPUT
+    let x = area.x.to_u32()
+    let y = area.y.to_u32()
+    let .Some(crop) = gpu.DeviceBox.new(x, y, x + area.w, y + area.h) else { fail .InvalidDescriptor }
+    let request = CaptureRequest { output: OutputId { raw: SHOT_OUTPUT }, crop }
+    BleedVk.close_fd(execute_frame_graph(mut r, scene, .Some(.Screencast))?.sync_fd)
+    Renderer.request_capture(mut r.renderer, request) catch {
+        RendererError.DeviceLost => {
+            reset_graph(mut r)?
+            BleedVk.close_fd(execute_frame_graph(mut r, scene, .Some(.Screencast))?.sync_fd)
+            Renderer.request_capture(mut r.renderer, request)?
+        }
+        e => fail e,
+    }
+}
+
+priv fn start_shot(mut r: BleedRuntime, shot: HudShot) -> HudCapture needs { Renderer, BleedVk } fails { ControlError } {
+    if shot.kind == .Window {
+        let id = shot.win_id ?? fail .InvalidParams { detail: "no window" }
+        let .Some(w) = r.windows.find({ w => w.id == id && w.buffer != 0 }) else { fail .UnknownWindow { win_id: id.raw } }
+        // At its own size, also where it is covered or cut off.
+        let hidden = ghost_policy(r, w).contains(.Screencast)
+        let draws = build_window_offscreen_scene(OutputId { raw: READBACK_OUTPUT }, id, w.width, w.height, w.buffer, hidden) ?? fail .CaptureFailed { detail: "invalid window scene" }
+        return HudCapture { cap: canonical_capture(mut r, draws)?, width: w.width, height: w.height, since: r.now }
+    }
+    let .Some(at) = hud_view(r, shot.output) else { fail .UnknownOutput { output_id: shot.output.raw } }
+    let screen = vk_full(at.width, at.height)
+    let area = clip_rect(shot.rect ?? screen, screen)
+    let cap = redacted_capture(mut r, shot.output, area) ?? fail .CaptureFailed { detail: "the output cannot be drawn" }
+    HudCapture { cap, width: area.w, height: area.h, since: r.now }
+}
+
+/// Where the picture goes besides the clipboard. Two of one second get a number.
+priv fn shot_path(r: BleedRuntime, id: u64) -> Option<str> needs { std.sys.Clock } {
+    let .Some(folder) = r.screenshot_dir else { return .None }
+    let when = std.time.local(std.sys.Clock.wall()) ?? return .Some(std.path.join(folder, "bleed-$id.png"))
+    .Some(std.path.join(folder, "bleed-${std.time.format_civil(when, "%Y-%m-%d-%H%M%S")}-$id.png"))
+}
+
+/// Moves screenshots on by one step: the GPU copies, a thread encodes, the clipboard gets the PNG. Nothing here waits.
+priv fn hud_screenshots(mut r: BleedRuntime, mut poller: std.sys.Poller) needs { DesktopServices, Renderer, BleedVk, bwl.SocketIo, std.sys.Clock } {
+    for shot in std.mem.take(mut r.hud_shots) {
+        let begun = try start_shot(mut r, shot)
+        match begun { .Ok(c) => r.hud_captures.push(c), .Err(e) => hud_toast(mut r, "Screenshot failed: ${control_error_message(e)}", TOAST_ERROR) }
+    }
+    for c in std.mem.take(mut r.hud_captures) {
+        if !BleedVk.poll(c.cap.fence_fd, 0) {
+            if r.now.saturating_sub(c.since) < SHOT_WAIT_NS { r.hud_captures.push(c); continue }
+            c.cap.close_fds()
+            hud_toast(mut r, "Screenshot failed: the GPU does not answer", TOAST_ERROR)
+            continue
+        }
+        let pixels: Option<Vec<u8>> = try c.cap.read_rgba8()
+        c.cap.close_fds()
+        let .Some(rgba) = pixels else { hud_toast(mut r, "Screenshot failed: the frame cannot be read", TOAST_ERROR); continue }
+        r.hud_shot_id += 1
+        let job = ScreenshotEncodeJob { id: r.hud_shot_id, width: c.width, height: c.height, rgba, save_path: shot_path(r, r.hud_shot_id) }
+        if !DesktopServices.encode(mut r.screenshot_worker, move job, mut poller) { hud_toast(mut r, "Screenshot failed: too many at once", TOAST_ERROR) }
+    }
+    for done in DesktopServices.encoded(mut r.screenshot_worker, mut poller) {
+        let .Some(png) = done.png else { hud_toast(mut r, "Screenshot failed: ${done.error ?? "no picture"}", TOAST_ERROR); continue }
+        r.c.set_world_clipboard(HUMAN, "image/png", png.clone())
+        if done.error is .Some(why) { hud_toast(mut r, "Screenshot copied, but $why", TOAST_ERROR) }
+        else if done.saved_path is .Some(path) { hud_toast(mut r, "Screenshot copied and saved to $path") }
+        else { hud_toast(mut r, "Screenshot copied · ${done.width} × ${done.height}") }
+    }
+}
+
+/// A few pixels are read at once, so that the loupe never shows where the pointer was before.
+priv fn hud_look(mut r: BleedRuntime) needs { Renderer, BleedVk, bwl.SocketIo } {
+    let next = r.hud_sample
+    // What is under a pointer at rest can change too.
+    if next.is_none() && r.dirty && r.hud_state.mode is .ColorPicker { output_id, x, y, .. } { next = .Some(HudSample { output: output_id, x, y }) }
+    let .Some(s) = next else { return }
+    r.hud_sample = .None
+    let .Some(at) = hud_view(r, s.output) else { return }
+    let rect = color_patch_rect(at, s.x, s.y)
+    let read: Option<Vec<u8>> = try {
+        let cap = redacted_capture(mut r, s.output, rect)?
+        defer cap.close_fds()
+        if !BleedVk.poll(cap.fence_fd, 1000) { fail RendererError.ReadbackFailed }
+        cap.read_rgba8()?
+    }
+    let .Some(pixels) = read else { if s.copy { hud_toast(mut r, "The color cannot be read", TOAST_ERROR) }; return }
+    if s.copy {
+        let i = ((s.y - rect.y).to_u64() * rect.w.to_u64() + (s.x - rect.x).to_u64()) * 4
+        copy_color(mut r, pixels[i].to_u32() << 24 | pixels[i + 1].to_u32() << 16 | pixels[i + 2].to_u32() << 8 | 255)
+        return
+    }
+    let before = loupe_pixels(r)
+    if r.hud_state.set_sample(pixels, rect, s.x, s.y) && loupe_pixels(r) != before { r.dirty = true }
+}
+
+priv fn loupe_pixels(r: BleedRuntime) -> Vec<u8> { if r.hud_state.mode is .ColorPicker { loupe_rgba, .. } { loupe_rgba.clone() } else { [] } }
+
+/// What the HUD asked for or shows, once a pass of the loop: after all input, and before the frame.
+priv fn hud_work(mut r: BleedRuntime, mut poller: std.sys.Poller) needs { DesktopServices, Renderer, BleedVk, bwl.SocketIo, std.sys.Process, std.sys.Clock } {
+    if r.hud_state.is_open() && hud_view(r, hud_output(r)).is_none() { r.hud_state.close(); r.dirty = true }
+    if r.hud_state.expire_toasts(r.now) { r.dirty = true }
+    hud_refresh(mut r)
+    hud_look(mut r)
+    hud_screenshots(mut r, mut poller)
+    // Either of them can meet a lost device after the cards were drawn.
+    hud_forget_layers(mut r)
+}
+
+/// The last thing on a frame that the Human sees, and on no other: no capture, recording or Stage has any of it.
+priv fn hud_overlay(mut r: BleedRuntime, mut scene: BuiltScene, output: OutputId) {
+    r.hud_hits.retain { h => h.output != output }
+    if r.keys.locked { return }
+    let .Some(at) = hud_view(r, output) else { return }
+    let before = scene.draws.next_z()
+    let hits = std.mem.take(mut r.hud_hits)
+    build_hud_overlay(r.hud_state, r.config, at, mut scene.draws, mut scene.hud_decor, mut scene.film_views, mut hits)
+    r.hud_hits = move hits
+    if scene.draws.next_z() != before { scene.hud = true }
+}
+
+/// Gives the GPU back all that the HUD holds of it.
+priv fn close_hud(mut r: BleedRuntime) needs { Renderer, BleedVk } {
+    r.hud_state.close()
+    drop_thumbs(mut r, [])
+    for c in std.mem.take(mut r.hud_captures) { c.cap.close_fds() }
+    for t in std.mem.take(mut r.hud_textures) { retire_texture(mut r.renderer, t.id) ?? () }
+}
+
+/// Starts the thread for screenshots with the first one that is asked for.
+priv fn open_encoder(mut r: BleedRuntime) needs { std.sys.Threads, std.sys.ProcSys, std.sys.Fs, BleedHw } {
+    if r.hud_shots.is_empty() || !r.screenshot_worker.is_empty() { return }
+    r.screenshot_worker.push_linear(ScreenshotWorker.open() catch { std.sys.IoError { .. } => { r.hud_shots.clear(); hud_toast(mut r, "Screenshot failed: no thread for it", TOAST_ERROR); return } })
+}
+
+priv fn encode_shot(mut workers: Vec<ScreenshotWorker>, move job: ScreenshotEncodeJob, mut poller: std.sys.Poller) -> bool needs { std.sys.Poll, BleedHw } {
+    if workers.is_empty() || !workers[0].submit(move job) { return false }
+    let fds = workers[0].wake_fds()
+    std.sys.Poll.register(mut poller, fds[fds.len() - 1], SHOT_TOKEN, std.sys.Interest.of(.Readable)) ?? ()
+    true
+}
+
+priv fn encoded_shots(mut workers: Vec<ScreenshotWorker>, mut poller: std.sys.Poller) -> Vec<ScreenshotEncodeDone> needs { std.sys.Poll, BleedHw } {
+    let out: Vec<ScreenshotEncodeDone> = []
+    if workers.is_empty() { return out }
+    for fd in workers[0].wake_fds() {
+        if !BleedHw.fd_poll(fd, 0) { break }
+        std.sys.Poll.deregister(mut poller, fd) ?? ()
+        if workers[0].try_recv() is .Some(done) { out.push(done) }
+    }
+    out
+}
+
+/// Waits for the pictures that are on their way to disk.
+priv fn close_shots(move workers: Vec<ScreenshotWorker>, mut poller: std.sys.Poller) needs { std.sys.Poll, BleedHw } {
+    Vec.drain_with(move workers) { move w =>
+        for fd in w.wake_fds() { std.sys.Poll.deregister(mut poller, fd) ?? () }
+        ScreenshotWorker.close(move w)
+    }
 }
 
 priv fn confirm_blank(mut r: BleedRuntime) needs { bwl.SocketIo } {

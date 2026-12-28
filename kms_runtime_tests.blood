@@ -65,10 +65,11 @@ test "KMS CLI selects PCI and refuses host socket aliases before startup" {
     assert kms_args(["--kms", "--pci", "card2"]).is_none()
     assert kms_args(["--kms", "--watchdog-ms", "0"]).is_none()
     let .Some(cfg) = kms_args(["--kms", "--pci", "0000:0A:1f.7", "--watchdog-ms", "8000", "--socket", "human",
-        "--agent-socket", "robot", "--control-socket", "ctl", "--config", "config.toml"]) else { assert false; return }
+        "--agent-socket", "robot", "--control-socket", "ctl", "--config", "config.toml", "--screenshot-dir", "shots"]) else { assert false; return }
     assert kms_pci(cfg.pci) == .Some((0, 10, 31, 7)) && cfg.watchdog_ms == 8000
     assert cfg.desktop.human_socket == "human" && cfg.desktop.agent_socket == .Some("robot")
-    assert cfg.desktop.config_path == .Some("config.toml") && cfg.desktop.control_socket == "ctl"
+    assert cfg.desktop.config_path == .Some("config.toml") && cfg.desktop.control_socket == "ctl" && cfg.desktop.screenshot_dir == .Some("shots")
+    assert runtime_args(["--headless", "--screenshot-dir", "s"]) is .Some(nested) && nested.screenshot_dir == .Some("s") && defaults.desktop.screenshot_dir.is_none()
 }
 
 test "KMS 60 and 120 Hz clocks remain independent even with an outstanding slow fence" {
@@ -1169,6 +1170,44 @@ test "M15 R1 scripted input keeps the pointer and focus policies that a device i
             assert kept.focus_follows_mouse == on && kept.warp_mouse_to_focus == on
         }
     }
+}
+
+@timeout(secs: 60)
+test "M17 KMS Alt-Tab from libinput keys composites live cards, switches when Alt goes up and ends with the seat" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted, Input.Scripted } {
+            let rig = open_rig(handle,dir,"[spectacle]\npreset = 'off'\n",true)?
+            defer close_rig(move rig)
+            rig.add_client("alpha","0xff2080c0",632,784)?
+            rig.add_client("beta","0xff30b050",632,784)?
+            let (a,b) = (app_window(rig.r,"alpha").id,app_window(rig.r,"beta").id)
+            assert rig.r.focus == .Some(b)
+            let tab = [kms_test_input(56,true),kms_test_input(15,true),kms_test_input(15,false)]
+            rig.k.input.events = tab.to_vec()
+            kms_input_batch(mut rig.k,mut rig.r)?
+            assert rig.r.hud_state.mode is .AltTab { selected: 1, .. } && rig.r.focus == .Some(b)
+            rig.turn()?
+            let head = rig.k.heads[0].clone()
+            let scene = kms_build(mut rig.r,head)?
+            assert scene.graph.views.len() == 2 && scene.graph.tier == .Tier2Composed && scene.window.is_none()
+            rig.k.input.events = [kms_test_input(56,false)]
+            kms_input_batch(mut rig.k,mut rig.r)?
+            assert !rig.r.hud_state.is_open() && rig.r.focus == .Some(a) && rig.r.seat_mods.depressed == 0
+            rig.turn()?
+            assert rig.r.hud_thumbs.is_empty() && kms_build(mut rig.r,head)?.graph.views.is_empty()
+            // Another VT takes the keyboard away with Alt still down. Nothing is chosen.
+            rig.k.input.events = tab.to_vec()
+            kms_input_batch(mut rig.k,mut rig.r)?
+            assert rig.r.hud_state.is_open()
+            rig.k.seat.events = [.Disable]
+            provide { SeatDriver(kms_test_node()) } { let _ = DisplayDriver.prepare(mut rig.k,mut rig.r)? }
+            assert rig.k.paused && !rig.r.hud_state.is_open() && rig.r.focus == .Some(a)
+        }
+    } }
 }
 
 @timeout(secs: 90)
