@@ -5,7 +5,16 @@ namespace bleed
 @repr(transparent) @derive(Copy)
 priv struct VkPointer { priv raw: u64 }
 
+// Cumulative operation totals are separate from live allocation snapshots:
+// they survive device resets and do not return to zero when buffers retire.
+@derive(Copy)
+priv struct CaptureTotals {
+    priv dmabuf_screencopy_blits: u64 = 0
+    priv readback_count: u64 = 0
+}
+
 pub service BleedVk {
+    priv fn capture_totals(raw: u64) -> CaptureTotals
     priv fn open(prefer_software: bool, major: u32, minor: u32, mut status: i32) -> Option<VkPointer>
     fn scanout_fd(raw: u64, output: u64, width: u32, height: u32, modifier: u64, mut stride: u32, mut offset: u32, mut fd: i32) -> i32
     fn scanout_format(raw: u64, output: u64, width: u32, height: u32, modifier: u64, mut stride: u32, mut offset: u32, mut fd: i32, fourcc: u32) -> i32
@@ -31,6 +40,7 @@ pub service BleedVk {
     fn retire(raw: u64, id: u64) -> i32
     priv fn submit(raw: u64, header: OutputDrawHeader, rects: [DrawRect], quads: [DrawQuad],
         glyphs: [HudGlyphQuad], mut fd: i32) -> i32
+    priv fn dmabuf_copy_from_target(raw: u64, output: u64, resource: Option<ResId>, id: u64, area: bwl.Rect) -> i32
     priv fn capture(raw: u64, output: u64, x: u32, y: u32, width: u32, height: u32,
         mut event: i32, mut memfd: i32) -> i32
     priv fn execute(raw: u64, graph: FrameGraph, draws: OutputDrawList, mut result: GraphResult) -> i32
@@ -348,6 +358,18 @@ priv layer BleedVk.Driver: BleedVk needs { VkDisk, bgpu_vk.Driver, BleedHw, std.
             }
         }
     }
+    fn dmabuf_copy_from_target(raw: u64, output: u64, resource: Option<ResId>, id: u64, area: bwl.Rect) -> i32 {
+        vk_use(table, raw) { mut s =>
+            try {
+                vk_cast(mut s.r,output,resource,id,area)?
+                s.captures.dmabuf_screencopy_blits += 1
+                0i32
+            } catch {
+                VkFault { code } => code,
+                bgpu_vk.Error { result } => vk_code(result),
+            }
+        }
+    }
     fn capture(raw: u64, output: u64, x: u32, y: u32, width: u32, height: u32,
         mut event: i32, mut memfd: i32) -> i32 {
         vk_use(table, raw) { mut s =>
@@ -441,6 +463,11 @@ priv layer BleedVk.Driver: BleedVk needs { VkDisk, bgpu_vk.Driver, BleedHw, std.
                 bgpu_vk.Error { result } => vk_code(result),
             }
         }
+    }
+    fn capture_totals(raw: u64) -> CaptureTotals {
+        let totals = CaptureTotals {}
+        let _ = vk_use(table,raw) { mut s => totals = s.captures; 0i32 }
+        totals
     }
     fn counters(raw: u64) -> RendererCounters {
         let c = RendererCounters { device_gen: 0 }

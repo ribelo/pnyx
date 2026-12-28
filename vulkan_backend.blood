@@ -14,6 +14,7 @@ priv fn vk_code(result: bgpu_vk.VkResult) -> i32 {
 
 @derive(Copy)
 priv struct VkImage {
+    priv transfer_dst: bool = false
     priv allocation: u64 = 0
     priv image: bgpu_vk.Image = bgpu_vk.Image {}
     priv iv: bgpu_vk.ImageView = bgpu_vk.ImageView {}
@@ -124,6 +125,7 @@ priv struct VkGpu {
     priv graveyard: Vec<u64> = []
     priv deferring: bool = false
     priv graph_batch: VkBatch = VkBatch {}
+    priv cast_batch: VkBatch = VkBatch {}
     priv shader_slot: EffectSlot = .Post
     priv shader_path: str = ""
     priv shader_budget_ns: u64 = 0
@@ -306,10 +308,17 @@ priv fn vk_copy(x: u32, y: u32, w: u32, h: u32) -> bgpu_vk.BufferImageCopy {
 }
 priv fn vk_transition(d: bgpu_vk.Device, cmd: bgpu_vk.CommandBuffer, image: bgpu_vk.Image, old: bgpu_vk.ImageLayout, next: bgpu_vk.ImageLayout,
     from_queue: u32 = std.u32.MAX, to_queue: u32 = std.u32.MAX) needs { bgpu_vk.Driver } {
-    let bars = [bgpu_vk.ImageMemoryBarrier2 { src_queue_family_index: from_queue, dst_queue_family_index: to_queue,
+    let bar = bgpu_vk.ImageMemoryBarrier2 { src_queue_family_index: from_queue, dst_queue_family_index: to_queue,
         image, subresource_range: vk_range(), old_layout: old, new_layout: next,
         src_stage_mask: bgpu_vk.PipelineStageFlags2.ALL_COMMANDS, dst_stage_mask: bgpu_vk.PipelineStageFlags2.ALL_COMMANDS,
-        src_access_mask: bgpu_vk.AccessFlags2.MEMORY_WRITE, dst_access_mask: bgpu_vk.AccessFlags2.MEMORY_READ.or(bgpu_vk.AccessFlags2.MEMORY_WRITE) }]
+        src_access_mask: bgpu_vk.AccessFlags2.MEMORY_WRITE, dst_access_mask: bgpu_vk.AccessFlags2.MEMORY_READ.or(bgpu_vk.AccessFlags2.MEMORY_WRITE) }
+    if old == bgpu_vk.ImageLayout.COLOR_ATTACHMENT_OPTIMAL && next == bgpu_vk.ImageLayout.TRANSFER_SRC_OPTIMAL {
+        bar.src_stage_mask = bgpu_vk.PipelineStageFlags2.COLOR_ATTACHMENT_OUTPUT
+        bar.src_access_mask = bgpu_vk.AccessFlags2.COLOR_ATTACHMENT_WRITE
+        bar.dst_stage_mask = bgpu_vk.PipelineStageFlags2.TRANSFER
+        bar.dst_access_mask = bgpu_vk.AccessFlags2.TRANSFER_READ
+    }
+    let bars = [bar]
     defer bgpu_vk.keep(bars)
     let dep = bgpu_vk.DependencyInfo {}
     dep.set_image_memory_barriers(bars)
@@ -372,14 +381,25 @@ priv fn vk_modifiers(r: VkGpu, format: bgpu_vk.Format) -> Vec<bgpu_vk.DrmFormatM
     }
     move mods
 }
-priv fn vk_dma_usage(usage: u32) -> bgpu_vk.ImageUsageFlags {
-    if usage == 0 { return bgpu_vk.ImageUsageFlags.SAMPLED }
-    bgpu_vk.ImageUsageFlags.SAMPLED.or(bgpu_vk.ImageUsageFlags.COLOR_ATTACHMENT).or(bgpu_vk.ImageUsageFlags.TRANSFER_SRC)
+priv fn vk_dma_usage(usage: u32, transfer_dst: bool) -> bgpu_vk.ImageUsageFlags {
+    let flags = bgpu_vk.ImageUsageFlags.SAMPLED
+    if usage != 0 { flags = flags.or(bgpu_vk.ImageUsageFlags.COLOR_ATTACHMENT).or(bgpu_vk.ImageUsageFlags.TRANSFER_SRC) }
+    if transfer_dst { flags = flags.or(bgpu_vk.ImageUsageFlags.TRANSFER_DST) }
+    flags
 }
-priv fn vk_check_mod(r: VkGpu, b: VkSpec, mods: [bgpu_vk.DrmFormatModifierPropertiesEXT]) needs { bgpu_vk.Driver } fails { bgpu_vk.Error, VkFault } {
+priv fn vk_check_mod(r: VkGpu, b: VkSpec, mods: [bgpu_vk.DrmFormatModifierPropertiesEXT], transfer_dst: bool = false) needs { bgpu_vk.Driver } fails { bgpu_vk.Error, VkFault } {
     if !r.device.dma || b.modifier == VK_INVALID_MOD { fail VkFault { code: 3 } }
     let need = bgpu_vk.FormatFeatureFlags.SAMPLED_IMAGE.or(bgpu_vk.FormatFeatureFlags.SAMPLED_IMAGE_FILTER_LINEAR)
     if b.usage != 0 { need = need.or(bgpu_vk.FormatFeatureFlags.COLOR_ATTACHMENT).or(bgpu_vk.FormatFeatureFlags.TRANSFER_SRC) }
+    if transfer_dst {
+        need = need.or(bgpu_vk.FormatFeatureFlags.TRANSFER_DST)
+        if b.format != bgpu_vk.Format.R8G8B8A8_UNORM {
+            need = need.or(bgpu_vk.FormatFeatureFlags.BLIT_DST)
+            let src = bgpu_vk.FormatProperties2 {}
+            r.instance.get_physical_device_format_properties2(r.gpu, bgpu_vk.Format.R8G8B8A8_UNORM, mut src)
+            if !src.format_properties.optimal_tiling_features.contains(bgpu_vk.FormatFeatureFlags.BLIT_SRC) { fail VkFault { code: 3 } }
+        }
+    }
     let found = for m in mods {
         if m.drm_format_modifier == b.modifier && m.drm_format_modifier_plane_count == 1 && m.drm_format_modifier_tiling_features.contains(need) { break true }
     } else { false }
@@ -387,7 +407,7 @@ priv fn vk_check_mod(r: VkGpu, b: VkSpec, mods: [bgpu_vk.DrmFormatModifierProper
     let mi = bgpu_vk.PhysicalDeviceImageDrmFormatModifierInfoEXT { drm_format_modifier: b.modifier }
     let ext = bgpu_vk.PhysicalDeviceExternalImageFormatInfo { p_next: bgpu_vk.At.physical_device_image_drm_format_modifier_info_ext(mi), handle_type: bgpu_vk.ExternalMemoryHandleTypeFlags.DMA_BUF_EXT }
     let ii = bgpu_vk.PhysicalDeviceImageFormatInfo2 { p_next: bgpu_vk.At.physical_device_external_image_format_info(ext), format: b.format,
-        ty: bgpu_vk.ImageType.TYPE_2D, tiling: bgpu_vk.ImageTiling.DRM_FORMAT_MODIFIER_EXT, usage: vk_dma_usage(b.usage) }
+        ty: bgpu_vk.ImageType.TYPE_2D, tiling: bgpu_vk.ImageTiling.DRM_FORMAT_MODIFIER_EXT, usage: vk_dma_usage(b.usage, transfer_dst) }
     let ex = bgpu_vk.ExternalImageFormatProperties {}
     let out = bgpu_vk.ImageFormatProperties2 { p_next: bgpu_vk.At.external_image_format_properties(mut ex) }
     r.instance.get_physical_device_image_format_properties2(r.gpu, ii, mut out)?
@@ -426,8 +446,8 @@ priv fn vk_descriptor(v: VkDevice, iv: bgpu_vk.ImageView, sampler: bgpu_vk.Sampl
     v.d.update_descriptor_sets([tex, filter], [])
     sets[0]
 }
-priv fn vk_image(v: VkDevice, b: VkSpec, sampler: bgpu_vk.Sampler) -> VkImage needs { bgpu_vk.Driver, BleedHw } fails { bgpu_vk.Error, VkFault } {
-    let im = VkImage {}
+priv fn vk_image(v: VkDevice, b: VkSpec, sampler: bgpu_vk.Sampler, transfer_dst: bool = false) -> VkImage needs { bgpu_vk.Driver, BleedHw } fails { bgpu_vk.Error, VkFault } {
+    let im = VkImage { transfer_dst }
     errdefer vk_drop_image(v, im)
     let usage = if b.offscreen { bgpu_vk.ImageUsageFlags.COLOR_ATTACHMENT.or(bgpu_vk.ImageUsageFlags.SAMPLED).or(bgpu_vk.ImageUsageFlags.TRANSFER_SRC) }
         else if sampler.is_null() { bgpu_vk.ImageUsageFlags.COLOR_ATTACHMENT.or(bgpu_vk.ImageUsageFlags.TRANSFER_SRC) }
@@ -446,7 +466,7 @@ priv fn vk_image(v: VkDevice, b: VkSpec, sampler: bgpu_vk.Sampler) -> VkImage ne
     if b.fd >= 0 {
         explicit.set_plane_layouts(planes)
         ext.p_next = bgpu_vk.At.image_drm_format_modifier_explicit_create_info_ext(explicit)
-        ci.usage = vk_dma_usage(b.usage)
+        ci.usage = vk_dma_usage(b.usage, transfer_dst)
         v.external.get_memory_fd_properties(dma, b.fd, mut props)?
     } else if b.scanout {
         selected.set_drm_format_modifiers(mods)
@@ -581,8 +601,15 @@ priv fn vk_setup(mut v: VkDevice) needs { bgpu_vk.Driver, BleedHw } fails { bgpu
     vk_upload(v, v.atlas, MSDF_ATLAS_SIZE, MSDF_ATLAS_SIZE, msdf_atlas_pixels())?
 }
 priv fn vk_rebuild(r: VkGpu, b: VkSpec, pixels: [u8]) -> VkImage needs { bgpu_vk.Driver, BleedHw } fails { bgpu_vk.Error, VkFault } {
-    if b.fd >= 0 { vk_check_mod(r, b, vk_modifiers(r, b.format))? }
-    let im = vk_image(r.device, b, r.device.bilinear)?
+    // A sample-only modifier remains a valid surface, but never a capture target.
+    let writable = false
+    if b.fd >= 0 {
+        let mods = vk_modifiers(r, b.format)
+        let supported: Option<()> = try vk_check_mod(r, b, mods, true)
+        writable = supported.is_some()
+        if !writable { vk_check_mod(r, b, mods)? }
+    }
+    let im = vk_image(r.device, b, r.device.bilinear, writable)?
     errdefer vk_drop_image(r.device, im)
     if b.fd < 0 { vk_upload(r.device, im, b.w, b.h, pixels)? }
     im
@@ -855,6 +882,7 @@ priv linear struct VkSession {
     priv jobs: std.sync.Sink<VkCapture>
     priv done: std.sync.Channel<u64>
     priv worker: std.sys.Thread<()>
+    priv captures: CaptureTotals = CaptureTotals {}
     priv pending: u64 = 0
     priv staging_bytes: u64 = 0
     priv exports: Map<i32, bool> = Map.new()
@@ -891,6 +919,69 @@ priv fn vk_capture_source(mut r: VkGpu, id: u64) -> Option<ResId> needs { bgpu_v
     vk_execute(mut r,pass,draws,mut result)?
     .Some(result.levels[0])
 }
+priv fn vk_cast_ownership(v: VkDevice, cmd: bgpu_vk.CommandBuffer, image: bgpu_vk.Image, acquire: bool) needs { bgpu_vk.Driver } {
+    let bar = bgpu_vk.ImageMemoryBarrier2 { image, subresource_range: vk_range(),
+        src_queue_family_index: v.family, dst_queue_family_index: bgpu_vk.QUEUE_FAMILY_EXTERNAL,
+        old_layout: bgpu_vk.ImageLayout.TRANSFER_DST_OPTIMAL, new_layout: bgpu_vk.ImageLayout.GENERAL,
+        src_stage_mask: bgpu_vk.PipelineStageFlags2.TRANSFER, src_access_mask: bgpu_vk.AccessFlags2.TRANSFER_WRITE }
+    if acquire {
+        // The entire destination is overwritten, including on buffer reuse.
+        bar = bgpu_vk.ImageMemoryBarrier2 { image, subresource_range: vk_range(),
+            src_queue_family_index: bgpu_vk.QUEUE_FAMILY_EXTERNAL, dst_queue_family_index: v.family,
+            old_layout: bgpu_vk.ImageLayout.UNDEFINED, new_layout: bgpu_vk.ImageLayout.TRANSFER_DST_OPTIMAL,
+            dst_stage_mask: bgpu_vk.PipelineStageFlags2.TRANSFER, dst_access_mask: bgpu_vk.AccessFlags2.TRANSFER_WRITE }
+    }
+    let bars = [bar]
+    defer bgpu_vk.keep(bars)
+    let dep = bgpu_vk.DependencyInfo {}
+    dep.set_image_memory_barriers(bars)
+    v.d.cmd_pipeline_barrier2(cmd, dep)
+}
+
+priv fn vk_cast(mut r: VkGpu, output: u64, resource: Option<ResId>, id: u64, area: bwl.Rect)
+    needs { bgpu_vk.Driver } fails { bgpu_vk.Error, VkFault } {
+    if r.lost { fail VkFault { code: VK_LOST } }
+    let .Some(i) = vk_lookup(r,id) else { fail VkFault { code: 4 } }
+    let dst = r.clients[i].gpu
+    let b = r.clients[i].spec
+    if !dst.transfer_dst || b.fd < 0 || area.x < 0 || area.y < 0 || area.width <= 0 || area.height <= 0 ||
+        area.width.to_u32() != b.w || area.height.to_u32() != b.h { fail VkFault { code: 4 } }
+    let src = if resource is .Some(key) { vk_resolve(mut r,key)? } else {
+        let .Some(out) = r.outputs.find({ o => o.id == output && o.ready && !o.spec.scanout }) else { fail VkFault { code: 4 } }
+        out
+    }
+    let right = area.x.to_i64() + area.width.to_i64()
+    let bottom = area.y.to_i64() + area.height.to_i64()
+    if src.spec.format != bgpu_vk.Format.R8G8B8A8_UNORM || right > src.spec.w.to_i64() || bottom > src.spec.h.to_i64() { fail VkFault { code: 4 } }
+    let v: view VkDevice = r.device
+    errdefer vk_abandon(v, mut r.cast_batch)
+    vk_begin(v, mut r.cast_batch)?
+    let cmd = r.cast_batch.cmd
+    let sampled = bgpu_vk.ImageLayout.SHADER_READ_ONLY_OPTIMAL
+    let read = bgpu_vk.ImageLayout.TRANSFER_SRC_OPTIMAL
+    let write = bgpu_vk.ImageLayout.TRANSFER_DST_OPTIMAL
+    // vk_frame already transitions a normal output from color write to
+    // transfer read. A pooled Stage layer must return to its sampled layout.
+    if resource.is_some() { vk_transition(v.d,cmd,src.gpu.image,sampled,read) }
+    vk_cast_ownership(v,cmd,dst.image,true)
+    let layer = bgpu_vk.ImageSubresourceLayers { aspect_mask: bgpu_vk.ImageAspectFlags.COLOR, layer_count: 1 }
+    let start = bgpu_vk.Offset3D { x: area.x, y: area.y }
+    if src.spec.format == b.format {
+        let copy = bgpu_vk.ImageCopy { src_subresource: layer, dst_subresource: layer, src_offset: start,
+            extent: bgpu_vk.Extent3D { width: b.w, height: b.h, depth: 1 } }
+        v.d.cmd_copy_image(cmd,src.gpu.image,read,dst.image,write,[copy])
+    } else {
+        let blit = bgpu_vk.ImageBlit { src_subresource: layer, dst_subresource: layer,
+            src_offsets: [start,bgpu_vk.Offset3D { x: right.to_i32(), y: bottom.to_i32(), z: 1 }],
+            dst_offsets: [bgpu_vk.Offset3D {},bgpu_vk.Offset3D { x: area.width, y: area.height, z: 1 }] }
+        v.d.cmd_blit_image(cmd,src.gpu.image,read,dst.image,write,[blit],bgpu_vk.Filter.NEAREST)
+    }
+    vk_cast_ownership(v,cmd,dst.image,false)
+    if resource.is_some() { vk_transition(v.d,cmd,src.gpu.image,read,sampled) }
+    let _ = vk_queue(v,mut r.cast_batch,false)?
+    vk_wait(v.d,mut r.cast_batch)?
+}
+
 priv fn vk_enqueue(mut s: VkSession, id: u64, x: u32, y: u32, w: u32, h: u32, mut event: i32, mut memfd: i32, resource: Option<ResId> = .None)
     needs { bgpu_vk.Driver, BleedHw } fails { bgpu_vk.Error, VkFault } {
     if s.r.lost { fail VkFault { code: 1 } }
@@ -940,6 +1031,7 @@ priv fn vk_enqueue(mut s: VkSession, id: u64, x: u32, y: u32, w: u32, h: u32, mu
         vk_wait(s.r.device.d, mut batch)?
         fail VkFault { code: 6 }
     }
+    s.captures.readback_count += 1
     s.pending += 1
     s.staging_bytes += staging.allocation
     s.exports.insert(event, true)
@@ -961,6 +1053,8 @@ priv fn vk_shutdown(mut s: VkSession) needs { bgpu_vk.Driver } {
     if !was_lost { v.d.device_wait_idle() catch { e => bgpu_vk.print_error("wait idle: ${e.result.name()}\n") } }
     for dvr in s.r.dvrs { vk_drop_dvr(v,dvr) }
     s.r.dvrs.clear()
+    vk_drop_batch(v.d, s.r.cast_batch)
+    s.r.cast_batch = VkBatch {}
     vk_drop_batch(v.d, s.r.graph_batch)
     s.r.graph_batch = VkBatch {}
     for target in s.r.resources.targets { vk_drop_image(v,target.out.gpu) }

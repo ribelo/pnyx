@@ -128,9 +128,8 @@ priv fn cast_draws(r: BleedRuntime, q: bwl.ScreencopyRequest) -> OutputDrawList 
     draws
 }
 
-priv fn cast_pixels(mut r: BleedRuntime, q: bwl.ScreencopyRequest) -> Vec<u8>
+priv fn render_cast(mut r: BleedRuntime, q: bwl.ScreencopyRequest) -> OutputDrawList
     needs { Renderer, BleedVk } fails { ControlError, RendererError } {
-    if q.world == HUMAN && q.output == STAGE_OUTPUT && r.config.stage.enabled { return stage_pixels(mut r,q.r#region)? }
     let draws = cast_draws(r, q)?
     let scene = if q.world == HUMAN {
         virtual_scene(r,OutputId { raw: q.output.to_u64() },.Some(.Screencast)) ?? fail .InvalidDescriptor
@@ -140,6 +139,38 @@ priv fn cast_pixels(mut r: BleedRuntime, q: bwl.ScreencopyRequest) -> Vec<u8>
     if q.world == HUMAN { place_spectacle(r,mut scene,OutputId { raw: q.output.to_u64() }) }
     let sub = execute_frame_graph(mut r,scene,.Some(.Screencast))?
     BleedVk.close_fd(sub.sync_fd)
+    move draws
+}
+
+priv fn cast_dmabuf(mut r: BleedRuntime, q: bwl.ScreencopyRequest, id: bwl.DmabufId)
+    needs { Renderer, BleedVk } fails { ControlError, RendererError } {
+    if q.world == HUMAN && q.output == STAGE_OUTPUT && r.config.stage.enabled {
+        // Match Stage's canonical color and redaction policy, retaining the
+        // layer on the GPU rather than requesting a sealed capture memfd.
+        let draws = stage_draws(r)?
+        let h = draws.header
+        let key = LayerTexKey { source: .Output(h.output_id),width: h.width,height: h.height,redaction: .Some(.Screencast) }
+        let plan = FramePlanInput { tap: .Canonical, layer: .Some(key),redaction: .Some(.Screencast) }
+        for quad in draws.quads {
+            if r.windows.find({ w => w.buffer == quad.buffer_id }) is .Some(w) { plan_surface_color(r.c,surface_of(w.id),quad.z,mut plan) }
+        }
+        let graph = plan_frame(plan)
+        let result = execute_gpu(r.gpu_raw,graph,draws) catch {
+            RendererError.DeviceLost => { reset_graph(mut r)?; execute_gpu(r.gpu_raw,graph,draws)? }
+            e => fail e,
+        }
+        let .Some(layer) = result.levels.get_cloned(0) else { fail .InvalidDescriptor }
+        vk_status(BleedVk.dmabuf_copy_from_target(r.gpu_raw,h.output_id,.Some(layer),id.raw,q.r#region))?
+    } else {
+        let draws = render_cast(mut r,q)?
+        vk_status(BleedVk.dmabuf_copy_from_target(r.gpu_raw,draws.header.output_id,.None,id.raw,q.r#region))?
+    }
+}
+
+priv fn cast_pixels(mut r: BleedRuntime, q: bwl.ScreencopyRequest) -> Vec<u8>
+    needs { Renderer, BleedVk } fails { ControlError, RendererError } {
+    if q.world == HUMAN && q.output == STAGE_OUTPUT && r.config.stage.enabled { return stage_pixels(mut r,q.r#region)? }
+    let draws = render_cast(mut r,q)?
     let pixels = read_frame(mut r.renderer, draws)?
     let .Some(cropped) = crop_rgba(move pixels, draws.header.width, draws.header.height, q.r#region) else {
         fail .CaptureFailed { detail: "capture area outside the output" }
@@ -158,9 +189,19 @@ priv fn flush_screencopy(mut r: BleedRuntime) needs { Renderer, BleedVk, bwl.Soc
         if !r.c.has_screencopy(q.frame) { continue }
         if r.c.client_world(q.client) != .Some(q.world) { r.c.fail_screencopy(q.frame); continue }
         if !cast_due(r.casts, p, r.now) { r.casts.pending.push(move p); continue }
-        let drawn: Option<Vec<u8>> = try cast_pixels(mut r, q)
-        let .Some(pixels) = drawn else { r.c.fail_screencopy(q.frame); continue }
-        let sent: Option<()> = try r.c.complete_screencopy_rgba(q.frame, pixels, r.now / 1_000_000_000, (r.now % 1_000_000_000).to_u32(), [])
+        let sec = r.now / 1_000_000_000
+        let nsec = (r.now % 1_000_000_000).to_u32()
+        let sent: Option<()> = if q.dmabuf is .Some(id) {
+            try {
+                cast_dmabuf(mut r,q,id)?
+                r.c.complete_screencopy_dmabuf(q.frame,sec,nsec,[])?
+            }
+        } else {
+            try {
+                let pixels = cast_pixels(mut r,q)?
+                r.c.complete_screencopy_rgba(q.frame,pixels,sec,nsec,[])?
+            }
+        }
         if sent.is_none() { r.c.fail_screencopy(q.frame); continue }
         cast_sent(mut r.casts, q, r.now)
     }
