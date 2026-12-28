@@ -25,7 +25,6 @@ priv const CAST_WAIT_NS: u64 = 1_000_000_000
 /// How long an output counts as captured after its last frame.
 priv const CAST_GRACE_NS: u64 = 500_000_000
 
-@derive(Copy)
 priv struct PendingCast { priv request: bwl.ScreencopyRequest, priv since: u64 }
 
 /// The last frame one client received of one output.
@@ -153,12 +152,12 @@ priv fn cast_pixels(mut r: BleedRuntime, q: bwl.ScreencopyRequest) -> Vec<u8>
 priv fn flush_screencopy(mut r: BleedRuntime) needs { Renderer, BleedVk, bwl.SocketIo, bwl.ScmSys } {
     sync_stage_stamp(mut r)
     let waiting = std.mem.take(mut r.casts.pending)
-    for p in waiting {
+    for p in move waiting {
         let q = p.request
         // A cancelled frame costs no render and does not hold composition.
         if !r.c.has_screencopy(q.frame) { continue }
         if r.c.client_world(q.client) != .Some(q.world) { r.c.fail_screencopy(q.frame); continue }
-        if !cast_due(r.casts, p, r.now) { r.casts.pending.push(p); continue }
+        if !cast_due(r.casts, p, r.now) { r.casts.pending.push(move p); continue }
         let drawn: Option<Vec<u8>> = try cast_pixels(mut r, q)
         let .Some(pixels) = drawn else { r.c.fail_screencopy(q.frame); continue }
         let sent: Option<()> = try r.c.complete_screencopy_rgba(q.frame, pixels, r.now / 1_000_000_000, (r.now % 1_000_000_000).to_u32(), [])
@@ -348,7 +347,7 @@ priv fn desktop_env(path: str, display: str) -> Vec<str> needs { std.sys.Env } {
     let env: Vec<str> = ["WAYLAND_DISPLAY=$path", "XDG_CURRENT_DESKTOP=bleed"]
     if !display.is_empty() { env.push("DISPLAY=$display") }
     for (key, value) in std.sys.Env.vars() {
-        if key != "WAYLAND_DISPLAY" && key != "WAYLAND_SOCKET" && key != "DISPLAY" && key != "XDG_CURRENT_DESKTOP" {
+        if key != "WAYLAND_DISPLAY" && key != "WAYLAND_SOCKET" && key != "DISPLAY" && key != "XDG_CURRENT_DESKTOP" && key != "BLEED_SOCKET" {
             env.push("$key=$value")
         }
     }
@@ -357,16 +356,49 @@ priv fn desktop_env(path: str, display: str) -> Vec<str> needs { std.sys.Env } {
 
 /// Puts the variables of [environment], and the cursor of [cursor], over those of the session. The ones that tie a
 /// program to its World are not for a configuration to change.
-priv fn configure_env(mut env: Vec<str>, config: BleedConfig) {
+priv fn configured_values(config: BleedConfig) -> Vec<(str, str)> {
     let own: Vec<(str, str)> = []
     if config.cursor.xcursor_theme is .Some(theme) { own.push(("XCURSOR_THEME", theme.clone())) }
     if config.cursor.xcursor_theme.is_some() || config.cursor.xcursor_size != (CursorConfig {}).xcursor_size { own.push(("XCURSOR_SIZE", "${config.cursor.xcursor_size}")) }
     for key in config.environment.keys_view() { if config.environment.lookup(key) is .Some(value) { own.push((key.clone(), value)) } }
-    for (key, value) in own {
-        if key == "WAYLAND_DISPLAY" || key == "WAYLAND_SOCKET" || key == "DISPLAY" || key == "BLEED_SOCKET" { continue }
+    own.retain { pair =>
+        let key = pair.0
+        key != "WAYLAND_DISPLAY" && key != "WAYLAND_SOCKET" && key != "DISPLAY" && key != "BLEED_SOCKET" && key != "XDG_CURRENT_DESKTOP"
+    }
+    own
+}
+
+priv fn configure_env(mut env: Vec<str>, config: BleedConfig) {
+    for (key, value) in configured_values(config) {
         env.retain { v => !v.starts_with("$key=") }
         env.push("$key=$value")
     }
+}
+
+/// Only named session variables are published. The tools themselves inherit the bus address and PATH as usual.
+priv fn session_env_exports(config: BleedConfig, wayland: str, xdisplay: str) -> (Vec<str>, Vec<str>) needs { std.sys.Env } {
+    let env = desktop_env(wayland, xdisplay)
+    configure_env(mut env, config)
+    let names: Vec<str> = ["WAYLAND_DISPLAY", "XDG_CURRENT_DESKTOP"]
+    if !xdisplay.is_empty() { names.push("DISPLAY") }
+    for (key, _) in configured_values(config) { if !names.contains(key) { names.push(key.clone()) } }
+    (names, env)
+}
+
+/// The session entry points install this over the desktop services. Embedded desktops never change the host bus.
+priv layer SessionActivation: DesktopServices needs { DesktopServices, std.sys.Process } {
+    fn export_session_env(names: Vec<str>, env: Vec<str>) {
+        let helpers: Vec<Vec<str>> = [["dbus-update-activation-environment", "--systemd"], ["systemctl", "--user", "import-environment"]]
+        for args in move helpers {
+            for name in names { args.push(name.clone()) }
+            let cmd = std.sys.argv_command(args)
+            cmd.env = .Some(env.clone())
+            // Wait before starting applications. Process.run_status also terminates and reaps a stalled helper.
+            std.sys.timeout(mut cmd, 500_000_000)
+            let _ = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => continue }
+        }
+    }
+    ..
 }
 
 // The pointer on the screen.
@@ -461,7 +493,9 @@ priv fn service_tick(mut r: BleedRuntime, events: Vec<bwl.CompositorEvent>, mut 
     let watches = std.mem.replace(mut r.watchers, Vec.new_linear<ConfigReloader>())
     for cfg in move watches {
         // Snapshot only when the debounce expires, not on every dispatch.
-        let rules: Vec<WindowRule> = if cfg.due_ms is .Some(due) && now >= due { r.config.window_rules } else { [] }
+        let ready = cfg.due_ms is .Some(due) && now >= due
+        let before = if ready { configured_values(r.config) } else { [] }
+        let rules: Vec<WindowRule> = if ready { r.config.window_rules } else { [] }
         let outcome = reload_tick(mut cfg, now, readable, r.connectors, mut r.config, mut r.config_error)
         if !(outcome is .Idle) && !rewatch_config(mut cfg, now, mut poller) {
             // What is wrong with the files themselves stays readable.
@@ -472,6 +506,7 @@ priv fn service_tick(mut r: BleedRuntime, events: Vec<bwl.CompositorEvent>, mut 
             .Idle => (),
             .Rejected => r.dirty = true,
             .Applied => {
+                if before != configured_values(r.config) { r.export_pending = true }
                 if rules != r.config.window_rules {
                     // Closed clients cannot participate in refresh_rules.
                     for d in mut r.dvrs { d.purge = true }
@@ -489,7 +524,7 @@ priv fn service_tick(mut r: BleedRuntime, events: Vec<bwl.CompositorEvent>, mut 
     for i in 0..r.layout.outputs.len() {
         let cfg = settings_of(r, r.layout.outputs[i].name)
         r.layout.outputs[i].axis = cfg.axis ?? r.layout.outputs[i].axis
-        set_output_scale(mut r.layout.outputs[i], cfg.scale_x120 ?? r.layout.outputs[i].scale_x120)
+        set_output_scale(mut r.layout.outputs[i], mut r.floats, cfg.scale_x120 ?? r.layout.outputs[i].scale_x120)
     }
     order_outputs(mut r.layout, r.config.outputs, r.connectors)
     if !r.kms_mode {
@@ -502,6 +537,7 @@ priv fn service_tick(mut r: BleedRuntime, events: Vec<bwl.CompositorEvent>, mut 
 }
 
 priv service DesktopServices {
+    fn export_session_env(names: Vec<str>, env: Vec<str>);
     fn watch(path: str, dirs: Vec<str>, mut watchers: Vec<ConfigReloader>, mut poller: std.sys.Poller) fails { std.sys.IoError };
     fn listen(worlds: Vec<ControlWorldInfo>, mut satellites: Vec<XwaylandSupervisor>, mut poller: std.sys.Poller) fails { std.sys.IoError };
     fn tick(mut r: BleedRuntime, events: Vec<bwl.CompositorEvent>, mut poller: std.sys.Poller) -> bool;
@@ -514,6 +550,7 @@ priv service DesktopServices {
 }
 
 priv layer LiveDesktop: DesktopServices needs { BleedHw, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Poll, bwl.SocketIo } {
+    fn export_session_env(names: Vec<str>, env: Vec<str>) { let _ = names; let _ = env }
     fn watch(path: str, dirs: Vec<str>, mut watchers: Vec<ConfigReloader>, mut poller: std.sys.Poller) fails { std.sys.IoError } { watchers.push_linear(watch_config(path, dirs, mut poller)?) }
     fn listen(worlds: Vec<ControlWorldInfo>, mut satellites: Vec<XwaylandSupervisor>, mut poller: std.sys.Poller) fails { std.sys.IoError } {
         for world in worlds {

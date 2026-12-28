@@ -236,6 +236,7 @@ pub linear struct BleedRuntime {
     priv gesture: Option<bwl.SurfaceId> = .None
     /// The programs of the configuration were started. A reload starts none.
     priv started: bool = false
+    priv export_pending: bool = true
     /// The first monitors were there, and the focus with them.
     priv outputs_ready: bool = false
     priv home: str = ""
@@ -243,6 +244,8 @@ pub linear struct BleedRuntime {
     priv remaps: Vec<(u32, u32)> = []
     /// The keymap that the Human's clients were given. Without one they have that of bwl.
     priv keymap: Option<str> = .None
+    /// Per-client takeover maps supersede the World keymap.
+    priv unicode_keymaps: Set<u64> = Set.new()
     /// The Human's pointer is not drawn, since they type or let it rest.
     priv cursor_hidden: bool = false
     /// When they last moved or pressed it.
@@ -769,7 +772,17 @@ priv fn BleedRuntime.spawn(mut r: BleedRuntime, world: u64, argv: Vec<str>)
 
 /// Starts what the configuration wants started with the session, one time. What cannot start is told on the screen, and
 /// everything else starts all the same.
-priv fn start_programs(mut r: BleedRuntime) needs { std.sys.Process, BleedHw, std.sys.Env } {
+priv fn start_programs(mut r: BleedRuntime) needs { DesktopServices, std.sys.Process, BleedHw, std.sys.Env } {
+    if r.export_pending {
+        let display = ""
+        for x in r.satellites { if x.world == 1 { display = x.display.clone() } }
+        for world in r.worlds {
+            if world.world_id != 1 { continue }
+            let (names, env) = session_env_exports(r.config, world.socket_path, display)
+            DesktopServices.export_session_env(names, env)
+        }
+        r.export_pending = false
+    }
     if r.started { return }
     r.started = true
     let commands = r.config.spawn_at_startup.clone()
@@ -1613,17 +1626,17 @@ priv fn plan_outputs(heads: Vec<bwl.OutputHead>, asked: Vec<bwl.OutputHeadConfig
 priv const MAX_OUTPUT_SCALE: u32 = 7680
 
 /// Brings the outputs of the layout in line. The ones to come are there before the others go, to take their windows.
-priv fn apply_plans(mut layout: LayoutState, plans: Vec<OutputPlan>) fails { LayoutError } {
+priv fn apply_plans(mut layout: LayoutState, mut floats: FloatingLayerState, plans: Vec<OutputPlan>) fails { LayoutError } {
     for p in plans {
         let i = output_index(layout, p.id)?
         if !p.enabled { continue }
         if awaits_monitor(layout.outputs[i]) {
-            let _ = layout.reconnect_output(MonitorInfo { name: layout.outputs[i].name.clone(), edid_key: layout.outputs[i].edid_key.clone(),
+            let _ = reconnect_desktop(mut layout, mut floats, MonitorInfo { name: layout.outputs[i].name.clone(), edid_key: layout.outputs[i].edid_key.clone(),
                 width: p.mode.0, height: p.mode.1, scale_x120: p.scale_x120 })?
         } else {
             layout.outputs[i].width = p.mode.0
             layout.outputs[i].height = p.mode.1
-            set_output_scale(mut layout.outputs[i], p.scale_x120)
+            set_output_scale(mut layout.outputs[i], mut floats, p.scale_x120)
             refresh_output(mut layout.outputs[i])
         }
     }
@@ -1656,13 +1669,16 @@ priv fn virtual_configure(mut r: BleedRuntime, ask: OutputAsk, nested: bool) -> 
         if nested || !same_rate { return false }
     }
     let layout = r.layout.clone()
-    if (try apply_plans(mut layout, plans)).is_err() { return false }
+    let floats = r.floats.clone()
+    if (try apply_plans(mut layout, mut floats, plans)).is_err() { return false }
     if ask.test_only { return true }
     release_resize(mut r)
     let before = std.mem.replace(mut r.layout, move layout)
+    let prior = std.mem.replace(mut r.floats, move floats)
     let adopted: Option<()> = try kms_adopt(mut r, [])
     if adopted.is_some() { return true }
     r.layout = move before
+    r.floats = move prior
     kms_adopt(mut r, []) ?? ()
     false
 }
@@ -1778,9 +1794,11 @@ priv fn dispatch_key(mut r: BleedRuntime, code: u32, phase: KeyPhase)
             if phase != .Repeat && agent_keyboard(r) is .Some(id) {
                 if phase == .Press && modifier_bit(key) == 0 { end_window_lease(mut r, id, .Preempted) }
                 let time = runtime_ms(r)
-                // Its keymap has the options too: a key made into another already would change twice.
-                r.c.inject_key(surface_of(id), time, code, phase == .Press) ?? ()
-                track_keyboard(mut r, id, code, phase == .Press)
+                // Only the configured Human map applies the options itself. Other maps need the translated code.
+                let configured = r.keymap.is_some() && r.windows.any { w => w.id == id && w.world == 1 && !r.unicode_keymaps.contains(w.client.raw) }
+                let injected = if configured { code } else { key }
+                r.c.inject_key(surface_of(id), time, injected, phase == .Press) ?? ()
+                track_keyboard(mut r, id, injected, phase == .Press)
             }
         }
         .Consumed { .. } | .SwallowedRelease => (),
@@ -1944,6 +1962,7 @@ priv fn client_events(mut r: BleedRuntime, mut k: KmsRuntime, events: Vec<bwl.Co
             .ClientDisconnected { client } => {
                 if r.windows.any({ w => w.client == client && r.resize.members.any({ m => m.id == w.id }) }) { release_resize(mut r) }
                 let _ = r.last_ping.remove(client.raw)
+                let _ = r.unicode_keymaps.remove(client.raw)
                 for w in r.windows.filter({ w => w.client == client }) { end_window_lease(mut r, w.id, .TargetGone) }
                 abandon_client(mut r, ClientId { raw: client.raw })
             }
@@ -2016,7 +2035,7 @@ priv fn virtual_scene(r: BleedRuntime, output_id: OutputId, redaction: Option<Bl
     for w in r.windows {
         if w.world != 1 || w.buffer == 0 { continue }
         windows.push(WindowRenderMeta { win_id: w.id, world_id: WorldId { raw: 1 }, buffer_id: w.buffer, block_out: if redaction.is_some() { ghost_policy(r,w) } else { w.blocked },
-            backing: window_backing(r.config.decoration, w.look) })
+            has_sdf: has_sdf(r.config.decoration) || has_look(w.look), backing: window_backing(r.config.decoration, w.look) })
     }
     let hud_banners: Vec<HudBannerSpec> = []
     if redaction.is_none() {
@@ -2791,7 +2810,7 @@ priv fn run_until(cfg: RuntimeConfig, stop: std.sync.Atomic<bool>)
         let handle = RendererHandle.open_vulkan(cfg.prefer_software)?
         defer RendererHandle.close_vulkan(move handle)
         provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop } {
-            provide { Display.Headless, VirtualDriver } { drive_desktop(cfg, handle, signals, stop)? }
+            provide { Display.Headless, VirtualDriver, SessionActivation } { drive_desktop(cfg, handle, signals, stop)? }
         }
     }
 }

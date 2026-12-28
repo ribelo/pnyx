@@ -59,6 +59,8 @@ priv struct KmsRuntime {
     priv seat_mods: bwl.ModifierState = bwl.ModifierState { depressed: 0, latched: 0, locked: 0, group: 0 }
     /// The keys that are down in it, by their evdev codes, once for each keyboard that holds them.
     priv held: Vec<u32> = []
+    /// A device not yet identified may be a keyboard. A key event is stronger evidence than a device hint.
+    priv non_keyboards: Set<InputDeviceId> = Set.new()
     /// Heads without power until the Human does something, since PowerOffMonitors.
     priv dark: Vec<OutputId> = []
     /// Connectors that display settings turned off. They stay so when the seat comes back from another VT.
@@ -222,7 +224,7 @@ priv fn kms_probe(mut k: KmsRuntime, mut layout: LayoutState, mut floats: Floati
             layout.outputs[i].width = mode.width
             layout.outputs[i].height = mode.height
         } else {
-            id = layout.reconnect_output(info) catch {
+            id = reconnect_desktop(mut layout, mut floats, info) catch {
                 LayoutError.NoMatchingOutput => { layout.add_output(id, info, cfg.axis ?? .Horizontal)?; id }
                 e => fail e
             }
@@ -298,13 +300,18 @@ priv fn kms_next_input(mut k: KmsRuntime, config: DeviceInputConfig, focus: Opti
         let .Some(event) = Input.next_event(mut k.input) else { return .None }
         match event {
             .DeviceAdded { device, kind } => {
+                if kind == .Keyboard { let _ = k.non_keyboards.remove(device) } else { let _ = k.non_keyboards.insert(device) }
                 let options = config.clone()
                 if kind != .Touchpad { options.tap_to_click = .None; options.tap_button_map = .None; options.dwt = .None }
                 if kind is .Keyboard | .Touch { options.accel = .None; options.natural_scroll = .None }
                 Input.apply_device_config(mut k.input, device, options) ?? ()
             }
-            .DeviceRemoved { .. } => { k.repeat.cancel(); k.mods.bits = 0; return .Some(event) }
-            .Key { keycode, pressed, .. } => {
+            .DeviceRemoved { device } => {
+                if !k.non_keyboards.contains(device) { k.repeat.cancel(); k.mods.bits = 0 }
+                return .Some(event)
+            }
+            .Key { device, keycode, pressed, .. } => {
+                let _ = k.non_keyboards.remove(device)
                 let bit: u8 = match remapped(k.remaps, keycode) { 29 | 97 => MOD_CTRL, 56 | 100 => MOD_ALT, 42 | 54 => MOD_SHIFT, 125 | 126 => MOD_SUPER, _ => 0 }
                 if pressed { k.mods.bits = k.mods.bits | bit } else { k.mods.bits = k.mods.bits & (255u8 ^ bit); k.repeat.release(keycode) }
                 if pressed && (k.mods.bits & (MOD_CTRL | MOD_ALT)) == (MOD_CTRL | MOD_ALT) {
@@ -528,7 +535,20 @@ priv fn kms_keymap(mut k: KmsRuntime, mut r: BleedRuntime) needs { BleedHw, bwl.
     // Num Lock (Mod2) outlives a new keymap. Caps Lock does not: there may be no key left that unlocks it.
     k.seat_mods = set_xkb_mask(state, bwl.ModifierState { depressed: 0, latched: 0, locked: k.seat_mods.locked & 16, group: k.seat_mods.group })
     for code in k.held { k.seat_mods = step_xkb_state(state, code, true) }
+    kms_bind_mods(mut k)
+    r.mods = k.mods
     seat_modifiers(mut r, k.seat_mods)
+}
+
+/// Bind modifiers follow XKB, not the physical positions. Mod5 (AltGr) is distinct from Mod1 (Alt).
+priv fn kms_bind_mods(mut k: KmsRuntime) {
+    let mask = k.seat_mods.depressed
+    let bits: u8 = 0
+    if mask & 0x01 != 0 { bits = bits | MOD_SHIFT }
+    if mask & 0x04 != 0 { bits = bits | MOD_CTRL }
+    if mask & 0x08 != 0 { bits = bits | MOD_ALT }
+    if mask & 0x40 != 0 { bits = bits | MOD_SUPER }
+    k.mods.bits = bits
 }
 
 /// A key of the board went down or up.
@@ -536,6 +556,7 @@ priv fn kms_step_key(mut k: KmsRuntime, code: u32, pressed: bool) needs { BleedH
     if k.xkb_state == 0 { return }
     if pressed { k.held.push(code) } else if k.held.find_index({ h => h == code }) is .Some(i) { let _ = k.held.try_remove(i) }
     k.seat_mods = step_xkb_state(k.xkb_state, code, pressed)
+    kms_bind_mods(mut k)
 }
 
 /// No key is down and nothing is locked any more. A key that stayed down in the xkb_state would do nothing when it is
@@ -640,7 +661,8 @@ priv fn kms_configure(mut k: KmsRuntime, mut r: BleedRuntime, node: GpuIdentity,
         if !kms_test(h, card, mode, p.vrr) { return .Some(.Failed) }
     }
     let layout = r.layout.clone()
-    if (try apply_plans(mut layout, plans)).is_err() { return .Some(.Failed) }
+    let floats = r.floats.clone()
+    if (try apply_plans(mut layout, mut floats, plans)).is_err() { return .Some(.Failed) }
     if ask.test_only { return .Some(.Succeeded) }
     let same = [bwl.OutputHeadConfig { id: h.id, enabled: h.enabled } for h in heads]
     let undo = KmsUndo { ask: ask.id, vrr: [p.id for p in plans if p.enabled && p.vrr == .Some(true)], configs: r.config.outputs.clone(), layout: r.layout.clone(),
@@ -678,7 +700,7 @@ priv fn kms_rollback(mut k: KmsRuntime, mut r: BleedRuntime, node: GpuIdentity, 
         r.floats = undo.floats.clone()
         r.visited = desk_visit(r.layout, undo.focus)
     } else {
-        apply_plans(mut r.layout, undo.plans) catch { e => failed = .Some("$e") }
+        apply_plans(mut r.layout, mut r.floats, undo.plans) catch { e => failed = .Some("$e") }
         r.floats.sync_with_layout(r.layout)
     }
     if k.card is .Some(card) {
@@ -733,7 +755,7 @@ priv fn kms_apply(mut k: KmsRuntime, mut r: BleedRuntime, node: GpuIdentity, pla
             k.heads[i].dirty = true
         }
     }
-    apply_plans(mut r.layout, plans)?
+    apply_plans(mut r.layout, mut r.floats, plans)?
     // One on its way out for want of power is still leaving.
     for o in mut r.layout.outputs { for (id, leaves) in dark { if o.id == id { o.pending_disconnect_deadline_ms = leaves } } }
     for p in plans {
@@ -791,17 +813,19 @@ priv fn kms_input_batch(mut k: KmsRuntime, mut r: BleedRuntime)
     while kms_next_input(mut k, r.config.input, r.focus, now)? is .Some(event) {
         match event {
             .Key { keycode, pressed, .. } => {
-                r.mods = k.mods
                 kms_window_group(mut k, mut r)
                 kms_step_key(mut k, keycode, pressed)
+                r.mods = k.mods
                 dispatch_key(mut r, keycode, if pressed { .Press } else { .Release })
                 kms_modifiers(k, mut r)
             }
-            .DeviceRemoved { .. } => {
+            .DeviceRemoved { device } => {
                 // The release of what was held on it may never come.
-                r.mods = k.mods
-                kms_lift_keys(mut k)
-                kms_modifiers(k, mut r)
+                if !k.non_keyboards.remove(device) {
+                    r.mods = k.mods
+                    kms_lift_keys(mut k)
+                    kms_modifiers(k, mut r)
+                }
                 end_drag(mut r)
                 kms_cancel_gesture(mut k, mut r)
                 for button in r.buttons.clone() { human_pointer(mut r, .PointerButton { time_ms: time, button, pressed: false }) ?? () }
@@ -1247,7 +1271,7 @@ priv fn run_kms(cfg: KmsConfig)
         Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle) } {
         let mods = bwl.DmabufBackend.supported_formats()
         provide { LiveDesktop, KmsIo.Live(input, handle.raw(), cfg.watchdog_ms, mods) } {
-            provide { SeatDriver(node) } { drive_desktop(cfg.desktop, handle, signals, std.sync.Atomic.new(false))? }
+            provide { SeatDriver(node), SessionActivation } { drive_desktop(cfg.desktop, handle, signals, std.sync.Atomic.new(false))? }
         }
     }
 }
