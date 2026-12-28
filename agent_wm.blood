@@ -890,7 +890,7 @@ priv fn check_action_principal(caller: u64, steps: [BleedAction]) fails { Contro
             .StageAdd { .. } | .StageRemove { .. } | .StageClear | .FreezeWorld { .. } | .ThawWorld { .. } |
             .SetSpectaclePreset { .. } | .TriggerBloodPulse { .. } | .DemoBloodExplosion { .. } |
             .DvrScrub { .. } | .DvrClose | .ResolvePermission { .. } | .SwitchVt { .. } | .PinPortal { .. } | .UnpinPortal { .. } | .Takeover | .Release | .EnterSubmap { .. } |
-            .SetOutputHdr { .. } | .SetNightLight { .. } | .ExitSubmap | .RunScript { .. } => fail .InvalidParams { detail: "human control required" },
+            .SetOutputHdr { .. } | .SetNightLight { .. } | .ExitSubmap | .RunScript { .. } => fail .BackendFailed { detail: "human control required" },
             .Spawn { world_id, .. } if world_id != caller => fail .UnknownWorld { world_id },
             _ => (),
         }
@@ -950,14 +950,19 @@ priv fn agent_capture(mut r: BleedRuntime, target: ControlShotTarget) -> Control
 }
 
 @derive(std.Json)
+@std.Json(deny_unknown_fields)
 priv struct AgentClipboardParams { priv human: bool = false, priv text: Option<str> = .None }
 @derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
 priv struct AgentWindowParams { priv win_id: u64, priv world_id: Option<u64> = .None }
 @derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
 priv struct AgentPeekParams { priv world_id: u64, priv output_id: Option<u64> = .None }
 @derive(std.Json)
+@std.Json(deny_unknown_fields)
 priv struct AgentBatchParams { priv win_id: u64, priv ops: Vec<ControlInputRequest> }
 @derive(std.Json)
+@std.Json(deny_unknown_fields)
 priv struct AgentResolveParams { priv req_id: u64, priv decision: str }
 
 priv fn agent_call(mut r: BleedRuntime, req: jsonrpc.Request, mut out: std.bytes.Bytes) -> bool
@@ -1025,15 +1030,20 @@ priv fn agent_call(mut r: BleedRuntime, req: jsonrpc.Request, mut out: std.bytes
                 let count = rehome_transition(mut r, id, .Some(world), world == 1)?
                 jsonrpc.encode_result_into(req.id, count, mut out)
             }
+            "peek" | "agent.events" | "agent.resolve" | "dpms" => fail .BackendFailed { detail: "human control required" },
             _ => fail .InvalidParams { detail: "unknown agent operation" },
         }
         return true
     }
     match req.method {
-        "agent.events" => jsonrpc.encode_result_into(req.id, std.mem.take(mut r.agents.queue.audit), mut out),
+        "agent.events" => {
+            no_params(req)?
+            jsonrpc.encode_result_into(req.id, std.mem.take(mut r.agents.queue.audit), mut out)
+        }
         "agent.resolve" => {
             let p: AgentResolveParams = control_params(req)?
-            if r.keys.locked || front_ask(r.agents.queue) != .Some(p.req_id) { fail .InvalidParams { detail: "request unavailable" } }
+            if r.keys.locked { fail .BackendFailed { detail: "session locked" } }
+            if front_ask(r.agents.queue) != .Some(p.req_id) { fail .InvalidParams { detail: "request unavailable" } }
             let decision: PermissionReply = match p.decision {
                 "once" => .AllowOnce, "session" => .AllowSession, "always" => .AllowAlways, "deny" => .Deny,
                 _ => fail .InvalidParams { detail: "invalid decision" },
@@ -1053,7 +1063,7 @@ priv fn agent_call(mut r: BleedRuntime, req: jsonrpc.Request, mut out: std.bytes
             jsonrpc.encode_result_null_into(req.id, mut out)
         }
         "takeover" | "release" | "rehome" => {
-            if r.keys.locked { fail .InvalidParams { detail: "session locked" } }
+            if r.keys.locked { fail .BackendFailed { detail: "session locked" } }
             let p: AgentWindowParams = control_params(req)?
             if req.method == "rehome" && p.world_id.is_none() { fail .InvalidParams { detail: "missing destination" } }
             let destination: Option<u64> = if req.method == "rehome" { p.world_id } else { .None }
@@ -1380,8 +1390,8 @@ priv fn agent_projection(r: BleedRuntime, w: LiveWindow) -> Option<PixelRect> {
 
 priv fn recorder_index(mut r: BleedRuntime, world: u64) -> u64 needs { BleedVk } fails { ControlError } {
     let caller = r.agents.caller
-    if r.keys.locked { fail .InvalidParams { detail: "session locked" } }
-    if world < 2 || (caller != 1 && caller != world) { fail .InvalidParams { detail: "permission denied for DVR World" } }
+    if r.keys.locked { fail .BackendFailed { detail: "session locked" } }
+    if world < 2 || (caller != 1 && caller != world) { fail .UnknownWorld { world_id: world } }
     if !r.config.agents.enabled || !r.config.dvr.enabled || !(r.agents.visuals.any { v => v.world == world }) {
         fail .UnknownWorld { world_id: world }
     }

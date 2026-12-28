@@ -78,7 +78,7 @@ priv fn control_error_from_rpc(e: jsonrpc.RpcError) -> ControlError {
 /// transport must then send nothing.
 pub fn dispatch_control_rpc(line: str, mut state: ControlSimState) -> str needs { ControlBackend } {
     let out = std.bytes.Bytes.new()
-    let incoming = jsonrpc.parse_incoming(line) catch {
+    let incoming = jsonrpc.parse_incoming(drop_null_params(line)) catch {
         jsonrpc.Error { code, message, .. } => {
             jsonrpc.encode_error_into(.Null, jsonrpc.RpcError.new(code, message), mut out)
             return out.into_str_lossy()
@@ -131,8 +131,8 @@ priv fn run_control_call(req: jsonrpc.Request, mut state: ControlSimState, mut o
     fails { ControlError }
 {
     match req.method {
-        "status" => jsonrpc.encode_result_into(req.id, ControlBackend.status(state)?, mut out)
-        "windows" => jsonrpc.encode_result_into(req.id, ControlBackend.list_windows(state)?, mut out)
+        "status" => { no_params(req)?; jsonrpc.encode_result_into(req.id, ControlBackend.status(state)?, mut out) }
+        "windows" => { no_params(req)?; jsonrpc.encode_result_into(req.id, ControlBackend.list_windows(state)?, mut out) }
         "shot" => {
             let p: ControlShotParams = control_params(req)?
             let format = if p.prefer_memfd || p.format == "memfd_rgba8" { "rgba8" } else { p.format.clone() }
@@ -142,7 +142,7 @@ priv fn run_control_call(req: jsonrpc.Request, mut state: ControlSimState, mut o
             ControlBackend.send_input(mut state, control_params(req)?)?
             jsonrpc.encode_result_null_into(req.id, mut out)
         }
-        "actions" => jsonrpc.encode_result_into(req.id, bleed_action_specs(), mut out),
+        "actions" => { no_params(req)?; jsonrpc.encode_result_into(req.id, bleed_action_specs(), mut out) }
         "action" => {
             let p: ControlActionParams = control_params(req)?
             jsonrpc.encode_result_into(req.id, ControlBackend.perform_action(mut state, p.action, p.dry_run)?, mut out)
@@ -177,6 +177,7 @@ priv fn run_control_call(req: jsonrpc.Request, mut state: ControlSimState, mut o
             jsonrpc.encode_result_null_into(req.id, mut out)
         }
         "pending_permissions" => {
+            no_params(req)?
             jsonrpc.encode_result_into(req.id, ControlBackend.pending_permissions(mut state)?, mut out)
         }
         "resolve_permission" => {
@@ -185,7 +186,7 @@ priv fn run_control_call(req: jsonrpc.Request, mut state: ControlSimState, mut o
             jsonrpc.encode_result_null_into(req.id, mut out)
         }
         "subscribe" | "events" => {
-            let p: RpcEvents = decode_control_json(req.params ?? "{}")?
+            let p: RpcEvents = optional_params(req)?
             jsonrpc.encode_result_into(req.id, ControlBackend.events(mut state, p.since_seq)?, mut out)
         }
         _ => jsonrpc.encode_error_into(req.id, jsonrpc.RpcError.method_not_found_name(req.method), mut out)
@@ -196,6 +197,25 @@ priv fn control_params<P: std.Json>(req: jsonrpc.Request) -> P fails { ControlEr
     let .Some(raw) = req.params else { fail .InvalidParams { detail: "'${req.method}' needs params" } }
     decode_control_json(raw)?
 }
+
+/// The params of a method that needs none: left out and {} both mean the defaults.
+priv fn optional_params<P: std.Json>(req: jsonrpc.Request) -> P fails { ControlError } { decode_control_json(req.params ?? "{}")? }
+
+/// The request without a "params" that is null, which many clients send for none and pkg/jsonrpc refuses.
+priv fn drop_null_params(line: str) -> str {
+    if !line.contains("null") { return line.clone() }
+    let .Ok(.Object { keys, values }) = try std.json.decode<std.json.Value>(line) else { return line.clone() }
+    let dropped = false
+    let kept: Vec<str> = []
+    for i in 0..keys.len() {
+        if keys[i] == "params" && values[i].is_null() { dropped = true; continue }
+        kept.push("${std.json.encode(keys[i])}:${values[i].encode()}")
+    }
+    if dropped { "{${std.text.join(kept, ",")}}" } else { line.clone() }
+}
+
+/// Refuses whatever is sent to a method that takes nothing.
+priv fn no_params(req: jsonrpc.Request) fails { ControlError } { let _: McpNoArgs = optional_params(req)? }
 
 priv fn decode_control_json<P: std.Json>(raw: str) -> P fails { ControlError } {
     std.json.decode<P>(raw) catch { bad => fail .InvalidParams { detail: bad.format() } }

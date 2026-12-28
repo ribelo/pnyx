@@ -79,6 +79,8 @@ priv struct SceneQuery { priv world_id: Option<u64> = .None, priv include: Vec<s
 @std.Json(deny_unknown_fields)
 priv struct WindowStatus { priv win_id: Option<u64> = .None, priv handle: Option<str> = .None, priv status: Option<str> }
 @derive(Copy, std.Json)
+priv struct StatusReply { priv changed: bool }
+@derive(Copy, std.Json)
 priv struct GraphLayout {
     priv kind: LayoutKind = .Scrolling
     priv column: Option<u64> = .None
@@ -165,19 +167,31 @@ priv fn resolve_address(r: BleedRuntime, id: Option<u64>, handle: Option<str>) -
     fail .UnknownWindow { win_id: id ?? 0 }
 }
 
-priv fn declare_status(mut r: BleedRuntime, p: WindowStatus) fails { ControlError } {
+/// Whether the status is another one now.
+priv fn declare_status(mut r: BleedRuntime, p: WindowStatus) -> bool fails { ControlError } {
     if p.status is .Some(text) && text.len() > 128 { fail .InvalidParams { detail: "status exceeds 128 bytes" } }
     let id = resolve_address(r, p.win_id, p.handle)?
     for w in mut r.windows {
-        if w.id == id && (r.agents.caller == 1 || r.agents.caller == w.world) { w.status = p.status.clone(); r.dirty = true; return }
+        if w.id != id || (r.agents.caller != 1 && r.agents.caller != w.world) { continue }
+        let changed = w.status != p.status
+        w.status = p.status.clone()
+        r.dirty = r.dirty || changed
+        return changed
     }
     fail .UnknownWindow { win_id: p.win_id ?? 0 }
+}
+
+/// A World that is not there and another Agent's World get the same answer: nobody learns which it is.
+priv fn require_visible_world(worlds: [ControlWorldInfo], caller: u64, world: u64) fails { ControlError } {
+    let allowed = caller == 1 || world == caller || world == 1
+    if !allowed || !(worlds.any { w => w.world_id == world }) { fail .UnknownWorld { world_id: world } }
 }
 
 priv fn semantic_scene(mut r: BleedRuntime, p: SceneQuery) -> SceneReply fails { ControlError } {
     for name in p.include {
         if name != "neighbors" && name != "painting_fps" { fail .InvalidParams { detail: "unknown include: $name" } }
     }
+    if p.world_id is .Some(world) { require_visible_world(r.worlds, r.agents.caller, world)? }
     let visible = control_windows(r)
     filter_agent_windows(mut r, mut visible)?
     let result = SceneReply {}

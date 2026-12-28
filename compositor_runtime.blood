@@ -666,7 +666,7 @@ priv fn runtime_action(mut r: BleedRuntime, action: BleedAction, dry_run: bool, 
                 changed = changed || r.c.world_suspended(bwl.WorldId { raw: world_id }) != (step is .FreezeWorld { .. })
             }
             .DvrScrub { world_id,delta } => {
-                if r.keys.locked || !r.config.dvr.enabled { fail .InvalidParams { detail: "DVR unavailable" } }
+                if r.keys.locked || !r.config.dvr.enabled { fail .BackendFailed { detail: "DVR unavailable" } }
                 let .Some(i) = r.dvrs.find_index({ d => d.capture.ring.world_id == world_id }) else { fail .UnknownWorld { world_id } }
                 let c: view DvrCapture = r.dvrs[i].capture
                 if c.hot.is_empty() { fail .InvalidParams { detail: "no hot frames" } }
@@ -930,7 +930,7 @@ priv fn scroll_fixed(tenths: i32) -> bwl.Fixed {
 }
 
 priv fn select_target(mut r: BleedRuntime, id: WinId) needs { bwl.SocketIo } fails { ControlError } {
-    if r.keys.locked { fail .InvalidParams { detail: "session locked" } }
+    if r.keys.locked { fail .BackendFailed { detail: "session locked" } }
     if r.focus != .Some(id) {
         try { r.select_window(id)? }
         catch { _ => fail .UnknownWindow { win_id: id.raw } }
@@ -1553,7 +1553,7 @@ priv fn runtime_rpc(mut r: BleedRuntime, mut k: KmsRuntime, req: jsonrpc.Request
     if caller != 1 && (!r.config.agents.enabled || !(r.agents.visuals.any { v => v.world == caller })) { fail .UnknownWorld { world_id: caller } }
     match req.method {
         "hello" => {
-            let p: HelloParams = decode_control_json(req.params ?? "{}")?
+            let p: HelloParams = optional_params(req)?
             let active = r.dvrs.any { d => !d.purge && (caller == 1 || d.capture.ring.world_id == caller) }
             return jsonrpc.encode_result_into(req.id, negotiate(r.config, caller, active, p.wants,r.freezer_available)?, mut out)
         }
@@ -1578,12 +1578,12 @@ priv fn runtime_rpc(mut r: BleedRuntime, mut k: KmsRuntime, req: jsonrpc.Request
             return jsonrpc.encode_result_into(req.id,spectacle_status(r),mut out)
         }
         "scene_graph" => {
-            let p: SceneQuery = decode_control_json(req.params ?? "{}")?
+            let p: SceneQuery = optional_params(req)?
             return jsonrpc.encode_result_into(req.id, semantic_scene(mut r, p)?, mut out)
         }
         "set_window_status" => {
-            declare_status(mut r, control_params(req)?)?
-            return jsonrpc.encode_result_null_into(req.id, mut out)
+            let changed = declare_status(mut r, control_params(req)?)?
+            return jsonrpc.encode_result_into(req.id, StatusReply { changed }, mut out)
         }
         "batch" => if caller == 1 || (try control_params<AgentBatchParams>(req)).is_err() {
             return jsonrpc.encode_result_into(req.id, desk_batch(mut r, control_params(req)?)?, mut out)
@@ -1592,8 +1592,9 @@ priv fn runtime_rpc(mut r: BleedRuntime, mut k: KmsRuntime, req: jsonrpc.Request
     }
     if dvr_rpc(mut r,req,mut out)? || live_control(mut r, req, mut out)? || agent_call(mut r, req, mut out)? { return }
     match req.method {
-        "status" => jsonrpc.encode_result_into(req.id, r.status(), mut out),
+        "status" => { no_params(req)?; jsonrpc.encode_result_into(req.id, r.status(), mut out) }
         "windows" => {
+            no_params(req)?
             let windows = control_windows(r)
             filter_agent_windows(mut r, mut windows)?
             jsonrpc.encode_result_into(req.id, windows, mut out)
@@ -1602,7 +1603,7 @@ priv fn runtime_rpc(mut r: BleedRuntime, mut k: KmsRuntime, req: jsonrpc.Request
             dispatch_input(mut r, control_params(req)?)?
             jsonrpc.encode_result_null_into(req.id, mut out)
         }
-        "actions" => jsonrpc.encode_result_into(req.id, bleed_action_specs(), mut out),
+        "actions" => { no_params(req)?; jsonrpc.encode_result_into(req.id, bleed_action_specs(), mut out) }
         "action" => {
             let p: ControlActionParams = control_params(req)?
             let world = if p.action is .Spawn { world_id,.. } && caller == 1 { world_id } else { caller }
@@ -1675,7 +1676,8 @@ priv fn advance_control_peer(mut peer: ControlPeer, mut r: BleedRuntime, mut k: 
         if n == 0 || peer.rx.len() > 1_048_576 { return false }
         let end = std.bytes.find_byte(peer.rx, 0, peer.rx.len(), '\n')
         if end == peer.rx.len() { return true }
-        let line = std.text.from_utf8_slice(peer.rx.view_of()[0..end]) catch { std.Malformed { .. } => return false }
+        let sent = std.text.from_utf8_slice(peer.rx.view_of()[0..end]) catch { std.Malformed { .. } => return false }
+        let line = drop_null_params(sent)
         r.agents.caller = peer.world
         if begin_job(mut peer, mut r, line) {
             r.agents.caller = 1
@@ -2027,7 +2029,7 @@ priv struct HandoffParams {
 priv struct HandoffQueued { priv pending_req_id: u64 }
 
 priv fn queue_handoff(mut r: BleedRuntime, caller: u64, p: HandoffParams) -> u64 fails { ControlError } {
-    if r.keys.locked { fail .InvalidParams { detail: "session locked" } }
+    if r.keys.locked { fail .BackendFailed { detail: "session locked" } }
     require_awake(r,caller)?
     let focus = agent_focus(r, caller)
     for w in r.windows {
@@ -2075,10 +2077,10 @@ priv fn live_control(mut r: BleedRuntime, req: jsonrpc.Request, mut out: std.byt
             return false
         }
         "subscribe" | "events" => {
-            let p: RpcEvents = decode_control_json(req.params ?? "{}")?
+            let p: RpcEvents = optional_params(req)?
             jsonrpc.encode_result_into(req.id, events_since(r.events, p.since_seq ?? 0, caller), mut out)
         }
-        "pending_permissions" => jsonrpc.encode_result_into(req.id, control_permissions(r.agents.queue, caller), mut out),
+        "pending_permissions" => { no_params(req)?; jsonrpc.encode_result_into(req.id, control_permissions(r.agents.queue, caller), mut out) }
         "resolve_permission" => {
             let p: RpcResolvePermission = control_params(req)?
             resolve_control(mut r.agents.queue, caller, r.keys.locked, p.req_id, p.decision)?
@@ -2108,13 +2110,13 @@ priv fn live_control(mut r: BleedRuntime, req: jsonrpc.Request, mut out: std.byt
             jsonrpc.encode_result_into(req.id, result, mut out)
         }
         "handoff" | "takeover" if caller != 1 => {
-            let p: HandoffParams = decode_control_json(req.params ?? "{}")?
+            let p: HandoffParams = optional_params(req)?
             let pending_req_id = queue_handoff(mut r, caller, p)?
             jsonrpc.encode_result_into(req.id, HandoffQueued { pending_req_id }, mut out)
         }
         "takeover" | "release" | "rehome" => {
-            if !r.config.agents.enabled { fail .InvalidParams { detail: "agents disabled" } }
-            if r.keys.locked { fail .InvalidParams { detail: "session locked" } }
+            if !r.config.agents.enabled { fail .BackendFailed { detail: "agents disabled" } }
+            if r.keys.locked { fail .BackendFailed { detail: "session locked" } }
             let (client, dest): (u64, Option<u64>) = if req.method == "rehome" {
                 let p: RpcRehome = control_params(req)?
                 (p.client_id, .Some(p.target_world_id))
@@ -2137,7 +2139,7 @@ priv fn live_control(mut r: BleedRuntime, req: jsonrpc.Request, mut out: std.byt
                 fail .InvalidParams { detail: "unknown client" }
             }
             if caller != 1 {
-                let .Some(world) = dest else { fail .InvalidParams { detail: "human control required" } }
+                let .Some(world) = dest else { fail .BackendFailed { detail: "human control required" } }
                 if world != 1 && world != caller { fail .UnknownWorld { world_id: world } }
                 gate_action(mut r, .RehomeClient, .Some(win.id), "rehome:$client:$world")?
             }
@@ -2155,6 +2157,7 @@ priv fn live_control(mut r: BleedRuntime, req: jsonrpc.Request, mut out: std.byt
 /// The poller advances one step per peer, so a human takeover or a fresh
 /// damage event can interrupt a running batch between any two inputs.
 @derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
 priv struct HandoffRequest { priv win_id: u64, priv timeout_ms: Option<u64> = .None }
 
 priv enum PeerJob {
@@ -2168,7 +2171,7 @@ priv fn start_job(mut r: BleedRuntime, req: jsonrpc.Request) -> Option<PeerJob>
     needs { Renderer, BleedVk } fails { ControlError } {
     match req.method {
         "wait_handoff" => {
-            if !r.config.agents.enabled { fail .InvalidParams { detail: "agents disabled" } }
+            if !r.config.agents.enabled { fail .BackendFailed { detail: "agents disabled" } }
             let p: HandoffRequest = control_params(req)?
             let .Some(client) = agent_client(r, WinId { raw: p.win_id }) else { fail .UnknownWindow { win_id: p.win_id } }
             if r.agents.caller != 1 && r.c.client_world(bwl.ClientId { raw: client.raw }) != .Some(bwl.WorldId { raw: r.agents.caller }) {
@@ -2965,7 +2968,7 @@ priv fn lease_rpc(mut r: BleedRuntime, req: jsonrpc.Request, mut out: std.bytes.
             jsonrpc.encode_result_into(req.id, commit_lease(mut r, p.lease_id, p.text)?, mut out)
         }
         "lease_events" => {
-            let _: McpNoArgs = decode_control_json(req.params ?? "{}")?
+            no_params(req)?
             let caller = r.agents.caller
             let events = r.leases.ended.filter { e => caller == 1 || e.owner_world == caller }
             jsonrpc.encode_result_into(req.id, LeaseEventsReply { events }, mut out)

@@ -44,6 +44,8 @@ pub struct DemoSummary {
     pub focus_stolen: bool = false
     pub layout_undo_verified: bool = false
     pub dvr: DemoDvr = DemoDvr {}
+    /// The recorded frames that the filmstrip stopped at, in the order of the steps.
+    pub filmstrip_seqs: Vec<u64> = []
     pub utterance_received: str = ""
     pub blood: DemoBlood = DemoBlood {}
     pub canonical_byte_equal: bool = false
@@ -656,7 +658,7 @@ priv fn DemoStage.act_worlds(mut s: DemoStage)
     demo_check(s.has_focus("editor"), "the editor does not have the focus")?
     let leaves = s.leaves("editor")
     s.enter(2, "scout", scout_panel())?
-    demo_check(s.r.focus == focus && s.leaves("editor") == leaves, "the Agent's window took the focus")?
+    s.kept_focus(focus, leaves, "the Agent's window took the focus")?
     let agent = s.ask<HelloReply>(2, "hello", "{}")?
     demo_check(agent.principal == "agent" && agent.world_id == 2 && !agent.capabilities.contains("agents.v1"), "World 2 is not an Agent's")?
 
@@ -675,10 +677,17 @@ priv fn DemoStage.act_worlds(mut s: DemoStage)
     s.agent_progress(5)?
     let later = s.look()?
     demo_check(differing(pinned, later, s.width, slot) > 100, "the portal stands still")?
-    demo_check(s.r.focus == focus && s.leaves("editor") == leaves, "the portal took the focus")?
+    s.kept_focus(focus, leaves, "the portal took the focus")?
     s.keep("act1-pip", s.width, s.height, later)?
     let _ = s.act(.UnpinPortal { world_id: 2 })?
     s.passed("Worlds for Agents and a live portal", ["World 2 mapped a window and the Human's focus did not move", "the portal followed the Agent's next frame on the GPU"])
+}
+
+/// Fails when the Human's keyboard is not where it was, and has the summary say so.
+priv fn DemoStage.kept_focus(mut s: DemoStage, focus: Option<WinId>, leaves: u64, what: str) fails { DemoError } {
+    let stolen = s.r.focus != focus || s.leaves("editor") != leaves
+    s.summary.focus_stolen = s.summary.focus_stolen || stolen
+    demo_check(!stolen, what)?
 }
 
 priv fn DemoStage.leaves(s: DemoStage, app: str) -> u64 {
@@ -793,12 +802,28 @@ priv fn DemoStage.act_recorder(mut s: DemoStage)
     demo_check(ratio > 20.0, "the tape is not compressed")?
     s.summary.dvr = DemoDvr { entries: stats.entries, keyframes: keys, deltas: stats.entries - keys, gops: stats.gops, raw_bytes: raw, stored_bytes: stats.bytes, compression_ratio: ratio }
     let before = s.canonical()?
-    let _ = s.act(.DvrScrub { world_id: 2, delta: -3 })?
-    let film = s.look()?
+    let tape = [m.seq for m in page.items]
+    let film: Vec<u8> = []
+    for delta in [-1i32, -1, -1, 1, -1] {
+        let _ = s.act(.DvrScrub { world_id: 2, delta })?
+        let .Some((2, seq)) = s.r.film else { fail DemoError { what: "the filmstrip is not open on World 2" } }
+        demo_check(tape.contains(seq), "the filmstrip stopped at a frame that is not on the tape")?
+        let next = s.look()?
+        let steps = s.summary.filmstrip_seqs.len()
+        if steps > 0 {
+            let last = s.summary.filmstrip_seqs[steps - 1]
+            demo_check(if delta < 0 { seq < last } else { seq > last }, "a step of $delta went from frame $last to $seq")?
+            demo_check(next != film, "frame $seq looks like frame $last in the filmstrip")?
+        }
+        s.summary.filmstrip_seqs.push(seq)
+        film = move next
+    }
+    let seqs = s.summary.filmstrip_seqs.clone()
+    demo_check(seqs[3] == seqs[1] && seqs[4] == seqs[2], "a step forward does not undo a step back")?
     demo_check(film != before && s.canonical()? == before, "the filmstrip is missing, or in a capture")?
     s.keep("act3-dvr-filmstrip", s.width, s.height, film)?
     let _ = s.act(.DvrClose)?
-    s.passed("The Agent's recorder and its filmstrip", ["${stats.entries} frames in ${stats.bytes / 1024} KiB, ${ratio.to_u64()} times smaller than raw", "the filmstrip is on the Human's screen alone"])
+    s.passed("The Agent's recorder and its filmstrip", ["${stats.entries} frames in ${stats.bytes / 1024} KiB, ${ratio.to_u64()} times smaller than raw", "the filmstrip stepped through frames ${std.text.join([std.text.show(n) for n in seqs], ", ")}, on the Human's screen alone"])
 }
 
 /// Act 4: speech lands in a window by its name, while the keyboard stays where it is.
@@ -820,7 +845,7 @@ priv fn DemoStage.act_voice(mut s: DemoStage)
     s.settle()?
     let (typed, preedit) = s.heard()
     demo_check(done.delivered && done.sink == "text_input" && typed == DEMO_SPEECH && preedit.is_empty(), "the words did not arrive")?
-    demo_check(s.r.focus == focus && s.leaves("editor") == leaves, "the words took the focus")?
+    s.kept_focus(focus, leaves, "the words took the focus")?
     s.summary.utterance_received = typed.clone()
 
     let status = s.ask<StageStatus>(1, "stage_set", "{\"mode\":\"windows\",\"handles\":[${std.json.encode(handle)}]}")?
@@ -862,6 +887,7 @@ priv fn DemoStage.act_blood(mut s: DemoStage, preset: BloodPreset)
     let blood = DemoBlood { presented_px: bloody_px(burst, s.width, screen), survivor_px: bloody_px(burst, s.width, beside), canonical_px: bloody_px(canonical, s.width, screen) }
     s.summary.blood = blood
     demo_check(blood.presented_px > 1000, "nothing burst")?
+    demo_check(blood.survivor_px > 0, "no blood reached the window that lives on")?
     demo_check(blood.canonical_px == 0 && canonical == without, "blood got into the canonical picture")?
     s.keep("act5-blood-explosion", s.width, s.height, burst)?
     s.keep("act5-canonical-clean", s.width, s.height, canonical)?

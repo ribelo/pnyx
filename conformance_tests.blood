@@ -19,57 +19,83 @@ test "Every MCP tool of bleed takes a flat closed object" {
 /// A headless server of the Core Profile with one window, in a few lines. "flaw" names what it gets wrong.
 priv struct ToyServer {
     priv flaw: str
-    priv status: str = "null"
+    priv status: str = "\"at work\""
+    /// Someone was asked for a window that is not the caller's.
+    priv asked: bool = false
     priv lease: u64 = 0
-    priv aborted: u64 = 0
+    priv ended: str = ""
     priv focus: bool = true
 }
 
 priv fn ToyServer.answer(mut s: ToyServer, method: str, params: str) -> Result<str, i32> {
-    if params.contains("__bogus_field") && s.flaw != "lax" { return .Err(INVALID_PARAMS) }
+    if params.contains("__bogus_field") && s.flaw != "lax" { return .Err(if s.flaw == "vague" { BACKEND_FAILED } else { INVALID_PARAMS }) }
     if params.contains(NO_SUCH_HANDLE) { return .Err(UNKNOWN_WINDOW) }
     match method {
         "hello" => {
             if params.contains("nonexistent") && s.flaw != "wants" { return .Err(INVALID_PARAMS) }
             let who = if s.flaw == "principal" { "human" } else { "agent" }
-            let more = if s.flaw == "batch" { ",\"batch.commit_gate.v1\"" } else if s.flaw == "spectacle" { ",\"spectacle.v1\"" } else { "" }
+            let more = match s.flaw { "batch" | "batch-shape" => ",\"batch.commit_gate.v1\"", "spectacle" => ",\"spectacle.v1\"", "stage" | "stage-refusal" => ",\"stage.v1\"", "dvr" | "dvr-world" => ",\"dvr.v1\"", _ => "" }
             let lease = if s.flaw == "profile" { "" } else { ",\"utterance_lease.v1\"" }
             .Ok("{\"principal\":\"$who\",\"world_id\":2,\"capabilities\":[\"scene_graph.v1\",\"handles.phonetic.v1\"$lease$more]}")
         }
         "scene_graph" => {
-            if s.flaw == "empty" { return .Ok("{\"windows\":[]}") }
+            if (params.contains("99999") || params.contains("\"world_id\":3")) && s.flaw != "foreign" { return .Err(UNKNOWN_WORLD) }
+            // Fails once the status is set, in the middle of the check.
+            if s.flaw == "midway" && s.status == quoted(PROBE_STATUS) { return .Err(BACKEND_FAILED) }
+            if s.flaw == "empty" || (s.flaw == "human" && params.contains("\"world_id\":2")) { return .Ok("{\"windows\":[]}") }
             let name = if s.flaw == "handle" { "robot" } else { "amber" }
-            let world = if s.flaw == "world" { 3u64 } else { 2u64 }
+            let world = if s.flaw == "world" { 3u64 } else if s.flaw == "human" { 1u64 } else { 2u64 }
             let more = if params.contains("neighbors") { ",\"painting_fps\":0,\"neighbors\":{\"left\":null,\"right\":null,\"up\":null,\"down\":null}" } else { "" }
             let rect = "{\"x\":0,\"y\":0,\"w\":8,\"h\":8}"
             .Ok("{\"windows\":[{\"win_id\":9,\"handle\":\"$name\",\"world_id\":$world,\"output_id\":1,\"workspace_id\":null,\"app_id\":\"toy\",\"title\":\"\",\"rect\":$rect,\"target_rect\":$rect,\"layout\":{\"kind\":\"Scrolling\",\"column\":null,\"slot\":null,\"floating\":false,\"fullscreen\":false,\"minimized\":false,\"tabbed\":false},\"focused\":${s.focus},\"tags\":[],\"idle_ms\":0,\"ask_pending\":false,\"anr\":false,\"status\":${s.status}$more}]}")
         }
         "set_window_status" => {
-            let set = params.contains(PROBE_STATUS)
-            if set || s.flaw != "status" { s.status = if set { quoted(PROBE_STATUS) } else { "null" } }
-            .Ok("null")
+            if s.flaw == "human" { s.asked = true; return .Err(NEEDS_APPROVAL) }
+            let sent = std.json.decode<std.json.Value>(params) ?? .Null
+            let next = if sent.get_view("status") is .Some(text) { text.encode() } else { "null" }
+            if next == "null" && s.flaw == "status" { return .Ok("{\"changed\":false}") }
+            let changed = next != s.status
+            s.status = next
+            .Ok("{\"changed\":$changed}")
         }
         "lease_acquire" => {
             if params.contains("999999") && s.flaw != "ttl" { return .Err(INVALID_PARAMS) }
+            if s.flaw == "human" { s.asked = true; return .Err(NEEDS_APPROVAL) }
+            if s.flaw == "unleasable" { return .Err(BACKEND_FAILED) }
             if s.lease != 0 && s.flaw != "busy" { return .Err(BACKEND_FAILED) }
             s.lease = 5
             if s.flaw == "focus" { s.focus = false }
             .Ok("{\"lease_id\":5,\"win_id\":9,\"handle\":\"amber\",\"delivery\":\"live\",\"sink\":\"pending\",\"ttl_ms\":5000}")
         }
         "lease_update" => if s.lease == 0 { .Err(INVALID_PARAMS) } else { .Ok("null") },
-        "lease_abort" => { s.lease = 0; s.aborted = 5; .Ok("null") }
-        "lease_events" => {
-            if s.aborted == 0 || s.flaw == "events" { return .Ok("{\"events\":[]}") }
-            .Ok("{\"events\":[{\"lease_id\":5,\"win_id\":9,\"reason\":\"aborted\",\"owner_world\":2}]}")
+        "lease_abort" => { if s.lease != 0 { s.lease = 0; s.ended = "aborted" }; .Ok("null") }
+        "lease_commit" => {
+            if s.lease == 0 { return .Err(INVALID_PARAMS) }
+            if s.flaw == "commit" { return .Ok("null") }
+            s.lease = 0
+            s.ended = "committed"
+            .Ok("{\"lease_id\":5,\"delivered\":true,\"deferred\":false,\"sink\":\"keymap\"}")
         }
-        "batch" => { s.focus = false; .Ok("{}") }
-        "spectacle_status" => .Ok("{\"preset\":\"off\"}"),
+        "lease_events" => {
+            if s.flaw == "scope" { return .Ok("{\"events\":[{\"lease_id\":4,\"win_id\":9,\"reason\":\"aborted\",\"owner_world\":1}]}") }
+            if s.ended.is_empty() || s.flaw == "events" { return .Ok("{\"events\":[]}") }
+            .Ok("{\"events\":[{\"lease_id\":5,\"win_id\":9,\"reason\":\"${s.ended}\",\"owner_world\":2}]}")
+        }
+        "batch" => { if s.flaw == "batch" { s.focus = false }; .Ok("{\"dry_run\":true,\"changed\":false,\"gated_windows\":[9]}") }
+        "spectacle_status" if s.flaw == "spectacle" => .Ok("{\"preset\":\"off\"}"),
+        "stage_status" if s.flaw.starts_with("stage") => .Ok("{\"mode\":\"empty\"}"),
+        "stage_clear" if s.flaw == "stage-refusal" => .Err(INVALID_PARAMS),
+        "stage_clear" if s.flaw == "stage" => .Err(BACKEND_FAILED),
+        "world_freeze" if s.flaw == "freezes" => .Ok("{\"world_id\":2,\"frozen\":true,\"partial\":false}"),
+        "dvr_stats" => .Ok("{\"world_id\":2,\"bytes\":0,\"budget_bytes\":0,\"entries\":0,\"gops\":0,\"span_ms\":0,\"evicted_before_seq\":0${if s.flaw == "dvr" { "" } else { ",\"hot_thumbnails\":0" }}}"),
+        "dvr_list" => .Ok("{\"items\":[],\"next\":null,\"evicted_before_seq\":0}"),
         _ => .Err(-32601),
     }
 }
 
-/// Serves until it is told to stop. A "mute" server hangs up in the middle of its line.
-priv fn serve_toy(listener: std.os.Fd, flaw: str, stop: std.sync.Atomic<bool>)
+/// Serves until it is told to stop, and tells whether the runner left a trace. A "mute" server hangs up in the
+/// middle of its line.
+priv fn serve_toy(listener: std.os.Fd, flaw: str, stop: std.sync.Atomic<bool>) -> bool
     needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed, jsonrpc.Error } {
     let toy = ToyServer { flaw: flaw.clone() }
     while !stop.load(std.sync.Ordering.Acquire) {
@@ -82,7 +108,7 @@ priv fn serve_toy(listener: std.os.Fd, flaw: str, stop: std.sync.Atomic<bool>)
         std.sys.Net.set_nonblocking(peer, false)?
         let got = std.bytes.Bytes.new()
         while std.bytes.find_byte(got, 0, got.len(), '\n') == got.len() { if std.sys.Net.recv_upto(peer, mut got, 65536)? == 0 { break } }
-        let .Single { item: .Request { request } } = jsonrpc.parse_incoming(got.to_str()?.trim())? else { return }
+        let .Single { item: .Request { request } } = jsonrpc.parse_incoming(got.to_str()?.trim())? else { return true }
         let reply = match toy.answer(request.method, request.params ?? "{}") {
             .Ok(result) => "\"result\":$result",
             .Err(code) => "\"error\":{\"code\":$code,\"message\":\"no\"}",
@@ -90,6 +116,7 @@ priv fn serve_toy(listener: std.os.Fd, flaw: str, stop: std.sync.Atomic<bool>)
         let id: u64 = if flaw == "id" { 77 } else { 1 }
         std.sys.Net.send(peer, "{\"jsonrpc\":\"2.0\",\"id\":$id,$reply}${if flaw == "mute" { "" } else { "\n" }}")?
     }
+    toy.asked || toy.lease != 0 || toy.status != "\"at work\""
 }
 
 @timeout(secs: 60)
@@ -98,9 +125,10 @@ test "Conformance passes a headless server of the Core Profile and names the fla
         let dir = service_dir()?
         defer { std.sys.Fs.remove_tree(dir) ?? () }
         let cases: Vec<(str, str)> = [("", ""), ("empty", ""), ("world", "scene_graph.windows"), ("principal", "hello.negotiation"), ("profile", "hello.negotiation"), ("mute", "hello.negotiation"),
-            ("id", "hello.negotiation"), ("wants", "hello.unsupported_capability"), ("lax", "params.unknown_field"), ("handle", "handles.vocabulary"),
-            ("status", "window_status.round_trip"), ("ttl", "lease.ttl_limit"), ("busy", "lease.life_cycle"),
-            ("events", "lease.life_cycle"), ("focus", "lease.life_cycle"), ("batch", "batch.dry_run"), ("spectacle", "spectacle.status")]
+            ("id", "hello.negotiation"), ("wants", "hello.unsupported_capability"), ("lax", "params.unknown_field"), ("vague", "params.unknown_field"), ("foreign", "scene_graph.foreign_world"), ("handle", "handles.vocabulary"),
+            ("status", "window_status.round_trip"), ("midway", "window_status.round_trip"), ("human", ""), ("unleasable", "lease.life_cycle"), ("scope", "lease.events"), ("commit", "lease.commit"), ("ttl", "lease.ttl_limit"), ("busy", "lease.life_cycle"),
+            ("events", "lease.life_cycle"), ("focus", "lease.life_cycle"), ("batch", "batch.dry_run"), ("batch-shape", "batch.dry_run"),
+            ("spectacle", "spectacle.status"), ("stage", "stage.status"), ("stage-refusal", "principal.human_only"), ("freezes", "principal.human_only"), ("dvr", "dvr.stats"), ("dvr-world", "dvr.stats")]
         for (flaw, broken) in cases {
             let path = "$dir/$flaw.toy"
             let listener = std.sys.Unix.listen(path, 8)?
@@ -108,25 +136,70 @@ test "Conformance passes a headless server of the Core Profile and names the fla
             std.sys.Net.set_nonblocking(listener, true)?
             let stop = std.sync.Atomic.new(false)
             let report = scope {
-                let served = fork { let ok: Option<()> = try serve_toy(listener, flaw, stop); ok.is_some() }
+                let served = fork { let left: Option<bool> = try serve_toy(listener, flaw, stop); left }
                 let report = run_conformance(path)
+                if report.skipped != 0 && broken.is_empty() {
+                    // Nothing to run on is a failure, unless the session is empty on purpose.
+                    let allowed = run_conformance(path, true)
+                    assert !report.ok && report.failed == 0 && allowed.ok && allowed.checks == report.checks
+                }
                 stop.store(true, std.sync.Ordering.Release)
-                assert served.join_ok()
+                // The runner left the server as it was, also where a check broke off. One does not let itself be cleared.
+                assert served.join_ok() == .Some(false) || flaw == "status"
                 report
             }
             let failed = [c.name.clone() for c in report.checks if c.outcome == "fail"]
-            if broken.is_empty() { assert failed.is_empty() && report.ok }
+            if broken.is_empty() { assert failed.is_empty() && report.ok == (report.skipped == 0) }
             else { assert failed.contains(broken) && !report.ok }
-            assert report.passed + report.failed + report.warned + report.skipped == report.checks.len()
-            // Without a window there is nothing to lease or to name, and the report says so.
-            if flaw == "empty" { assert [c.name.clone() for c in report.checks if c.outcome == "skip"] == ["handles.vocabulary", "window_status.round_trip", "lease.ttl_limit", "lease.life_cycle"] }
-            if flaw.is_empty() { assert report.skipped == 0 && conformance_text(report).contains("12 passed, 0 failed, 0 warnings, 0 skipped") }
+            assert report.passed + report.failed + report.skipped == report.checks.len()
+            // Without a window there is nothing to lease or to name, and the report says so. A Human's window is none for an Agent.
+            let skipped = [c.name.clone() for c in report.checks if c.outcome == "skip"]
+            if flaw == "empty" { assert skipped == ["handles.vocabulary", "window_status.round_trip", "lease.ttl_limit", "lease.life_cycle", "lease.commit"] }
+            else if flaw == "human" { assert skipped == ["window_status.round_trip", "lease.ttl_limit", "lease.life_cycle", "lease.commit"] }
+            else if flaw != "world" { assert skipped.is_empty() }
+            if flaw.is_empty() { assert conformance_text(report).contains("15 passed, 0 failed, 0 skipped") }
         }
         assert run_conformance("$dir/nobody").checks[0].outcome == "fail"
     }
 }
 
-/// Two Human windows and one of an Agent, and both sockets put to the test while the desktop runs.
+/// The code of the error that answers this line, or 0 for a result.
+priv fn line_code(path: str, line: str) -> i32
+    needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, Finding } {
+    let raw = exchange_probe(path, line) catch { std.Malformed { .. } => fail Finding.Broken { why: "not UTF-8" }, _ => ? }
+    let reply = jsonrpc.parse_response(raw) catch { jsonrpc.Error { .. } => fail Finding.Broken { why: "no reply: $raw" } }
+    if reply.error() is .Some(e) { e.code } else { 0 }
+}
+
+/// Methods without arguments take none, null and {}, and nothing else.
+priv fn check_empty_params(path: str, methods: [str]) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, Finding } {
+    for method in methods {
+        let head = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$method\""
+        for tail in ["}", ",\"params\":null}", ",\"params\":{}}"] { require(line_code(path, "$head$tail")? == 0, "$method refuses $tail")? }
+        require(line_code(path, "$head,\"params\":{\"__bogus_field\":1}}")? == INVALID_PARAMS, "$method takes an unknown field")?
+    }
+}
+
+/// The window "vault" is on the Human's screen, and no Agent learns that it is there.
+priv fn check_vault(dir: str) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } fails { Finding } {
+    let robot = "$dir/robot.ctl"
+    let vault: Option<(u64, str)> = .None
+    for w in scene_windows("$dir/ctl", "{}")? { if text_at(w, "app_id")? == "vault" { vault = .Some((count_at(w, "win_id")?, text_at(w, "handle")?)) } }
+    let .Some((id, handle)) = vault else { fail .Broken { why: "the Human does not see the vault" } }
+    for params in ["{}", r#"{"world_id":1}"#, r#"{"include":["neighbors","painting_fps"]}"#] {
+        let seen = accepted(robot, "scene_graph", params)?.encode()
+        require(seen.contains("\"left\"") || params == r#"{"world_id":1}"# || seen.contains("robot"), "the Agent sees nothing at all: $seen")?
+        for sign in ["vault", "\"win_id\":$id,", quoted(handle), "\"right\":$id", "\"left\":$id"] { require(!seen.contains(sign), "the Agent sees $sign of the vault")? }
+    }
+    for target in ["\"win_id\":$id", "\"handle\":${quoted(handle)}"] {
+        let _ = refused(robot, "lease_acquire", "{$target}", [UNKNOWN_WINDOW])?
+        let _ = refused(robot, "set_window_status", "{$target,\"status\":\"mine\"}", [UNKNOWN_WINDOW])?
+    }
+    let _ = refused(robot, "action", "{\"action\":{\"LeaseAcquire\":{\"win_id\":$id}}}", [UNKNOWN_WINDOW])?
+    require(status_of("$dir/ctl", handle)?.is_none() && pending_asks("$dir/ctl") == .Some(0), "the Agent reached the vault")?
+}
+
+/// Three Human windows, one of them hidden from Agents, and one of an Agent, and both sockets put to the test while the desktop runs.
 priv fn conformance_clients(dir: str) -> Vec<ConformanceReport>
     needs { std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Net, bwl.ScmSys } fails { std.sys.IoError, bwl.ClientError, Finding } {
     let until = std.sys.Clock.now() + 10_000_000_000
@@ -139,8 +212,21 @@ priv fn conformance_clients(dir: str) -> Vec<ConformanceReport>
     defer bwl.WaylandWindow.close(move right, mut poller)
     let robot = test_window("$dir/robot", "robot", bwl.PixelCanvas.new_solid(64, 32, 30, 40, 70, 255), mut poller, 3)?
     defer bwl.WaylandWindow.close(move robot, mut poller)
-    while scene_windows("$dir/ctl", "{}")?.len() < 3 && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(2)) }
-    let reports: Vec<ConformanceReport> = [run_conformance("$dir/ctl"), run_conformance("$dir/robot.ctl")]
+    let vault = test_window("$dir/human", "vault", bwl.PixelCanvas.new_solid(64, 32, 10, 60, 60, 255), mut poller, 4)?
+    defer bwl.WaylandWindow.close(move vault, mut poller)
+    while scene_windows("$dir/ctl", "{}")?.len() < 4 && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(2)) }
+    check_vault(dir)?
+    let foreign: Vec<(str, Vec<u64>)> = [("$dir/ctl", [99]), ("$dir/robot.ctl", [3, 99])]
+    for (path, worlds) in foreign {
+        for world in worlds { let _ = refused(path, "scene_graph", "{\"world_id\":$world}", [UNKNOWN_WORLD])? }
+        check_empty_params(path, ["hello", "scene_graph", "lease_events", "actions", "pending_permissions", "stage_status", "status", "windows"])?
+    }
+    check_empty_params("$dir/ctl", ["stage_clear", "spectacle_status", "agent.events"])?
+    // World 3 is there, but has no window of its own.
+    let reports: Vec<ConformanceReport> = [run_conformance("$dir/ctl"), run_conformance("$dir/robot.ctl"), run_conformance("$dir/bare.ctl"), run_conformance("$dir/bare.ctl", true)]
+    let told = accepted("$dir/ctl", "lease_events", "{}")?.encode()
+    require(told.contains("\"owner_world\":1") && told.contains("\"owner_world\":2"), "both runs left their leases in the Human's list: $told")?
+    require(!accepted("$dir/robot.ctl", "lease_events", "{}")?.encode().contains("\"owner_world\":1"), "the Agent is told of the Human's leases")?
     // Neither run left a status, a lease or a request behind.
     for w in scene_windows("$dir/ctl", "{}")? {
         let id = count_at(w, "win_id")?
@@ -162,7 +248,7 @@ test "Conformance passes on the live Human and Agent sockets, each with its own 
     provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test("/nowhere"), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
         let dir = service_dir()?
         defer { std.sys.Fs.remove_tree(dir) ?? () }
-        std.sys.write_text("$dir/config", "[agents]\nenabled = true\nworlds = ['robot']\n[spectacle]\npreset = 'visceral'\n")?
+        std.sys.write_text("$dir/config", "[agents]\nenabled = true\nworlds = ['robot', 'bare']\n[spectacle]\npreset = 'visceral'\n[[window-rule]]\napp_id = 'vault'\nblock_out = ['agent']\n")?
         let cfg = RuntimeConfig { nested: false, socket_dir: dir.clone(), human_socket: "human", control_socket: "$dir/ctl", width: 640, height: 400, config_path: .Some("$dir/config") }
         let signals = std.sys.Signals.open([.Int, .Term])?
         defer { std.sys.Signals.close(move signals) ?? () }
@@ -173,7 +259,10 @@ test "Conformance passes on the live Human and Agent sockets, each with its own 
             scope {
                 let clients = fork {
                     defer stop.store(true, std.sync.Ordering.Release)
-                    let done: Option<Vec<ConformanceReport>> = try conformance_clients(dir)
+                    let done: Option<Vec<ConformanceReport>> = try { conformance_clients(dir) catch {
+                        Finding.Broken { why } | Finding.Absent { why } => { std.sys.Stdio.eprintln(why); fail Finding.Broken { why } }
+                        _ => ?
+                    } }
                     done
                 }
                 let ran: Option<()> = try drive_runtime(cfg, handle, signals, stop)
@@ -182,8 +271,12 @@ test "Conformance passes on the live Human and Agent sockets, each with its own 
             }
         }
         let .Some(reports) = reports else { assert false; return }
-        for r in reports {
-            assert r.warned == 0 && r.ok && r.failed == 0 && r.skipped == 0
+        let (bare, allowed) = (reports[2].clone(), reports[3].clone())
+        assert bare.world_id == 3 && bare.failed == 0 && bare.skipped > 0 && !bare.ok && allowed.ok
+        for c in bare.checks { if c.outcome == "skip" { assert c.detail.contains("World 3") } }
+        for r in reports[0..2] {
+            if !r.ok { std.sys.Stdio.eprintln(conformance_text(r)) }
+            assert r.ok && r.failed == 0 && r.skipped == 0
             for name in ["actions.catalog", "actions.dry_run", "batch.dry_run", "undo.history", "dvr.stats", "stage.status"] {
                 assert r.checks.any({ c => c.name == name && c.outcome == "pass" })
             }
@@ -195,6 +288,17 @@ test "Conformance passes on the live Human and Agent sockets, each with its own 
         for name in ["agents.permissions", "spectacle.status", "world.freeze"] {
             assert human.checks.any({ c => c.name == name && c.outcome == "pass" }) && !agent.checks.any({ c => c.name == name })
         }
-        assert agent.checks.any({ c => c.name == "actions.human_only" && c.outcome == "pass" })
+        for name in ["actions.human_only", "principal.human_only", "lease.commit", "scene_graph.foreign_world"] { assert agent.checks.any({ c => c.name == name && c.outcome == "pass" }) }
+        assert human.checks.any({ c => c.name == "world.freeze" && c.detail.contains("World 2 is awake") })
     } }
+}
+
+test "bleed conformance takes its options and never a flag for the socket" {
+    let .Some(plain) = conformance_args(["conformance", "--socket", "/run/x"]) else { assert false; return }
+    assert plain.socket == "/run/x" && !plain.json && !plain.allow_empty
+    let .Some(full) = conformance_args(["conformance", "--allow-empty", "--json", "--socket", "/run/x"]) else { assert false; return }
+    assert full.socket == "/run/x" && full.json && full.allow_empty
+    let bad: Vec<Vec<str>> = [["conformance"], ["conformance", "--socket"], ["conformance", "--socket", ""], ["conformance", "--socket", "--json"],
+        ["conformance", "--socket", "--allow-empty"], ["conformance", "--json"], ["conformance", "--socket", "/run/x", "--loud"], ["conformance", "/run/x"]]
+    for args in bad { assert conformance_args(args).is_none() }
 }

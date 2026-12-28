@@ -319,7 +319,9 @@ priv fn collision_server(mut r: BleedRuntime, mut poller: std.sys.Poller, handle
     assert list.len() == 1 && list[0].world_id == 2
     let graph = semantic_scene(mut r,SceneQuery {})?
     assert graph.windows.len() == 1 && graph.windows[0].world_id == 2 && !graph.windows[0].handle.is_empty()
-    declare_status(mut r,WindowStatus { handle: .Some(graph.windows[0].handle.clone()),status: .Some("working") })?
+    for changed in [true,false] {
+        assert declare_status(mut r,WindowStatus { handle: .Some(graph.windows[0].handle.clone()),status: .Some("working") })? == changed
+    }
     assert semantic_scene(mut r,SceneQuery {})?.windows[0].status == .Some("working")
     assert (try declare_status(mut r,WindowStatus { win_id: .Some(human.raw),status: .Some("forbidden") })).is_err()
     let pending = r.agents.queue.pending.len()
@@ -478,7 +480,7 @@ test "Live rehome reflows both Worlds, restores Human focus and refuses disabled
                 for method in ["takeover", "release", "rehome"] {
                     let req = jsonrpc.Request { id: .Null, method: method.clone(), params: .Some(std.json.encode(RpcTakeover { client_id: client.raw })) }
                     let out = std.bytes.Bytes.new()
-                    assert (try live_control(mut r, req, mut out)) is .Err(.InvalidParams { detail: "agents disabled" })
+                    assert (try live_control(mut r, req, mut out)) is .Err(.BackendFailed { detail: "agents disabled" })
                     assert r.agents.peek.is_none() && !r.agents.controller.state.is_client_locked(client)
                 }
             }
@@ -1758,6 +1760,64 @@ test "M21 R1 live frozen Agent World can neither keep, take nor use a lease on a
             let thawed = rig.hear("bot")?
             assert thawed.trace.filter({ e => e == "k-10" }).len() == 1 && thawed.trace.filter({ e => e == "t-10" }).len() == 1 && thawed.first.is_empty()
             assert rig.r.focus == .Some(notes.id)
+        }
+    } }
+}
+
+/// The code of a refusal, or 0 for a result.
+priv fn refusal_code(reply: str) -> i32 fails { jsonrpc.Error } { if jsonrpc.parse_response(reply)?.error() is .Some(e) { e.code } else { 0 } }
+
+@timeout(secs: 60)
+test "M25 refusals carry the codes of the specification: principal and state -32006, foreign Worlds -32007" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+            let dir = service_dir()?
+            defer { std.sys.Fs.remove_tree(dir) ?? () }
+            let rig = open_rig(handle,dir,"[agents]\nenabled=true\nworlds=['robot','bare']\n",false)?
+            defer close_rig(move rig)
+            reconcile_dvr(mut rig.r,handle)
+            defer close_dvr(mut rig.r,handle)
+            rig.r.children.push_linear(solid_client(dir,"app","0xff60a040",400,300,"robot")?)
+            rig.until_file("$dir/app")?
+            let .Some(client) = agent_client(rig.r,app_window(rig.r,"app").id) else { assert false; return }
+            let world = r#"{"world_id":2}"#
+            let one = std.json.encode(RpcTakeover { client_id: client.raw })
+            let home = std.json.encode(RpcRehome { client_id: client.raw,target_world_id: 1 })
+            let humans: Vec<(str,str)> = [("stage_clear","{}"),("stage_set",r#"{"mode":"empty"}"#),("world_freeze",world.clone()),("world_thaw",world.clone()),("spectacle_status","{}"),
+                ("spectacle_set",r#"{"preset":"off"}"#),("resolve_permission",r#"{"req_id":1,"decision":"once"}"#),("peek",world.clone()),("agent.events","{}"),("action",act_params(.StageClear)),
+                ("action",act_params(.DvrClose)),("release",one.clone())]
+            for (method,params) in humans { assert refusal_code(rig.agent_request("robot",method,params)?)? == -32006 }
+            assert rig.r.agents.queue.pending.is_empty() && rig.r.agents.peek.is_none()
+            // Its own recorder answers. Every other World is unknown to it, whether it is there or not.
+            let foreign: Vec<(u64,i32)> = [(2,0),(1,-32007),(3,-32007),(9,-32007)]
+            for (id,code) in foreign {
+                for method in ["dvr_stats","dvr_list"] { assert refusal_code(rig.agent_request("robot",method,std.json.encode(DvrWorldQuery { world_id: id }))?)? == code }
+            }
+            // The vetting of fields comes first and keeps its code.
+            for method in ["stage_status","stage_clear","pending_permissions","wait_handoff","clipboard","batch"] {
+                assert refusal_code(rig.agent_request("robot",method,r#"{"win_id":1,"ops":[],"__bogus_field":1}"#)?)? == -32602
+            }
+            for method in ["agent.events","agent.resolve","peek","release"] {
+                assert refusal_code(rig.ask(method,r#"{"world_id":2,"req_id":1,"decision":"once","client_id":1,"__bogus_field":1}"#)?)? == -32602
+            }
+            rig.r.config.stage.enabled = false
+            assert refusal_code(rig.ask("stage_clear","{}")?)? == -32006
+            rig.r.config.stage.enabled = true
+            rig.r.keys.locked = true
+            let locked: Vec<(str,str)> = [("takeover",one.clone()),("release",one.clone()),("rehome",home),("dvr_stats",world.clone()),("resolve_permission",r#"{"req_id":1,"decision":"once"}"#),
+                ("agent.resolve",r#"{"req_id":1,"decision":"once"}"#)]
+            for (method,params) in locked {
+                let reply = rig.ask(method,params)?
+                assert refusal_code(reply)? == -32006 && reply.contains("session locked")
+            }
+            assert refusal_code(rig.agent_request("robot","handoff","{}")?)? == -32006
+            rig.r.keys.locked = false
+            rig.r.config.agents.enabled = false
+            assert refusal_code(rig.ask("takeover",one)?)? == -32006
+            assert refusal_code(rig.ask("wait_handoff",r#"{"win_id":1}"#)?)? == -32006
+            rig.r.config.agents.enabled = true
         }
     } }
 }
