@@ -38,6 +38,7 @@ priv struct DeskPager { priv groups: Vec<bwl.WorkspaceGroup> = [], priv rows: Ve
 
 priv struct LiveWindow {
     priv handle: str = ""
+    priv urgent: bool = false
     priv status: Option<str> = .None
     priv client: bwl.ClientId = bwl.ClientId { raw: 0 }
     priv paints: Vec<u64> = []
@@ -208,6 +209,18 @@ pub linear struct BleedRuntime {
     priv wheel: PointerPos = PointerPos {}
     /// Buttons whose press went on to a client or a prompt. So does their release.
     priv buttons: Vec<u32> = []
+    priv pending_pads: Vec<(ScratchpadConfig, str, u64)> = []
+    priv opening: Map<WinId, SpringTrack> = Map.new()
+    priv closing: Vec<ClosingWindow> = []
+    priv work_views: Vec<WorkspaceMotion> = []
+    priv dnd_edge: DndEdgeState = DndEdgeState {}
+    priv client_drag_origin: Option<PointerPos> = .None
+    priv drag_scroll: f64 = 0.0
+    priv dragged_output: Option<OutputId> = .None
+    priv screenshot_motion: HudMotion = HudMotion {}
+    priv notification_motion: HudMotion = HudMotion {}
+    priv last_notice: Option<HudBannerSpec> = .None
+    priv last_shot: Option<HudMode> = .None
     priv drag: Option<Drag> = .None
     /// The desk before the drag, for undo.
     priv drag_desk: Option<DeskSnapshot> = .None
@@ -368,27 +381,40 @@ priv fn sync_tile_springs(mut r: BleedRuntime) {
         if !o.connected { continue }
         let area = usable(r.c, o)
         let rect = PixelRect { x: 0, y: 0, w: area.w, h: area.h }
-        for p in tiles_in(o, o.workspaces[o.active_workspace], rect, scaled_gap(r.layout, o)) {
+        let ws: view WorkspaceState = o.workspaces[o.active_workspace]
+        for p in tiles_in(o, ws, rect, scaled_gap(r.layout, o)) {
+            // Animate the tile in strip coordinates, and subtract the sampled
+            // camera only once. A scroll is not a move of every tile.
+            let target = motion_strip_rect(o, ws, p.rect, ws.camera_main_px.to_i64())
             // Layer-shell reservations can change between the initial configure
             // and first draw. Never animate from a provisional, unseen size.
             let shown = r.windows.any { w => w.id == p.win_id && w.presented }
             let track = match r.tile_springs.remove(p.tile_id) {
                 .Some((output, prior)) if shown && output == o.id => move prior,
-                _ => RectSpringTrack.at_rest(spring, p.rect),
+                _ => RectSpringTrack.at_rest(spring, target),
             }
-            if !(r.resize.members.any { m => m.id == p.win_id }) { track.retarget(r.now, p.rect) }
+            if !(r.resize.members.any { m => m.id == p.win_id }) {
+                track.retarget(r.now, target, .Some(r.config.animations.clone()))
+            }
             tracks.insert(p.tile_id, (o.id, move track))
         }
     }
     r.tile_springs = move tracks
 }
 
-priv fn sample_tile_rects(r: BleedRuntime, output: OutputId) -> Map<WinId, PixelRect> fails { LayoutError } {
+priv fn motion_strip_rect(o: OutputState, ws: WorkspaceState, rect: PixelRect, delta: i64) -> PixelRect {
+    if delta == 0 || !ws.layout.uses(.Scrolling) || scene_fullscreen(ws, .HideAll).is_some() { return rect }
+    if o.axis is .Horizontal { PixelRect { x: layout_px(rect.x.to_i64() + delta), ..rect } }
+    else { PixelRect { y: layout_px(rect.y.to_i64() + delta), ..rect } }
+}
+
+priv fn sample_tile_rects(r: BleedRuntime, output: OutputId, camera: i32 = 0) -> Map<WinId, PixelRect> fails { LayoutError } {
     let rects: Map<WinId, PixelRect> = Map.new()
     let o: view OutputState = r.layout.outputs[holding_output(r.layout, output)?]
-    for col in o.workspaces[o.active_workspace].columns {
+    let ws: view WorkspaceState = o.workspaces[o.active_workspace]
+    for col in ws.columns {
         for w in col.windows {
-            if r.tile_springs.get_view(w.tile.id) is .Some(t) && t.0 == output { rects.insert(w.win_id, t.1.sample(r.now)) }
+            if r.tile_springs.get_view(w.tile.id) is .Some(t) && t.0 == output { rects.insert(w.win_id, motion_strip_rect(o, ws, t.1.sample(r.now), -camera.to_i64())) }
         }
     }
     for m in r.resize.members { rects.insert(m.id, m.old_rect) }
@@ -411,7 +437,36 @@ priv fn reflow(mut r: BleedRuntime, batch_ms: Option<u32> = .None) needs { bwl.S
         let ws: view WorkspaceState = o.workspaces[o.active_workspace]
         let track = r.cameras.find_index { t => t.0 == output }
         if track.is_none() { r.cameras.push((output, SpringTrack.at_rest(motion.Spring { duration: 0.26, bounce: 0.0 }, 0.0))) }
-        r.cameras[track ?? (r.cameras.len() - 1)].1.retarget(r.now, ws.camera_main_px.to_f32())
+        let a: view AnimationsConfig = r.config.animations
+        let scrolling = ws.layout.uses(.Scrolling)
+        let prior = r.work_views.find_index { v => v.output == output }
+        if prior is .Some(at) {
+            let v: view WorkspaceMotion = r.work_views[at]
+            if v.scrolling != scrolling {
+                // Strip-space targets cannot be reused as screen-space origins
+                // (or vice versa) when the workspace layout changes.
+                let stale = [id for id in r.tile_springs.keys_view() if r.tile_springs.get_view(id) is .Some(t) && t.0 == output]
+                for id in stale {
+                    let .Some((_, prior)) = r.tile_springs.remove(id) else { continue }
+                    let tile = prior
+                    let offset = if scrolling { ws.camera_main_px } else if r.cameras.find({ c => c.0 == output }) is .Some(c) { -c.1.sample_px(r.now) } else { 0i32 }
+                    if o.axis is .Horizontal { tile.x = SpringTrack.at_rest(tile.x.spring, tile.x.value(r.now) + offset.to_f32()) }
+                    else { tile.y = SpringTrack.at_rest(tile.y.spring, tile.y.value(r.now) + offset.to_f32()) }
+                    r.tile_springs.insert(id, (output, move tile))
+                }
+            }
+            if v.workspace != ws.id {
+                let distance = if o.axis is .Horizontal { o.height } else { o.width }
+                let shift = distance.to_f32() * (if o.active_workspace < v.index { -1.0 } else { 1.0 })
+                let slide = SpringTrack.at_rest(motion.Spring { duration: 0.26, bounce: 0.0 }, shift)
+                slide.drive(r.now, 0.0, a, a.workspace_switch)
+                r.work_views[at] = WorkspaceMotion { output, scrolling, workspace: ws.id, index: o.active_workspace, slide }
+            } else { r.work_views[at].scrolling = scrolling; r.work_views[at].slide.drive(r.now, 0.0, a, a.workspace_switch) }
+        } else {
+            r.work_views.push(WorkspaceMotion { output, scrolling, workspace: ws.id, index: o.active_workspace,
+                slide: SpringTrack.at_rest(motion.Spring { duration: 0.26, bounce: 0.0 }, 0.0) })
+        }
+        r.cameras[track ?? (r.cameras.len() - 1)].1.drive(r.now, ws.camera_main_px.to_f32(), a, a.horizontal_view_movement)
         let geometry = desktop_geometry(r.layout, output, usable(r.c, o))?
         let full = scene_fullscreen(ws, r.config.fullscreen_float_policy)
         let visible = r.floats.visible_on(output, ws.id, full)
@@ -461,6 +516,7 @@ priv fn reflow(mut r: BleedRuntime, batch_ms: Option<u32> = .None) needs { bwl.S
         flush_router(mut r)
         r.keys.focus_changed(focused)
         r.focus = focused
+        for w in mut r.windows { if focused == .Some(w.id) { w.urgent = false } }
         if focused is .Some(id) { r.hud_state.mru.touch(id) }
         r.on_demand_layer = .None
         focus_keyboard(mut r)
@@ -639,7 +695,16 @@ priv fn BleedRuntime.map_surface(mut r: BleedRuntime, surface: bwl.SurfaceId, cl
     let aside = false
     if home == HUMAN {
         let dialog: Option<DialogPlace> = if rule.open_floating == .Some(false) { .None } else { dialog_place(r, id) }
-        if dialog is .Some(place) {
+        let now = r.now
+        r.pending_pads.retain { p => p.2 > now }
+        let claim = r.pending_pads.find_index { p => p.1 == info.spawn_token }
+        if claim.is_none() { claim = r.pending_pads.find_index { p => p.0.app_id is .Some(app) && app == app_id } }
+        if claim.is_none() { claim = r.pending_pads.find_index { p => p.0.app_id.is_none() } }
+        if claim is .Some(at) && r.pending_pads.try_remove(at) is .Some((cfg, _, _)) {
+            let pad = scratchpad_rect(cfg, r.layout.outputs[oi])
+            r.floats.register_scratchpad(r.layout, cfg.name, id, pad)?
+            let _ = r.floats.toggle_scratchpad(r.layout, cfg.name, home_output(r.layout), active_ws(r.layout))?
+        } else if dialog is .Some(place) {
             let size = pixels_on(r.layout, place.output, natural)
             r.floats.add_modal_dialog(r.layout, id, place.output, place.workspace, place.parent, place.rect, size.w, size.h)?
             aside = active_ws(r.layout) != place.workspace
@@ -666,11 +731,13 @@ priv fn BleedRuntime.map_surface(mut r: BleedRuntime, surface: bwl.SurfaceId, cl
     let pins = lease_pinned_windows(r.leases)
     for ask in r.agents.queue.pending { if ask.request.win_id is .Some(pin) { pins.push(pin) } }
     let handle = allocate_handle(mut r.handles, id, pins)
-    let quiet = home == HUMAN && (aside || rule.open_focused == .Some(false)) && before.is_some()
+    let quiet = home == HUMAN && !(r.floats.scratchpads.any { p => p.win_id == id }) && (aside || rule.open_focused == .Some(false)) && before.is_some()
     r.windows.push(LiveWindow { id, natural, world: home.raw, rect, blocked: rule.blocked, tags: rule.tags, look: rule.look, info, handle, client, damage_at: r.now,
         rule_float: rule.floating, rule_pin: rule.pinned, quiet, xkb_group: r.seat_mods.group })
     lifecycle_mark(mut r,home.raw,.Map,id)
     record_event(mut r, .WindowMapped { win_id: id.raw, world_id: home.raw, app_id: app_id.clone() })
+    // Already mapped surfaces at session adoption have no prior desktop to reveal.
+    if home == HUMAN && (r.started || r.floats.scratchpads.any({ p => p.win_id == id })) { start_open(mut r, id) }
     if home == HUMAN { r.select_window(if quiet { before ?? id } else { id })? }
     sync_rule_state(mut r)
 }
@@ -681,7 +748,12 @@ priv fn BleedRuntime.unmap_surface(mut r: BleedRuntime, surface: bwl.SurfaceId, 
     let world = r.windows[i].world
     let buffer = r.windows[i].buffer
     bleed_out(mut r,r.windows[i].clone())
-    if buffer != 0 && buffer < GPU_BASE { retire_texture(mut r.renderer, buffer) ?? () }
+    let _ = r.opening.remove(id)
+    r.closing.retain { c => c.id != id || c.owned }
+    let dissolving = on_screen(r, id) is .Some((output, rect)) && r.spectacle.ghosts.any({ g =>
+        g.kind == .CloseDissolve && g.t0_ns == r.now && g.output == output && g.rect == rect })
+    let retained = world == 1 && !dissolving && start_close(mut r, id, true)
+    if !retained && buffer != 0 && buffer < GPU_BASE { retire_texture(mut r.renderer, buffer) ?? () }
     if r.resize.members.any({ m => m.id == id }) { release_resize(mut r) }
     if r.drag is .Some(drag) && drag.id == id { end_drag(mut r) }
     end_window_lease(mut r, id, .TargetGone)
@@ -695,6 +767,7 @@ priv fn BleedRuntime.unmap_surface(mut r: BleedRuntime, surface: bwl.SurfaceId, 
     record_event(mut r, .WindowUnmapped { win_id: id.raw, world_id: world })
     if world == 1 {
         if r.is_float(id) { r.floats.remove_floating(r.layout, id) ?? () } else { r.layout.unmap_window(id) ?? () }
+        r.floats.unmap_scratchpad(id)
         r.floats.on_parent_closed(r.layout, id)
         reflow(mut r) ?? ()
     } else {
@@ -821,7 +894,7 @@ priv fn set_overview(mut r: BleedRuntime, active: bool) {
     r.overview = active
     r.dirty = true
     record_event(mut r, .OverviewToggled { active })
-    r.zoom.retarget(r.now, if active { r.config.overview.zoom } else { r.factor })
+    drive_zoom(mut r)
 }
 
 priv fn runtime_desk(mut r: BleedRuntime, action: BleedAction, dry_run: bool) -> DeskActionOutcome needs { bwl.SocketIo } {
@@ -835,6 +908,12 @@ priv fn runtime_desk(mut r: BleedRuntime, action: BleedAction, dry_run: bool) ->
 priv fn commit_desk(mut r: BleedRuntime, move desk: DeskSnapshot) needs { bwl.SocketIo } {
     // Where the monitors stand is no part of what undo brings back.
     let order = [o.id for o in r.layout.outputs]
+    for slot in desk.floats.scratchpads {
+        let .Some(old) = r.floats.scratchpads.find({ p => p.win_id == slot.win_id }) else { continue }
+        if old.visible == slot.visible { continue }
+        if slot.visible { start_open(mut r, slot.win_id) }
+        else { let _ = start_close(mut r, slot.win_id, false) }
+    }
     r.layout = move desk.layout
     r.layout.arrange_outputs(order)
     r.floats = move desk.floats
@@ -938,7 +1017,21 @@ priv fn runtime_action(mut r: BleedRuntime, action: BleedAction, dry_run: bool, 
         preview_tiles(mut result, DeskSnapshot { layout: r.layout.clone(), floats: r.floats.clone(), focus: r.focus })
         return result
     }
-    let outcome = runtime_desk(mut r, action, dry_run)
+    // A first launch has no desk entry until the client maps. Validate the
+    // rest of the transaction as usual, including unknown scratchpad names.
+    let launch: Vec<ScratchpadConfig> = []
+    let desk_steps: Vec<BleedAction> = []
+    for step in steps {
+        if step is .ToggleScratch { name } && !r.floats.has_scratchpad(name) &&
+            r.config.scratchpads.find({ p => p.name == name && !p.command.is_empty() }) is .Some(cfg) {
+            if !(launch.any { p => p.name == name }) && !(r.pending_pads.any { p => p.0.name == name && p.2 > r.now }) {
+                launch.push(move cfg)
+                result.changed = true
+            }
+        } else { desk_steps.push(step.clone()) }
+    }
+    let outcome = if desk_steps.len() == steps.len() { runtime_desk(mut r, action, dry_run) }
+        else { runtime_desk(mut r, .Chain { actions: desk_steps }, dry_run) }
     if outcome.error is .Some(e) { fail .BackendFailed { detail: "$e" } }
     result.changed = result.changed || leasing || bleeding || stage != r.stage || changed || outcome.changed || result.overview != r.overview || result.zoom != r.factor
     preview_tiles(mut result, outcome.desk)
@@ -961,6 +1054,11 @@ priv fn runtime_action(mut r: BleedRuntime, action: BleedAction, dry_run: bool, 
     }
     if mode != r.keys.active_submap { result.changed = true }
     if dry_run { return result }
+    for cfg in launch {
+        r.spawn(1, cfg.command)?
+        let slot: view SpawnSlot = r.pending_tokens[r.pending_tokens.len() - 1]
+        r.pending_pads.push((cfg.clone(), slot.token.clone(), slot.expires))
+    }
     set_stage(mut r,move stage)
     sync_rule_state(mut r)
     r.film = film
@@ -974,7 +1072,7 @@ priv fn runtime_action(mut r: BleedRuntime, action: BleedAction, dry_run: bool, 
     if result.zoom != r.factor {
         r.factor = result.zoom
         // The overview has a zoom of its own.
-        if !r.overview { r.zoom.retarget(r.now, r.factor) }
+        if !r.overview { drive_zoom(mut r) }
         r.dirty = true
     }
     if result.overview != r.overview { set_overview(mut r, result.overview) }
@@ -1191,6 +1289,8 @@ priv fn start_drag(mut r: BleedRuntime, id: WinId, edges: u32, button: u32) {
 /// However it ends, one undo takes all of it back.
 priv fn end_drag(mut r: BleedRuntime) {
     r.drag = .None
+    reset_edge(mut r)
+    r.dirty = true
     let .Some(start) = std.mem.replace(mut r.drag_desk, .None) else { return }
     record_desk_group(mut r.undo, start, DeskSnapshot { layout: r.layout.clone(), floats: r.floats.clone(), focus: r.focus })
 }
@@ -1247,10 +1347,13 @@ priv fn pointer_button(mut r: BleedRuntime, button: u32, pressed: bool) -> bool
     if !pressed {
         let owed = r.buttons.contains(button)
         r.buttons.retain { b => b != button }
+        if button == 272 { r.client_drag_origin = .None }
+        if r.buttons.is_empty() && r.drag.is_none() { reset_edge(mut r) }
         return owed || (r.drag is .Some(drag) && (drag.button == 0 || drag.button == button))
     }
     if !(outcome is .PassToClient) || grab_window(mut r, button) { return false }
     r.buttons.push(button)
+    if button == 272 && window_at(r, r.pointer).is_some() { r.client_drag_origin = .Some(r.pointer) }
     true
 }
 
@@ -1324,6 +1427,7 @@ priv fn surface_point(r: BleedRuntime, id: WinId, rect: PixelRect) -> Option<(bw
 priv fn pointer_event(mut r: BleedRuntime, event: bwl.ClientEvent) needs { bwl.SocketIo, bwl.ScmSys } fails { bwl.CompositorError } {
     defer { r.pointer_last = r.pointer }
     aim_pointer(mut r, event)?
+    edge_frame(mut r)
 }
 
 priv fn aim_pointer(mut r: BleedRuntime, event: bwl.ClientEvent) needs { bwl.SocketIo, bwl.ScmSys } fails { bwl.CompositorError } {
@@ -1997,7 +2101,7 @@ priv fn pump_events(mut r: BleedRuntime, mut k: KmsRuntime, mut poller: std.sys.
         apply_layout_config(mut r.layout, r.config.layout)?
         r.layout.adopt_workspaces(r.config.workspaces)
         reload_colors(mut r)
-        if r.overview { r.zoom.retarget(r.now, r.config.overview.zoom) }
+        refresh_motion(mut r)
         reflow(mut r)?
         tick_spectacle(mut r)
     }
@@ -2030,26 +2134,40 @@ priv fn desktop_scene_for_runtime(r: BleedRuntime, redaction: Option<BlockOut>) 
     virtual_scene(r, home_output(r.layout), redaction)?
 }
 
-priv fn virtual_scene(r: BleedRuntime, output_id: OutputId, redaction: Option<BlockOut>) -> BuiltScene fails { LayoutError } {
+priv fn urgent_window(w: LiveWindow) -> bool {
+    w.urgent || w.status is .Some(text) && (text == "urgent" || text == "Urgent")
+}
+
+priv fn virtual_scene(r: BleedRuntime, output_id: OutputId, redaction: Option<BlockOut>, presented: bool = false) -> BuiltScene fails { LayoutError } {
+    let human = presented && redaction.is_none() && !r.keys.locked
+    let targets: Vec<WinId> = if human && r.config.layout.tab_indicator.enabled { cast_windows(r, r.stage) } else { [] }
     let windows: Vec<WindowRenderMeta> = []
     for w in r.windows {
         if w.world != 1 || w.buffer == 0 { continue }
-        windows.push(WindowRenderMeta { win_id: w.id, world_id: WorldId { raw: 1 }, buffer_id: w.buffer, block_out: if redaction.is_some() { ghost_policy(r,w) } else { w.blocked },
+        let progress = if human && r.opening.get_view(w.id) is .Some(t) && t.is_active(r.now) { std.num.clamp(t.value(r.now), 0.0, 1.0) } else { 1.0f32 }
+        windows.push(WindowRenderMeta { win_id: w.id, progress, world_id: WorldId { raw: 1 }, buffer_id: w.buffer, block_out: if redaction.is_some() { ghost_policy(r,w) } else { w.blocked },
+            urgent: urgent_window(w), is_cast_target: targets.contains(w.id), tab_active_color: w.look.tab_active_color, tab_inactive_color: w.look.tab_inactive_color,
             has_sdf: has_sdf(r.config.decoration) || has_look(w.look), backing: window_backing(r.config.decoration, w.look) })
     }
     let hud_banners: Vec<HudBannerSpec> = []
     if redaction.is_none() {
         if r.color_error is .Some(err) { hud_banners.push(err.clone()) }
         if r.shader_error is .Some(err) { hud_banners.push(err.clone()) }
-        if r.config_error is .Some(banner) { hud_banners.push(banner.clone()) }
+        if !human && r.config_error is .Some(banner) { hud_banners.push(banner.clone()) }
+        if human && r.last_notice is .Some(banner) {
+            let u = hud_progress(r.notification_motion, r.now)
+            hud_banners.push(HudBannerSpec { bg_rgba8: fade_color(banner.bg_rgba8, u), fg_rgba8: fade_color(banner.fg_rgba8, u), ..banner.clone() })
+        }
         if r.keys.active_submap is .Some(name) {
             hud_banners.push(HudBannerSpec { text: name.clone(), bg_rgba8: 0x232934ff, fg_rgba8: 0xffffffff,
                 buttons: [HudButtonSpec { label: "Exit", bg_rgba8: 0x485362ff, fg_rgba8: 0xffffffff }] })
         }
     }
     let camera = if r.cameras.find({ t => t.0 == output_id }) is .Some(t) { t.1.sample_px(r.now) } else { 0i32 }
-    agent_scene(r, SceneBuildInput {
-        output_id, windows, hud_banners, tile_rects: sample_tile_rects(r, output_id)?, sdf: has_sdf(r.config.decoration), camera_main_px: camera,
+    let shift = if human && r.work_views.find({ v => v.output == output_id }) is .Some(v) { v.slide.sample_px(r.now) } else { 0i32 }
+    let scroll = if human && r.dragged_output == .Some(output_id) { layout_px(r.drag_scroll.round().to_i64()) } else { 0i32 }
+    agent_scene(r, SceneBuildInput { shift, scroll,
+        output_id, windows, hud_banners, human, tap: if human { .Presented } else { .Canonical }, decoration: r.config.decoration.clone(), tile_rects: sample_tile_rects(r, output_id, camera)?, sdf: has_sdf(r.config.decoration), camera_main_px: camera,
         zoom_factor: r.zoom.sample(r.now), overview_active: r.overview, fullscreen_policy: r.config.fullscreen_float_policy, redaction,
         bg_rgba8: r.config.layout.background_color ?? DESK_RGBA, backdrop_rgba8: r.config.overview.backdrop_color | 255, card_shadow: r.config.overview.workspace_shadow,
     })?
@@ -2073,7 +2191,25 @@ priv fn hud_at(r: BleedRuntime, pos: PointerPos) -> Option<DesktopHudHit> {
 
 /// Desktop input is global; scene quads and the client's surface coordinates are output-local.
 priv fn frame_scene(mut r: BleedRuntime, output: OutputId) -> BuiltScene fails { LayoutError } {
-    let scene = virtual_scene(r, output, .None)?
+    hud_motion(mut r)
+    let scene = virtual_scene(r, output, .None, true)?
+    if !r.keys.locked && r.drag is .Some(d) && d.edges == 0 && r.config.layout.insert_hint_color is .Some(color) && pointer_output(r.layout, r.pointer) == .Some(output) {
+        let local = PointerPos { x: r.pointer.x - output_origin(r.layout, output).to_f64(), y: r.pointer.y }
+        let target = scene.windows.find { w => w.win_id != d.id && contains_point(w.rect, local) }
+        let slot = if target.is_some() { target } else { scene.windows.find { w => w.win_id == d.id } }
+        if slot is .Some(w) { scene.draws.solid(w.rect, color); scene.draws.header.rect_count += 1; scene.hud = true }
+    }
+    if !r.keys.locked {
+        for c in r.closing {
+            if c.output != output || !c.track.is_active(r.now) { continue }
+            let progress = std.num.clamp(1.0f32 - c.track.value(r.now), 0.0, 1.0)
+            let buffer = if c.owned { c.buffer } else if r.windows.find({ w => w.id == c.id }) is .Some(live) { live.buffer } else { 0u64 }
+            if buffer == 0 { continue }
+            scene.draws.content(reveal_rect(c.rect, progress), buffer, (255.0 * progress).round().to_u32(), false)
+            scene.draws.header.quad_count += 1
+            scene.hud = true
+        }
+    }
     filmstrip(r,mut scene)?
     lease_banner(r,mut scene)?
     let origin = output_origin(r.layout, output)
@@ -2085,7 +2221,7 @@ priv fn frame_scene(mut r: BleedRuntime, output: OutputId) -> BuiltScene fails {
     r.hits.retain { hit => hit.2 != output }
     for q in scene.draws.quads {
         for w in r.windows {
-            if w.buffer == q.buffer_id {
+            if w.buffer == q.buffer_id && !(r.closing.any { c => c.id == w.id && !c.owned }) {
                 r.hits.push((w.id, PixelRect { x: q.x.saturating_add(origin), y: q.y, w: q.width, h: q.height }, output))
             }
         }
@@ -2111,6 +2247,9 @@ priv fn animating(r: BleedRuntime) -> bool {
     for id in r.tile_springs.keys_view() {
         if r.tile_springs.get_view(id) is .Some(t) && t.1.is_active(r.now) { return true }
     }
+    for id in r.opening.keys_view() { if r.opening.lookup(id) is .Some(t) && t.is_active(r.now) { return true } }
+    hud_moving(r.screenshot_motion, r.now) || hud_moving(r.notification_motion, r.now) ||
+    r.closing.any({ c => c.track.is_active(r.now) }) || r.work_views.any({ v => v.slide.is_active(r.now) }) ||
     r.cameras.any({ t => t.1.is_active(r.now) }) || r.zoom.is_active(r.now) || animate_agents(r)
 }
 
@@ -2147,6 +2286,7 @@ priv fn desktop_render(mut r: BleedRuntime, mut poller: std.sys.Poller, raw: u64
     let frames: Vec<(OutputId, bwl.PixelCanvas)> = []
     let outputs = [o.id for o in r.layout.outputs if o.connected]
     tick_spectacle(mut r)
+    retire_closing(mut r, false)
     if r.spectacle_due is .Some(due) && r.now >= due { step_spectacle(mut r,outputs) }
     if r.dirty { r.pending_hosts = outputs.clone() }
     r.dirty = false
@@ -2532,6 +2672,7 @@ priv fn control_listener(path: str) -> std.os.Fd needs { std.sys.Fs, std.sys.Net
 
 priv fn close_runtime(move r: BleedRuntime, mut poller: std.sys.Poller)
     needs { DesktopServices, Renderer, BleedVk, std.sys.Poll, std.sys.Fs, std.sys.Net, std.sys.Process, bwl.SocketIo, bwl.DmabufBackend } {
+    retire_closing(mut r, true)
     close_hud(mut r)
     for w in r.windows {
         if w.buffer != 0 && w.buffer < GPU_BASE { retire_texture(mut r.renderer, w.buffer) ?? () }
@@ -2763,6 +2904,7 @@ priv fn drive_desktop(cfg: RuntimeConfig, handle: RendererHandle, signals: std.s
         if std.sys.Signals.try_recv(signals)?.is_some() { break }
         r.now = std.sys.Clock.now()
         let wait_ns = DisplayDriver.prepare(mut k, mut r)?
+        if !r.kms_mode { edge_frame(mut r) }
         begin_frame_graveyard(handle)?
         errdefer { flush_graveyard(handle) ?? () }
         let generation = Renderer.counters(r.renderer).device_gen
@@ -3491,7 +3633,7 @@ priv fn activate_slot(mut r: BleedRuntime, surface: bwl.SurfaceId, client: bwl.C
         }
     }
     // The launch itself does not count as asking for the focus that a rule withheld.
-    for w in mut r.windows { if w.id == id && w.quiet { w.quiet = false; return } }
+    for w in mut r.windows { if w.id == id && w.quiet { w.quiet = false; w.urgent = r.focus != .Some(id); r.dirty = true; return } }
     if world == HUMAN { r.select_window(id) ?? () }
 }
 
@@ -3841,6 +3983,117 @@ priv fn lease_rpc(mut r: BleedRuntime, req: jsonrpc.Request, mut out: std.bytes.
             let p: LeaseAbortParams = control_params(req)?
             abort_lease(mut r, p.lease_id)?
             jsonrpc.encode_result_null_into(req.id, mut out)
+        }
+    }
+}
+
+priv struct WorkspaceMotion {
+    priv output: OutputId
+    priv workspace: WorkspaceId
+    priv index: u64
+    priv scrolling: bool
+    priv slide: SpringTrack
+}
+
+priv struct ClosingWindow {
+    priv id: WinId
+    priv output: OutputId
+    priv rect: PixelRect
+    priv buffer: u64
+    priv owned: bool
+    priv track: SpringTrack
+}
+
+priv fn drive_zoom(mut r: BleedRuntime) {
+    let factor = if r.overview { r.config.overview.zoom } else { r.factor }
+    r.zoom.zoom.drive(r.now, factor.ln(), r.config.animations, r.config.animations.overview_open_close)
+}
+
+priv fn refresh_motion(mut r: BleedRuntime) {
+    drive_zoom(mut r)
+    let a: view AnimationsConfig = r.config.animations
+    for c in mut r.closing { c.track.drive(r.now, 1.0, a, a.window_close) }
+    for id in [k for k in r.opening.keys_view()] {
+        if r.opening.lookup(id) is .Some(old) { let t = old; t.drive(r.now, 1.0, a, a.window_open); r.opening.insert(id, t) }
+    }
+}
+
+priv fn start_open(mut r: BleedRuntime, id: WinId) {
+    r.closing.retain { c => c.id != id || c.owned }
+    if r.config.spectacle.preset != .Off && r.config.spectacle.map_surge { return }
+    let t = transition(r.now, r.config.animations, r.config.animations.window_open)
+    if t.is_active(r.now) { r.opening.insert(id, t) }
+}
+
+/// SHM textures belong to the compositor. Delay retirement until the last
+/// frame, but never hold a borrowed client DMA-BUF past its release.
+priv fn start_close(mut r: BleedRuntime, id: WinId, owned: bool) -> bool {
+    if r.keys.locked { return false }
+    let .Some(w) = r.windows.find({ w => w.id == id }) else { return false }
+    if w.buffer == 0 || owned && w.buffer >= GPU_BASE { return false }
+    let .Some((output, rect)) = on_screen(r, id) else { return false }
+    let track = transition(r.now, r.config.animations, r.config.animations.window_close)
+    if !track.is_active(r.now) { return false }
+    r.closing.push(ClosingWindow { id, output, rect, buffer: w.buffer, owned, track })
+    true
+}
+
+priv fn retire_closing(mut r: BleedRuntime, all: bool) needs { Renderer } {
+    let now = r.now
+    if !r.opening.keys_view().is_empty() {
+        let done = [id for id in r.opening.keys_view() if r.opening.get_view(id) is .Some(t) && !t.is_active(now)]
+        for id in done { let _ = r.opening.remove(id) }
+    }
+    if r.closing.is_empty() { return }
+    for c in r.closing {
+        if c.owned && (all || !c.track.is_active(now)) { retire_texture(mut r.renderer, c.buffer) ?? () }
+    }
+    r.closing.retain { c => !all && c.track.is_active(now) }
+}
+
+priv fn reset_edge(mut r: BleedRuntime) {
+    r.dnd_edge = DndEdgeState {}
+    if r.dragged_output.is_some() {
+        r.dragged_output = .None
+        r.drag_scroll = 0.0
+        r.dirty = true
+    }
+}
+
+/// The Wayland seat owns the pointer grab while the client holds its button.
+/// Tick it even when the pointer is stationary, using the same clock as motion.
+priv fn edge_frame(mut r: BleedRuntime) needs { bwl.SocketIo } {
+    let grabbing = r.drag is .Some(d) && d.edges == 0 || (r.buttons.contains(272) && r.client_drag_origin is .Some(start) &&
+        ((r.pointer.x - start.x).abs() >= 8.0 || (r.pointer.y - start.y).abs() >= 8.0))
+    if !grabbing || r.keys.locked { reset_edge(mut r); return }
+    let .Some(output) = pointer_output(r.layout, r.pointer) else { reset_edge(mut r); return }
+    if r.dragged_output != .Some(output) { reset_edge(mut r); r.dragged_output = .Some(output) }
+    let .Some(i) = r.layout.outputs.find_index({ o => o.id == output }) else { return }
+    let o: view OutputState = r.layout.outputs[i]
+    let unit = 120.0 / o.scale_x120.to_f64()
+    let x = r.pointer.x - output_origin(r.layout, output).to_f64()
+    let action = dnd_edge_tick(mut r.dnd_edge, r.config.edge_gestures, true, x * unit, r.pointer.y * unit,
+        o.width.to_f64() * unit, o.height.to_f64() * unit, r.now / 1_000_000)
+    if r.dnd_edge.direction != 0 { r.dirty = true }
+    match action {
+        .None => (),
+        .ScrollView { delta_px } => {
+            let ws: view WorkspaceState = o.workspaces[o.active_workspace]
+            let x_axis = o.axis is .Horizontal
+            let low: i64 = 0
+            let high: i64 = 0
+            for (_, rect) in workspace_geometry(o, ws, scaled_gap(r.layout, o)) {
+                low = std.num.min(low, axis_start(rect, x_axis))
+                high = std.num.max(high, axis_start(rect, x_axis) + axis_len(rect, x_axis) - (if x_axis { o.width } else { o.height }).to_i64())
+            }
+            r.drag_scroll = std.num.clamp(r.drag_scroll + delta_px / unit, low.to_f64(), high.to_f64())
+        }
+        .SwitchWorkspace { delta } => {
+            r.drag_scroll = 0.0
+            r.layout.focus_output(output) ?? return
+            if r.drag is .Some(d) && !r.is_float(d.id) { r.layout.move_column_to_workspace_step(delta) ?? return }
+            else { r.layout.focus_workspace_delta(delta) ?? return }
+            reflow(mut r) ?? ()
         }
     }
 }

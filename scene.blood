@@ -2,6 +2,7 @@
 namespace bleed
 
 pub struct WindowRenderMeta {
+    pub progress: f32 = 1.0
     pub urgent: bool = false
     pub tab_active_color: Option<u32> = .None
     pub tab_inactive_color: Option<u32> = .None
@@ -51,6 +52,8 @@ pub struct SceneBuildInput {
     pub tile_rects: Map<WinId, PixelRect> = Map.new()
     pub camera_main_px: i32 = 0
     /// Sample CameraZoomTrack in log space once per frame. This is its linear multiplier.
+    pub scroll: i32 = 0
+    pub shift: i32 = 0
     pub zoom_factor: f32 = 1.0
     pub overview_active: bool = false
     pub fullscreen_policy: FullscreenFloatPolicy = .KeepPinned
@@ -165,7 +168,7 @@ priv fn OutputDrawList.outline(mut d: OutputDrawList, r: PixelRect, thickness: u
     d.solid(PixelRect { x: xr, y: r.y, w: thickness, h: r.h }, rgba8)
 }
 
-priv fn OutputDrawList.content(mut d: OutputDrawList, r: PixelRect, buffer_id: u64, opacity: u32, redacted: bool) {
+pub fn OutputDrawList.content(mut d: OutputDrawList, r: PixelRect, buffer_id: u64, opacity: u32, redacted: bool) {
     if redacted {
         d.solid(r, BLOCKED_RGBA)
         return
@@ -238,7 +241,11 @@ priv fn scene_transform(o: OutputState, tiles: [(WinId, PixelRect)], offset: i32
     let size = math.Vec2.new(o.width.to_f32(), o.height.to_f32())
     let center = size.scale(0.5)
     let zoom = input.zoom_factor.to_f64()
-    if !input.overview_active { return SceneTransform { origin: center, center, scale: zoom } }
+    if !input.overview_active {
+        let origin = center
+        if o.axis is .Horizontal { origin.y += input.shift.to_f32() } else { origin.x += input.shift.to_f32() }
+        return SceneTransform { origin, center, scale: zoom }
+    }
     let x_axis = o.axis is .Horizontal
     let whole = PixelRect { x: 0, y: 0, w: o.width, h: o.height }
     let view_len = axis_len(whole, x_axis)
@@ -302,14 +309,16 @@ priv fn scene_buffers(layout: LayoutState, input: SceneBuildInput) -> SceneBuffe
 }
 
 priv fn draw_window(
-    mut scene: BuiltScene, input: SceneBuildInput, buffers: SceneBuffers, id: WinId, r: PixelRect, focused: bool, fullscreen: bool,
+    mut scene: BuiltScene, input: SceneBuildInput, buffers: SceneBuffers, id: WinId, slot: PixelRect, focused: bool, fullscreen: bool,
 ) {
     // Unmapped buffers have no content yet. Cull only completely invisible quads:
     // clipping a partial one here would rescale its texture rather than crop it.
     let .Some(index) = buffers.indices.lookup(id) else { return }
-    if r.x.to_i64() >= scene.draws.header.width.to_i64() || r.y.to_i64() >= scene.draws.header.height.to_i64()
-        || r.x.to_i64() + r.w.to_i64() <= 0 || r.y.to_i64() + r.h.to_i64() <= 0 { return }
+    if slot.x.to_i64() >= scene.draws.header.width.to_i64() || slot.y.to_i64() >= scene.draws.header.height.to_i64()
+        || slot.x.to_i64() + slot.w.to_i64() <= 0 || slot.y.to_i64() + slot.h.to_i64() <= 0 { return }
     let meta: view WindowRenderMeta = input.windows[index]
+    let r = reveal_rect(slot, meta.progress)
+    let opacity = (meta.opacity.to_f32() * meta.progress).round().to_u32()
     if meta.is_agent_world { scene.draws.outline(r, 4, AGENT_RGBA) }
     if focused && (!meta.has_sdf && !input.sdf || fullscreen) { scene.draws.outline(r, 2, FOCUS_RGBA) }
     let redacted = buffers.blocked.contains(meta.buffer_id)
@@ -317,8 +326,8 @@ priv fn draw_window(
         scene.backings.push((scene.draws.next_z(), id))
         scene.draws.solid(r, if focused { with } else { without })
     }
-    scene.windows.push(WindowBand { z: scene.draws.next_z(), win_id: id, focused, fullscreen, redacted, rect: r, opacity: meta.opacity })
-    scene.draws.content(r, meta.buffer_id, meta.opacity, redacted)
+    scene.windows.push(WindowBand { z: scene.draws.next_z(), win_id: id, focused, fullscreen, redacted, rect: r, opacity })
+    scene.draws.content(r, meta.buffer_id, opacity, redacted)
 }
 
 priv fn scene_fullscreen(ws: WorkspaceState, policy: FullscreenFloatPolicy) -> Option<FullscreenContext> {
@@ -400,6 +409,12 @@ priv fn draw_workspace(
     if active && !input.tile_rects.is_empty() {
         for (id, rect) in mut tiles {
             if input.tile_rects.lookup(id) is .Some(sample) { rect = sample }
+        }
+    }
+    if active && fullscreen.is_none() && input.scroll != 0 {
+        for (_, rect) in mut tiles {
+            if o.axis is .Horizontal { rect.x = rect.x.saturating_sub(input.scroll) }
+            else { rect.y = rect.y.saturating_sub(input.scroll) }
         }
     }
     let offset: i32 = if active { 0 } else if index < o.active_workspace { -1 } else { 1 }
@@ -635,4 +650,12 @@ priv fn crop_laggards(mut r: BleedRuntime, mut scene: BuiltScene) needs { BleedV
         scene.draws.quads.retain { q => q.z != band.z || q.buffer_id != w.buffer }
         scene.draws.header.quad_count = scene.draws.quads.len().to_u32()
     }
+}
+
+priv fn reveal_rect(rect: PixelRect, progress: f32) -> PixelRect {
+    if progress >= 1.0 { return rect }
+    let factor = 0.94f32 + 0.06f32 * progress
+    let w = std.num.max(1u32, (rect.w.to_f32() * factor).round().to_u32())
+    let h = std.num.max(1u32, (rect.h.to_f32() * factor).round().to_u32())
+    PixelRect { x: rect.x.saturating_add(((rect.w - w) / 2).to_i32()), y: rect.y.saturating_add(((rect.h - h) / 2).to_i32()), w, h }
 }

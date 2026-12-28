@@ -830,6 +830,7 @@ priv fn kms_input_batch(mut k: KmsRuntime, mut r: BleedRuntime)
                 kms_cancel_gesture(mut k, mut r)
                 for button in r.buttons.clone() { human_pointer(mut r, .PointerButton { time_ms: time, button, pressed: false }) ?? () }
                 r.buttons.clear()
+                r.client_drag_origin = .None
                 hud_buttons_lost(mut r)
             }
             .PointerMotion { .. } | .PointerMotionAbsolute { .. } => {
@@ -1155,6 +1156,7 @@ priv layer SeatDriver(node: DrmNode): DisplayDriver needs { Display, Session, In
                 kms_settle(mut k, mut r, node.identity, false)
                 end_drag(mut r)
                 r.buttons.clear()
+                r.client_drag_origin = .None
                 r.mods = ModMask {}
                 r.keys.clear_transient()
                 flush_router(mut r)
@@ -1175,7 +1177,7 @@ priv layer SeatDriver(node: DrmNode): DisplayDriver needs { Display, Session, In
             kms_welcome(k, mut r)
             kms_adopt(mut r, k.heads)?
         }
-        if !k.paused { kms_input_batch(mut k, mut r)? }
+        if !k.paused { kms_input_batch(mut k, mut r)?; edge_frame(mut r) } else { reset_edge(mut r) }
         if !k.paused && r.pending_vt is .Some(vt) {
             r.pending_vt = .None
             if (try Session.switch_vt(mut k.seat, vt)).is_err() { r.config_error = .Some(config_banner("Cannot switch to VT $vt")); r.dirty = true }
@@ -1210,6 +1212,7 @@ priv layer SeatDriver(node: DrmNode): DisplayDriver needs { Display, Session, In
         if !k.paused { announce_heads(mut r, kms_heads(k, r.layout)) }
     }
     fn present(mut k: KmsRuntime, mut r: BleedRuntime, raw: u64, mut poller: std.sys.Poller, mut releases: Vec<KmsRelease>, mut hosts: Vec<NestedHost>) fails { RendererError, LayoutError, DisplayError, bwl.ClientError } {
+        retire_closing(mut r, false)
         for (surface, timeline, fd, point) in r.releases {
             let dup = bwl.scm_dup_cloexec(fd) catch { std.os.Errno { .. } => { r.c.reject_timeline(mut poller, timeline); continue } }
             // A new buffer on the same fullscreen surface must not keep

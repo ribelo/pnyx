@@ -1434,3 +1434,38 @@ pub fn ScreenshotWorker.close(move w: ScreenshotWorker) needs { BleedHw } {
     std.sync.Shared.release_atomic(move dropped)
     for event in events { BleedHw.fd_close(event) }
 }
+
+priv struct HudMotion {
+    priv visible: bool = false
+    priv track: Option<SpringTrack> = .None
+}
+
+priv fn hud_moving(m: HudMotion, now: u64) -> bool { m.track is .Some(t) && t.is_active(now) }
+
+priv fn hud_progress(m: HudMotion, now: u64) -> f32 {
+    if m.track is .Some(t) && t.is_active(now) { return std.num.clamp(t.value(now), 0.0, 1.0) }
+    if m.visible { 1.0 } else { 0.0 }
+}
+
+priv fn fade_color(rgba: u32, u: f32) -> u32 {
+    (rgba & 0xffffff00) | ((rgba & 255).to_f32() * u).round().to_u32()
+}
+
+priv fn drive_hud(mut m: HudMotion, now: u64, visible: bool, a: AnimationsConfig, spec: AnimSpec) {
+    if !visible && !m.visible && m.track.is_none() { return }
+    let t = m.track ?? SpringTrack.at_rest(motion.Spring { duration: 0.26, bounce: 0.0 }, 0.0)
+    t.drive(now, if visible { 1.0 } else { 0.0 }, a, spec)
+    m.visible = visible
+    m.track = if visible || t.is_active(now) { .Some(t) } else { .None }
+}
+
+priv fn hud_motion(mut r: BleedRuntime) {
+    let a: view AnimationsConfig = r.config.animations
+    let shot = r.hud_state.mode is .Screenshot { .. }
+    drive_hud(mut r.screenshot_motion, r.now, shot, a, a.screenshot_ui_open)
+    drive_hud(mut r.notification_motion, r.now, r.config_error.is_some(), a, a.config_notification_open_close)
+    if shot { r.last_shot = .Some(r.hud_state.mode.clone()) }
+    else if !hud_moving(r.screenshot_motion, r.now) { r.last_shot = .None }
+    if r.config_error.is_some() { r.last_notice = r.config_error.clone() }
+    else if !hud_moving(r.notification_motion, r.now) { r.last_notice = .None }
+}

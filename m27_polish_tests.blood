@@ -1,0 +1,193 @@
+namespace bleed
+
+priv fn mark_pixel(pixels: [u8], width: u32, mark: TabIndicatorMark) -> u32 {
+    let x = mark.rect.x.to_u64() + mark.rect.w.to_u64() / 2
+    let y = mark.rect.y.to_u64() + mark.rect.h.to_u64() / 2
+    let i = (y * width.to_u64() + x) * 4
+    pixels[i].to_u32() << 24 | pixels[i+1].to_u32() << 16 | pixels[i+2].to_u32() << 8 | pixels[i+3].to_u32()
+}
+
+test "M27 configured tracks cancel without residual motion" {
+    let a = AnimationsConfig { slowdown: 0.85 }
+    for spec in [a.window_open, a.window_close, a.screenshot_ui_open, a.config_notification_open_close, a.workspace_switch,
+        a.window_resize, a.window_movement, a.horizontal_view_movement, a.overview_open_close] {
+        let t = transition(0, a, spec)
+        assert t.is_active(10_000_000) && t.value(10_000_000) > 0.0 && t.value(10_000_000) < 1.0
+        assert !t.is_active(3_000_000_000) && t.value(3_000_000_000) == 1.0
+        t.drive(10_000_000, 1.0, AnimationsConfig { slowdown: 0.0 }, spec)
+        assert !t.is_active(10_000_000) && t.value(10_000_000) == 1.0
+    }
+}
+
+test "M27 Human Vulkan indicators, scratchpad first launch, rest identity and stationary drag" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), bwl.ScmSys, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure, bwl.SocketIo.Live } {
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let out = std.path.join(std.sys.Env.var("MR_ROBOT_SCRATCH") ?? dir, "m27-proofs")
+        std.sys.Fs.make_dir_all(out)?
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Input.Scripted } { provide { Display.KmsTest(true), KmsIo.Scripted } { provide { VirtualDriver } {
+            let s = open_rig(handle, dir, "[spectacle]\npreset='off'\n", false)?
+            defer close_rig(move s)
+            std.sys.Stdio.eprintln(s.r.device_name)
+            start_programs(mut s.r)
+            s.r.config.animations.slowdown = 0.85
+            s.r.config.layout.tab_indicator = TabIndicatorConfig { enabled: true, place_within_column: true, hide_when_single_tab: true,
+                active_color: .Some(0x84dfc9ff), inactive_color: .Some(0x66728aff), urgent_color: .Some(0xe4a567ff),
+                gaps_between_tabs: 6, corner_radius: 2.0, length_proportion: 0.85 }
+            apply_layout_config(mut s.r.layout, s.r.config.layout)?
+            s.r.anr_timeout_ns = std.u64.MAX
+            let editor = polish_command(dir, "editor", editor_panel(), 623, 784)?
+            s.r.children.push_linear(std.sys.spawn_io(std.sys.argv_command(editor), std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Inherit, own_group: true, reset_sigpipe: true })?)
+            s.until_file("$dir/editor")?
+            s.r.layout.toggle_column_tabbed()?
+            assert virtual_scene(s.r, DESKTOP, .None, true)?.tab_marks.is_empty()
+            s.r.layout.toggle_column_tabbed()?
+            s.add_client("terminal", "0xff243446")?
+            s.add_client("scout", "0xff264551")?
+            s.add_client("metrics", "0xff294557")?
+            let dragged = s.r.focus ?? WinId { raw: 0 }
+            start_drag(mut s.r, dragged, 0, 272)
+            s.r.config.edge_gestures.dnd_edge_view_scroll = DndEdgeConfig { enabled: true, delay_ms: 100, max_speed: 500.0 }
+            s.r.pointer = PointerPos { x: 0.0, y: 400.0 }
+            edge_frame(mut s.r)
+            assert s.r.drag_scroll == 0.0
+            s.r.now += 200_000_000
+            edge_frame(mut s.r)
+            assert s.r.drag_scroll < 0.0
+            end_drag(mut s.r)
+            assert s.r.dnd_edge == DndEdgeState {}
+            s.r.layout.focus_column_first()?
+            for _ in 0..3 { s.r.layout.consume_into_column()? }
+            s.r.layout.toggle_column_tabbed()?
+            s.r.layout.focus_column_first()?
+            reflow(mut s.r)?
+            let desk = s.r.layout.clone()
+            s.r.layout.set_workspace_layout(.Master)?
+            let group = s.r.layout.outputs[0].workspaces[0].layout.focused_tile() ?? TileId { raw: 0 }
+            let member = s.r.windows[1].id
+            s.r.layout.layout_op(.GroupAdd { target: group, win: member })?
+            reflow(mut s.r)?
+            let grouped = s.present_at(s.r.now + 3_000_000_000)?
+            let bars = virtual_scene(s.r, DESKTOP, .None, true)?.tab_marks
+            assert bars.len() == 2
+            for mark in bars { assert mark_pixel(grouped, 1280, mark) == mark.rgba8 }
+            s.r.layout = move desk
+            reflow(mut s.r)?
+            let idle = [w.id for w in s.r.windows if s.r.focus != .Some(w.id)]
+            s.r.stage = .Windows { win_ids: [idle[0]] }
+            for w in mut s.r.windows {
+                if w.id == idle[0] { w.look.tab_active_color = .Some(0xdc688aff) }
+                if w.id == idle[1] { w.urgent = true }
+            }
+            let pixels = s.present_at(s.r.now + 3_000_000_000)?
+            let shown = virtual_scene(s.r, DESKTOP, .None, true)?
+            assert shown.tab_marks.len() == 4
+            assert virtual_scene(s.r, DESKTOP, .None)?.tab_marks.is_empty()
+            let clean = canonical_shot(mut s.r)?
+            let colors: Vec<u32> = []
+            for mark in shown.tab_marks {
+                assert mark_pixel(pixels, 1280, mark) == mark.rgba8
+                assert mark_pixel(clean, 1280, mark) != mark.rgba8
+                colors.push(mark.rgba8)
+            }
+            for color in [0x84dfc9ffu32, 0x66728aff, 0xe4a567ff, 0xdc688aff] { assert colors.contains(color) }
+            polish_png(out, "tab-indicator-states", 1280, 800, pixels)?
+            s.r.stage = .Empty
+            let toggle = BleedAction.ToggleScratch { name: "scratchpad-1" }
+            let command = polish_command(dir, "scratch", terminal_panel(), 922, 600)?
+            s.r.config.scratchpads = [ScratchpadConfig { name: "scratchpad-1", command, app_id: .Some("scratch"),
+                width: .Some(.Proportion { ratio: 0.72 }), height: .Some(.Proportion { ratio: 0.75 }) }]
+            let _ = s.act(toggle, false)?
+            let _ = s.act(toggle, false)?
+            assert s.r.pending_pads.len() == 1
+            s.until_file("$dir/scratch")?
+            assert s.r.focus == .Some(s.r.floats.scratchpads[0].win_id) && s.r.pending_pads.is_empty()
+            let pad = s.r.floats.scratchpads[0]
+            assert pad.rect == PixelRect { x: 179, y: 100, w: 922, h: 600 }
+            let overlay = s.present_at(s.r.now + 3_000_000_000)?
+            polish_png(out, "scratchpad-overlay", 1280, 800, overlay)?
+            let _ = runtime_action(mut s.r, toggle, false, false)?
+            assert !s.r.floats.scratchpads[0].visible && animating(s.r)
+            let middle = s.present_at(s.r.now + 50_000_000)?
+            assert middle != overlay
+            let _ = s.act(toggle, false)?
+            assert s.r.focus == .Some(s.r.floats.scratchpads[0].win_id)
+            s.kill_client()?
+            std.sys.Fs.remove("$dir/scratch")?
+            assert !s.r.floats.has_scratchpad("scratchpad-1")
+            let _ = s.act(toggle, false)?
+            assert s.r.pending_pads.len() == 1
+            s.until_file("$dir/scratch")?
+            assert s.r.focus == .Some(s.r.floats.scratchpads[0].win_id)
+            let _ = s.act(toggle, false)?
+            s.r.config.spectacle.preset = .Subtle
+            set_overview(mut s.r, true)
+            assert animating(s.r)
+            let _ = s.present_at(s.r.now + 60_000_000)?
+            assert s.r.zoom.sample(s.r.now) < 1.0
+            set_overview(mut s.r, false)
+            s.r.config_error = .Some(config_banner("Animation check"))
+            let _ = s.present_at(s.r.now)?
+            assert hud_moving(s.r.notification_motion, s.r.now)
+            s.r.config_error = .None
+            let _ = s.present_at(s.r.now + 50_000_000)?
+            assert hud_moving(s.r.notification_motion, s.r.now)
+            s.r.hud_state.mode = .Screenshot { kind: .Region, drag_start: .None, drag_now: .None, hovered_win: .None, hovered_rect: .None, output_id: DESKTOP }
+            let _ = s.present_at(s.r.now)?
+            assert hud_moving(s.r.screenshot_motion, s.r.now)
+            let _ = s.present_at(s.r.now + 75_000_000)?
+            s.r.hud_state.mode = .None
+            let _ = s.present_at(s.r.now)?
+            assert hud_moving(s.r.screenshot_motion, s.r.now)
+            let rest = s.present_at(s.r.now + 3_000_000_000)?
+            assert !animating(s.r)
+            s.r.config.animations.slowdown = 0.0
+            refresh_motion(mut s.r)
+            reflow(mut s.r)?
+            let still = s.present_at(s.r.now)?
+            assert !animating(s.r) && still == rest
+            polish_png(out, "animations-rest-identity", 1280, 800, rest)?
+            s.r.config.animations.slowdown = 0.85
+            let _ = s.act(toggle, false)?
+            let id = s.r.floats.scratchpads[0].win_id
+            start_drag(mut s.r, id, 0, 272)
+            s.r.pointer = PointerPos { x: 600.0, y: 799.0 }
+            let ws = active_ws(s.r.layout)
+            s.r.config.edge_gestures.dnd_edge_workspace_switch = DndEdgeConfig { enabled: true, delay_ms: 100, max_speed: 500.0 }
+            edge_frame(mut s.r)
+            s.r.now += 101_000_000
+            edge_frame(mut s.r)
+            assert active_ws(s.r.layout) != ws && animating(s.r)
+            let _ = s.present_at(s.r.now + 50_000_000)?
+            assert s.r.work_views[0].slide.sample_px(s.r.now) != 0
+            end_drag(mut s.r)
+            assert s.r.dnd_edge == DndEdgeState {}
+        } } }
+    } }
+}
+
+priv fn polish_png(out: str, name: str, w: u32, h: u32, pixels: Vec<u8>) needs { std.sys.Fs } fails { DemoError } {
+    let png = image.png_encode(image.Image { w, h, pixels: pixels.clone() }) catch { _ => fail DemoError { what: name.clone() } }
+    std.sys.Fs.write("$out/$name.png", png) catch { e => fail io_failure(out, e) }
+}
+
+/// Give the Wayland client the same panel pixels as the live demo, in XRGB8888.
+priv fn polish_command(dir: str, app: str, panel: DemoPanel, w: u32, h: u32) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let canvas = paint_panel(panel, demo_faces(), w, h)
+    std.sys.Fs.write("$dir/$app.rgba", canvas.rgba)?
+    wire_command(dir, """
+        window()
+        send(12,3,text('$app'))
+        px=bytearray((root/'$app.rgba').read_bytes())
+        px[0::4],px[2::4]=px[2::4],px[0::4]
+        fd=os.memfd_create('panel')
+        os.write(fd,px)
+        send(5,0,20,len(px),fd=fd)
+        os.close(fd)
+        send(20,0,21,0,$w,$h,$w*4,1)
+        attach(10,21,0,0,$w,$h)
+        stage('$app',90)
+        """)
+}

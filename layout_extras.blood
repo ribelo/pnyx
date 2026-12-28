@@ -790,13 +790,14 @@ priv const SETTLE_LOG_ZOOM: f32 = 0.000_030_517_578
 
 /// One animated number, in physical pixels unless its owner says otherwise. A pure function of the
 /// clock: sampling never changes it, and a clock behind `start_ns` reads as the start.
-@derive(Copy)
 pub struct SpringTrack {
     pub spring: motion.Spring
     pub segment: motion.Segment
     pub start_ns: u64
     /// Seconds after `start_ns` from which the track is at its target and needs no more frames.
     pub settle_s: f32
+    priv style: Option<(AnimSpec, f32)> = .None
+    priv easing: Option<(EasingTrack, f32, f32)> = .None
 }
 
 priv fn start_track(spring: motion.Spring, segment: motion.Segment, start_ns: u64, eps: f32) -> SpringTrack {
@@ -834,18 +835,18 @@ pub fn SpringTrack.fling(mut track: SpringTrack, now_ns: u64, x0: f32, v0: f32, 
 
 /// The position on the physical pixel grid, and exactly the rounded target once settled.
 pub fn SpringTrack.sample_px(track: SpringTrack, now_ns: u64) -> i32 {
-    layout_px(motion.pose(track.segment, track_seconds(track, now_ns)).x.round().to_f64().to_i64())
+    layout_px(track.value(now_ns).round().to_f64().to_i64())
 }
 
 /// Whether another frame is needed.
 pub fn SpringTrack.is_active(track: SpringTrack, now_ns: u64) -> bool {
+    if track.easing is .Some((ease, _, _)) { return ease.is_active(now_ns) }
     track.settle_s > 0.0 && track_seconds(track, now_ns) < track.settle_s
 }
 
 /// A zoom that changes by equal ratios in equal parts of its motion, so zooming in and out look
 /// alike. `zoom` holds the natural logarithm of the factor; drive it only through this type, which
 /// settles far finer than a pixel track.
-@derive(Copy)
 pub struct CameraZoomTrack { pub zoom: SpringTrack }
 
 /// A factor that is not positive and finite reads as 1.
@@ -860,7 +861,7 @@ pub fn CameraZoomTrack.retarget(mut track: CameraZoomTrack, now_ns: u64, factor:
 }
 
 pub fn CameraZoomTrack.sample(track: CameraZoomTrack, now_ns: u64) -> f32 {
-    motion.pose(track.zoom.segment, track_seconds(track.zoom, now_ns)).x.exp()
+    track.zoom.value(now_ns).exp()
 }
 
 pub fn CameraZoomTrack.is_active(track: CameraZoomTrack, now_ns: u64) -> bool { track.zoom.is_active(now_ns) }
@@ -880,7 +881,15 @@ pub fn RectSpringTrack.at_rest(spring: motion.Spring, rect: PixelRect) -> RectSp
         w: SpringTrack.at_rest(spring, rect.w.to_f32()), h: SpringTrack.at_rest(spring, rect.h.to_f32()) }
 }
 
-pub fn RectSpringTrack.retarget(mut t: RectSpringTrack, now_ns: u64, rect: PixelRect) {
+pub fn RectSpringTrack.retarget(mut t: RectSpringTrack, now_ns: u64, rect: PixelRect, config: Option<AnimationsConfig> = .None) {
+    if config is .Some(a) {
+        t.x.drive(now_ns, rect.x.to_f32(), a, a.window_movement)
+        t.y.drive(now_ns, rect.y.to_f32(), a, a.window_movement)
+        t.w.drive(now_ns, rect.w.to_f32(), a, a.window_resize)
+        t.h.drive(now_ns, rect.h.to_f32(), a, a.window_resize)
+        t.target = rect
+        return
+    }
     if rect == t.target { return }
     if rect.x != t.target.x { t.x.retarget(now_ns, rect.x.to_f32()) }
     if rect.y != t.target.y { t.y.retarget(now_ns, rect.y.to_f32()) }
@@ -1031,4 +1040,37 @@ priv fn dnd_edge_tick(mut s: DndEdgeState, cfg: GesturesConfig, dragging: bool, 
     let dt = now_ms - std.num.max(s.last_ms, s.entered_ms + delay)
     s.last_ms = now_ms
     .ScrollView { delta_px: speed * dt.to_f64() / 1000.0 }
+}
+
+/// Reconfigure from the current sample. An unrelated reflow must not restart an easing.
+pub fn SpringTrack.value(t: SpringTrack, now: u64) -> f32 {
+    if t.easing is .Some((ease, from, to)) {
+        let (u, active) = easing_frame(ease, now)
+        return if active { from + (to - from) * u } else { to }
+    }
+    motion.pose(t.segment, track_seconds(t, now)).x
+}
+
+pub fn SpringTrack.drive(mut t: SpringTrack, now: u64, target: f32, a: AnimationsConfig, spec: AnimSpec) {
+    let speed = if a.enabled { a.slowdown } else { 0.0f32 }
+    let goal = motion.pose(t.segment, motion.MAX_SETTLE).x
+    if goal == target && t.style == .Some((spec, speed)) { return }
+    let current = t.value(now)
+    let spring = anim_to_spring(spec, speed, a.enabled)
+    if spring is .Some(params) && spec is .Spring { epsilon, .. } {
+        let segment = if t.easing.is_some() { motion.segment(params, current, 0.0, target) }
+            else { motion.retarget_at(params, t.segment, track_seconds(t, now), target) }
+        t = start_track(params, segment, now, epsilon)
+    } else {
+        let ease = start_easing(spec, speed, a.enabled, now)
+        t = start_track(t.spring, motion.segment(t.spring, target, 0.0, target), now, SETTLE_PX)
+        if current != target && ease.is_active(now) { t.easing = .Some((ease, current, target)) }
+    }
+    t.style = .Some((spec, speed))
+}
+
+priv fn transition(now: u64, a: AnimationsConfig, spec: AnimSpec) -> SpringTrack {
+    let t = SpringTrack.at_rest(motion.Spring { duration: 0.26, bounce: 0.0 }, 0.0)
+    t.drive(now, 1.0, a, spec)
+    t
 }
