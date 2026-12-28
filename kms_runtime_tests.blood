@@ -1170,3 +1170,65 @@ test "M15 R1 scripted input keeps the pointer and focus policies that a device i
         }
     }
 }
+
+@timeout(secs: 90)
+test "M16 R1 KMS another VT and an unplugged touchpad end a pinch as a pinch and a hold as a hold" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Input.Scripted } {
+            provide { Display.KmsTest(true), KmsIo.Desk } { provide { SeatDriver(kms_test_node()) } {
+                let rig = open_rig(handle, dir, "", true)?
+                defer close_rig(move rig)
+                let peer = desk_client(dir, """
+                    bind('wl_seat',39,5)
+                    send(39,0,33)
+                    bind('xdg_wm_base',6)
+                    bind('zwp_pointer_gestures_v1',65,3)
+                    send(65,0,66,33)
+                    send(65,1,67,33)
+                    send(65,3,68,33)
+                    open_window('keen',10,632,784)
+                    stage('keen',60)
+                    sync()
+                    assert not [e for w,e,b in log if w==66], 'no swipe was there'
+                    assert [e for w,e,b in log if w==67]==[0,1,2]*4 and [ints(b)[2] for b in seen(67,2)]==[1]*4
+                    assert [ints(b)[3] for b in seen(67,0)]==[2,2,4,4]
+                    assert [e for w,e,b in log if w==68]==[0,1]*2 and [ints(b)[2] for b in seen(68,1)]==[1]*2
+                    stage('heard',60)
+                    """)?
+                defer std.sys.IoChild.abort(move peer)
+                serve(mut rig, "keen")?
+                let keen = app_window(rig.r, "keen").id
+                let device = InputDeviceId { raw: 7 }
+                let four: Vec<InputEvent> = [.GestureBegin { device, time_us: 0, kind: .Pinch4 }]
+                four.append_move(pad_events([(9, 0, 0)]))
+                for begun in [pad_events([(11, 2, 0), (9, 0, 0)]), four, pad_events([(12, 2, 0)])] {
+                    for unplugged in [false, true] {
+                        turns(mut rig, 5)?
+                        aim_at(mut rig, keen)?
+                        rig.k.input.events = begun.clone()
+                        kms_input_batch(mut rig.k, mut rig.r)?
+                        assert rig.k.gesture.is_some() && rig.r.gesture == .Some(surface_of(keen))
+                        if unplugged {
+                            rig.k.input.events = [.DeviceRemoved { device }]
+                            kms_input_batch(mut rig.k, mut rig.r)?
+                        } else {
+                            rig.k.seat.events = [.Disable]
+                            let _ = DisplayDriver.prepare(mut rig.k, mut rig.r)?
+                            assert rig.k.paused
+                        }
+                        assert rig.k.gesture.is_none() && rig.r.gesture.is_none()
+                        if !unplugged {
+                            rig.k.seat.events = [.Enable]
+                            let _ = DisplayDriver.prepare(mut rig.k, mut rig.r)?
+                        }
+                    }
+                }
+                onward(mut rig, "keen", "heard")?
+            } }
+        }
+    } }
+}

@@ -216,9 +216,13 @@ pub linear struct BleedRuntime {
     priv desk_told: DeskPager = DeskPager {}
     /// The outputs as display settings know them.
     priv heads_told: Option<Vec<HeadKey>> = .None
+    /// Goes up whenever a request made for the outputs as they were is out of date.
+    priv heads_epoch: u64 = 0
     /// Asked for by display settings and power managers, for the driver to answer.
     priv output_asks: Vec<OutputAsk> = []
     priv power_asks: Vec<(OutputId, bool)> = []
+    /// Windows that became dialogs, or got another parent, behind the lock. They take their place once it opens.
+    priv late_dialogs: Vec<WinId> = []
     /// Whose client gets the rest of the touchpad gesture that is going on.
     priv gesture: Option<bwl.SurfaceId> = .None
     priv dirty: bool = true
@@ -1418,6 +1422,8 @@ priv struct OutputAsk {
     priv id: bwl.OutputConfigId
     priv test_only: bool
     priv heads: Vec<bwl.OutputHeadConfig>
+    /// The outputs it was made for, as BleedRuntime.heads_epoch counts them.
+    priv epoch: u64
 }
 
 /// What display settings show of an output that can change.
@@ -1567,9 +1573,17 @@ priv fn announce_heads(mut r: BleedRuntime, keys: Vec<HeadKey>) {
         heads.push(bwl.OutputHead { id: key.id.raw.to_u32(), name: name.clone(), modes, current_mode: current.map { move i => i.to_u32() },
             enabled: key.enabled, logical_x: key.x, scale_x120: key.scale_x120, adaptive_sync: key.vrr })
     }
+    let before = r.c.output_heads(HUMAN)
     r.c.set_output_heads(HUMAN, heads) ?? ()
+    if r.c.output_heads(HUMAN) != before { r.heads_epoch += 1 }
     for key in keys { if key.enabled { r.c.set_output_power(HUMAN, key.id.raw.to_u32(), key.powered) ?? () } }
     r.heads_told = .Some(keys.clone())
+}
+
+/// Tells display settings how their request went. One that changed the outputs puts those made for the old ones out of date.
+priv fn answer_outputs(mut r: BleedRuntime, id: bwl.OutputConfigId, outcome: bwl.OutputConfigOutcome, applied: bool) needs { bwl.SocketIo } {
+    if applied { r.heads_epoch += 1 }
+    let _ = r.c.finish_output_config(id, outcome)
 }
 
 priv fn logical_px(size: u32, scale_x120: u32) -> i32 { layout_px(size.to_i64() * 120 / scale_x120.to_i64()) }
@@ -1688,7 +1702,8 @@ priv fn BleedRuntime.desktop_event(mut r: BleedRuntime, event: bwl.DesktopEvent,
         .ScreencopyCopyRequested { request } => cast_queue(mut r.casts, request, r.now),
         .SyncReleaseDue { surface, timeline, fd, point } => r.releases.push((surface, timeline, fd, point)),
         .ActivationRequested { surface, client, token } => activate_slot(mut r, surface, client, token),
-        .FullscreenRequested { surface, enabled, .. } | .MaximizeRequested { surface, enabled } => {
+        .MaximizeRequested { surface, enabled } => shape_window(mut r, WinId { raw: surface.raw }, .Maximize { enabled }),
+        .FullscreenRequested { surface, enabled, .. } => {
             let id = WinId { raw: surface.raw }
             if (try r.select_window(id)).is_err() { return }
             if r.is_float(id) && enabled { r.toggle_float(id) ?? () }
@@ -1698,8 +1713,6 @@ priv fn BleedRuntime.desktop_event(mut r: BleedRuntime, event: bwl.DesktopEvent,
                 if r.layout.outputs[p.output].workspaces[p.workspace].columns[p.column].windows[p.slot].fullscreen != enabled {
                     let _ = runtime_desk(mut r, .ToggleFullscreen, false)
                 }
-                // The client is told that its column is maximized, so it can also ask for the end of that.
-                if event is .MaximizeRequested { enabled: false, .. } { shape_window(mut r, id, .Maximize { enabled: false }) }
             }
         }
         .MoveRequested { surface, .. } | .ResizeRequested { surface, .. } => {
@@ -2388,9 +2401,10 @@ priv layer VirtualDriver: DisplayDriver needs { Renderer, BleedVk, bwl.SocketIo,
     fn reload(mut k: KmsRuntime, mut r: BleedRuntime) {}
     fn configure(mut k: KmsRuntime, mut r: BleedRuntime, nested: bool) {
         for ask in std.mem.take(mut r.output_asks) {
+            if !r.keys.locked && ask.epoch != r.heads_epoch { answer_outputs(mut r, ask.id, .Cancelled, false); continue }
             let done = !r.keys.locked && virtual_configure(mut r, ask, nested)
             announce_heads(mut r, virtual_heads(r))
-            r.c.finish_output_config(ask.id, if done { .Succeeded } else { .Failed })
+            answer_outputs(mut r, ask.id, if done { .Succeeded } else { .Failed }, done && !ask.test_only)
         }
         // Nothing here has a power switch. The client keeps the mode it was told: on.
         r.power_asks.clear()

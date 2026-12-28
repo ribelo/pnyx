@@ -28,7 +28,7 @@ priv layer Display.Desk(tests: std.sync.Atomic<u64>, commits: std.sync.Atomic<u6
 }
 
 /// The scripted leaves, but the fences are real ones to close.
-priv layer KmsIo.Desk: KmsIo needs { BleedVk } {
+pub layer KmsIo.Desk: KmsIo needs { BleedVk } {
     fn arm(fd: i32, restarting: bool) {}
     fn pause(fd: i32) {}
     fn async_capable(fd: i32) -> bool { false }
@@ -533,8 +533,11 @@ priv fn check_kms_outputs(handle: RendererHandle, dir: str, tests: std.sync.Atom
             assert request(True,(dp,[(PLACE,1920,0)]),(tv,[(PLACE,0,0),(SCALE,512)]))=='yes'
             assert at(dp)==[960,0] and scale(tv)==2
             stage('scaled')
-            assert request(True,(dp,[pick(1280,720,60000)]),(tv,[]))=='yes'
-            until(lambda: mode(dp)==(2560,1440,120000),'back to what worked')
+            sync()
+            told=len(log)
+            assert request(True,(dp,[pick(1280,720,60000)]),(tv,[]))=='no', 'succeeded before the kernel said so'
+            sync()
+            assert not [x for x in log[told:] if x[0] in (dp,tv,100)] and mode(dp)==(2560,1440,120000), log[told:]
             stage('undone')
             gone=[b for b in seen(2,1)]
             assert request(True,(dp,None),(tv,[]))=='yes'
@@ -566,8 +569,11 @@ priv fn check_kms_outputs(handle: RendererHandle, dir: str, tests: std.sync.Atom
         assert runtime_desk(mut rig.r, .MaximizeColumn, false).changed && runtime_desk(mut rig.r, .LayoutUndo, false).changed
         assert rig.r.layout.outputs[0].name == "HDMI-A-2"
         onward(mut rig, "applied", "scaled")?
+        turns(mut rig, 4)?
+        let settled = rig.r.layout.clone()
         onward(mut rig, "scaled", "undone")?
         turns(mut rig, 4)?
+        assert rig.r.layout == settled
         assert rig.k.undo.is_none() && !(rig.k.heads.any { h => h.modeset || h.mode.width == 1280 }) && commits.load(.Acquire) > 0
         assert output_config(rig.r.config.outputs, "DP-4").width == .Some(2560)
         onward(mut rig, "undone", "off")?
@@ -582,6 +588,232 @@ priv fn check_kms_outputs(handle: RendererHandle, dir: str, tests: std.sync.Atom
         assert !(rig.k.heads.any { h => h.sleeping }) && rig.k.off.is_empty()
         assert human_output(rig.r, alpha) is .Some(id) && output_name(rig.r.layout, id) == .Some("DP-4")
     } }
+}
+
+/// Counts how often a monitor is turned on, and refuses it while `stuck`.
+priv layer Display.Dpms(wakes: std.sync.Atomic<u64>, stuck: std.sync.Atomic<bool>): Display needs { Display } {
+    fn set_dpms(device: DrmDevice, crtc_id: u32, power: DisplayPower) fails { DisplayError } {
+        if power == .On {
+            let _ = wakes.fetch_add(1, .AcqRel)
+            if stuck.load(.Acquire) { fail .ModesetFailed }
+        }
+        Display.set_dpms(device, crtc_id, power)?
+    }
+    ..
+}
+
+@timeout(secs: 90)
+test "M16 R1 KMS a modeset that fails for real answers failed and brings back layout, floats, order and power" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Input.Scripted } {
+            check_kms_failure(handle, dir, std.sync.Atomic.new(0u64), std.sync.Atomic.new(false))?
+        }
+    } }
+}
+
+priv fn check_kms_failure(handle: RendererHandle, dir: str, wakes: std.sync.Atomic<u64>, stuck: std.sync.Atomic<bool>)
+    needs { CgroupFreezer, DesktopServices, Session, Input, Renderer, BleedVk, BleedHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend, std.sys.Random,
+        std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process }
+    fails { ConfigError, RendererError, std.sys.IoError, std.Malformed, bwl.CompositorError, bwl.ClientError, LayoutError, SessionError, InputError, DisplayError } {
+    provide { Display.Desk(std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64)), KmsIo.Desk } { provide { Display.Dpms(wakes, stuck) } { provide { SeatDriver(kms_test_node()) } {
+
+        let rig = open_rig(handle, dir, "", true)?
+        defer close_rig(move rig)
+        let (dp, tv) = (rig.r.layout.outputs[0].id, rig.r.layout.outputs[1].id)
+        rig.add_client("alpha", "0xffd32535")?
+        rig.add_client("beta", "0xff2090e0")?
+        let beta = app_window(rig.r, "beta").id
+        assert target_out(mut rig.r, beta, tv)
+        rehome_desktop(mut rig.r, .Some(beta))?
+        assert runtime_desk(mut rig.r, .ToggleFloating, false).changed && human_output(rig.r, beta) == .Some(tv)
+        for f in mut rig.r.floats.windows { f.rect = PixelRect { x: 1100, y: 650, w: 700, h: 400 } }
+        turns(mut rig, 4)?
+        let script = HEADS.clone()
+        script.push("\n")
+        script.push("""
+            dp,tv=heads()['DP-4'],heads()['HDMI-A-2']
+            small=[(MODE,modes(dp)[(1280,720,60000)])]
+            def refused(*changes):
+                sync()
+                told=len(log)
+                assert request(True,*changes)=='no'
+                sync()
+                assert not [x for x in log[told:] if x[0] in (dp,tv,100)], log[told:]
+            stage('ready')
+            refused((dp,small),(tv,None))
+            stage('failed')
+            refused((dp,small+[(PLACE,1920,0)]),(tv,[(PLACE,0,0)]))
+            stage('asleep')
+            refused((dp,small),(tv,None))
+            stage('stuck')
+            """)
+        let settings = desk_client(dir, script)?
+        defer std.sys.IoChild.abort(move settings)
+        serve(mut rig, "ready")?
+        let (layout, floats, focus) = (rig.r.layout.clone(), rig.r.floats.clone(), rig.r.focus)
+        // The other monitor was off by then, and its floating window here.
+        onward(mut rig, "ready", "failed")?
+        assert rig.r.layout == layout && rig.r.floats == floats && rig.r.focus == focus && focus == .Some(beta)
+        assert wakes.load(.Acquire) == 1 && !(rig.k.heads.any { h => h.sleeping }) && rig.k.off.is_empty()
+        assert rig.r.config.outputs.is_empty() && rig.k.undo.is_none() && rig.r.config_error.is_none()
+        turns(mut rig, 3)?
+        assert !(rig.k.heads.any { h => h.modeset || h.mode.width == 1280 })
+        // Without power, and to change places.
+        rig.r.power_asks.push((tv, false))
+        turns(mut rig, 3)?
+        onward(mut rig, "failed", "asleep")?
+        assert rig.r.layout == layout && rig.r.floats == floats && [o.id for o in rig.r.layout.outputs] == [dp, tv]
+        assert wakes.load(.Acquire) == 1 && [h.id for h in rig.k.heads if h.sleeping] == [tv]
+        rig.r.power_asks.push((tv, true))
+        turns(mut rig, 3)?
+        // The way back can fail too: the rest is as before, and the Human is told.
+        stuck.store(true, .Release)
+        onward(mut rig, "asleep", "stuck")?
+        assert rig.r.layout == layout && rig.r.floats == floats && [h.id for h in rig.k.heads if h.sleeping] == [tv]
+        assert rig.r.config_error is .Some(banner) && banner.text.contains("Cannot restore the monitors")
+    } } }
+}
+
+@timeout(secs: 90)
+test "M16 R1 KMS an output configuration wakes no monitor without power, which has its new mode once it is on" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Input.Scripted } {
+            check_kms_dark(handle, dir, std.sync.Atomic.new(0u64), std.sync.Atomic.new(false))?
+        }
+    } }
+}
+
+priv fn check_kms_dark(handle: RendererHandle, dir: str, wakes: std.sync.Atomic<u64>, stuck: std.sync.Atomic<bool>)
+    needs { CgroupFreezer, DesktopServices, Session, Input, Renderer, BleedVk, BleedHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend, std.sys.Random,
+        std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process }
+    fails { ConfigError, RendererError, std.sys.IoError, std.Malformed, bwl.CompositorError, bwl.ClientError, LayoutError, SessionError, InputError, DisplayError } {
+    provide { Display.Desk(std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64)), KmsIo.Desk } { provide { Display.Dpms(wakes, stuck) } { provide { SeatDriver(kms_test_node()) } {
+
+        let rig = open_rig(handle, dir, "", true)?
+        defer close_rig(move rig)
+        let (dp, tv) = (rig.r.layout.outputs[0].id, rig.r.layout.outputs[1].id)
+        let script = HEADS.clone()
+        script.push("\n")
+        script.push("""
+            dp,tv=heads()['DP-4'],heads()['HDMI-A-2']
+            stage('ready')
+            assert request(True,(dp,[(MODE,modes(dp)[(2560,1440,120000)])]),(tv,[(SCALE,512)]))=='yes'
+            assert mode(dp)==(2560,1440,120000) and scale(tv)==2
+            stage('beside')
+            assert request(True,(dp,[(MODE,modes(dp)[(3840,2160,60000)])]),(tv,[]))=='yes'
+            assert mode(dp)==(3840,2160,60000) and at(tv)==[3840,0] and on(dp) and on(tv)
+            stage('dark')
+            """)
+        let settings = desk_client(dir, script)?
+        defer std.sys.IoChild.abort(move settings)
+        serve(mut rig, "ready")?
+        rig.r.power_asks.push((tv, false))
+        turns(mut rig, 3)?
+        onward(mut rig, "ready", "beside")?
+        turns(mut rig, 3)?
+        assert [h.id for h in rig.k.heads if h.sleeping] == [tv] && wakes.load(.Acquire) == 0
+        rig.r.power_asks.push((dp, false))
+        turns(mut rig, 3)?
+        onward(mut rig, "beside", "dark")?
+        turns(mut rig, 3)?
+        assert !(rig.k.heads.any { h => !h.sleeping }) && wakes.load(.Acquire) == 0
+        rig.r.power_asks.push((dp, true))
+        turns(mut rig, 3)?
+        let .Some(h) = rig.k.heads.find({ h => h.id == dp }) else { assert false; return }
+        assert !h.sleeping && !h.modeset && h.mode.width == 3840 && h.clock.refresh_mhz == 60_000 && wakes.load(.Acquire) == 1
+        assert [h.id for h in rig.k.heads if h.sleeping] == [tv]
+    } } }
+}
+
+@timeout(secs: 90)
+test "M16 R1 KMS configurations of one serial go one by one: the second is cancelled after a success, applied after a failure, and a VT switch fails it" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Input.Scripted } {
+            check_kms_serial(handle, dir, std.sync.Atomic.new(0u64), std.sync.Atomic.new(false))?
+        }
+    } }
+}
+
+priv fn check_kms_serial(handle: RendererHandle, dir: str, wakes: std.sync.Atomic<u64>, stuck: std.sync.Atomic<bool>)
+    needs { CgroupFreezer, DesktopServices, Session, Input, Renderer, BleedVk, BleedHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend, std.sys.Random,
+        std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process }
+    fails { ConfigError, RendererError, std.sys.IoError, std.Malformed, bwl.CompositorError, bwl.ClientError, LayoutError, SessionError, InputError, DisplayError } {
+    provide { Display.Desk(std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64)), KmsIo.Desk } { provide { Display.Dpms(wakes, stuck) } { provide { SeatDriver(kms_test_node()) } {
+
+        let rig = open_rig(handle, dir, "", true)?
+        defer close_rig(move rig)
+        let script = HEADS.clone()
+        script.push("\n")
+        script.push("""
+            dp,tv=heads()['DP-4'],heads()['HDMI-A-2']
+            pick=lambda w,h,r: [(MODE,modes(dp)[(w,h,r)])]
+            def packed(obj, op, *args):
+                data=b''.join(words(a) if isinstance(a,int) else a for a in args)
+                return words(obj,op|((len(data)+8)<<16))+data
+            # All in one write, so that none has an answer before the last is there.
+            def at_once(*asks):
+                cfgs,out=[],b''
+                for changes in asks:
+                    cfg=next(ids)
+                    cfgs.append(cfg)
+                    out+=packed(100,0,cfg,latest(100,1))
+                    for head,change in changes:
+                        part=next(ids)
+                        out+=packed(cfg,0,part,head)
+                        for op,*args in change: out+=packed(part,op,*args)
+                    out+=packed(cfg,2)
+                sock.sendall(out)
+                until(lambda: all(any(seen(c,k) for k in (0,1,2)) for c in cfgs),'all answered')
+                return [[['yes','no','stale'][k] for k in (0,1,2) for _ in seen(c,k)] for c in cfgs]
+            stage('ready')
+            got=at_once([(dp,pick(2560,1440,120000)),(tv,[])],[(dp,[]),(tv,[(SCALE,512)])])
+            assert got==[['yes'],['stale']], got
+            assert mode(dp)==(2560,1440,120000) and scale(tv)==1
+            stage('first')
+            got=at_once([(dp,pick(1280,720,60000)),(tv,[])],[(dp,[]),(tv,[(SCALE,512)])])
+            assert got==[['no'],['yes']], got
+            assert mode(dp)==(2560,1440,120000) and scale(tv)==2
+            stage('second')
+            assert request(True,(dp,pick(3840,2160,60000)),(tv,[]))=='no'
+            stage('away')
+            """)
+        let settings = desk_client(dir, script)?
+        defer std.sys.IoChild.abort(move settings)
+        serve(mut rig, "ready")?
+        onward(mut rig, "ready", "first")?
+        turns(mut rig, 3)?
+        assert [o.scale_x120 for o in rig.r.layout.outputs] == [120, 120] && rig.k.undo.is_none() && rig.r.output_asks.is_empty()
+        onward(mut rig, "first", "second")?
+        turns(mut rig, 3)?
+        assert [(o.width, o.scale_x120) for o in rig.r.layout.outputs] == [(2560, 120), (1920, 240)]
+        let layout = rig.r.layout.clone()
+        std.sys.write_text("$dir/second.ok", "")?
+        let until = std.sys.Clock.now() + 8_000_000_000
+        while rig.r.output_asks.is_empty() { assert std.sys.Clock.now() < until; rig.turn()? }
+        DisplayDriver.configure(mut rig.k, mut rig.r, false)
+        assert rig.k.undo.is_some() && rig.r.layout.outputs[0].width == 3840
+        // Away to another VT before the first frame.
+        rig.k.seat.events = [.Disable]
+        let _ = DisplayDriver.prepare(mut rig.k, mut rig.r)?
+        assert rig.k.paused && rig.k.undo.is_none() && rig.r.layout == layout
+        rig.k.seat.events = [.Enable]
+        let _ = DisplayDriver.prepare(mut rig.k, mut rig.r)?
+        serve(mut rig, "away")?
+        turns(mut rig, 3)?
+        assert rig.r.layout == layout && rig.k.heads.any({ h => h.mode.width == 2560 && !h.modeset })
+    } } }
 }
 
 @timeout(secs: 90)
@@ -861,8 +1093,10 @@ test "M16 live KMS touchpad gestures go to the client that listens for them, and
                     assert [ints(b)[2:] for b in seen(66,0)]==[[10,3]] and [e for w,e,b in log if w==66]==[0,1,1,2]
                     assert [ints(b)[1:] for b in seen(66,1)]==[[(-40*256)&0xffffffff,256]]*2
                     assert ints(seen(66,2)[0])[2]==0
-                    assert [e for w,e,b in log if w==67]==[0,1,2] and ints(seen(67,1)[0])[3:]==[128,10*256]
-                    assert [e for w,e,b in log if w==68]==[0,1]
+                    assert [e for w,e,b in log if w==67]==[0,1,2]*2 and [ints(b)[3:] for b in seen(67,1)]==[[128,10*256]]*2
+                    assert [ints(b)[2:] for b in seen(67,0)]==[[10,4],[10,2]] and [ints(b)[2] for b in seen(67,2)]==[0,0]
+                    assert [e for w,e,b in log if w==68]==[0,1]*2, 'held'
+                    assert [ints(b)[2:] for b in seen(68,0)]==[[10,2],[10,3]] and [ints(b)[2] for b in seen(68,1)]==[0,1]
                     stage('swiped',60)
                     sync()
                     assert [ints(b)[2] for b in seen(66,2)]==[0,1], 'the pad went away'
@@ -882,7 +1116,14 @@ test "M16 live KMS touchpad gestures go to the client that listens for them, and
                 kms_input_batch(mut rig.k, mut rig.r)?
                 rig.k.input.events = pinch.clone()
                 kms_input_batch(mut rig.k, mut rig.r)?
-                assert client_gesture(mut rig.r, .HoldBegin { fingers: 2 }) && client_gesture(mut rig.r, .HoldEnd { cancelled: false })
+                // As libinput has them: two fingers pinch, two rest, and three rest until they move.
+                let zoom = pad_events([(11, 2, 0), (9, 0, 0), (10, 0, 0)])
+                let rest = pad_events([(12, 2, 0), (13, 0, 0), (12, 3, 0), (13, 0, 1)])
+                for events in [zoom.clone(), rest.clone()] {
+                    rig.k.input.events = events.clone()
+                    kms_input_batch(mut rig.k, mut rig.r)?
+                    assert rig.k.input.events.is_empty() && rig.k.gesture.is_none()
+                }
                 assert rig.r.layout.outputs[0].active_workspace == 0 && float_of(rig.r, b).is_none() && float_of(rig.r, a).is_none() && rig.r.gesture.is_none()
                 onward(mut rig, "keen", "swiped")?
                 // The touchpad is pulled out in the middle.
@@ -892,8 +1133,15 @@ test "M16 live KMS touchpad gestures go to the client that listens for them, and
                 onward(mut rig, "swiped", "cut")?
                 // The window that asked for nothing leaves them to bleed.
                 aim_at(mut rig, a)?
-                assert !client_gesture(mut rig.r, .HoldBegin { fingers: 2 })
                 rehome_desktop(mut rig.r, .Some(a))?
+                for events in [zoom, rest] {
+                    rig.k.input.events = events[..1].to_vec()
+                    kms_input_batch(mut rig.k, mut rig.r)?
+                    assert rig.k.gesture.is_some() && rig.r.gesture.is_none()
+                    rig.k.input.events = events[1..].to_vec()
+                    kms_input_batch(mut rig.k, mut rig.r)?
+                    assert rig.k.gesture.is_none() && float_of(rig.r, a).is_none() && rig.r.layout.outputs[0].active_workspace == 0
+                }
                 rig.k.input.events = pinch.clone()
                 kms_input_batch(mut rig.k, mut rig.r)?
                 assert float_of(rig.r, a).is_some()
@@ -905,6 +1153,16 @@ test "M16 live KMS touchpad gestures go to the client that listens for them, and
             } }
         }
     } }
+}
+
+/// Gesture events as c/bleed_hw.c gives them: kind, finger count and whether it was cancelled.
+priv fn pad_events(raw: Vec<(u32, u32, u32)>) -> Vec<InputEvent> {
+    let events: Vec<InputEvent> = []
+    for (kind, detail, pressed) in raw {
+        if decode_input(HwInputEventC { device: 7, kind, detail, pressed, scale: 0.5, rotation: 10.0 }) is .Some(event) { events.push(event) }
+    }
+    assert events.len() == raw.len()
+    events
 }
 
 /// Moves the mouse to the middle of a window.

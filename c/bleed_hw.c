@@ -1062,10 +1062,16 @@ static int translate(struct input *ctx, struct libinput_event *e, HwInputEventC 
     case LIBINPUT_EVENT_GESTURE_PINCH_END: {
         struct libinput_event_gesture *g = libinput_event_get_gesture_event(e);
         int fingers = libinput_event_gesture_get_finger_count(g);
-        if (fingers != 3 && fingers != 4)
+        bool pinch = type == LIBINPUT_EVENT_GESTURE_PINCH_BEGIN || type == LIBINPUT_EVENT_GESTURE_PINCH_UPDATE ||
+                     type == LIBINPUT_EVENT_GESTURE_PINCH_END;
+        if (pinch ? fingers < 2 : fingers != 3 && fingers != 4)
             return 0;
         out->time_us = libinput_event_gesture_get_time_usec(g);
-        if (type == LIBINPUT_EVENT_GESTURE_SWIPE_BEGIN || type == LIBINPUT_EVENT_GESTURE_PINCH_BEGIN) {
+        if (type == LIBINPUT_EVENT_GESTURE_PINCH_BEGIN && fingers != 3 && fingers != 4) {
+            // No bind has a name for these, so they carry their finger count.
+            out->kind = 11;
+            out->detail = fingers;
+        } else if (type == LIBINPUT_EVENT_GESTURE_SWIPE_BEGIN || type == LIBINPUT_EVENT_GESTURE_PINCH_BEGIN) {
             out->kind = 8;
             out->detail = fingers - 3 + (type == LIBINPUT_EVENT_GESTURE_PINCH_BEGIN ? 2 : 0);
         } else if (type == LIBINPUT_EVENT_GESTURE_SWIPE_UPDATE ||
@@ -1080,6 +1086,19 @@ static int translate(struct input *ctx, struct libinput_event *e, HwInputEventC 
             }
         } else {
             out->kind = 10;
+            out->pressed = libinput_event_gesture_get_cancelled(g);
+        }
+        break;
+    }
+    case LIBINPUT_EVENT_GESTURE_HOLD_BEGIN:
+    case LIBINPUT_EVENT_GESTURE_HOLD_END: {
+        struct libinput_event_gesture *g = libinput_event_get_gesture_event(e);
+        out->time_us = libinput_event_gesture_get_time_usec(g);
+        if (type == LIBINPUT_EVENT_GESTURE_HOLD_BEGIN) {
+            out->kind = 12;
+            out->detail = libinput_event_gesture_get_finger_count(g);
+        } else {
+            out->kind = 13;
             out->pressed = libinput_event_gesture_get_cancelled(g);
         }
         break;

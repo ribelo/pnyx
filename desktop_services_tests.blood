@@ -801,3 +801,50 @@ test "Live wlr-screencopy clients get redacted pixels, wait for damage each and 
         }
     } }
 }
+
+@timeout(secs: 90)
+test "M16 R1 live dialogs that change behind the lock move nothing until it opens" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Input.Scripted } {
+            provide { Display.KmsTest(true), KmsIo.Scripted } { provide { VirtualDriver } {
+                let rig = open_rig(handle, dir, "", false)?
+                defer close_rig(move rig)
+                let peer = desk_client(dir, """
+                    bind('xdg_wm_base',6)
+                    bind('zxdg_exporter_v2',50)
+                    bind('zxdg_importer_v2',60)
+                    bind('xdg_wm_dialog_v1',62)
+                    open_window('parent',10)
+                    open_window('chooser',20,300,200)
+                    open_window('alert',30,320,120)
+                    send(50,1,51,10)
+                    send(60,1,61,expect(51,0))
+                    stage('tiled')
+                    send(61,1,20)
+                    send(62,1,63,32)
+                    send(63,1)
+                    sync()
+                    stage('behind')
+                    """)?
+                defer std.sys.IoChild.abort(move peer)
+                serve(mut rig, "tiled")?
+                let (parent, chooser, alert) = (app_window(rig.r, "parent").id, app_window(rig.r, "chooser").id, app_window(rig.r, "alert").id)
+                rehome_desktop(mut rig.r, .Some(parent))?
+                turns(mut rig, 2)?
+                rig.r.keys.set_locked(true)
+                let (layout, floats) = (rig.r.layout.clone(), rig.r.floats.clone())
+                onward(mut rig, "tiled", "behind")?
+                turns(mut rig, 3)?
+                assert rig.r.layout == layout && rig.r.floats == floats && rig.r.focus == .Some(parent)
+                assert rig.r.late_dialogs.contains(chooser) && rig.r.late_dialogs.contains(alert)
+                let _ = shell_event(mut rig.r, .SessionUnlocked { world: HUMAN })
+                assert rig.r.late_dialogs.is_empty() && float_of(rig.r, alert).is_some()
+                assert float_of(rig.r, chooser) is .Some(f) && f.parent_win == .Some(parent)
+            } }
+        }
+    } }
+}

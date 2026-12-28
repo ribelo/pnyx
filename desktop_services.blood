@@ -770,7 +770,12 @@ priv fn shell_event(mut r: BleedRuntime, event: bwl.DesktopEvent) -> bool needs 
             r.buttons.clear()
             end_drag(mut r)
         }
-        .SessionUnlocked { world } if world == HUMAN => { r.keys.set_locked(false); r.lock_pending = false; focus_keyboard(mut r) }
+        .SessionUnlocked { world } if world == HUMAN => {
+            r.keys.set_locked(false)
+            r.lock_pending = false
+            for id in std.mem.take(mut r.late_dialogs) { place_dialog(mut r, id) }
+            focus_keyboard(mut r)
+        }
         .SessionLockOrphaned { world } if world == HUMAN => {
             r.keys.set_locked(true)
             flush_router(mut r)
@@ -792,7 +797,8 @@ priv fn shell_event(mut r: BleedRuntime, event: bwl.DesktopEvent) -> bool needs 
     false
 }
 
-/// What pagers, taskbars, display settings and dialogs ask of the Human's desk. A locked session takes none of it.
+/// What pagers, taskbars, display settings and dialogs ask of the Human's desk. A locked session takes none of it, but
+/// the dialogs wait for its end.
 priv fn desk_event(mut r: BleedRuntime, event: bwl.DesktopEvent) needs { bwl.SocketIo } {
     let locked = r.keys.locked
     match event {
@@ -804,10 +810,13 @@ priv fn desk_event(mut r: BleedRuntime, event: bwl.DesktopEvent) needs { bwl.Soc
         .MinimizeRequested { surface } if !locked => shape_window(mut r, WinId { raw: surface.raw }, .Minimize { enabled: true }),
         .OutputConfig { id, world, test_only, heads, .. } => {
             if world != HUMAN || locked { r.c.finish_output_config(id, .Failed); return }
-            r.output_asks.push(OutputAsk { id, test_only, heads: heads.clone() })
+            r.output_asks.push(OutputAsk { id, test_only, heads: heads.clone(), epoch: r.heads_epoch })
         }
         .OutputPower { world, output, on, .. } if world == HUMAN && !locked => r.power_asks.push((OutputId { raw: output.to_u64() }, on)),
-        .WindowModalChanged { surface, .. } | .ForeignParentChanged { surface, .. } => place_dialog(mut r, WinId { raw: surface.raw }),
+        .WindowModalChanged { surface, .. } | .ForeignParentChanged { surface, .. } => {
+            let id = WinId { raw: surface.raw }
+            if !locked { place_dialog(mut r, id) } else if !r.late_dialogs.contains(id) { r.late_dialogs.push(id) }
+        }
         _ => (),
     }
 }

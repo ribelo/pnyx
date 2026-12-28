@@ -5386,3 +5386,59 @@ test "M15 live xdg-toplevel-tag-v1 sets and updates dynamic window tags and matc
         }
     } }
 }
+
+@timeout(secs: 90)
+test "M16 R1 live xdg-toplevel maximize widens the column and never fills the screen, which only fullscreen does" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Input.Scripted } {
+            provide { Display.KmsTest(true), KmsIo.Scripted } { provide { VirtualDriver } {
+                let rig = open_rig(handle, dir, "", false)?
+                defer close_rig(move rig)
+                let peer = desk_client(dir, """
+                    bind('xdg_wm_base',6)
+                    open_window('app',10)
+                    def states(): return ints(last(12,0)[12:])
+                    MAX,FULL=1,2
+                    stage('tiled')
+                    send(12,9)
+                    until(lambda: MAX in states(),'maximized')
+                    assert not [b for b in seen(12,0) if FULL in ints(b[12:])], 'filled the screen'
+                    stage('wide')
+                    send(12,11,0)
+                    until(lambda: FULL in states(),'fullscreen')
+                    stage('full')
+                    send(12,12)
+                    until(lambda: FULL not in states(),'left it')
+                    assert MAX in states()
+                    stage('left')
+                    send(12,10)
+                    until(lambda: MAX not in states(),'as before')
+                    stage('narrow')
+                    """)?
+                defer std.sys.IoChild.abort(move peer)
+                serve(mut rig, "tiled")?
+                let id = app_window(rig.r, "app").id
+                let before = app_window(rig.r, "app").rect
+                assert !rig.r.layout.is_maximized(id)
+                onward(mut rig, "tiled", "wide")?
+                let wide = app_window(rig.r, "app").rect
+                assert rig.r.layout.is_maximized(id) && !fills_screen(rig.r, id) && wide.w > before.w && wide.w < 1280 && wide.h == before.h
+                onward(mut rig, "wide", "full")?
+                assert fills_screen(rig.r, id)
+                onward(mut rig, "full", "left")?
+                assert !fills_screen(rig.r, id) && rig.r.layout.is_maximized(id)
+                onward(mut rig, "left", "narrow")?
+                assert !fills_screen(rig.r, id) && app_window(rig.r, "app").rect == before
+            } }
+        }
+    } }
+}
+
+priv fn fills_screen(r: BleedRuntime, id: WinId) -> bool {
+    let .Some(p) = find_window(r.layout, id) else { return false }
+    r.layout.outputs[p.output].workspaces[p.workspace].columns[p.column].windows[p.slot].fullscreen
+}
