@@ -51,7 +51,13 @@ priv struct KmsRuntime {
     priv suspended: bool = false
     priv next_probe_ms: u64 = 0
     priv lost: bool = false
+    /// Connectors that display settings turned off. They stay so when the seat comes back from another VT.
+    priv off: Vec<str> = []
+    /// What to go back to if the kernel refuses the outputs that display settings chose, until each had a frame.
+    priv undo: Option<KmsUndo> = .None
 }
+
+priv struct KmsUndo { priv plans: Vec<OutputPlan>, priv configs: Vec<OutputConfig> }
 
 /// The kernel-facing operations not covered by the four hardware services.
 /// Tests replace only these leaves; no mock branch in session or frame policy.
@@ -418,18 +424,146 @@ priv fn kms_power(mut k: KmsRuntime, mut layout: LayoutState, params: KmsPowerPa
     let .Some(card) = k.card else { fail .BackendFailed { detail: "inactive seat" } }
     let .Some(i) = k.heads.find_index({ h => h.id.raw == params.output_id }) else { fail .UnknownOutput { output_id: params.output_id } }
     if k.heads[i].sleeping == !params.on { return }
+    kms_switch(mut k, card, i, params.on) catch { e => fail .BackendFailed { detail: "DPMS: $e" } }
+    if !params.on && layout.outputs.any({ o => o.id == k.heads[i].id && o.connected }) {
+        layout.request_disconnect_output(k.heads[i].id, now_ms) catch { e => fail .BackendFailed { detail: "$e" } }
+    }
+}
+
+/// Powers a head up or down. Its output stays as it is.
+priv fn kms_switch(mut k: KmsRuntime, card: SeatDevice, i: u64, on: bool) needs { Display } fails { DisplayError } {
+    if k.heads[i].sleeping == !on { return }
     let device = DrmDevice.from_raw(card.fd.to_u64())
     defer DrmDevice.close_noop(move device)
-    Display.set_dpms(device, k.heads[i].clock.crtc_id, if params.on { .On } else { .Off }) catch {
-        e => fail .BackendFailed { detail: "DPMS: $e" }
+    Display.set_dpms(device, k.heads[i].clock.crtc_id, if on { .On } else { .Off })?
+    k.heads[i].sleeping = !on
+    if !on { return }
+    k.heads[i].modeset = true
+    k.heads[i].dirty = true
+    k.next_probe_ms = 0
+    let name = k.heads[i].connector.name.clone()
+    k.off.retain { n => n != name }
+}
+
+/// The outputs that have a connector, also those that are off.
+priv fn kms_heads(k: KmsRuntime, layout: LayoutState) -> Vec<HeadKey> {
+    let x: i32 = 0
+    let keys: Vec<HeadKey> = []
+    for o in layout.outputs {
+        if k.heads.find_index({ h => h.id == o.id }) is .Some(i) {
+            let h: view KmsHead = k.heads[i]
+            keys.push(HeadKey { id: o.id, enabled: o.connected, powered: !h.sleeping, mode: (h.mode.width, h.mode.height, h.mode.refresh_mhz),
+                scale_x120: o.scale_x120, x: if o.connected { x } else { 0 }, vrr: h.vrr })
+        }
+        if o.connected { x = x.saturating_add(logical_px(o.width, o.scale_x120)) }
     }
-    k.heads[i].sleeping = !params.on
-    if params.on {
-        k.heads[i].modeset = true
-        k.heads[i].dirty = true
-        k.next_probe_ms = 0
-    } else {
-        layout.request_disconnect_output(k.heads[i].id, now_ms) catch { e => fail .BackendFailed { detail: "$e" } }
+    keys
+}
+
+/// The configuration with what display settings chose. It holds until the files are loaded again.
+priv fn kms_planned(configs: Vec<OutputConfig>, heads: Vec<KmsHead>, layout: LayoutState, plans: Vec<OutputPlan>) -> Vec<OutputConfig> {
+    let next = configs.clone()
+    for p in plans {
+        let .Some(i) = heads.find_index({ h => h.id == p.id }) else { continue }
+        let name = heads[i].connector.name.clone()
+        let cfg = output_config(next, name)
+        if p.switches {
+            cfg.width = .Some(p.mode.0)
+            cfg.height = .Some(p.mode.1)
+            cfg.refresh_mhz = if p.mode.2 == 0 { .None } else { .Some(p.mode.2) }
+        }
+        if !(layout.outputs.any { o => o.id == p.id && o.scale_x120 == p.scale_x120 }) { cfg.scale_x120 = .Some(p.scale_x120) }
+        if p.vrr is .Some(on) { cfg.vrr = if on { .On } else { .Off } }
+        next.retain { c => c.name != name }
+        next.push(move cfg)
+    }
+    next
+}
+
+/// Asks the kernel whether a head could show `mode`. No image on a screen changes, whatever the answer.
+priv fn kms_test(h: KmsHead, card: SeatDevice, mode: DisplayMode, vrr: Option<bool>) -> bool needs { KmsIo, Display } {
+    let probe = h.clone()
+    probe.mode = mode
+    probe.vrr = vrr ?? h.vrr
+    let whole: Option<()> = try kms_try(probe, card)
+    if whole.is_some() { return true }
+    // A frame that asks for too much goes on without its extras, unless they were the point.
+    if vrr == .Some(true) || (probe.color.bit_depth == 8 && !probe.vrr) { return false }
+    probe.color = ColorDesc {}
+    probe.vrr = false
+    let plain: Option<()> = try kms_try(probe, card)
+    plain.is_some()
+}
+
+priv fn kms_try(h: KmsHead, card: SeatDevice) needs { KmsIo, Display } fails { DisplayError, RendererError } {
+    let device = DrmDevice.from_raw(card.fd.to_u64())
+    defer DrmDevice.close_noop(move device)
+    // The slot that is not on the screen. The next frame sizes it anew.
+    let fb = kms_color_target(h, card.fd, kms_slot(h) + h.slot)?
+    defer KmsIo.retire(card.fd, fb)
+    let commit = ScanoutCommit { crtc_id: h.clock.crtc_id, mode: .Some(h.mode), fb_id: fb, in_fence_fd: -1, test_only: true }
+    kms_properties(h, mut commit)
+    let _ = Display.commit_crtc(device, commit)?
+}
+
+/// Applies a request of display settings, or only finds out whether it could. False means that nothing is different.
+priv fn kms_configure(mut k: KmsRuntime, mut r: BleedRuntime, node: GpuIdentity, ask: OutputAsk) -> bool
+    needs { Display, KmsIo, bwl.SocketIo, BleedVk } {
+    let .Some(card) = k.card else { return false }
+    let heads = r.c.output_heads(HUMAN)
+    let .Some(plans) = plan_outputs(heads, ask.heads) else { return false }
+    let configs = kms_planned(r.config.outputs, k.heads, r.layout, plans)
+    for p in mut plans {
+        let .Some(i) = k.heads.find_index({ h => h.id == p.id }) else { return false }
+        if !p.enabled { continue }
+        let h: view KmsHead = k.heads[i]
+        let .Some(mode) = kms_mode(h.connector, output_config(configs, h.connector.name)) else { return false }
+        if p.vrr == .Some(true) && !(h.connector.color_caps.vrr_capable && h.connector.color_caps.has_vrr_enabled) { return false }
+        p.mode = (mode.width, mode.height, mode.refresh_mhz)
+        if mode == h.mode && !h.sleeping && p.vrr.is_none() { continue }
+        if !kms_test(h, card, mode, p.vrr) { return false }
+    }
+    let layout = r.layout.clone()
+    if (try apply_plans(mut layout, plans)).is_err() { return false }
+    if ask.test_only { return true }
+    let same = [bwl.OutputHeadConfig { id: h.id, enabled: h.enabled } for h in heads]
+    let undo = KmsUndo { plans: plan_outputs(heads, same) ?? [], configs: r.config.outputs.clone() }
+    let applied: Option<()> = try kms_apply(mut k, mut r, node, plans, configs)
+    if applied.is_none() {
+        kms_apply(mut k, mut r, node, undo.plans, undo.configs) ?? ()
+        return false
+    }
+    k.undo = .Some(move undo)
+    true
+}
+
+/// The next frame of each head that changed is its modeset.
+priv fn kms_apply(mut k: KmsRuntime, mut r: BleedRuntime, node: GpuIdentity, plans: Vec<OutputPlan>, configs: Vec<OutputConfig>)
+    needs { Display, KmsIo, bwl.SocketIo, BleedVk } fails { DisplayError, LayoutError, bwl.CompositorError } {
+    let .Some(card) = k.card else { fail .DeviceLost }
+    release_resize(mut r)
+    r.config.outputs = configs.clone()
+    for p in plans { if p.enabled && k.heads.find_index({ h => h.id == p.id }) is .Some(i) { kms_switch(mut k, card, i, true)? } }
+    apply_plans(mut r.layout, plans)?
+    for p in plans {
+        if p.enabled { continue }
+        let .Some(i) = k.heads.find_index({ h => h.id == p.id }) else { continue }
+        kms_switch(mut k, card, i, false)?
+        if !k.off.contains(k.heads[i].connector.name) { k.off.push(k.heads[i].connector.name.clone()) }
+    }
+    r.floats.sync_with_layout(r.layout)
+    let _ = kms_probe(mut k, mut r.layout, mut r.floats, r.config.outputs, node, r.now / 1_000_000)?
+    kms_adopt(mut r, k.heads)?
+}
+
+/// A head that comes back with the seat, but was turned off before.
+priv fn kms_keep_off(mut k: KmsRuntime, mut r: BleedRuntime) needs { Display } {
+    let .Some(card) = k.card else { return }
+    for i in 0..k.heads.len() {
+        if k.heads[i].sleeping || !k.off.contains(k.heads[i].connector.name) { continue }
+        if (try kms_switch(mut k, card, i, false)).is_err() { continue }
+        r.layout.disconnect_output(k.heads[i].id) ?? ()
+        r.floats.sync_with_layout(r.layout)
     }
 }
 
@@ -439,6 +573,13 @@ priv fn kms_modifiers(mut r: BleedRuntime) needs { bwl.SocketIo } {
     let bits = r.mods.bits.to_u32()
     let depressed = (bits & 1) | ((bits & 6) << 1) | ((bits & 8) << 3)
     seat_modifiers(mut r, bwl.ModifierState { depressed, ..r.seat_mods })
+}
+
+/// The end of a gesture may never come, so the client that has it is told of one.
+priv fn kms_cancel_gesture(mut k: KmsRuntime, mut r: BleedRuntime) needs { bwl.SocketIo } {
+    let end: bwl.PointerGesture = if k.gesture is .Some(.Pinch3) | .Some(.Pinch4) { .PinchEnd { cancelled: true } } else { .SwipeEnd { cancelled: true } }
+    let _ = client_gesture(mut r, end)
+    k.gesture = .None
 }
 
 priv fn kms_input_batch(mut k: KmsRuntime, mut r: BleedRuntime)
@@ -457,6 +598,7 @@ priv fn kms_input_batch(mut k: KmsRuntime, mut r: BleedRuntime)
                 r.mods = k.mods
                 kms_modifiers(mut r)
                 end_drag(mut r)
+                kms_cancel_gesture(mut k, mut r)
                 for button in r.buttons.clone() { human_pointer(mut r, .PointerButton { time_ms: time, button, pressed: false }) ?? () }
                 r.buttons.clear()
             }
@@ -477,10 +619,27 @@ priv fn kms_input_batch(mut k: KmsRuntime, mut r: BleedRuntime)
             .PointerButton { button, pressed, .. } => human_pointer(mut r, .PointerButton { time_ms: time, button, pressed }) ?? (),
             .PointerAxis { horizontal, vertical, .. } => human_pointer(mut r, .PointerScroll { time_ms: time,
                 dx: bwl.Fixed.from_f64(horizontal), dy: bwl.Fixed.from_f64(vertical) }) ?? (),
-            .GestureBegin { kind, .. } => { k.gesture = .Some(kind); k.delta = PointerPos {}; k.scale = 1.0 }
-            .GestureUpdate { dx, dy, scale, .. } => { k.delta.x += dx; k.delta.y += dy; k.scale = scale }
+            .GestureBegin { kind, .. } => {
+                let fingers: u32 = if kind is .Swipe3 | .Pinch3 { 3 } else { 4 }
+                let begin: bwl.PointerGesture = if kind is .Pinch3 | .Pinch4 { .PinchBegin { fingers } } else { .SwipeBegin { fingers } }
+                let _ = client_gesture(mut r, begin)
+                k.gesture = .Some(kind)
+                k.delta = PointerPos {}
+                k.scale = 1.0
+            }
+            .GestureUpdate { dx, dy, scale, rotation, .. } => {
+                let (fx, fy) = (bwl.Fixed.from_f64(dx), bwl.Fixed.from_f64(dy))
+                let pinch = k.gesture is .Some(.Pinch3) | .Some(.Pinch4)
+                let update: bwl.PointerGesture = if pinch { .PinchUpdate { dx: fx, dy: fy, scale: bwl.Fixed.from_f64(scale), rotation: bwl.Fixed.from_f64(rotation) } } else { .SwipeUpdate { dx: fx, dy: fy } }
+                if client_gesture(mut r, update) { continue }
+                k.delta.x += dx
+                k.delta.y += dy
+                k.scale = scale
+            }
             .GestureEnd { cancelled, .. } => {
-                if !cancelled && k.gesture is .Some(kind) {
+                let end: bwl.PointerGesture = if k.gesture is .Some(.Pinch3) | .Some(.Pinch4) { .PinchEnd { cancelled } } else { .SwipeEnd { cancelled } }
+                let taken = client_gesture(mut r, end)
+                if !taken && !cancelled && k.gesture is .Some(kind) {
                     let direction = if kind is .Pinch3 | .Pinch4 { if k.scale < 1.0 { "in" } else { "out" } }
                         else if k.delta.x.abs() > k.delta.y.abs() { if k.delta.x < 0.0 { "left" } else { "right" } }
                         else if k.delta.y < 0.0 { "up" } else { "down" }
@@ -505,6 +664,8 @@ priv fn kms_publish(mut r: BleedRuntime, heads: Vec<KmsHead>) needs { bwl.Socket
             r.c.apply_output_change(HUMAN, .Removed { id: desc.id })?
         }
     }
+    // Windows of an output that went are on the first one now, as far as clients know.
+    for w in mut r.windows { w.told_output = .None }
     let rows = desktop_outputs(r.layout)
     for output in move rows {
         for h in heads { if h.id.raw == output.id.to_u64() { output.refresh_mhz = h.mode.refresh_mhz } }
@@ -528,6 +689,7 @@ priv fn kms_adopt(mut r: BleedRuntime, heads: Vec<KmsHead>) needs { bwl.SocketIo
     r.hits.retain { hit => keep.contains(hit.2) }
     r.hud.retain { hit => keep.contains(hit.output) }
     r.connectors = [h.connector.clone() for h in heads]
+    r.heads_told = .None
     kms_publish(mut r, heads)?
     drop_lost_outputs(mut r)
     let stale = [id for id in r.output_colors.keys_view() if !keep.contains(id)]
@@ -756,12 +918,13 @@ priv layer SeatDriver(node: DrmNode): DisplayDriver needs { Display, Session, In
         let changed = false
         while kms_dispatch(mut k, node, mut r.layout, mut r.floats, r.config.outputs, mut r.renderer, now)? {
             changed = true
-            if k.paused { end_drag(mut r); r.buttons.clear(); r.mods = ModMask {}; r.keys.clear_transient(); flush_router(mut r); r.keys = KeyMachine.new(); r.keys.set_locked(!(r.c.session_lock(HUMAN) is .Unlocked)) }
+            if k.paused { let _ = client_gesture(mut r, .SwipeEnd { cancelled: true }); k.undo = .None; end_drag(mut r); r.buttons.clear(); r.mods = ModMask {}; r.keys.clear_transient(); flush_router(mut r); r.keys = KeyMachine.new(); r.keys.set_locked(!(r.c.session_lock(HUMAN) is .Unlocked)) }
         }
         if !k.paused && now >= k.next_probe_ms {
             if kms_probe(mut k, mut r.layout, mut r.floats, r.config.outputs, node.identity, now)? { changed = true }
         }
         if !k.paused && kms_hotplug(mut r.layout, mut r.floats, now) { changed = true }
+        if changed && !k.paused { kms_keep_off(mut k, mut r) }
         if changed || k.paused { release_resize(mut r) }
         if changed && !k.paused { kms_adopt(mut r, k.heads)? }
         if !k.paused { kms_input_batch(mut k, mut r)? }
@@ -775,6 +938,20 @@ priv layer SeatDriver(node: DrmNode): DisplayDriver needs { Display, Session, In
     fn reload(mut k: KmsRuntime, mut r: BleedRuntime) fails { LayoutError, bwl.CompositorError } {
         k.next_probe_ms = 0
         if !k.paused { kms_publish(mut r, k.heads)? }
+    }
+    fn configure(mut k: KmsRuntime, mut r: BleedRuntime, nested: bool) {
+        for ask in std.mem.take(mut r.output_asks) {
+            let done = !r.keys.locked && !k.paused && kms_configure(mut k, mut r, node.identity, ask)
+            if !k.paused { announce_heads(mut r, kms_heads(k, r.layout)) }
+            r.c.finish_output_config(ask.id, if done { .Succeeded } else { .Failed })
+        }
+        for (output, on) in std.mem.take(mut r.power_asks) {
+            // Unlike dpms on the control socket this never takes the output from its clients: they could not turn it on again.
+            if r.keys.locked || k.paused { continue }
+            if k.card is .Some(card) && k.heads.find_index({ h => h.id == output }) is .Some(i) { kms_switch(mut k, card, i, on) ?? () }
+        }
+        // Heads that wait for the seat to come back are not gone.
+        if !k.paused { announce_heads(mut r, kms_heads(k, r.layout)) }
     }
     fn present(mut k: KmsRuntime, mut r: BleedRuntime, raw: u64, mut poller: std.sys.Poller, mut releases: Vec<KmsRelease>, mut hosts: Vec<NestedHost>) fails { RendererError, LayoutError, DisplayError, bwl.ClientError } {
         for (surface, timeline, fd, point) in r.releases {
@@ -799,9 +976,14 @@ priv layer SeatDriver(node: DrmNode): DisplayDriver needs { Display, Session, In
                 for h in mut k.heads { h.dirty = true; h.modeset = true }
             }
             RendererError.SubmitFailed if r.shader_gen.is_some() => { shader_failed(mut r); kms_redraw(mut k,mut r,raw)? }
+            DisplayError.ModesetFailed | DisplayError.InvalidArgument if k.undo.is_some() => {
+                // It passed the test and failed all the same.
+                if std.mem.replace(mut k.undo, .None) is .Some(undo) { kms_apply(mut k, mut r, node.identity, undo.plans, undo.configs) ?? () }
+            }
             DisplayError.DeviceLost | DisplayError.ModesetFailed => { release_resize(mut r); k.next_probe_ms = 0 },
             e => fail e,
         }
+        if k.undo.is_some() && !(k.heads.any { h => !h.sleeping && h.modeset }) { k.undo = .None }
     }
     fn release(k: KmsRuntime, mut r: BleedRuntime, raw: u64, mut poller: std.sys.Poller, mut releases: Vec<KmsRelease>) fails { RendererError } {
         kms_releases(mut releases, k.heads, mut r, raw, mut poller)?

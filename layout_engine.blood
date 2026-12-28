@@ -1347,6 +1347,121 @@ pub fn LayoutState.focus_named_workspace(mut l: LayoutState, name: str) fails { 
     l.outputs[i].active_workspace = at
 }
 
+/// The output and the place there of a workspace that an output in use holds.
+priv fn workspace_place(l: LayoutState, id: WorkspaceId) -> (u64, u64) fails { LayoutError } {
+    for i in 0..l.outputs.len() {
+        if l.outputs[i].connected && workspace_index(l.outputs[i], id) is .Some(at) { return (i, at) }
+    }
+    fail .UnknownWorkspace { workspace_id: id }
+}
+
+/// Shows a workspace on the output that holds it, which takes the focus.
+pub fn LayoutState.activate_workspace(mut l: LayoutState, id: WorkspaceId) fails { LayoutError } {
+    let (i, at) = workspace_place(l, id)?
+    l.outputs[i].active_workspace = at
+    l.focused_output = .Some(l.outputs[i].id)
+}
+
+/// Shows the workspace before this one instead, or else its neighbour. One that is not on show, or is all
+/// its output has, stays as it is.
+pub fn LayoutState.leave_workspace(mut l: LayoutState, id: WorkspaceId) fails { LayoutError } {
+    let (i, at) = workspace_place(l, id)?
+    let o: view OutputState = l.outputs[i]
+    if o.active_workspace != at || o.workspaces.len() < 2 { return }
+    let next = if at > 0 { at - 1 } else { at + 1 }
+    if o.previous_workspace is .Some(was) && was != id && workspace_index(o, was) is .Some(back) { next = back }
+    l.outputs[i].active_workspace = next
+}
+
+/// Whether there is anything of this workspace to move: the empty one that ends a dynamic stack belongs to its output.
+priv fn can_assign_workspace(l: LayoutState, output: u64, at: u64) -> bool {
+    let ws: view WorkspaceState = l.outputs[output].workspaces[at]
+    (!ws.columns.is_empty() || ws.name.is_some()) && l.outputs.any({ o => o.connected && o.id != l.outputs[output].id })
+}
+
+/// Moves a workspace with its windows to another output. One on show stays on show there, and keeps the focus. It
+/// does not go back to an unplugged output that it was lent by.
+pub fn LayoutState.assign_workspace(mut l: LayoutState, id: WorkspaceId, target: OutputId) fails { LayoutError } {
+    let (from, at) = workspace_place(l, id)?
+    let to = holding_output(l, target)?
+    if from == to || !l.outputs[to].connected || !can_assign_workspace(l, from, at) { return }
+    let shown = l.outputs[from].active_workspace == at
+    let focused = shown && l.focused_output == .Some(l.outputs[from].id)
+    let .Some(ws) = l.outputs[from].workspaces.try_remove(at) else { return }
+    for o in mut l.outputs {
+        let .Some(e) = o.eviction.clone() else { continue }
+        e.workspaces.retain { lent => lent != id }
+        o.eviction = .Some(move e)
+    }
+    if l.outputs[from].active_workspace > at { l.outputs[from].active_workspace -= 1 }
+    let _ = place_workspace(mut l, to, move ws)
+    compact_workspaces(mut l, from)
+    if shown && workspace_index(l.outputs[to], id) is .Some(now) { l.outputs[to].active_workspace = now }
+    compact_workspaces(mut l, to)
+    if focused { l.focused_output = .Some(target) }
+}
+
+/// Where the windows of a workspace go when it is removed. A static or configured one stays, one on loan is not its
+/// host's to remove, and the last one with windows has nowhere to put them.
+priv fn removal_heir(l: LayoutState, output: u64, at: u64) -> Option<u64> {
+    let o: view OutputState = l.outputs[output]
+    let ws: view WorkspaceState = o.workspaces[at]
+    if o.workspace_policy == .Static || ws.columns.is_empty() || kept_name(l, ws) || is_lent(l, ws.id) { return .None }
+    if at > 0 { return .Some(at - 1) }
+    if o.workspaces.get_view(1) is .Some(next) && (!next.columns.is_empty() || next.name.is_some()) { return .Some(1) }
+    .None
+}
+
+/// Closes a workspace. Its columns go to the end of the one before it, or of the one after it if it was the first.
+pub fn LayoutState.remove_workspace(mut l: LayoutState, id: WorkspaceId) fails { LayoutError } {
+    let (i, at) = workspace_place(l, id)?
+    let .Some(heir) = removal_heir(l, i, at) else { return }
+    let shown = l.outputs[i].active_workspace == at
+    let target = l.outputs[i].workspaces[heir].id
+    while !l.outputs[i].workspaces[at].columns.is_empty() {
+        let slot = l.outputs[i].workspaces[at].columns[0].focused_slot
+        detach_column(mut l, WindowPath { output: i, workspace: at, column: 0, slot }, target)
+        let .Some(col) = take_column(mut l.outputs[i].workspaces[at], 0) else { break }
+        l.outputs[i].workspaces[heir].columns.push(move col)
+        if l.outputs[i].workspaces[heir].focused_column.is_none() { l.outputs[i].workspaces[heir].focused_column = .Some(0) }
+    }
+    l.outputs[i].workspaces[at].name = .None
+    sync_columns(mut l.outputs[i], at)
+    sync_columns(mut l.outputs[i], heir)
+    compact_workspaces(mut l, i)
+    if shown && workspace_index(l.outputs[i], target) is .Some(now) { l.outputs[i].active_workspace = now }
+}
+
+/// Takes the tile of a window out of view or brings it back. Any other tile that has the focus keeps it.
+pub fn LayoutState.set_minimized(mut l: LayoutState, win_id: WinId, minimized: bool) fails { LayoutError } {
+    let p = window_path(l, win_id)?
+    let tile: view Tile = l.outputs[p.output].workspaces[p.workspace].columns[p.column].windows[p.slot].tile
+    if tile.minimized == minimized { return }
+    let id = tile.id
+    let focus = l.outputs[p.output].workspaces[p.workspace].layout.focused_tile()
+    l.outputs[p.output].workspaces[p.workspace].restore_minimized.retain { t => t != id }
+    if minimized { l.outputs[p.output].workspaces[p.workspace].restore_minimized.push(id) }
+    let _ = l.outputs[p.output].workspaces[p.workspace].layout.op(.Some(id), .ToggleMinimize)
+    if focus.is_some() && focus != .Some(id) { let _ = l.outputs[p.output].workspaces[p.workspace].layout.focus(focus) }
+    sync_layout(mut l, p.output, p.workspace)
+}
+
+/// Whether the column of a window has the whole width, so that [[LayoutState.maximize_column]] would take it back.
+pub fn LayoutState.is_maximized(l: LayoutState, win_id: WinId) -> bool {
+    let .Some(p) = find_window(l, win_id) else { return false }
+    let ws: view WorkspaceState = l.outputs[p.output].workspaces[p.workspace]
+    ws.layout.uses(.Scrolling) && length_share(l.outputs[p.output], true, ws.columns[p.column].width_spec) >= 0.999
+}
+
+/// Puts the outputs side by side in this order, from the left. Those not named follow as they were.
+pub fn LayoutState.arrange_outputs(mut l: LayoutState, order: [OutputId]) {
+    let rest = std.mem.replace(mut l.outputs, [])
+    for id in order {
+        if rest.find_index({ o => o.id == id }) is .Some(i) && rest.try_remove(i) is .Some(o) { l.outputs.push(move o) }
+    }
+    l.outputs.append_move(move rest)
+}
+
 priv fn desk_visit(l: LayoutState, focus: Option<WinId>) -> DeskVisit {
     let shown: Vec<(OutputId, WorkspaceId)> = []
     for o in l.outputs { if shown_workspace(o) is .Some(ws) { shown.push((o.id, ws)) } }

@@ -1,0 +1,994 @@
+/// The desktop protocols of M16 over real sockets: scripted clients that know nothing of bleed against the live loop
+/// of either runtime.
+namespace bleed
+
+/// Two monitors. The kernel behind them refuses 1920x1080 at 50 Hz when asked, and 1280x720 only once it is to be real.
+priv layer Display.Desk(tests: std.sync.Atomic<u64>, commits: std.sync.Atomic<u64>): Display {
+    fn enumerate_connectors(device: DrmDevice, gpu_id: GpuIdentity) -> Vec<ConnectorState> {
+        let dp = kms_test_monitor(true)
+        for (width, height, refresh_mhz) in [(2560u32, 1440u32, 120_000u32), (1920u32, 1080u32, 50_000u32), (1280u32, 720u32, 60_000u32)] {
+            dp.modes.push(DisplayMode { width, height, refresh_mhz, preferred: false })
+        }
+        [dp, kms_test_monitor(false)]
+    }
+    fn commit_crtc(device: DrmDevice, commit: ScanoutCommit) -> CommitOutcome fails { DisplayError } {
+        if commit.fb_id == 0 || (commit.crtc_id != 83 && commit.crtc_id != 64) { fail .InvalidArgument }
+        if commit.test_only {
+            let _ = tests.fetch_add(1, .AcqRel)
+            assert commit.mode.is_some() && commit.in_fence_fd == -1
+            if commit.mode is .Some(m) && m.refresh_mhz == 50_000 { fail .ModesetFailed }
+        } else {
+            let _ = commits.fetch_add(1, .AcqRel)
+            if commit.mode is .Some(m) && m.height == 720 { fail .ModesetFailed }
+        }
+        CommitOutcome { out_fence_fd: -1, pageflip_seq: 1 }
+    }
+    fn set_dpms(device: DrmDevice, crtc_id: u32, power: DisplayPower) {}
+    fn negotiate_modifiers(plane: Vec<u64>, color_attachments: Vec<u64>) -> Vec<u64> { negotiate_modifiers(plane, color_attachments) }
+}
+
+/// The scripted leaves, but the fences are real ones to close.
+priv layer KmsIo.Desk: KmsIo needs { BleedVk } {
+    fn arm(fd: i32, restarting: bool) {}
+    fn pause(fd: i32) {}
+    fn async_capable(fd: i32) -> bool { false }
+    fn target(fd: i32, id: u64, mode: DisplayMode, connector: ConnectorState) -> u32 { id.to_u32() }
+    fn client(fd: i32, buffer: u64, candidate: ScanoutCandidate) -> u32 { 0 }
+    fn ready(fd: i32) -> bool { true }
+    fn close(fd: i32) { if fd >= 0 { BleedVk.close_fd(fd) } }
+    fn retire(fd: i32, fb: u32) {}
+}
+
+/// One pass of the whole loop, frames included.
+priv fn desk_turn(mut rig: LoopRig) needs { CgroupFreezer, DisplayDriver, DesktopServices, Display, Renderer, BleedVk, BleedHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend,
+        std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process }
+    fails { std.sys.IoError, RendererError, LayoutError, DisplayError, bwl.ClientError } {
+    rig.turn()?
+    DisplayDriver.configure(mut rig.k, mut rig.r, false)
+    // The scripted card has no cursor plane to ask about.
+    for h in mut rig.k.heads { h.cursor_disabled = true }
+    let releases = Vec.new_linear<KmsRelease>()
+    defer Vec.drain_with(move releases) { move rel => kms_close_release(move rel) }
+    let hosts = Vec.new_linear<NestedHost>()
+    defer Vec.drain_with(move hosts) { move host => close_host(move host, mut rig.poller) }
+    DisplayDriver.present(mut rig.k, mut rig.r, rig.raw, mut rig.poller, mut releases, mut hosts)?
+    flush_screencopy(mut rig.r)
+}
+
+/// Runs the loop until a client is at `stage`.
+priv fn serve(mut rig: LoopRig, stage: str) needs { CgroupFreezer, DisplayDriver, DesktopServices, Display, Renderer, BleedVk, BleedHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend,
+        std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process }
+    fails { std.sys.IoError, RendererError, LayoutError, DisplayError, bwl.ClientError } {
+    let until = std.sys.Clock.now() + 12_000_000_000
+    while !std.sys.Fs.exists("${rig.dir}/$stage")? {
+        assert std.sys.Clock.now() < until
+        desk_turn(mut rig)?
+    }
+}
+
+/// Lets the client that waits at `last` go on to `next`.
+priv fn onward(mut rig: LoopRig, last: str, next: str) needs { CgroupFreezer, DisplayDriver, DesktopServices, Display, Renderer, BleedVk, BleedHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend,
+        std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process }
+    fails { std.sys.IoError, RendererError, LayoutError, DisplayError, bwl.ClientError } {
+    std.sys.write_text("${rig.dir}/$last.ok", "")?
+    serve(mut rig, next)?
+}
+
+priv fn turns(mut rig: LoopRig, n: u64) needs { CgroupFreezer, DisplayDriver, DesktopServices, Display, Renderer, BleedVk, BleedHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend,
+        std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process }
+    fails { std.sys.IoError, RendererError, LayoutError, DisplayError, bwl.ClientError } { for _ in 0..n { desk_turn(mut rig)? } }
+
+/// A client of the Human World, or of `socket`, with what the protocols of this file need on top of wire_peer.
+priv fn desk_client(dir: str, script: str, socket: str = "human") -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let source = """
+        rights=[]
+        def expect(obj, op):
+            while True:
+                head,anc,_,_ = sock.recvmsg(8,64)
+                for level,kind,data in anc: rights.extend(array.array('i',data))
+                while head and len(head)<8: head+=sock.recv(8-len(head))
+                assert len(head)==8, 'compositor disconnected'
+                who, event, size = struct.unpack('<IHH',head)
+                body = sock.recv(size-8,socket.MSG_WAITALL) if size>8 else b''
+                log.append((who,event,body))
+                if (who,event)==(1,0): raise RuntimeError(body)
+                if (who,event)==(2,0):
+                    name,n = struct.unpack_from('<II',body)
+                    globals_by_name[body[8:7+n].decode()] = name
+                    if body[8:7+n].decode()=="wl_output": outputs.append(name)
+                if (who,event)==(obj,op): return body
+        def num(b, at=0): return struct.unpack_from('<I',b,at)[0]
+        def ints(b): return [num(b,i) for i in range(0,len(b),4)]
+        def string(b, at=0): return b[at+4:at+3+num(b,at)].decode()
+        def latest(obj, op):
+            return next((b for w,e,b in reversed(log) if (w,e)==(obj,op)),None)
+        def seen(obj, op): return [b for w,e,b in log if (w,e)==(obj,op)]
+        def until(test, why):
+            limit=time.monotonic()+6
+            while not test():
+                assert time.monotonic()<limit, (why, log[-40:])
+                sync()
+                time.sleep(.002)
+        def screens(*objs):
+            for name,obj in zip(outputs,objs): send(2,0,name,text('wl_output'),4,obj)
+        def open_window(app, s, w=632, h=784, color=0xff2090e0, setup=None, compositor=4):
+            send(compositor,0,s)
+            send(6,2,s+1,s)
+            send(s+1,1,s+2)
+            send(s+2,3,text(app))
+            if setup: setup(s+2)
+            send(s,6)
+            send(s+1,4,expect(s+1,0))
+            shm(s+3,s+4,color,w,h)
+            attach(s,s+4,0,0,w,h)
+        """
+    source.push("\n")
+    source.push(script)
+    wire_peer(dir, source, socket)?
+}
+
+priv fn float_of(r: BleedRuntime, id: WinId) -> Option<FloatingWindow> { r.floats.windows.find { f => f.win_id == id } }
+
+/// Whether `inner` lies over the middle of `outer`, give or take a pixel.
+priv fn over_middle(inner: PixelRect, outer: PixelRect) -> bool {
+    let dx = (inner.x.to_i64() * 2 + inner.w.to_i64()) - (outer.x.to_i64() * 2 + outer.w.to_i64())
+    let dy = (inner.y.to_i64() * 2 + inner.h.to_i64()) - (outer.y.to_i64() * 2 + outer.h.to_i64())
+    dx >= -2 && dx <= 2 && dy >= -2 && dy <= 2
+}
+
+@timeout(secs: 90)
+test "M16 live ext-workspace-v1 pager sees both monitors, activates, assigns and leaves workspaces, and is refused behind the lock" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Input.Scripted } {
+            provide { Display.KmsTest(true), KmsIo.Desk } { provide { SeatDriver(kms_test_node()) } {
+
+                let rig = open_rig(handle, dir, "", true)?
+                defer close_rig(move rig)
+                let first = rig.r.layout.outputs[0].id
+                let second = rig.r.layout.outputs[1].id
+                rig.add_client("alpha", "0xffd32535")?
+                let alpha = app_window(rig.r, "alpha").id
+                let pager = desk_client(dir, """
+                    screens(90,91)
+                    bind('ext_workspace_manager_v1',100)
+                    sync()
+                    groups=[num(b) for b in seen(100,0)]
+                    assert len(groups)==2 and [ints(latest(g,1)) for g in groups]==[[90],[91]], log
+                    assert [latest(g,0) for g in groups]==[words(0),words(0)]
+                    def spaces(g): return [num(b) for b in seen(g,3) if b not in seen(g,4)]
+                    def state(ws): return ints(latest(ws,3))[0]
+                    one,two=spaces(groups[0])
+                    far,=spaces(groups[1])
+                    assert [string(latest(w,1)) for w in (one,two,far)]==['1','2','1']
+                    assert [ints(latest(w,2)[4:]) for w in (one,two,far)]==[[1],[2],[1]]
+                    assert [state(w) for w in (one,two,far)]==[1,0,1]
+                    # activate always, deactivate and assign while they mean anything
+                    assert [ints(latest(w,4))[0] for w in (one,two,far)]==[11,1,1], [latest(w,4) for w in (one,two,far)]
+                    assert len(seen(100,2))==1
+                    stage('listed')
+                    sync()
+                    assert len(seen(100,2))==1, 'told again of nothing'
+                    send(two,1)
+                    sync()
+                    assert state(two)==0, 'not before the commit'
+                    send(100,0)
+                    until(lambda: state(two)==1,'activated')
+                    assert state(one)==0
+                    stage('activated')
+                    until(lambda: state(one)==1 and state(two)==0,'the compositor switched by itself')
+                    send(one,2)
+                    send(100,0)
+                    until(lambda: state(two)==1,'left')
+                    send(one,1)
+                    send(one,3,groups[1])
+                    send(100,0)
+                    until(lambda: words(one) in seen(groups[1],3),'assigned')
+                    until(lambda: state(one)==1,'still shown')
+                    assert words(one) in seen(groups[0],4)
+                    stage('assigned')
+                    count=len(log)
+                    send(far,1)
+                    send(100,0)
+                    stage('locked')
+                    sync()
+                    assert not [x for x in log[count:] if x[0]>=0xff000000], log[count:]
+                    stage('done')
+                    """)?
+                defer std.sys.IoChild.abort(move pager)
+                serve(mut rig, "listed")?
+                for _ in 0..5 { reflow(mut rig.r)?; turns(mut rig, 2)? }
+                onward(mut rig, "listed", "activated")?
+                assert rig.r.layout.outputs[0].active_workspace == 1 && rig.r.focus.is_none()
+                assert runtime_desk(mut rig.r, .FocusWorkspacePrevious, false).changed && rig.r.focus == .Some(alpha)
+                onward(mut rig, "activated", "assigned")?
+                assert human_output(rig.r, alpha) == .Some(second) && rig.r.focus == .Some(alpha) && rig.r.layout.focused_output == .Some(second)
+                // One undo takes back what one commit did.
+                let assigned = desk_workspaces(rig.r.layout)
+                assert runtime_desk(mut rig.r, .LayoutUndo, false).changed && human_output(rig.r, alpha) == .Some(first)
+                assert runtime_desk(mut rig.r, .LayoutRedo, false).changed && desk_workspaces(rig.r.layout) == assigned
+                rig.r.keys.set_locked(true)
+                turns(mut rig, 3)?
+                let shown = rig.r.layout.outputs[1].active_workspace
+                std.sys.write_text("$dir/assigned.ok", "")?
+                serve(mut rig, "locked")?
+                assert rig.r.layout.outputs[1].active_workspace == shown && desk_workspaces(rig.r.layout) == assigned
+                onward(mut rig, "locked", "done")?
+            } }
+        }
+    } }
+}
+
+test "M16 a removed workspace hands its columns, fullscreen and floating windows to its neighbour, and a fixed one stays" {
+    let l = LayoutState.new()
+    let out = OutputId { raw: 1 }
+    l.add_output(out, MonitorInfo { name: "A", width: 1280, height: 800 }, .Horizontal)?
+    l.add_output(OutputId { raw: 2 }, MonitorInfo { name: "B", width: 1280, height: 800 }, .Vertical)?
+    for i in 1..=4u64 {
+        l.map_window(out, WinId { raw: i }, .Proportion { ratio: 0.5 })?
+        if i == 2 { l.focus_workspace_delta(1)? }
+    }
+    l.toggle_fullscreen(WinId { raw: 4 })?
+    let (one, two, trailing) = (l.outputs[0].workspaces[0].id, l.outputs[0].workspaces[1].id, l.outputs[0].workspaces[2].id)
+    assert desk_workspaces(l).rows.filter({ w => w.can_remove }).len() == 2
+    let d = DeskSnapshot { layout: l.clone(), floats: FloatingLayerState.new(), focus: .None }
+    d.floats.add_floating(d.layout, FloatingWindow { win_id: WinId { raw: 9 }, output_id: out, workspace_id: .Some(two), rect: PixelRect { x: 0, y: 0, w: 10, h: 10 } })?
+    ask_workspace(mut d, .Remove { workspace: two.raw })?
+    assert d.floats.windows[0].workspace_id == .Some(one)
+    assert [w.id for w in d.layout.outputs[0].workspaces] == [one, trailing] && d.layout.outputs[0].active_workspace == 0
+    assert [c.windows[0].win_id.raw for c in d.layout.outputs[0].workspaces[0].columns] == [1, 2, 3, 4]
+    // It leaves fullscreen where it is now.
+    d.layout.toggle_fullscreen(WinId { raw: 4 })?
+    assert find_window(d.layout, WinId { raw: 4 }) is .Some(p) && d.layout.outputs[p.output].workspaces[p.workspace].id == one
+    // The only one with windows has no heir, and the empty one at the end is no one's to remove or to move.
+    for id in [one, trailing] {
+        let before = d.layout.clone()
+        d.layout.remove_workspace(id)?
+        if id == trailing { d.layout.assign_workspace(id, OutputId { raw: 2 })? }
+        assert d.layout == before
+    }
+    assert (try d.layout.activate_workspace(two)) is .Err(.UnknownWorkspace { .. })
+    // Another strip direction, and back again with nothing lost.
+    d.layout.assign_workspace(one, OutputId { raw: 2 })?
+    assert workspace_index(d.layout.outputs[1], one) == .Some(0) && d.layout.focused_output == .Some(OutputId { raw: 2 })
+    d.layout.assign_workspace(one, out)?
+    assert workspace_index(d.layout.outputs[0], one) == .Some(0) && d.layout.outputs[1].workspaces.len() == 1
+    l.ensure_static_workspaces(out, 3)?
+    assert desk_workspaces(l).rows.filter({ w => w.can_remove }).is_empty()
+}
+
+@timeout(secs: 90)
+test "M16 live wlr and ext foreign-toplevel taskbars follow a window across monitors and activate, minimize, maximize, fill and close it" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Input.Scripted } {
+            provide { Display.KmsTest(true), KmsIo.Desk } { provide { SeatDriver(kms_test_node()) } {
+
+                let rig = open_rig(handle, dir, "[[output]]\nname='HDMI-A-2'\nscale_x120=240\n", true)?
+                defer close_rig(move rig)
+                let (first, second) = (rig.r.layout.outputs[0].id, rig.r.layout.outputs[1].id)
+                let peer = desk_client(dir, """
+                    screens(90,91)
+                    bind('wl_compositor',70,6)
+                    bind('xdg_wm_base',6)
+                    open_window('alpha',10,compositor=70)
+                    until(lambda: seen(10,0)==[words(90)],'entered the first')
+                    assert ints(latest(10,2))==[1]
+                    stage('alpha')
+                    until(lambda: seen(10,0)==[words(90),words(91)] and seen(10,1)==[words(90)],'crossed')
+                    assert ints(latest(10,2))==[2], 'draws at the scale of the second'
+                    stage('crossed',30)
+                    until(lambda: seen(12,1),'asked to close')
+                    """)?
+                rig.r.children.push_linear(move peer)
+                serve(mut rig, "alpha")?
+                rig.add_client("beta", "0xffd32535")?
+                let (a, b) = (app_window(rig.r, "alpha").id, app_window(rig.r, "beta").id)
+                let bar = desk_client(dir, """
+                    screens(90,91)
+                    bind('wl_seat',39,5)
+                    bind('zwlr_foreign_toplevel_manager_v1',100,3)
+                    bind('ext_foreign_toplevel_list_v1',101)
+                    sync()
+                    def named(app, op): return next(w for w,e,b in log if w>=0xff000000 and e==op and len(b)>4 and string(b)==app)
+                    alpha,beta=named('alpha',1),named('beta',1)
+                    listed=named('alpha',3)
+                    assert len(seen(100,0))==2 and len(seen(101,0))==2 and latest(listed,4)
+                    def state(h): return sorted(ints(latest(h,4)[4:]))
+                    MAX,MIN,ACTIVE,FULL=range(4)
+                    assert seen(alpha,2)==[words(90)] and seen(beta,2)==[words(90)]
+                    assert state(alpha)==[] and state(beta)==[ACTIVE]
+                    stage('bar')
+                    until(lambda: seen(alpha,2)==[words(90),words(91)] and seen(alpha,3)==[words(90)],'moved')
+                    assert seen(beta,3)==[]
+                    stage('moved')
+                    send(alpha,4,39)
+                    until(lambda: state(alpha)==[ACTIVE] and state(beta)==[],'activated')
+                    stage('active')
+                    send(beta,2)
+                    until(lambda: state(beta)==[MIN],'minimized')
+                    assert state(alpha)==[ACTIVE]
+                    stage('minimized')
+                    send(beta,3)
+                    until(lambda: state(beta)==[],'back')
+                    send(alpha,0)
+                    until(lambda: state(alpha)==[MAX,ACTIVE],'maximized')
+                    stage('maximized')
+                    send(alpha,1)
+                    until(lambda: state(alpha)==[ACTIVE],'as wide as before')
+                    send(beta,8,91)
+                    until(lambda: FULL in state(beta) and words(91) in seen(beta,2),'fills the other screen')
+                    stage('full')
+                    send(beta,9)
+                    until(lambda: FULL not in state(beta),'left it')
+                    stage('floating')
+                    send(beta,2)
+                    until(lambda: MIN in state(beta),'a floating one hides too')
+                    stage('hidden')
+                    send(beta,4,39)
+                    until(lambda: state(beta)==[ACTIVE],'and returns with the focus')
+                    stage('shown')
+                    send(alpha,2)
+                    send(alpha,5)
+                    stage('behind')
+                    assert MIN not in state(alpha) and not seen(alpha,6)
+                    send(alpha,5)
+                    until(lambda: seen(alpha,6) and seen(listed,0),'closed in both lists')
+                    stage('closed')
+                    """)?
+                defer std.sys.IoChild.abort(move bar)
+                serve(mut rig, "bar")?
+                assert target_out(mut rig.r, a, second) && human_output(rig.r, a) == .Some(second)
+                onward(mut rig, "alpha", "crossed")?
+                onward(mut rig, "bar", "moved")?
+                onward(mut rig, "moved", "active")?
+                assert rig.r.focus == .Some(a) && rig.r.layout.focused_output == .Some(second)
+                onward(mut rig, "active", "minimized")?
+                assert is_minimized(rig.r.layout, rig.r.floats, b) && !is_minimized(rig.r.layout, rig.r.floats, a) && rig.r.focus == .Some(a)
+                onward(mut rig, "minimized", "maximized")?
+                let wide = app_window(rig.r, "alpha").rect
+                assert rig.r.layout.is_maximized(a) && wide.w > 1800 && !is_minimized(rig.r.layout, rig.r.floats, b)
+                onward(mut rig, "maximized", "full")?
+                // The Human goes on in alpha, and beta fills a place of its own beside it.
+                let full = app_window(rig.r, "beta").rect
+                assert human_output(rig.r, b) == .Some(second) && full.w == 1920 && full.h == 1080 && rig.r.focus == .Some(a)
+                onward(mut rig, "full", "floating")?
+                assert !rig.r.layout.is_maximized(a) && app_window(rig.r, "alpha").rect.w < 1000
+                rehome_desktop(mut rig.r, .Some(b))?
+                assert runtime_desk(mut rig.r, .ToggleFloating, false).changed
+                let place = float_of(rig.r, b)
+                onward(mut rig, "floating", "hidden")?
+                assert float_of(rig.r, b).is_none() && is_minimized(rig.r.layout, rig.r.floats, b)
+                onward(mut rig, "hidden", "shown")?
+                assert rig.r.focus == .Some(b) && rig.r.floats.scratchpads.is_empty()
+                assert float_of(rig.r, b) is .Some(now) && place is .Some(was) && now.rect == was.rect
+                // The lock stands between a taskbar and the desk.
+                rig.r.keys.set_locked(true)
+                onward(mut rig, "shown", "behind")?
+                turns(mut rig, 4)?
+                assert !is_minimized(rig.r.layout, rig.r.floats, a)
+                rig.r.keys.set_locked(false)
+                std.sys.write_text("$dir/crossed.ok", "")?
+                onward(mut rig, "behind", "closed")?
+                assert !(rig.r.windows.any { w => w.id == a }) && rig.r.windows.any({ w => w.id == b })
+                assert first != second
+            } }
+        }
+    } }
+}
+
+/// Moves the column of a window to an output, as the key does, wherever the focus is.
+priv fn target_out(mut r: BleedRuntime, id: WinId, output: OutputId) -> bool needs { bwl.SocketIo } {
+    (try r.layout.move_column_to_output(id, output)).is_ok() && (try reflow(mut r)).is_ok()
+}
+
+/// Reads the heads of an output manager. Its script has the object numbers of the requests.
+priv const HEADS: str = """
+    bind('zwlr_output_manager_v1',100,4)
+    sync()
+    def heads(): return {string(latest(num(b),0)): num(b) for b in seen(100,0) if not seen(num(b),9)}
+    def modes(h): return {tuple(ints(latest(num(b),0))+ints(latest(num(b),1))): num(b) for b in seen(h,3) if not seen(num(b),3)}
+    def mode(h): return next(m for m,obj in modes(h).items() if words(obj)==latest(h,5))
+    def at(h): return ints(latest(h,6))
+    def scale(h): return ints(latest(h,8))[0]/256
+    def on(h): return ints(latest(h,4))==[1]
+    ids=iter(range(200,900))
+    def request(apply, *changes):
+        cfg=next(ids)
+        send(100,0,cfg,latest(100,1))
+        for head,change in changes:
+            if change is None: send(cfg,1,head); continue
+            part=next(ids)
+            send(cfg,0,part,head)
+            for op,*args in change: send(part,op,*args)
+        send(cfg,2 if apply else 3)
+        until(lambda: any(seen(cfg,k) for k in (0,1,2)),'answered')
+        return ['yes','no','stale'][next(k for k in (0,1,2) if seen(cfg,k))]
+    MODE,CUSTOM,PLACE,TURN,SCALE,SYNC=range(6)
+    """
+
+@timeout(secs: 90)
+test "M16 live zwlr-output-management-v1 tests without a trace, rolls back whole and applies mode and scale to a headless output" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Input.Scripted } {
+            provide { Display.KmsTest(true), KmsIo.Scripted } { provide { VirtualDriver } {
+                let rig = open_rig(handle, dir, "", false)?
+                defer close_rig(move rig)
+                rig.add_client("alpha", "0xffd32535")?
+                let script = HEADS.clone()
+                script.push("\n")
+                script.push("""
+                    screens(90)
+                    head=heads()['BLEED-1']
+                    assert mode(head)==(1280,800,60000) and at(head)==[0,0] and scale(head)==1 and on(head)
+                    sync()
+                    told=len(log)
+                    wanted=[(CUSTOM,1600,900,0),(SCALE,384)]
+                    assert request(False,(head,wanted))=='yes'
+                    assert request(False,(head,None))=='yes'
+                    stage('tested')
+                    for bad in ([(CUSTOM,1600,900,0),(TURN,1)],[(CUSTOM,1600,900,144000)],[(CUSTOM,70000,900,0)],[(CUSTOM,1600,900,0),(PLACE,50,0)],[(SCALE,384),(SYNC,1)]):
+                        assert request(True,(head,bad))=='no', bad
+                    sync()
+                    assert not [x for x in log[told:] if x[0] in (head,100,90)], log[told:]
+                    stage('refused')
+                    assert request(True,(head,wanted))=='yes'
+                    # The heads are told before the answer.
+                    order=[(w,e) for w,e,b in log]
+                    assert mode(head)==(1600,900,60000) and scale(head)==1.5
+                    assert ints(latest(90,1))[1:3]==[1600,900]
+                    stage('applied')
+                    until(lambda: request(True,(head,[(SCALE,256)]))=='no','locked')
+                    stage('locked')
+                    assert request(True,(head,None))=='yes' and not on(head)
+                    stage('off')
+                    assert request(True,(head,[]))=='yes' and on(head)
+                    assert mode(head)==(1600,900,60000) and scale(head)==1.5
+                    stage('on')
+                    """)
+                let settings = desk_client(dir, script)?
+                defer std.sys.IoChild.abort(move settings)
+                turns(mut rig, 2)?
+                let layout = rig.r.layout.clone()
+                let outputs = rig.r.c.world_outputs(HUMAN)
+                serve(mut rig, "tested")?
+                assert rig.r.layout == layout && rig.r.c.world_outputs(HUMAN) == outputs
+                onward(mut rig, "tested", "refused")?
+                assert rig.r.layout == layout && rig.r.c.world_outputs(HUMAN) == outputs
+                onward(mut rig, "refused", "applied")?
+                let o: view OutputState = rig.r.layout.outputs[0]
+                assert o.width == 1600 && o.height == 900 && o.scale_x120 == 180 && app_window(rig.r, "alpha").rect.h > 850
+                rig.r.keys.set_locked(true)
+                onward(mut rig, "applied", "locked")?
+                assert rig.r.layout.outputs[0].scale_x120 == 180
+                rig.r.keys.set_locked(false)
+                onward(mut rig, "locked", "off")?
+                assert !rig.r.layout.outputs[0].connected && rig.r.windows.len() == 1
+                onward(mut rig, "off", "on")?
+                assert rig.r.layout.outputs[0].connected && human_output(rig.r, app_window(rig.r, "alpha").id) == .Some(DESKTOP)
+            } }
+        }
+    } }
+}
+
+@timeout(secs: 90)
+test "M16 live KMS output manager asks the kernel with TEST_ONLY, keeps everything on a refusal, and undoes a mode that only fails for real" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Input.Scripted } {
+            check_kms_outputs(handle, dir, std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64))?
+        }
+    } }
+}
+
+priv fn check_kms_outputs(handle: RendererHandle, dir: str, tests: std.sync.Atomic<u64>, commits: std.sync.Atomic<u64>)
+    needs { CgroupFreezer, DesktopServices, Session, Input, Renderer, BleedVk, BleedHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend, std.sys.Random,
+        std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process }
+    fails { ConfigError, RendererError, std.sys.IoError, std.Malformed, bwl.CompositorError, bwl.ClientError, LayoutError, SessionError, InputError, DisplayError } {
+    provide { Display.Desk(tests, commits), KmsIo.Desk } { provide { SeatDriver(kms_test_node()) } {
+
+        let rig = open_rig(handle, dir, "", true)?
+        defer close_rig(move rig)
+        rig.add_client("alpha", "0xffd32535")?
+        turns(mut rig, 4)?
+        let script = HEADS.clone()
+        script.push("\n")
+        script.push("""
+            screens(90,91)
+            dp,tv=heads()['DP-4'],heads()['HDMI-A-2']
+            assert sorted(modes(dp))==[(1280,720,60000),(1920,1080,50000),(2560,1440,120000),(3840,2160,60000)]
+            assert mode(dp)==(3840,2160,60000) and at(tv)==[3840,0] and on(dp) and on(tv)
+            sync()
+            told=len(log)
+            pick=lambda w,h,r: (MODE,modes(dp)[(w,h,r)])
+            quad=[pick(2560,1440,120000)]
+            stage('ready')
+            assert request(False,(dp,quad),(tv,[]))=='yes'
+            stage('tested')
+            assert request(True,(dp,[pick(1920,1080,50000)]),(tv,[(SCALE,512)]))=='no'
+            assert request(False,(dp,[pick(1920,1080,50000)]),(tv,[]))=='no'
+            assert request(True,(dp,[(CUSTOM,1111,777,0)]),(tv,[]))=='no'
+            assert request(True,(dp,quad+[(SYNC,1)]),(tv,[]))=='no'
+            assert request(True,(dp,quad),(tv,[(PLACE,0,1440)]))=='no'
+            sync()
+            assert not [x for x in log[told:] if x[0] in (dp,tv,100,90,91)], log[told:]
+            stage('refused')
+            # The right one to the left, in one go with the mode. A mode names itself, a repeated place is no wish.
+            assert request(True,(dp,quad+[(PLACE,1920,0)]),(tv,[(PLACE,0,0)]))=='yes'
+            assert mode(dp)==(2560,1440,120000) and at(dp)==[1920,0] and at(tv)==[0,0]
+            stage('applied')
+            assert request(True,(dp,[(PLACE,1920,0)]),(tv,[(PLACE,0,0),(SCALE,512)]))=='yes'
+            assert at(dp)==[960,0] and scale(tv)==2
+            stage('scaled')
+            assert request(True,(dp,[pick(1280,720,60000)]),(tv,[]))=='yes'
+            until(lambda: mode(dp)==(2560,1440,120000),'back to what worked')
+            stage('undone')
+            gone=[b for b in seen(2,1)]
+            assert request(True,(dp,None),(tv,[]))=='yes'
+            assert not on(dp) and on(tv) and len(seen(2,1))==len(gone)+1
+            stage('off')
+            assert request(True,(dp,[]),(tv,[]))=='yes' and on(dp) and mode(dp)==(2560,1440,120000)
+            stage('on')
+            """)
+        let settings = desk_client(dir, script)?
+        defer std.sys.IoChild.abort(move settings)
+        serve(mut rig, "ready")?
+        turns(mut rig, 3)?
+        let layout = rig.r.layout.clone()
+        let outputs = rig.r.c.world_outputs(HUMAN)
+        let mode = rig.k.heads[0].mode
+        assert tests.load(.Acquire) == 0
+        onward(mut rig, "ready", "tested")?
+        assert tests.load(.Acquire) == 1
+        assert rig.r.layout == layout && rig.k.heads[0].mode == mode && !rig.k.heads[0].modeset && rig.r.config.outputs.is_empty()
+        onward(mut rig, "tested", "refused")?
+        assert tests.load(.Acquire) == 3
+        assert rig.r.layout == layout && rig.r.c.world_outputs(HUMAN) == outputs && rig.k.heads[0].mode == mode && !rig.k.heads[0].modeset && rig.r.config.outputs.is_empty()
+        onward(mut rig, "refused", "applied")?
+        turns(mut rig, 4)?
+        assert [o.name.clone() for o in rig.r.layout.outputs] == ["HDMI-A-2", "DP-4"] && rig.k.undo.is_none()
+        let .Some(h) = rig.k.heads.find({ h => h.connector.name == "DP-4" }) else { assert false; return }
+        assert h.mode.width == 2560 && h.mode.refresh_mhz == 120_000 && !h.modeset && h.front != 0 && output_origin(rig.r.layout, h.id) == 1920
+        // Undo of the desk is no undo of the monitors.
+        assert runtime_desk(mut rig.r, .MaximizeColumn, false).changed && runtime_desk(mut rig.r, .LayoutUndo, false).changed
+        assert rig.r.layout.outputs[0].name == "HDMI-A-2"
+        onward(mut rig, "applied", "scaled")?
+        onward(mut rig, "scaled", "undone")?
+        turns(mut rig, 4)?
+        assert rig.k.undo.is_none() && !(rig.k.heads.any { h => h.modeset || h.mode.width == 1280 }) && commits.load(.Acquire) > 0
+        assert output_config(rig.r.config.outputs, "DP-4").width == .Some(2560)
+        onward(mut rig, "undone", "off")?
+        let alpha = app_window(rig.r, "alpha").id
+        assert human_output(rig.r, alpha) is .Some(id) && output_name(rig.r.layout, id) == .Some("HDMI-A-2")
+        // Away to another VT and back: what was off stays off.
+        rig.k.seat.events = [.Disable, .Enable]
+        rig.k.suspended = false
+        let _ = DisplayDriver.prepare(mut rig.k, mut rig.r)?
+        assert rig.k.heads.any({ h => h.connector.name == "DP-4" && h.sleeping }) && !(rig.r.layout.outputs.any { o => o.name == "DP-4" && o.connected })
+        onward(mut rig, "off", "on")?
+        assert !(rig.k.heads.any { h => h.sleeping }) && rig.k.off.is_empty()
+        assert human_output(rig.r, alpha) is .Some(id) && output_name(rig.r.layout, id) == .Some("DP-4")
+    } }
+}
+
+@timeout(secs: 90)
+test "M16 live zwlr-output-power-management-v1 turns a monitor off and on without taking it from its clients, also past the unplug grace" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Input.Scripted } {
+            check_kms_power(handle, dir, std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64))?
+        }
+    } }
+}
+
+priv fn check_kms_power(handle: RendererHandle, dir: str, tests: std.sync.Atomic<u64>, commits: std.sync.Atomic<u64>)
+    needs { CgroupFreezer, DesktopServices, Session, Input, Renderer, BleedVk, BleedHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend, std.sys.Random,
+        std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process }
+    fails { ConfigError, RendererError, std.sys.IoError, std.Malformed, bwl.CompositorError, bwl.ClientError, LayoutError, SessionError, InputError, DisplayError } {
+    provide { Display.Desk(tests, commits), KmsIo.Desk } { provide { SeatDriver(kms_test_node()) } {
+
+        let rig = open_rig(handle, dir, "", true)?
+        defer close_rig(move rig)
+        rig.add_client("alpha", "0xffd32535")?
+        turns(mut rig, 3)?
+        let power = desk_client(dir, """
+            screens(90,91)
+            bind('zwlr_output_power_manager_v1',100)
+            send(100,0,101,90)
+            send(100,0,102,91)
+            sync()
+            assert seen(101,0)==[words(1)] and seen(102,0)==[words(1)]
+            send(101,0,0)
+            until(lambda: seen(101,0)==[words(1),words(0)],'off')
+            stage('off')
+            sync()
+            assert not seen(101,1) and not seen(2,1) and seen(102,0)==[words(1)]
+            send(101,0,1)
+            until(lambda: seen(101,0)[2:]==[words(1)],'on')
+            stage('on')
+            until(lambda: seen(102,0)==[words(1),words(0)],'the control socket does the same')
+            stage('rpc')
+            send(101,0,0)
+            stage('locked')
+            sync()
+            assert len(seen(101,0))==3
+            stage('done')
+            """)?
+        defer std.sys.IoChild.abort(move power)
+        serve(mut rig, "off")?
+        let side = rig.k.heads[1].id.raw
+        assert rig.k.heads[0].sleeping && !rig.k.heads[1].sleeping
+        let before = commits.load(.Acquire)
+        let due = rig.k.heads[0].clock.next_ns
+        for _ in 0..4 { rig.r.dirty = true; desk_turn(mut rig)? }
+        assert rig.k.heads[0].clock.next_ns == due
+        // Longer than the grace that a monitor gets which was pulled out.
+        let _ = kms_hotplug(mut rig.r.layout, mut rig.r.floats, rig.r.now / 1_000_000 + 60_000)
+        assert rig.r.layout.outputs[0].connected && human_output(rig.r, app_window(rig.r, "alpha").id) == .Some(rig.k.heads[0].id)
+        onward(mut rig, "off", "on")?
+        turns(mut rig, 3)?
+        assert !rig.k.heads[0].sleeping && !rig.k.heads[0].modeset && commits.load(.Acquire) > before
+        assert kms_wire_request(mut rig, "dpms", "{\"output_id\":$side,\"on\":false}")?.contains("null")
+        onward(mut rig, "on", "rpc")?
+        rig.r.keys.set_locked(true)
+        onward(mut rig, "rpc", "locked")?
+        turns(mut rig, 3)?
+        assert !rig.k.heads[0].sleeping
+        onward(mut rig, "locked", "done")?
+    } }
+}
+
+@timeout(secs: 90)
+test "M16 live zwlr-data-control-v1 clipboard managers read and set the clipboard of their own World alone" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Input.Scripted } {
+            provide { Display.KmsTest(true), KmsIo.Scripted } { provide { VirtualDriver } {
+                let rig = open_rig(handle, dir, "[agents]\nenabled = true\nworlds = ['a']\n", false)?
+                defer close_rig(move rig)
+                let agent = bwl.WorldId { raw: 2 }
+                rig.r.c.set_world_clipboard(HUMAN, "text/plain", std.bytes.of_str("for the human"))
+                rig.r.c.set_world_clipboard(agent, "text/plain", std.bytes.of_str("for the agent"))
+                let manager = """
+                    bind('wl_seat',39,5)
+                    bind('zwlr_data_control_manager_v1',70,2)
+                    send(70,1,71,39)
+                    sync()
+                    def paste():
+                        offer=num(latest(71,1))
+                        assert 'text/plain' in [string(b) for b in seen(offer,0)]
+                        r,w=os.pipe()
+                        send(offer,0,text('text/plain'),fd=w)
+                        os.close(w)
+                        sync()
+                        return os.read(r,4096).decode()
+                    def copy(value, obj):
+                        send(70,0,obj)
+                        send(obj,0,text('text/plain'))
+                        send(71,0,obj)
+                        sync()
+                    def serve_copy(value, obj):
+                        expect(obj,0)
+                        fd=rights.pop()
+                        os.write(fd,value.encode())
+                        os.close(fd)
+                    """
+                let human_script = manager.clone()
+                human_script.push("\n")
+                human_script.push("""
+                    assert paste()=='for the human'
+                    stage('read')
+                    copy('from the manager',72)
+                    stage('copied')
+                    serve_copy('from the manager',72)
+                    stage('served')
+                    sync()
+                    assert not seen(72,1), 'another World took the selection'
+                    stage('kept')
+                    """)
+                let human = desk_client(dir, human_script)?
+                defer std.sys.IoChild.abort(move human)
+                let agent_script = manager.clone()
+                agent_script.push("\n")
+                agent_script.push("""
+                    assert paste()=='for the agent'
+                    count=len(seen(71,1))
+                    stage('agent-read')
+                    sync()
+                    assert len(seen(71,1))==count and paste()=='for the agent'
+                    copy('agent only',72)
+                    stage('agent-copied')
+                    serve_copy('agent only',72)
+                    stage('agent-served')
+                    """)
+                let other = desk_client(dir, agent_script, "a")?
+                defer std.sys.IoChild.abort(move other)
+                serve(mut rig, "read")?
+                serve(mut rig, "agent-read")?
+                onward(mut rig, "read", "copied")?
+                std.sys.write_text("$dir/copied.ok", "")?
+                let .Some(text) = rig.r.c.read_world_clipboard(mut rig.poller, HUMAN, "text/plain", 3000)? else { assert false; return }
+                assert text.to_str()? == "from the manager"
+                serve(mut rig, "served")?
+                onward(mut rig, "agent-read", "agent-copied")?
+                std.sys.write_text("$dir/agent-copied.ok", "")?
+                let .Some(own) = rig.r.c.read_world_clipboard(mut rig.poller, agent, "text/plain", 3000)? else { assert false; return }
+                assert own.to_str()? == "agent only"
+                serve(mut rig, "agent-served")?
+                onward(mut rig, "served", "kept")?
+            } }
+        }
+    } }
+}
+
+@timeout(secs: 90)
+test "M16 live xdg-dialog-v1 and zxdg-foreign-v2 dialogs float over the middle of their parent, across clients, and stand before it while modal" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Input.Scripted } {
+            provide { Display.KmsTest(true), KmsIo.Scripted } { provide { VirtualDriver } {
+                let rig = open_rig(handle, dir, "", false)?
+                defer close_rig(move rig)
+                let app = desk_client(dir, """
+                    bind('xdg_wm_base',6)
+                    bind('zxdg_exporter_v2',50)
+                    open_window('parent',10)
+                    send(50,1,51,10)
+                    (root/'handle').write_bytes(expect(51,0))
+                    stage('exported',60)
+                    open_window('own',30,240,160,setup=lambda top: send(top,1,12))
+                    stage('own',60)
+                    """)?
+                defer std.sys.IoChild.abort(move app)
+                serve(mut rig, "exported")?
+                let parent = app_window(rig.r, "parent").id
+                let portal = desk_client(dir, """
+                    bind('xdg_wm_base',6)
+                    bind('zxdg_importer_v2',60)
+                    bind('xdg_wm_dialog_v1',62)
+                    send(60,1,61,(root/'handle').read_bytes())
+                    open_window('chooser',10,300,200)
+                    stage('tiled')
+                    send(61,1,10)
+                    sync()
+                    stage('attached')
+                    send(62,1,63,12)
+                    send(63,1)
+                    sync()
+                    stage('modal')
+                    send(63,2)
+                    sync()
+                    stage('modeless')
+                    send(61,0)
+                    sync()
+                    stage('free')
+                    def modal(top):
+                        send(62,1,64,top)
+                        send(64,1)
+                    open_window('alert',40,320,120,setup=modal)
+                    stage('alert')
+                    """)?
+                defer std.sys.IoChild.abort(move portal)
+                serve(mut rig, "tiled")?
+                let chooser = app_window(rig.r, "chooser").id
+                assert float_of(rig.r, chooser).is_none() && rig.r.focus == .Some(chooser)
+                onward(mut rig, "tiled", "attached")?
+                turns(mut rig, 2)?
+                let .Some(f) = float_of(rig.r, chooser) else { assert false; return }
+                assert f.parent_win == .Some(parent) && f.rect.w == 300 && f.rect.h == 200 && rig.r.focus == .Some(chooser)
+                // Attaching took its column away, so the parent may have moved after. It is over the middle once centred anew.
+                assert over_middle(f.rect, app_window(rig.r, "parent").rect)
+                // It is no hindrance yet.
+                rehome_desktop(mut rig.r, .Some(parent))?
+                assert rig.r.focus == .Some(parent)
+                onward(mut rig, "attached", "modal")?
+                turns(mut rig, 2)?
+                assert rig.r.focus == .Some(chooser)
+                rehome_desktop(mut rig.r, .Some(parent))?
+                assert rig.r.focus == .Some(chooser)
+                onward(mut rig, "modal", "modeless")?
+                turns(mut rig, 2)?
+                rehome_desktop(mut rig.r, .Some(parent))?
+                assert rig.r.focus == .Some(parent)
+                onward(mut rig, "modeless", "free")?
+                turns(mut rig, 2)?
+                assert float_of(rig.r, chooser) is .Some(now) && now.parent_win.is_none()
+                onward(mut rig, "free", "alert")?
+                turns(mut rig, 2)?
+                let alert = app_window(rig.r, "alert").id
+                assert float_of(rig.r, alert) is .Some(own) && own.rect == (PixelRect { x: 480, y: 340, w: 320, h: 120 }) && rig.r.focus == .Some(alert)
+                onward(mut rig, "exported", "own")?
+                turns(mut rig, 2)?
+                let child = app_window(rig.r, "own").id
+                let .Some(own) = float_of(rig.r, child) else { assert false; return }
+                assert own.parent_win == .Some(parent) && own.rect.w == 240 && own.rect.h == 160 && over_middle(own.rect, app_window(rig.r, "parent").rect)
+                // Where the Human is not, a dialog waits with its parent.
+                let ws = output_workspace(rig.r.layout, DESKTOP)
+                assert own.workspace_id == .Some(ws)
+            } }
+        }
+    } }
+}
+
+@timeout(secs: 90)
+test "M16 live KMS touchpad gestures go to the client that listens for them, and otherwise to bleed's binds" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Input.Scripted } {
+            provide { Display.KmsTest(true), KmsIo.Desk } { provide { SeatDriver(kms_test_node()) } {
+
+                let rig = open_rig(handle, dir, "[[gesture]]\nkind='swipe3'\ndirection='left'\naction='workspace-next'\n[[gesture]]\nkind='pinch4'\naction='toggle-floating'\n", true)?
+                defer close_rig(move rig)
+                let deaf = desk_client(dir, "bind('wl_seat',39,5)\nsend(39,0,33)\nbind('xdg_wm_base',6)\nopen_window('deaf',10,632,784)\nstage('deaf',60)\n")?
+                defer std.sys.IoChild.abort(move deaf)
+                serve(mut rig, "deaf")?
+                let keen = desk_client(dir, """
+                    bind('wl_seat',39,5)
+                    send(39,0,33)
+                    bind('xdg_wm_base',6)
+                    bind('zwp_pointer_gestures_v1',65,3)
+                    send(65,0,66,33)
+                    send(65,1,67,33)
+                    send(65,3,68,33)
+                    open_window('keen',10,632,784)
+                    stage('keen',60)
+                    sync()
+                    assert [ints(b)[2:] for b in seen(66,0)]==[[10,3]] and [e for w,e,b in log if w==66]==[0,1,1,2]
+                    assert [ints(b)[1:] for b in seen(66,1)]==[[(-40*256)&0xffffffff,256]]*2
+                    assert ints(seen(66,2)[0])[2]==0
+                    assert [e for w,e,b in log if w==67]==[0,1,2] and ints(seen(67,1)[0])[3:]==[128,10*256]
+                    assert [e for w,e,b in log if w==68]==[0,1]
+                    stage('swiped',60)
+                    sync()
+                    assert [ints(b)[2] for b in seen(66,2)]==[0,1], 'the pad went away'
+                    stage('cut',60)
+                    """)?
+                defer std.sys.IoChild.abort(move keen)
+                serve(mut rig, "keen")?
+                turns(mut rig, 5)?
+                let device = InputDeviceId { raw: 7 }
+                let update: InputEvent = .GestureUpdate { device, time_us: 0, dx: -40.0, dy: 1.0, scale: 1.0, rotation: 0.0 }
+                let swipe: Vec<InputEvent> = [.GestureBegin { device, time_us: 0, kind: .Swipe3 }, update, update, .GestureEnd { device, time_us: 0, cancelled: false }]
+                let pinch: Vec<InputEvent> = [.GestureBegin { device, time_us: 0, kind: .Pinch4 }, .GestureUpdate { device, time_us: 0, dx: 0.0, dy: 0.0, scale: 0.5, rotation: 10.0 },
+                    .GestureEnd { device, time_us: 0, cancelled: false }]
+                let (a, b) = (app_window(rig.r, "deaf").id, app_window(rig.r, "keen").id)
+                aim_at(mut rig, b)?
+                rig.k.input.events = swipe.clone()
+                kms_input_batch(mut rig.k, mut rig.r)?
+                rig.k.input.events = pinch.clone()
+                kms_input_batch(mut rig.k, mut rig.r)?
+                assert client_gesture(mut rig.r, .HoldBegin { fingers: 2 }) && client_gesture(mut rig.r, .HoldEnd { cancelled: false })
+                assert rig.r.layout.outputs[0].active_workspace == 0 && float_of(rig.r, b).is_none() && float_of(rig.r, a).is_none() && rig.r.gesture.is_none()
+                onward(mut rig, "keen", "swiped")?
+                // The touchpad is pulled out in the middle.
+                rig.k.input.events = [swipe[0], update, .DeviceRemoved { device }]
+                kms_input_batch(mut rig.k, mut rig.r)?
+                assert rig.k.gesture.is_none() && rig.r.gesture.is_none()
+                onward(mut rig, "swiped", "cut")?
+                // The window that asked for nothing leaves them to bleed.
+                aim_at(mut rig, a)?
+                assert !client_gesture(mut rig.r, .HoldBegin { fingers: 2 })
+                rehome_desktop(mut rig.r, .Some(a))?
+                rig.k.input.events = pinch.clone()
+                kms_input_batch(mut rig.k, mut rig.r)?
+                assert float_of(rig.r, a).is_some()
+                turns(mut rig, 3)?
+                aim_at(mut rig, a)?
+                rig.k.input.events = swipe.clone()
+                kms_input_batch(mut rig.k, mut rig.r)?
+                assert rig.r.layout.outputs[0].active_workspace == 1
+            } }
+        }
+    } }
+}
+
+/// Moves the mouse to the middle of a window.
+priv fn aim_at(mut rig: LoopRig, id: WinId) needs { Session, Input, BleedHw, bwl.SocketIo, bwl.ScmSys, std.sys.Env, std.sys.Process } fails { SessionError } {
+    let to = middle(rig.r, id)
+    let origin = output_origin(rig.r.layout, human_output(rig.r, id) ?? DESKTOP).to_f64()
+    rig.k.input.events = [.PointerMotion { device: InputDeviceId { raw: 7 }, time_us: 0, dx: to.x + origin - rig.r.pointer.x, dy: to.y - rig.r.pointer.y }]
+    kms_input_batch(mut rig.k, mut rig.r)?
+    assert window_at(rig.r, rig.r.pointer) is .Some((under, _)) && under == id
+}
+
+@timeout(secs: 90)
+test "M16 live wp-security-context-v1 client gets a window and none of the privileged globals, which the desktop still has" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Input.Scripted } {
+            provide { Display.KmsTest(true), KmsIo.Scripted } { provide { VirtualDriver } {
+                let rig = open_rig(handle, dir, "", false)?
+                defer close_rig(move rig)
+                let engine = desk_client(dir, """
+                    guarded=['ext_workspace_manager_v1','zwlr_foreign_toplevel_manager_v1','ext_foreign_toplevel_list_v1','zwlr_output_manager_v1',
+                        'zwlr_output_power_manager_v1','zwlr_data_control_manager_v1','ext_data_control_manager_v1','zwlr_screencopy_manager_v1',
+                        'zwlr_layer_shell_v1','ext_session_lock_manager_v1','zwp_virtual_keyboard_manager_v1','wp_security_context_manager_v1']
+                    missing=[g for g in guarded if g not in globals_by_name]
+                    assert not missing, missing
+                    (root/'guarded').write_text(''.join('%s %d%s' % (g,globals_by_name[g],chr(10)) for g in guarded))
+                    bind('wp_security_context_manager_v1',50)
+                    box=socket.socket(socket.AF_UNIX)
+                    box.bind(str(root/'box'))
+                    box.listen(8)
+                    alive,close=os.pipe()
+                    body=words(51)
+                    sock.sendmsg([words(50,1|((len(body)+8)<<16)),body],[(socket.SOL_SOCKET,socket.SCM_RIGHTS,array.array('i',[box.fileno(),alive]))])
+                    send(51,1,text('org.example'))
+                    send(51,2,text('box.app'))
+                    send(51,4)
+                    sync()
+                    stage('box-ready',60)
+                    # What the box may not have, the desktop can still bind.
+                    for i,g in enumerate(guarded): bind(g,700+i)
+                    sync()
+                    stage('desktop',60)
+                    """)?
+                defer std.sys.IoChild.abort(move engine)
+                serve(mut rig, "box-ready")?
+                let boxed = desk_client(dir, """
+                    guarded=dict(line.split() for line in (root/'guarded').read_text().splitlines())
+                    assert not [g for g in guarded if g in globals_by_name], globals_by_name
+                    assert {'wl_seat','xdg_wm_base','wl_data_device_manager'} <= set(globals_by_name)
+                    bind('xdg_wm_base',6)
+                    open_window('boxed',10)
+                    stage('boxed')
+                    """, "box")?
+                defer std.sys.IoChild.abort(move boxed)
+                serve(mut rig, "boxed")?
+                let w = app_window(rig.r, "boxed")
+                assert w.world == 1 && rig.r.c.window_snapshot(surface_of(w.id)) is .Some(snap) && snap.sandbox_engine == .Some("org.example") && snap.sandbox_app_id == .Some("box.app")
+                // A name that it was not told of is an error, for each of them.
+                let burglar = desk_client(dir, """
+                    import subprocess
+                    guarded=dict(line.split() for line in (root/'guarded').read_text().splitlines())
+                    for interface,name in guarded.items():
+                        sock=socket.socket(socket.AF_UNIX)
+                        sock.settimeout(8)
+                        sock.connect(str(root/'box'))
+                        log.clear()
+                        send(1,1,2)
+                        send(2,0,int(name),text(interface),1,3)
+                        try:
+                            sync()
+                        except RuntimeError:
+                            continue
+                        assert False, interface
+                    (root/'refused').touch()
+                    time.sleep(60)
+                    """, "box")?
+                defer std.sys.IoChild.abort(move burglar)
+                serve(mut rig, "refused")?
+                onward(mut rig, "box-ready", "desktop")?
+                assert rig.r.windows.any({ w => w.info.app_id == "boxed" })
+            } }
+        }
+    } }
+}

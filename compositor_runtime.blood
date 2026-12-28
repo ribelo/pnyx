@@ -26,6 +26,14 @@ priv const HOST_TOKEN_LIMIT: u64 = 0x7600_0000_0000_1000
 priv const WHEEL_NOTCH: f64 = 15.0
 priv const HUMAN: bwl.WorldId = bwl.WorldId { raw: 1 }
 
+/// 0 where it has no content.
+@derive(Copy)
+priv struct WindowSize { priv w: u32 = 0, priv h: u32 = 0 }
+
+/// The workspaces of the Human as pagers have them.
+@derive(std.Eq)
+priv struct DeskPager { priv groups: Vec<bwl.WorkspaceGroup> = [], priv rows: Vec<bwl.Workspace> = [] }
+
 priv struct LiveWindow {
     priv handle: str = ""
     priv status: Option<str> = .None
@@ -66,6 +74,10 @@ priv struct LiveWindow {
     priv place: Option<HumanPlace> = .None
     /// Who had the Human's focus when it came from an Agent World.
     priv return_focus: Option<WinId> = .None
+    /// The size its client chose when it opened, for a dialog to float at.
+    priv natural: WindowSize = WindowSize {}
+    /// The output its client and the taskbars were last told it is on.
+    priv told_output: Option<OutputId> = .None
 }
 
 @derive(Copy)
@@ -199,6 +211,16 @@ pub linear struct BleedRuntime {
     priv hud: Vec<DesktopHudHit> = []
     priv hits: Vec<(WinId, PixelRect, OutputId)> = []
     priv casts: ScreencastState = ScreencastState {}
+    /// The desk may have other workspaces than `desk_told`, what the pagers know.
+    priv desk_moved: bool = true
+    priv desk_told: DeskPager = DeskPager {}
+    /// The outputs as display settings know them.
+    priv heads_told: Option<Vec<HeadKey>> = .None
+    /// Asked for by display settings and power managers, for the driver to answer.
+    priv output_asks: Vec<OutputAsk> = []
+    priv power_asks: Vec<(OutputId, bool)> = []
+    /// Whose client gets the rest of the touchpad gesture that is going on.
+    priv gesture: Option<bwl.SurfaceId> = .None
     priv dirty: bool = true
     priv blocked_hosts: Vec<OutputId> = []
     priv pending_hosts: Vec<OutputId> = []
@@ -325,7 +347,9 @@ priv fn sample_tile_rects(r: BleedRuntime, output: OutputId) -> Map<WinId, Pixel
 
 priv fn reflow(mut r: BleedRuntime, batch_ms: Option<u32> = .None) needs { bwl.SocketIo } fails { LayoutError } {
     r.dirty = true
+    r.desk_moved = true
     r.floats.sync_with_layout(r.layout)
+    sync_window_outputs(mut r)
     let next = ResizeTransaction { deadline: resize_deadline(r.now, batch_ms ?? 250, r.resize) }
     let staging = !r.keys.locked && (batch_ms.is_some() || !r.resize.members.is_empty())
     let focused = r.layout.focused_window()
@@ -371,12 +395,12 @@ priv fn reflow(mut r: BleedRuntime, batch_ms: Option<u32> = .None) needs { bwl.S
     sync_tile_springs(mut r)
     for w in r.windows {
         if w.world != 1 { continue }
-        let fullscreen = false
+        let states = bwl.WindowStates { activated: focused == .Some(w.id), maximized: r.layout.is_maximized(w.id), minimized: is_minimized(r.layout, r.floats, w.id) }
         if find_window(r.layout, w.id) is .Some(p) {
             let win: view TiledWindowState = r.layout.outputs[p.output].workspaces[p.workspace].columns[p.column].windows[p.slot]
-            fullscreen = win.fullscreen || win.tile.windowed_fullscreen
+            states.fullscreen = win.fullscreen || win.tile.windowed_fullscreen
         }
-        r.c.set_window_states(surface_of(w.id), bwl.WindowStates { activated: focused == .Some(w.id), fullscreen }) ?? ()
+        r.c.set_window_states(surface_of(w.id), states) ?? ()
     }
     let visit = desk_visit(r.layout, focused)
     note_visit(mut r.layout, r.visited, focused)
@@ -393,9 +417,12 @@ priv fn reflow(mut r: BleedRuntime, batch_ms: Option<u32> = .None) needs { bwl.S
     }
 }
 
-priv fn BleedRuntime.select_window(mut r: BleedRuntime, id: WinId) needs { bwl.SocketIo } fails { LayoutError } {
+/// Gives a window the focus, wherever it is, or the modal dialog that stands before it.
+priv fn BleedRuntime.select_window(mut r: BleedRuntime, wanted: WinId) needs { bwl.SocketIo } fails { LayoutError } {
+    let id = modal_before(r, wanted)
     if r.floats.windows.find({ w => w.win_id == id }) is .Some(f) {
         r.layout.focus_output(f.output_id)?
+        if f.workspace_id is .Some(ws) { r.layout.activate_workspace(ws)? }
         let ws = active_ws(r.layout)
         r.floats.focus_floating(r.layout, id, ws)?
         r.floats.set_focus_layer(r.layout, ws, .Floating)?
@@ -556,8 +583,18 @@ priv fn BleedRuntime.map_surface(mut r: BleedRuntime, surface: bwl.SurfaceId, cl
     let rule = rule_outcome(r.config.window_rules, info)
     let rect = PixelRect { x: 0, y: 0, w: 0, h: 0 }
     let before = r.focus
+    let snap = r.c.window_snapshot(surface)
+    let natural = if snap is .Some(s) { WindowSize { w: s.width, h: s.height } } else { WindowSize {} }
+    // A dialog behind the scenes does not take the Human there.
+    let aside = false
     if home == HUMAN {
-        if opens_floating(rule) {
+        let dialog: Option<DialogPlace> = if rule.open_floating == .Some(false) { .None } else { dialog_place(r, id) }
+        if dialog is .Some(place) {
+            r.floats.add_modal_dialog(r.layout, id, place.output, place.workspace, place.parent, place.rect, std.num.max(1, natural.w), std.num.max(1, natural.h))?
+            aside = active_ws(r.layout) != place.workspace
+        } else if snap is .Some(s) && s.modal && !opens_floating(rule) && rule.open_floating != .Some(false) {
+            r.floats.add_floating(r.layout, open_float(r.layout.outputs[oi], id, natural_rule(natural)))?
+        } else if opens_floating(rule) {
             r.floats.add_floating(r.layout, open_float(r.layout.outputs[oi], id, rule))?
         } else {
             let _ = r.layout.map_window_by(home_output(r.layout), id, rule, .Proportion { ratio: 0.5 })?
@@ -576,8 +613,8 @@ priv fn BleedRuntime.map_surface(mut r: BleedRuntime, surface: bwl.SurfaceId, cl
     let pins = lease_pinned_windows(r.leases)
     for ask in r.agents.queue.pending { if ask.request.win_id is .Some(pin) { pins.push(pin) } }
     let handle = allocate_handle(mut r.handles, id, pins)
-    let quiet = home == HUMAN && rule.open_focused == .Some(false) && before.is_some()
-    r.windows.push(LiveWindow { id, world: home.raw, rect, blocked: rule.blocked.clone(), tags: rule.tags.clone(), info, handle, client, damage_at: r.now,
+    let quiet = home == HUMAN && (aside || rule.open_focused == .Some(false)) && before.is_some()
+    r.windows.push(LiveWindow { id, natural, world: home.raw, rect, blocked: rule.blocked.clone(), tags: rule.tags.clone(), info, handle, client, damage_at: r.now,
         rule_float: rule.floating, rule_pin: rule.pinned, quiet, xkb_group: r.seat_mods.group })
     lifecycle_mark(mut r,home.raw,.Map,id)
     record_event(mut r, .WindowMapped { win_id: id.raw, world_id: home.raw, app_id: app_id.clone() })
@@ -708,20 +745,26 @@ priv fn set_overview(mut r: BleedRuntime, active: bool) {
 priv fn runtime_desk(mut r: BleedRuntime, action: BleedAction, dry_run: bool) -> DeskActionOutcome needs { bwl.SocketIo } {
     let desk = DeskSnapshot { layout: r.layout.clone(), floats: r.floats.clone(), focus: r.focus }
     let result = apply_desk_action(mut desk, mut r.undo, action, dry_run)
-    if !dry_run && result.changed {
-        r.layout = move desk.layout
-        r.floats = move desk.floats
-        r.visited = desk_visit(r.layout, desk.focus)
-        for w in r.windows {
-            if find_window(r.layout, w.id) is .Some(p) && r.layout.outputs[p.output].workspaces[p.workspace].columns[p.column].windows[p.slot].win_id == w.id {
-                r.layout.outputs[p.output].workspaces[p.workspace].columns[p.column].windows[p.slot].block_out = w.blocked.clone()
-            }
-        }
-        for o in mut r.layout.outputs { refresh_output(mut o) }
-        reflow(mut r) ?? ()
-        sync_rule_state(mut r)
-    }
+    if !dry_run && result.changed { commit_desk(mut r, move desk) }
     result
+}
+
+/// Puts a desk that was changed on the side in the place of the one in use.
+priv fn commit_desk(mut r: BleedRuntime, move desk: DeskSnapshot) needs { bwl.SocketIo } {
+    // Where the monitors stand is no part of what undo brings back.
+    let order = [o.id for o in r.layout.outputs]
+    r.layout = move desk.layout
+    r.layout.arrange_outputs(order)
+    r.floats = move desk.floats
+    r.visited = desk_visit(r.layout, desk.focus)
+    for w in r.windows {
+        if find_window(r.layout, w.id) is .Some(p) && r.layout.outputs[p.output].workspaces[p.workspace].columns[p.column].windows[p.slot].win_id == w.id {
+            r.layout.outputs[p.output].workspaces[p.workspace].columns[p.column].windows[p.slot].block_out = w.blocked.clone()
+        }
+    }
+    for o in mut r.layout.outputs { refresh_output(mut o) }
+    reflow(mut r) ?? ()
+    sync_rule_state(mut r)
 }
 
 priv fn runtime_action(mut r: BleedRuntime, action: BleedAction, dry_run: bool, key_owned: bool)
@@ -1370,6 +1413,165 @@ priv fn desktop_outputs(layout: LayoutState) -> Vec<bwl.OutputDescriptor> {
     rows
 }
 
+/// A request of zwlr-output-management-v1 that waits for the driver.
+priv struct OutputAsk {
+    priv id: bwl.OutputConfigId
+    priv test_only: bool
+    priv heads: Vec<bwl.OutputHeadConfig>
+}
+
+/// What display settings show of an output that can change.
+@derive(Copy, std.Eq)
+priv struct HeadKey {
+    priv id: OutputId
+    priv enabled: bool
+    priv powered: bool
+    priv mode: (u32, u32, u32)
+    priv scale_x120: u32
+    priv x: i32
+    priv vrr: bool
+}
+
+/// An output as it is to be, with nothing left open.
+@derive(Copy, std.Eq)
+priv struct OutputPlan {
+    priv id: OutputId
+    priv enabled: bool
+    /// Width and height in pixels, and the refresh rate in mHz: 0 is any.
+    priv mode: (u32, u32, u32)
+    /// Whether that is another mode than it has.
+    priv switches: bool = false
+    priv scale_x120: u32
+    /// None leaves it to the configuration.
+    priv vrr: Option<bool> = .None
+}
+
+/// What `asked` makes of `heads`, from the left to the right. None if bleed cannot have it so: its outputs stand side
+/// by side at the top, without gaps and unturned. A position that is the one a head has already is no request, since
+/// clients repeat those of heads they do not mean to move.
+priv fn plan_outputs(heads: Vec<bwl.OutputHead>, asked: Vec<bwl.OutputHeadConfig>) -> Option<Vec<OutputPlan>> {
+    if asked.len() != heads.len() { return .None }
+    let rows: Vec<(i32, OutputPlan)> = []
+    let places: Map<u64, (i32, i32)> = Map.new()
+    for head in heads {
+        let .Some(a) = asked.find({ a => a.id == head.id }) else { return .None }
+        let id = OutputId { raw: head.id.to_u64() }
+        let now = (0u32, 0u32, 0u32)
+        if head.current_mode is .Some(i) && head.modes.get_cloned(i.to_u64()) is .Some(m) { now = (m.width, m.height, m.refresh_mhz) }
+        else if head.modes.find({ m => m.preferred }) is .Some(m) { now = (m.width, m.height, m.refresh_mhz) }
+        let mode = if a.mode is .Some(m) { (m.width, m.height, m.refresh_mhz) } else { now }
+        let scale_x120 = a.scale_x120 ?? head.scale_x120
+        if a.enabled && ((a.transform ?? head.transform) != 0 || mode.0 == 0 || mode.1 == 0 || mode.0 > MAX_OUTPUT_PX || mode.1 > MAX_OUTPUT_PX || scale_x120 == 0 || scale_x120 > MAX_OUTPUT_SCALE) { return .None }
+        let vrr: Option<bool> = if a.adaptive_sync != .Some(head.adaptive_sync) { a.adaptive_sync } else { .None }
+        let x = if head.enabled { head.logical_x } else { std.i32.MAX }
+        if a.enabled && a.position is .Some(at) && !(head.enabled && at == (head.logical_x, head.logical_y)) {
+            places.insert(id.raw, at)
+            x = at.0
+        }
+        rows.push((if a.enabled { x } else { std.i32.MAX }, OutputPlan { id, enabled: a.enabled, mode, switches: (mode.0, mode.1) != (now.0, now.1) || (mode.2 != 0 && mode.2 != now.2), scale_x120, vrr }))
+    }
+    // Stable, so that heads which claim one place stay in order.
+    let plans: Vec<OutputPlan> = []
+    while !rows.is_empty() {
+        let first: u64 = 0
+        for i in 1..rows.len() { if rows[i].0 < rows[first].0 { first = i } }
+        if rows.try_remove(first) is .Some((_, plan)) { plans.push(plan) }
+    }
+    let x: i32 = 0
+    for p in plans {
+        if !p.enabled { continue }
+        if places.lookup(p.id.raw) is .Some(at) && at != (x, 0) { return .None }
+        x = x.saturating_add(logical_px(p.mode.0, p.scale_x120))
+    }
+    .Some(move plans)
+}
+
+/// The largest scale that the configuration file takes too: 64.
+priv const MAX_OUTPUT_SCALE: u32 = 7680
+
+/// Brings the outputs of the layout in line. The ones to come are there before the others go, to take their windows.
+priv fn apply_plans(mut layout: LayoutState, plans: Vec<OutputPlan>) fails { LayoutError } {
+    for p in plans {
+        let i = output_index(layout, p.id)?
+        if !p.enabled { continue }
+        if awaits_monitor(layout.outputs[i]) {
+            let _ = layout.reconnect_output(MonitorInfo { name: layout.outputs[i].name.clone(), edid_key: layout.outputs[i].edid_key.clone(),
+                width: p.mode.0, height: p.mode.1, scale_x120: p.scale_x120 })?
+        } else {
+            layout.outputs[i].width = p.mode.0
+            layout.outputs[i].height = p.mode.1
+            layout.outputs[i].scale_x120 = p.scale_x120
+            refresh_output(mut layout.outputs[i])
+        }
+    }
+    for p in plans { if !p.enabled && layout.outputs[output_index(layout, p.id)?].connected { layout.disconnect_output(p.id)? } }
+    layout.arrange_outputs([p.id for p in plans])
+}
+
+/// Every virtual output, also one that display settings turned off.
+priv fn virtual_heads(r: BleedRuntime) -> Vec<HeadKey> {
+    let x: i32 = 0
+    let keys: Vec<HeadKey> = []
+    let told = r.c.world_outputs(HUMAN)
+    for o in r.layout.outputs {
+        let mhz: u32 = 60_000
+        for d in told { if d.id.to_u64() == o.id.raw { mhz = d.refresh_mhz } }
+        keys.push(HeadKey { id: o.id, enabled: o.connected, powered: true, mode: (o.width, o.height, mhz), scale_x120: o.scale_x120, x: if o.connected { x } else { 0 }, vrr: false })
+        if o.connected { x = x.saturating_add(logical_px(o.width, o.scale_x120)) }
+    }
+    keys
+}
+
+/// A host window has the size its own compositor gave it, while a headless output takes any.
+priv fn virtual_configure(mut r: BleedRuntime, ask: OutputAsk, nested: bool) -> bool needs { bwl.SocketIo, BleedVk } {
+    let heads = r.c.output_heads(HUMAN)
+    let .Some(plans) = plan_outputs(heads, ask.heads) else { return false }
+    for p in plans {
+        if p.vrr == .Some(true) { return false }
+        if !p.enabled || !p.switches { continue }
+        let same_rate = p.mode.2 == 0 || heads.any({ h => h.id.to_u64() == p.id.raw && h.modes.any({ m => m.refresh_mhz == p.mode.2 }) })
+        if nested || !same_rate { return false }
+    }
+    let layout = r.layout.clone()
+    if (try apply_plans(mut layout, plans)).is_err() { return false }
+    if ask.test_only { return true }
+    release_resize(mut r)
+    let before = std.mem.replace(mut r.layout, move layout)
+    let adopted: Option<()> = try kms_adopt(mut r, [])
+    if adopted.is_some() { return true }
+    r.layout = move before
+    kms_adopt(mut r, []) ?? ()
+    false
+}
+
+/// Tells display settings and power managers of the outputs, if anything about them changed.
+priv fn announce_heads(mut r: BleedRuntime, keys: Vec<HeadKey>) {
+    if r.heads_told == .Some(keys.clone()) { return }
+    let heads: Vec<bwl.OutputHead> = []
+    for key in keys {
+        let .Some(name) = output_name(r.layout, key.id) else { continue }
+        let modes: Vec<bwl.OutputMode> = []
+        for c in r.connectors {
+            if c.name != name { continue }
+            for m in c.modes {
+                if m.width == 0 || m.height == 0 || m.refresh_mhz == 0 { continue }
+                if modes.any({ seen => (seen.width, seen.height, seen.refresh_mhz) == (m.width, m.height, m.refresh_mhz) }) { continue }
+                modes.push(bwl.OutputMode { width: m.width, height: m.height, refresh_mhz: m.refresh_mhz, preferred: m.preferred })
+            }
+        }
+        let current = modes.find_index { m => (m.width, m.height, m.refresh_mhz) == key.mode }
+        if current.is_none() {
+            current = .Some(modes.len())
+            modes.push(bwl.OutputMode { width: key.mode.0, height: key.mode.1, refresh_mhz: key.mode.2, preferred: modes.is_empty() })
+        }
+        heads.push(bwl.OutputHead { id: key.id.raw.to_u32(), name: name.clone(), modes, current_mode: current.map { move i => i.to_u32() },
+            enabled: key.enabled, logical_x: key.x, scale_x120: key.scale_x120, adaptive_sync: key.vrr })
+    }
+    r.c.set_output_heads(HUMAN, heads) ?? ()
+    for key in keys { if key.enabled { r.c.set_output_power(HUMAN, key.id.raw.to_u32(), key.powered) ?? () } }
+    r.heads_told = .Some(keys.clone())
+}
+
 priv fn logical_px(size: u32, scale_x120: u32) -> i32 { layout_px(size.to_i64() * 120 / scale_x120.to_i64()) }
 
 /// The last `[[output]]` table of this name, or one that sets nothing.
@@ -1496,6 +1698,8 @@ priv fn BleedRuntime.desktop_event(mut r: BleedRuntime, event: bwl.DesktopEvent,
                 if r.layout.outputs[p.output].workspaces[p.workspace].columns[p.column].windows[p.slot].fullscreen != enabled {
                     let _ = runtime_desk(mut r, .ToggleFullscreen, false)
                 }
+                // The client is told that its column is maximized, so it can also ask for the end of that.
+                if event is .MaximizeRequested { enabled: false, .. } { shape_window(mut r, id, .Maximize { enabled: false }) }
             }
         }
         .MoveRequested { surface, .. } | .ResizeRequested { surface, .. } => {
@@ -1587,6 +1791,7 @@ priv fn pump_events(mut r: BleedRuntime, mut k: KmsRuntime, mut poller: std.sys.
     sync_layer_keyboard(mut r)
     sync_rule_state(mut r)
     tick_leases(mut r)
+    sync_workspaces(mut r)
     let tracked = std.mem.replace(mut r.children, Vec.new_linear<std.sys.IoChild>())
     for child in move tracked {
         if (child.try_wait() ?? .None).is_some() { std.sys.IoChild.abort(move child) }
@@ -2154,6 +2359,8 @@ priv service DisplayDriver {
     fn open(mut k: KmsRuntime, mut r: BleedRuntime, mut poller: std.sys.Poller) fails { InputError, SessionError, std.sys.IoError };
     fn prepare(mut k: KmsRuntime, mut r: BleedRuntime) -> u64 fails { SessionError, InputError, DisplayError, RendererError, LayoutError, bwl.CompositorError };
     fn reload(mut k: KmsRuntime, mut r: BleedRuntime) fails { LayoutError, bwl.CompositorError };
+    /// Answers what display settings and power managers asked for, and tells them of the outputs as they are now.
+    fn configure(mut k: KmsRuntime, mut r: BleedRuntime, nested: bool);
     fn present(mut k: KmsRuntime, mut r: BleedRuntime, raw: u64, mut poller: std.sys.Poller, mut releases: Vec<KmsRelease>, mut hosts: Vec<NestedHost>) fails { RendererError, LayoutError, DisplayError, bwl.ClientError };
     fn release(k: KmsRuntime, mut r: BleedRuntime, raw: u64, mut poller: std.sys.Poller, mut releases: Vec<KmsRelease>) fails { RendererError };
     fn close(mut k: KmsRuntime);
@@ -2179,6 +2386,16 @@ priv layer VirtualDriver: DisplayDriver needs { Renderer, BleedVk, bwl.SocketIo,
         8_000_000
     }
     fn reload(mut k: KmsRuntime, mut r: BleedRuntime) {}
+    fn configure(mut k: KmsRuntime, mut r: BleedRuntime, nested: bool) {
+        for ask in std.mem.take(mut r.output_asks) {
+            let done = !r.keys.locked && virtual_configure(mut r, ask, nested)
+            announce_heads(mut r, virtual_heads(r))
+            r.c.finish_output_config(ask.id, if done { .Succeeded } else { .Failed })
+        }
+        // Nothing here has a power switch. The client keeps the mode it was told: on.
+        r.power_asks.clear()
+        announce_heads(mut r, virtual_heads(r))
+    }
     fn present(mut k: KmsRuntime, mut r: BleedRuntime, raw: u64, mut poller: std.sys.Poller, mut releases: Vec<KmsRelease>, mut hosts: Vec<NestedHost>) fails { RendererError, LayoutError, DisplayError, bwl.ClientError } {
         let before = r.seq
         let frames = desktop_render(mut r, mut poller, raw, !hosts.is_empty())?
@@ -2290,6 +2507,7 @@ priv fn drive_desktop(cfg: RuntimeConfig, handle: RendererHandle, signals: std.s
         }
         deliver_handoffs(mut r)
         desktop_controls(mut r, mut k, listener, mut peers)
+        DisplayDriver.configure(mut k, mut r, cfg.nested)
         if cfg.max_frames.is_some() { r.dirty = true }
         DisplayDriver.present(mut k, mut r, handle.raw(), mut poller, mut releases, mut hosts)?
         finish_present(mut r, generation)

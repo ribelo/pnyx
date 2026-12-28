@@ -786,10 +786,309 @@ priv fn shell_event(mut r: BleedRuntime, event: bwl.DesktopEvent) -> bool needs 
         }
         .LayerMapped { .. } | .SessionLockSurfaceMapped { .. } => focus_keyboard(mut r),
         .LayerConfigured { .. } | .ShellDamaged { .. } => (),
-        _ => return false,
+        _ => { desk_event(mut r, event); return false }
     }
     r.dirty = true
     false
+}
+
+/// What pagers, taskbars, display settings and dialogs ask of the Human's desk. A locked session takes none of it.
+priv fn desk_event(mut r: BleedRuntime, event: bwl.DesktopEvent) needs { bwl.SocketIo } {
+    let locked = r.keys.locked
+    match event {
+        .WorkspacesRequested { world, actions, .. } if world == HUMAN && !locked => ask_workspaces(mut r, actions),
+        .ForeignToplevelAction { surface, client, action } if !locked && r.c.client_world(client) == .Some(HUMAN) => {
+            let id = WinId { raw: surface.raw }
+            if r.windows.any({ w => w.id == id && w.world == 1 }) { taskbar_action(mut r, id, action) }
+        }
+        .MinimizeRequested { surface } if !locked => shape_window(mut r, WinId { raw: surface.raw }, .Minimize { enabled: true }),
+        .OutputConfig { id, world, test_only, heads, .. } => {
+            if world != HUMAN || locked { r.c.finish_output_config(id, .Failed); return }
+            r.output_asks.push(OutputAsk { id, test_only, heads: heads.clone() })
+        }
+        .OutputPower { world, output, on, .. } if world == HUMAN && !locked => r.power_asks.push((OutputId { raw: output.to_u64() }, on)),
+        .WindowModalChanged { surface, .. } | .ForeignParentChanged { surface, .. } => place_dialog(mut r, WinId { raw: surface.raw }),
+        _ => (),
+    }
+}
+
+// Pagers.
+
+/// The outputs in use as groups, with their workspaces in order. The desk calls a workspace by its place, unless it has a name.
+priv fn desk_workspaces(l: LayoutState) -> DeskPager {
+    let groups: Vec<bwl.WorkspaceGroup> = []
+    let rows: Vec<bwl.Workspace> = []
+    for i in 0..l.outputs.len() {
+        let o: view OutputState = l.outputs[i]
+        if !o.connected { continue }
+        let group = o.id.raw.to_u32()
+        groups.push(bwl.WorkspaceGroup { id: group, outputs: [group] })
+        for at in 0..o.workspaces.len() {
+            let ws: view WorkspaceState = o.workspaces[at]
+            let place = at + 1
+            let active = at == o.active_workspace
+            let stable_id = ws.name.clone()
+            // Another session can only find it again by a name that no other has.
+            if rows.any({ other => other.stable_id == stable_id }) { stable_id = .None }
+            rows.push(bwl.Workspace { id: ws.id.raw, group: .Some(group), stable_id, name: ws.name.clone() ?? "$place", coordinates: [place.to_u32()], active,
+                can_deactivate: active && o.workspaces.len() > 1, can_remove: removal_heir(l, i, at).is_some(), can_assign: can_assign_workspace(l, i, at) })
+        }
+    }
+    DeskPager { groups, rows }
+}
+
+/// Tells pagers what changed about the workspaces, once for all that a pass of the loop did.
+priv fn sync_workspaces(mut r: BleedRuntime) {
+    if !r.desk_moved { return }
+    r.desk_moved = false
+    let now = desk_workspaces(r.layout)
+    if now == r.desk_told { return }
+    r.c.set_workspaces(HUMAN, now.groups, now.rows) ?? ()
+    r.desk_told = move now
+}
+
+/// All that one commit of a pager asks for, as one step of undo. What names a workspace that is gone is left out.
+priv fn ask_workspaces(mut r: BleedRuntime, actions: Vec<bwl.WorkspaceAction>) needs { bwl.SocketIo } {
+    let start = DeskSnapshot { layout: r.layout.clone(), floats: r.floats.clone(), focus: r.focus }
+    let desk = start.clone()
+    for action in actions { ask_workspace(mut desk, action) ?? () }
+    finish_desk(mut r, start, move desk)
+}
+
+priv fn ask_workspace(mut d: DeskSnapshot, action: bwl.WorkspaceAction) fails { LayoutError } {
+    match action {
+        .Activate { workspace } => d.layout.activate_workspace(WorkspaceId { raw: workspace })?,
+        .Deactivate { workspace } => d.layout.leave_workspace(WorkspaceId { raw: workspace })?,
+        .Assign { workspace, group } => d.layout.assign_workspace(WorkspaceId { raw: workspace }, OutputId { raw: group.to_u64() })?,
+        .Remove { workspace } => {
+            let id = WorkspaceId { raw: workspace }
+            let (i, at) = workspace_place(d.layout, id)?
+            let .Some(to) = removal_heir(d.layout, i, at) else { return }
+            let heir = d.layout.outputs[i].workspaces[to].id
+            d.layout.remove_workspace(id)?
+            // What floats there goes to where its tiles went.
+            for w in mut d.floats.windows { if w.workspace_id == .Some(id) { w.workspace_id = .Some(heir) } }
+        }
+        // No group says that it takes new ones: a dynamic stack always has an empty one.
+        .Create { .. } => (),
+    }
+}
+
+/// Takes over a desk that was changed on the side, if it was, and lets one undo bring it back.
+priv fn finish_desk(mut r: BleedRuntime, start: DeskSnapshot, move desk: DeskSnapshot) needs { bwl.SocketIo } {
+    desk.floats.sync_with_layout(desk.layout)
+    desk.focus = desk_focus(desk)
+    note_visit(mut desk.layout, desk_visit(start.layout, start.focus), desk.focus)
+    if desk == start { return }
+    record_desk_group(mut r.undo, start, desk)
+    commit_desk(mut r, move desk)
+}
+
+// Taskbars.
+
+/// Tells clients and taskbars which output each window of the Human is on, before the size that goes with it.
+priv fn sync_window_outputs(mut r: BleedRuntime) needs { bwl.SocketIo } {
+    for i in 0..r.windows.len() {
+        if r.windows[i].world != 1 { r.windows[i].told_output = .None; continue }
+        let id = r.windows[i].id
+        let .Some(output) = human_output(r, id) else { continue }
+        if r.windows[i].told_output == .Some(output) { continue }
+        let told: Option<()> = try r.c.set_window_output(surface_of(id), output.raw.to_u32())
+        // An output that clients do not know yet is told again once they do.
+        if told.is_some() { r.windows[i].told_output = .Some(output) }
+    }
+}
+
+/// A floating window that is minimized waits in a scratchpad of this name.
+priv fn minimized_pad(id: WinId) -> str { "minimized:${id.raw}" }
+
+priv fn is_minimized(l: LayoutState, f: FloatingLayerState, id: WinId) -> bool {
+    if find_window(l, id) is .Some(p) { return l.outputs[p.output].workspaces[p.workspace].columns[p.column].windows[p.slot].tile.minimized }
+    f.scratchpads.any { pad => pad.win_id == id && !pad.visible }
+}
+
+priv fn taskbar_action(mut r: BleedRuntime, id: WinId, action: bwl.ToplevelAction) needs { bwl.SocketIo } {
+    match action {
+        .Activate => {
+            shape_window(mut r, id, .Minimize { enabled: false })
+            for w in mut r.windows { if w.id == id { w.quiet = false } }
+            if r.overview { set_overview(mut r, false) }
+            rehome_desktop(mut r, .Some(id)) ?? ()
+        }
+        .Close => r.c.close_window(surface_of(id)) ?? (),
+        .Minimize { .. } | .Maximize { .. } | .Fullscreen { .. } => shape_window(mut r, id, action),
+        // No animation shrinks a window into the taskbar.
+        .SetRectangle { .. } => (),
+    }
+}
+
+/// Minimizes, maximizes or fills the screen with a window, or ends that, wherever it is. The Human stays where they
+/// are, unless it was their own window that went.
+priv fn shape_window(mut r: BleedRuntime, id: WinId, action: bwl.ToplevelAction) needs { bwl.SocketIo } {
+    if !(r.windows.any { w => w.id == id && w.world == 1 }) { return }
+    let start = DeskSnapshot { layout: r.layout.clone(), floats: r.floats.clone(), focus: r.focus }
+    let desk = start.clone()
+    if (try shape_desk(mut desk, id, action)).is_err() { return }
+    if start.focus != .Some(id) {
+        for o in start.layout.outputs {
+            let .Some(ws) = shown_workspace(o) else { continue }
+            if desk.layout.outputs.find_index({ now => now.id == o.id }) is .Some(i) && workspace_index(desk.layout.outputs[i], ws) is .Some(at) { desk.layout.outputs[i].active_workspace = at }
+        }
+        desk.layout.focused_output = start.layout.focused_output
+        if start.focus is .Some(prior) { target_desk(mut desk, prior) ?? () }
+    }
+    finish_desk(mut r, start, move desk)
+}
+
+priv fn shape_desk(mut d: DeskSnapshot, id: WinId, action: bwl.ToplevelAction) fails { LayoutError } {
+    match action {
+        .Minimize { enabled } => {
+            if is_minimized(d.layout, d.floats, id) == enabled { return }
+            if find_window(d.layout, id).is_some() { return d.layout.set_minimized(id, enabled)? }
+            if floating_index(d.floats, id) is .Some(at) && !(d.floats.scratchpads.any { pad => pad.win_id == id }) {
+                let rect = d.floats.windows[at].rect
+                return d.floats.register_scratchpad(d.layout, minimized_pad(id), id, rect)?
+            }
+            let .Some(pad) = d.floats.scratchpads.find({ pad => pad.win_id == id }) else { return }
+            let (output, workspace) = (home_output(d.layout), active_ws(d.layout))
+            if floating_index(d.floats, id) is .Some(at) {
+                output = d.floats.windows[at].output_id
+                workspace = d.floats.windows[at].workspace_id ?? output_workspace(d.layout, output)
+            }
+            let _ = d.floats.toggle_scratchpad(d.layout, pad.name, output, workspace)?
+            if pad.name == minimized_pad(id) { d.floats.scratchpads.retain { s => s.win_id != id } }
+        }
+        .Maximize { enabled } => {
+            if d.layout.is_maximized(id) == enabled { return }
+            if floating_index(d.floats, id).is_some() { if enabled { desk_float(mut d, id)? } else { return } }
+            target_desk(mut d, id)?
+            d.layout.maximize_column()?
+        }
+        .Fullscreen { enabled, output } => {
+            if floating_index(d.floats, id).is_some() { if enabled { desk_float(mut d, id)? } else { return } }
+            let p = window_path(d.layout, id)?
+            let full = d.layout.outputs[p.output].workspaces[p.workspace].columns[p.column].windows[p.slot].fullscreen
+            if enabled && output is .Some(to) { d.layout.move_column_to_output(id, OutputId { raw: to.to_u64() }) ?? () }
+            if full != enabled { d.layout.toggle_fullscreen(id)? }
+        }
+        .Activate | .Close | .SetRectangle { .. } => (),
+    }
+}
+
+// Dialogs.
+
+/// Where a window opens that belongs to another one.
+@derive(Copy)
+priv struct DialogPlace {
+    priv parent: WinId
+    priv output: OutputId
+    priv workspace: WorkspaceId
+    /// The parent's rectangle, to centre over.
+    priv rect: PixelRect
+}
+
+/// The place of a window whose parent, in this or another client, is on the Human's desk.
+priv fn dialog_place(r: BleedRuntime, id: WinId) -> Option<DialogPlace> {
+    let .Some(snap) = r.c.window_snapshot(surface_of(id)) else { return .None }
+    let .Some(above) = snap.parent else { return .None }
+    let parent = WinId { raw: above.raw }
+    let .Some(w) = r.windows.find({ w => w.id == parent && w.world == 1 }) else { return .None }
+    if parent == id { return .None }
+    if find_window(r.layout, parent) is .Some(p) {
+        let o: view OutputState = r.layout.outputs[p.output]
+        return .Some(DialogPlace { parent, output: o.id, workspace: o.workspaces[p.workspace].id, rect: w.rect })
+    }
+    let .Some(f) = r.floats.windows.find({ f => f.win_id == parent }) else { return .None }
+    .Some(DialogPlace { parent, output: f.output_id, workspace: f.workspace_id ?? output_workspace(r.layout, f.output_id), rect: f.rect })
+}
+
+/// Rules for a dialog without a parent: its own size, in the middle.
+priv fn natural_rule(size: WindowSize) -> RuleOutcome {
+    let rule = RuleOutcome { floating: true }
+    if size.w > 0 { rule.width = .Some(.FixedPx { px: layout_px(size.w.to_i64()) }) }
+    if size.h > 0 { rule.height = .Some(size.h) }
+    rule
+}
+
+/// Follows a window that became a dialog, or got another parent, while it was open. One that is a dialog no more
+/// stays where it is, as a window of its own.
+priv fn place_dialog(mut r: BleedRuntime, id: WinId) needs { bwl.SocketIo } {
+    let .Some(w) = r.windows.find({ w => w.id == id && w.world == 1 }) else { return }
+    let .Some(snap) = r.c.window_snapshot(surface_of(id)) else { return }
+    let size = WindowSize { w: std.num.max(1, w.natural.w), h: std.num.max(1, w.natural.h) }
+    let had_focus = r.focus == .Some(id)
+    let tiled = find_window(r.layout, id).is_some()
+    if dialog_place(r, id).is_none() {
+        for f in mut r.floats.windows { if f.win_id == id { f.parent_win = .None } }
+        if !snap.modal || !tiled { return }
+        let .Some(output) = human_output(r, id) else { return }
+        let workspace = if find_window(r.layout, id) is .Some(p) { r.layout.outputs[p.output].workspaces[p.workspace].id } else { return }
+        r.layout.unmap_window(id) ?? ()
+        r.floats.sync_with_layout(r.layout)
+        let .Ok(i) = try holding_output(r.layout, output) else { return }
+        let f = open_float(r.layout.outputs[i], id, natural_rule(size))
+        if workspace_index(r.layout.outputs[i], workspace).is_some() { f.workspace_id = .Some(workspace) }
+        r.floats.add_floating(r.layout, move f) ?? ()
+    } else {
+        let kept = r.floats.windows.find { f => f.win_id == id }
+        if kept is .Some(f) { size = WindowSize { w: f.rect.w, h: f.rect.h } }
+        // Its own dialogs stay with it through the move.
+        let own = [f.win_id for f in r.floats.windows if f.parent_win == .Some(id)]
+        if tiled { r.layout.unmap_window(id) ?? () } else { r.floats.remove_floating(r.layout, id) ?? () }
+        r.floats.sync_with_layout(r.layout)
+        let .Some(to) = dialog_place(r, id) else { return }
+        r.floats.add_modal_dialog(r.layout, id, to.output, to.workspace, to.parent, to.rect, size.w, size.h) ?? ()
+        for f in mut r.floats.windows { if own.contains(f.win_id) { f.parent_win = .Some(id) } }
+        r.floats.sync_with_layout(r.layout)
+    }
+    // The dialog of the window in use takes over from it.
+    if had_focus || (r.focus is .Some(now) && modal_before(r, now) == id) { rehome_desktop(mut r, .Some(id)) ?? () } else { reflow(mut r) ?? () }
+    sync_rule_state(mut r)
+}
+
+/// The modal dialog that has to be done with before `id` is used again, or `id` itself.
+priv fn modal_before(r: BleedRuntime, id: WinId) -> WinId {
+    let top = id
+    // Each dialog is looked at once, so parents in a circle come to an end.
+    for f in r.floats.windows {
+        if f.parent_win.is_none() { continue }
+        let next = r.floats.windows.find { d => d.parent_win == .Some(top) && r.c.window_snapshot(surface_of(d.win_id)) is .Some(snap) && snap.modal }
+        let .Some(dialog) = next else { break }
+        top = dialog.win_id
+    }
+    top
+}
+
+// Touchpad gestures.
+
+/// Offers a gesture to the client under the pointer. Whether the client has it, and bleed's own binds do not. Who
+/// takes the beginning gets the rest too, wherever the pointer goes.
+priv fn client_gesture(mut r: BleedRuntime, gesture: bwl.PointerGesture) -> bool needs { bwl.SocketIo } {
+    let time = runtime_ms(r)
+    match gesture {
+        .SwipeBegin { .. } | .PinchBegin { .. } | .HoldBegin { .. } => {
+            r.gesture = .None
+            let .Some(surface) = gesture_target(r) else { return false }
+            if r.c.inject_pointer_gesture(surface, time, gesture) ?? false { r.gesture = .Some(surface) }
+            r.gesture.is_some()
+        }
+        _ => {
+            let .Some(surface) = r.gesture else { return false }
+            let _ = r.c.inject_pointer_gesture(surface, time, gesture) ?? false
+            if gesture is .SwipeEnd { .. } | .PinchEnd { .. } | .HoldEnd { .. } { r.gesture = .None }
+            true
+        }
+    }
+}
+
+/// The window or shell surface that has the pointer. In the overview, and while something is dragged, bleed has it.
+priv fn gesture_target(r: BleedRuntime) -> Option<bwl.SurfaceId> {
+    if r.drag.is_some() || (r.overview && !r.keys.locked) || hud_at(r, r.pointer).is_some() { return .None }
+    let which = window_at(r, r.pointer)
+    if shell_target(r, which.is_some()) is .Some(shell) { return .Some(shell.surface) }
+    let .Some((id, _)) = which else { return .None }
+    if r.keys.locked || !(r.windows.any { w => w.id == id && w.world == 1 }) { return .None }
+    .Some(surface_of(id))
 }
 
 priv fn confirm_blank(mut r: BleedRuntime) needs { bwl.SocketIo } {
@@ -801,14 +1100,21 @@ priv fn shell_point(pos: PointerPos, rect: PixelRect, scale: u32) -> (bwl.Fixed,
     (bwl.Fixed.from_f64((pos.x - rect.x.to_f64()) * 120.0 / scale.to_f64()), bwl.Fixed.from_f64((pos.y - rect.y.to_f64()) * 120.0 / scale.to_f64()))
 }
 
+/// A shell surface under the pointer and where it is drawn on the desktop.
+@derive(Copy)
+priv struct ShellTarget {
+    priv surface: bwl.SurfaceId
+    priv rect: PixelRect
+    priv scale: u32
+    /// Whether a press gives it the keyboard.
+    priv demand: bool = false
+}
+
 /// Test shell planes in reverse paint order, giving ordinary windows first
 /// refusal over the background and bottom planes. Coordinates are output-local.
-/// Input regions decide, and a popup counts wherever it is. A press gives an
-/// on-demand layer the keyboard, and one anywhere else takes it back.
-priv fn shell_pointer(mut r: BleedRuntime, event: bwl.ClientEvent, window_hit: bool, time: u32) -> bool
-    needs { bwl.SocketIo } fails { bwl.CompositorError } {
-    let target: Option<(bwl.SurfaceId, PixelRect, u32)> = .None
-    let demand: Option<bwl.SurfaceId> = .None
+/// Input regions decide, and a popup counts wherever it is.
+priv fn shell_target(r: BleedRuntime, window_hit: bool) -> Option<ShellTarget> {
+    let target: Option<ShellTarget> = .None
     let origin: i32 = 0
     for o in r.layout.outputs {
         if !o.connected { continue }
@@ -817,7 +1123,7 @@ priv fn shell_pointer(mut r: BleedRuntime, event: bwl.ClientEvent, window_hit: b
             if r.keys.locked {
                 for l in lock_surfaces(r.c) {
                     if l.output.to_u64() == o.id.raw {
-                        target = .Some((l.surface, PixelRect { x: origin, y: 0, w: o.width, h: o.height }, o.scale_x120))
+                        target = .Some(ShellTarget { surface: l.surface, rect: PixelRect { x: origin, y: 0, w: o.width, h: o.height }, scale: o.scale_x120 })
                     }
                 }
             } else {
@@ -830,8 +1136,7 @@ priv fn shell_pointer(mut r: BleedRuntime, event: bwl.ClientEvent, window_hit: b
                         rect.x = rect.x.saturating_add(origin)
                         let (x, y) = shell_point(r.pointer, rect, o.scale_x120)
                         if !r.c.surface_accepts_input(l.state.surface, x, y) { continue }
-                        target = .Some((l.state.surface, rect, o.scale_x120))
-                        demand = if l.state.keyboard == .OnDemand { .Some(l.state.surface) } else { .None }
+                        target = .Some(ShellTarget { surface: l.state.surface, rect, scale: o.scale_x120, demand: l.state.keyboard == .OnDemand })
                     }
                 }
             }
@@ -839,11 +1144,20 @@ priv fn shell_pointer(mut r: BleedRuntime, event: bwl.ClientEvent, window_hit: b
         }
         origin = edge
     }
+    target
+}
+
+/// Sends the pointer to the shell surface under it. A press gives an on-demand layer
+/// the keyboard, and one anywhere else takes it back.
+priv fn shell_pointer(mut r: BleedRuntime, event: bwl.ClientEvent, window_hit: bool, time: u32) -> bool
+    needs { bwl.SocketIo } fails { bwl.CompositorError } {
+    let target = shell_target(r, window_hit)
+    let demand: Option<bwl.SurfaceId> = if target is .Some(t) && t.demand { .Some(t.surface) } else { .None }
     if event is .PointerButton { pressed: true, .. } && r.on_demand_layer != demand {
         r.on_demand_layer = demand
         focus_keyboard(mut r)
     }
-    let .Some((surface, rect, scale)) = target else { return r.keys.locked }
+    let .Some(ShellTarget { surface, rect, scale, .. }) = target else { return r.keys.locked }
     let (x, y) = shell_point(r.pointer, rect, scale)
     match event {
         .PointerButton { button, pressed, .. } => r.c.inject_pointer_button(surface, time, button, pressed, x, y)?,
