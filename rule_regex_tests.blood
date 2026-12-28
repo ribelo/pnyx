@@ -1,0 +1,62 @@
+namespace bleed
+
+priv fn rule_hits(pattern: str, text: str) -> bool fails { ConfigError } { RuleRegex.compile(pattern, "p")?.is_match(text) }
+
+test "rule patterns: literals, anchors, alternation, quantifiers, classes and escapes" {
+    let cases: Vec<(str, Vec<str>, Vec<str>)> = [
+        ("foot", ["foot", "xfootx"], ["fo", "FOOT", ""]),
+        ("^foot$", ["foot"], ["foots", "afoot"]),
+        ("^org\\.gnome\\.", ["org.gnome.Maps"], ["orgxgnome.Maps", "a org.gnome."]),
+        ("^(mpv|vlc)$", ["mpv", "vlc"], ["mpvlc", "mpv "]),
+        ("^ab*c$", ["ac", "abbbc"], ["abb", "abxc"]),
+        ("^ab+c$", ["abc", "abbc"], ["ac"]),
+        ("^ab?c$", ["ac", "abc"], ["abbc"]),
+        ("^(ab)+$", ["abab"], ["aba"]),
+        ("^a.c$", ["abc", "ażc"], ["ac", "abbc"]),
+        ("^[abc]$", ["a", "c"], ["d", ""]),
+        ("^[a-z]+$", ["steam"], ["Steam", "a1"]),
+        ("^[^0-9]+$", ["steam"], ["steam1"]),
+        ("^\\d+$", ["1234"], ["12a"]),
+        ("^\\w+$", ["a_1"], ["a b"]),
+        ("a\\sb", ["a b", "a\tb"], ["ab"]),
+        ("\\(\\*\\)", ["a (*) b"], ["a () b"]),
+        ("(?i)firefox", ["Firefox"], ["fire fox"]),
+    ]
+    for (pattern, yes, no) in cases {
+        for text in yes { assert rule_hits(pattern, text)? }
+        for text in no { assert !rule_hits(pattern, text)? }
+    }
+}
+
+test "a refused pattern is a ConfigError at its key, never a trap" {
+    for bad in ["(", ")", "a)", "[a", "[z-a]", "*a", "+", "a\\", "(?P<n", "(a)\\1", "a{2,1}", "((a{250}){250}){250}"] {
+        assert (try RuleRegex.compile(bad, "window-rule[0].title_regex")) is .Err(e) && e.path == "window-rule[0].title_regex" && e.message.starts_with("bad pattern")
+    }
+    assert rule_hits("a".repeat(256), "a".repeat(256))?
+    assert (try RuleRegex.compile("a".repeat(257), "p")) is .Err(e) && e.message.contains("256 bytes")
+}
+
+test "patterns are equal by their text" {
+    assert RuleRegex.compile("a+", "p")? == RuleRegex.compile("a+", "q")?
+    assert RuleRegex.compile("a+", "p")? != RuleRegex.compile("aa*", "p")?
+}
+
+test "a pattern that ruins a backtracking engine takes under a millisecond and grows with the text alone" {
+    provide { std.sys.Host } {
+        for pattern in ["(a+)+b", "(a|a)*b", "(a*)*b", "(a|aa)+$$b"] {
+            let evil = RuleRegex.compile(pattern, "p")?
+            let text = "a".repeat(64)
+            let best = std.u64.MAX
+            for _ in 0..20 {
+                let start = std.sys.Clock.now()
+                let hit = evil.is_match(text)
+                best = std.num.min(best, std.sys.Clock.now() - start)
+                assert !hit
+            }
+            std.sys.Stdio.eprintln("$pattern on 64 a: $best ns")
+            assert best < 1_000_000
+            assert !evil.is_match("a".repeat(65_536))
+        }
+        assert rule_hits("(a+)+b", "${"a".repeat(64)}b")?
+    }
+}

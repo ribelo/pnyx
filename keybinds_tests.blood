@@ -210,3 +210,335 @@ test "forwarded releases cannot follow a change of keyboard target" {
     keys.focus_changed(.Some(wid(2)))
     assert keys.on_key(BleedConfig {}, ModMask {}, "Q", .Release) is .SwallowedRelease
 }
+
+test "a universal bind reaches into a submap, where a bind of the submap still comes first" {
+    let cfg = parse_bleed_config("""
+        [binds]
+        M = 'enter-submap m'
+        Q = { action = 'close-window', submap_universal = true }
+        W = { action = 'toggle-overview', submap_universal = true }
+        E = 'toggle-fullscreen'
+        MouseRight = { action = 'toggle-floating', submap_universal = true }
+        [submaps.m]
+        W = 'focus-next'
+        """)?
+    let keys = KeyMachine.new()
+    let plain = ModMask {}
+    let _ = keys.on_key(cfg, plain, "M", .Press)
+    assert keys.on_key(cfg, plain, "q", .Press) is .Consumed { actions, .. } && actions == [BleedAction.CloseWindow]
+    assert keys.on_key(cfg, plain, "q", .Repeat) is .Consumed { .. } && keys.active_submap == .Some("m")
+    assert keys.on_key(cfg, plain, "w", .Press) is .Consumed { actions, .. } && actions == [BleedAction.FocusNext]
+    assert keys.on_key(cfg, plain, "e", .Press) is .PassToClient
+    assert press_button(mut keys, cfg, plain, 273, true) is .Consumed { actions, .. } && actions == [BleedAction.ToggleFloating]
+    assert keys.on_key(cfg, ModMask { bits: MOD_SHIFT }, "q", .Press) is .PassToClient
+}
+
+test "buttons and wheels bind by name and modifier, and a click outlives the focus it moves" {
+    let cfg = parse_bleed_config("""
+        [binds]
+        'Super+MouseLeft' = 'toggle-floating'
+        MouseMiddle = { action = 'close-window', on_release = true }
+        Mouse275 = 'focus-prev'
+        'Super+WheelDown' = 'workspace-next'
+        'Super+WheelUp' = { action = 'workspace-prev', cooldown_ms = 100 }
+        WheelLeft = { action = 'focus-prev', on_release = true }
+        WheelRight = { action = 'focus-next', non_consuming = true }
+        H = 'focus-prev'
+        """)?
+    let keys = KeyMachine.new()
+    let plain = ModMask {}
+    let sup = ModMask { bits: MOD_SUPER }
+    assert keys.on_key(cfg, plain, "H", .Press) is .Consumed { .. }
+    assert press_button(mut keys, cfg, sup, 272, true) is .Consumed { actions, .. } && actions == [BleedAction.ToggleFloating]
+    assert keys.on_key(cfg, plain, "H", .Repeat) is .Consumed { .. }
+    assert press_button(mut keys, cfg, plain, 272, false) is .SwallowedRelease
+    assert press_button(mut keys, cfg, plain, 274, true) is .Consumed { actions, .. } && actions.is_empty()
+    assert press_button(mut keys, cfg, plain, 274, false) is .Consumed { actions, .. } && actions == [BleedAction.CloseWindow]
+    assert press_button(mut keys, cfg, plain, 275, true) is .Consumed { .. }
+    keys.focus_changed(.Some(wid(1)))
+    assert press_button(mut keys, cfg, plain, 272, true) is .PassToClient
+    keys.focus_changed(.Some(wid(2)))
+    assert press_button(mut keys, cfg, plain, 272, false) is .PassToClient && press_button(mut keys, cfg, plain, 272, false) is .SwallowedRelease
+    assert turn_wheel(mut keys, cfg, sup, 1.0, 15.0) is .Consumed { actions, .. } && actions == [BleedAction.WorkspaceNext]
+    keys.now_ms = 1_000
+    assert turn_wheel(mut keys, cfg, sup, 0.0, -15.0) is .Consumed { .. }
+    keys.now_ms = 1_099
+    assert turn_wheel(mut keys, cfg, sup, 0.0, -15.0) is .SwallowedRelease
+    keys.now_ms = 1_100
+    assert turn_wheel(mut keys, cfg, sup, 0.0, -15.0) is .Consumed { .. }
+    assert turn_wheel(mut keys, cfg, plain, -15.0, 1.0) is .Consumed { actions, .. } && actions == [BleedAction.FocusPrev]
+    assert turn_wheel(mut keys, cfg, plain, 15.0, 0.0) is .PassToClient && keys.passthrough == [BleedAction.FocusNext]
+    assert turn_wheel(mut keys, cfg, plain, 0.0, 15.0) is .PassToClient && turn_wheel(mut keys, cfg, plain, 0.0, 0.0) is .PassToClient
+    assert !(keys.forwarded_keys.any { h => h.trigger == .Wheel }) && !(keys.swallowed_keys.any { h => h.trigger == .Wheel })
+}
+
+test "an on_release bind holds its fire once its surface inhibits shortcuts, and cools from when it fired" {
+    let cfg = parse_bleed_config("binds.B = { action = 'close-window', on_release = true, cooldown_ms = 10 }")?
+    let keys = KeyMachine.new()
+    let plain = ModMask {}
+    assert keys.on_key(cfg, plain, "B", .Press) is .Consumed { .. }
+    keys.inhibited = true
+    assert keys.on_key(cfg, plain, "B", .Release) is .SwallowedRelease
+    keys.inhibited = false
+    assert keys.on_key(cfg, plain, "B", .Press) is .Consumed { .. }
+    keys.now_ms = 50
+    assert keys.on_key(cfg, plain, "B", .Release) is .Consumed { actions, .. } && actions == [BleedAction.CloseWindow]
+    keys.now_ms = 59
+    assert keys.on_key(cfg, plain, "B", .Press) is .SwallowedRelease && keys.on_key(cfg, plain, "B", .Release) is .SwallowedRelease
+    keys.now_ms = 60
+    assert keys.on_key(cfg, plain, "B", .Press) is .Consumed { .. } && keys.on_key(cfg, plain, "B", .Release) is .Consumed { .. }
+}
+
+@derive(Copy, std.Eq, std.Show)
+priv enum SeatFault { Clean, Stuck, Leak, Locked, Inhibited, Repeats, EarlyFire, LateFire, Modal }
+
+@derive(Copy, std.Eq, std.Show)
+priv enum SeatAct { Press(u64), Release(u64), Repeat(u64), Lock, Inhibit, Focus, Leave, Tick }
+
+/// The real engine next to what a client and a user saw of it. Time is kept as
+/// ages that stop at the cooldown, so that the graph is finite.
+priv struct SeatWalk {
+    priv engine: KeyMachine
+    priv down: Vec<str> = []
+    /// What the clients believe to be down.
+    priv client: Vec<str> = []
+    priv focus: u64 = 1
+    /// Binds that fired under two ticks ago, with their age.
+    priv fired: Vec<(str, u64)> = []
+    priv fault: str = ""
+    priv digest: str = ""
+}
+impl std.Eq for SeatWalk { fn eq(a: Self, b: Self) -> bool { a.digest == b.digest } }
+impl std.Hash for SeatWalk { fn hash(s: Self) -> u64 { s.digest.hash() } }
+
+/// `config` is what was asked for. `run` is what the engine gets: the same, but for a planted fault.
+priv struct SeatModel { priv config: BleedConfig, priv run: BleedConfig, priv inputs: Vec<str>, priv fault: SeatFault = .Clean }
+
+priv const SEAT_COOLDOWN: u64 = 2
+
+priv fn seat_model(inputs: Vec<str>, fault: SeatFault) -> SeatModel fails { ConfigError } {
+    let config = parse_bleed_config("""
+        [binds]
+        A = { action = 'spawn a', cooldown_ms = 2 }
+        B = { action = 'spawn b', on_release = true, cooldown_ms = 2 }
+        L = { action = 'spawn l', allow_when_locked = true, repeat = false }
+        M = 'enter-submap m'
+        N = { action = 'spawn n', on_release = true, non_consuming = true }
+        P = { action = 'spawn p', non_consuming = true, cooldown_ms = 2 }
+        U = { action = 'spawn u', submap_universal = true, allow_inhibiting = false }
+        MouseRight = { action = 'spawn r', cooldown_ms = 2 }
+        WheelUp = { action = 'spawn w', submap_universal = true, cooldown_ms = 2 }
+        WheelDown = { action = 'spawn d', non_consuming = true, on_release = true, allow_when_locked = true }
+        [submaps.m]
+        A = 'spawn sa'
+        B = { action = 'spawn sb', repeat = false }
+        M = 'exit-submap'
+        MouseRight = { action = 'spawn sr', on_release = true, cooldown_ms = 2 }
+        """)?
+    let run = config.clone()
+    for i in 0..run.binds.len() {
+        match fault {
+            .Repeats => run.binds[i].flags.repeat = true,
+            .EarlyFire => run.binds[i].flags.cooldown_ms = 0,
+            .LateFire => run.binds[i].flags.cooldown_ms *= 2,
+            .Modal => run.binds[i].flags.submap_universal = false,
+            _ => {}
+        }
+    }
+    SeatModel { config, run, inputs: inputs.clone(), fault }
+}
+
+priv fn spawn_name(action: BleedAction) -> str {
+    if action is .Spawn { argv, .. } && !argv.is_empty() { argv[0].clone() } else { "" }
+}
+
+/// The bind that a chord means, read straight from the configuration.
+priv fn meant_bind(config: BleedConfig, submap: Option<str>, key: str) -> Option<KeybindEntry> {
+    if submap is .Some(name) {
+        for m in config.submaps {
+            if m.name == name && m.binds.find({ b => b.chord.key == key }) is .Some(own) { return .Some(own) }
+        }
+        return config.binds.find { b => b.chord.key == key && b.flags.submap_universal }
+    }
+    config.binds.find { b => b.chord.key == key }
+}
+
+priv fn bind_named(config: BleedConfig, name: str) -> Option<KeybindEntry> {
+    for m in config.submaps { if m.binds.find({ b => spawn_name(b.action) == name }) is .Some(b) { return .Some(b) } }
+    config.binds.find { b => spawn_name(b.action) == name }
+}
+
+priv fn seat_drive(mut engine: KeyMachine, config: BleedConfig, key: str, phase: KeyPhase) -> KeyMatchOutcome {
+    let plain = ModMask {}
+    match key {
+        "MouseLeft" => press_button(mut engine, config, plain, 272, phase == .Press),
+        "MouseRight" => press_button(mut engine, config, plain, 273, phase == .Press),
+        "WheelUp" => turn_wheel(mut engine, config, plain, 0.0, -1.0),
+        "WheelDown" => turn_wheel(mut engine, config, plain, 0.0, 1.0),
+        _ => engine.on_key(config, plain, key, phase),
+    }
+}
+
+/// Runs one input through the engine and says which law it broke, if any.
+priv fn seat_input(m: SeatModel, mut s: SeatWalk, key: str, phase: KeyPhase) -> str {
+    let wheel = key.starts_with("Wheel")
+    let was_locked = s.engine.locked
+    let was_inhibited = s.engine.inhibited
+    let submap = s.engine.active_submap.clone()
+    if m.fault == .Stuck && phase == .Release { s.engine.forwarded_keys.clear() }
+    if m.fault == .Leak && phase == .Release { s.engine.forwarded_keys.append_move(std.mem.take(mut s.engine.swallowed_keys)) }
+    if m.fault == .Locked { s.engine.locked = false }
+    if m.fault == .Inhibited { s.engine.inhibited = false }
+    let outcome = seat_drive(mut s.engine, m.run, key, phase)
+    s.engine.locked = was_locked
+    s.engine.inhibited = was_inhibited
+
+    let cold = [f.0.clone() for f in s.fired]
+    let fired = [spawn_name(a) for a in std.mem.take(mut s.engine.passthrough)]
+    if outcome is .Consumed { actions, .. } { for a in actions { fired.push(spawn_name(a)) } }
+    fired.retain { name => !name.is_empty() }
+    if fired.len() > 1 { return "one input fires once" }
+    for name in fired {
+        let .Some(bind) = bind_named(m.config, name) else { return "unknown action" }
+        if was_locked && !bind.flags.allow_when_locked { return "a locked seat fires nothing of the desktop" }
+        if was_inhibited && bind.flags.allow_inhibiting { return "an inhibited surface keeps its shortcuts" }
+        if phase == .Repeat && (!bind.flags.repeat || bind.flags.on_release) { return "a repeat fires only what repeats" }
+        if !wheel && (phase == .Release) != bind.flags.on_release { return "a bind fires on its own edge" }
+        if bind.flags.cooldown_ms != 0 {
+            if cold.contains(name) { return "nothing fires while it cools" }
+            s.fired.push((name.clone(), 0))
+        }
+    }
+    if phase == .Press && meant_bind(m.config, submap, key) is .Some(bind) {
+        let name = spawn_name(bind.action)
+        let barred = was_locked && !bind.flags.allow_when_locked || was_inhibited && bind.flags.allow_inhibiting
+        let due = !name.is_empty() && !barred && !cold.contains(name) && (wheel || !bind.flags.on_release)
+        if fired != (if due { [name] } else { [] }) { return "the bind that is meant fires when it may" }
+    } else if phase == .Press && !fired.is_empty() { return "the bind that is meant fires when it may" }
+
+    let passed = outcome is .PassToClient
+    if phase == .Press && !wheel && passed { s.client.push(key.clone()) }
+    if phase == .Release {
+        let owed = s.client.contains(key)
+        s.client.retain { k => k != key }
+        if passed && !owed { return "a swallowed press leaks no release" }
+        if !passed && owed { return "a client never keeps a stuck key" }
+    }
+    ""
+}
+
+priv fn sorted_names(list: Vec<str>) -> str {
+    let copy = list.clone()
+    copy.sort()
+    std.text.join(copy, ",")
+}
+
+priv fn seat_digest(s: SeatWalk) -> str {
+    let e: view KeyMachine = s.engine
+    let deferred = sorted_names([d.input.key.clone() for d in e.deferred])
+    let forwarded = sorted_names([h.key.clone() for h in e.forwarded_keys])
+    let swallowed = sorted_names([h.key.clone() for h in e.swallowed_keys])
+    let cooling = sorted_names(["$k=${e.last_fire.lookup(k) ?? 0}" for k in e.last_fire.keys_view()])
+    let ages = sorted_names(["${f.0}=${f.1}" for f in s.fired])
+    let repeating = if e.repeating is .Some(chord) { chord.key.clone() } else { "" }
+    "${s.fault}|${e.locked}|${e.inhibited}|${e.active_submap ?? ""}|$repeating|$forwarded|$swallowed|$deferred|$cooling|$ages|${sorted_names(s.down)}|${sorted_names(s.client)}|${s.focus}"
+}
+
+priv fn seat_step(m: SeatModel, from: SeatWalk, act: SeatAct) -> SeatWalk {
+    let s = from.clone()
+    match act {
+        .Press(i) => {
+            let key: str = m.inputs[i].clone()
+            s.fault = seat_input(m, mut s, key, .Press)
+            if !key.starts_with("Wheel") { s.down.push(move key) }
+        }
+        .Release(i) => {
+            s.down.retain { k => k != m.inputs[i] }
+            s.fault = seat_input(m, mut s, m.inputs[i], .Release)
+        }
+        .Repeat(i) => s.fault = seat_input(m, mut s, m.inputs[i], .Repeat),
+        .Lock => { s.engine.set_locked(!s.engine.locked); s.client.clear() }
+        .Inhibit => s.engine.inhibited = !s.engine.inhibited,
+        .Focus => {
+            s.focus = 3 - s.focus
+            s.engine.focus_changed(.Some(wid(s.focus)))
+            s.client.retain { k => k.starts_with("Mouse") }
+        }
+        .Leave => { s.engine.clear_transient(); s.client.clear() }
+        .Tick => {
+            s.engine.now_ms += 1
+            for i in 0..s.fired.len() { s.fired[i].1 += 1 }
+            s.fired.retain { f => f.1 < SEAT_COOLDOWN }
+        }
+    }
+    // Only differences of time count. The engine compares nothing else.
+    let marks: Map<str, u64> = Map.new()
+    for id in s.engine.last_fire.keys_view() {
+        let age = s.engine.now_ms - (s.engine.last_fire.lookup(id) ?? 0)
+        if age < 2 * SEAT_COOLDOWN { marks.insert(id.clone(), 100 - age) }
+    }
+    s.engine.last_fire = move marks
+    s.engine.now_ms = 100
+    if s.fault.is_empty() && s.down.is_empty() {
+        let e: view KeyMachine = s.engine
+        if !e.forwarded_keys.is_empty() || !e.swallowed_keys.is_empty() || !e.deferred.is_empty() || e.repeating.is_some() { s.fault = "an idle seat owes nothing" }
+    }
+    s.digest = seat_digest(s)
+    s
+}
+
+impl verify.Model<SeatWalk, SeatAct> for SeatModel {
+    fn init(_m: Self, mut out: Vec<SeatWalk>) {
+        let s = SeatWalk { engine: KeyMachine.new() }
+        s.engine.now_ms = 100
+        s.engine.focus_changed(.Some(wid(1)))
+        s.digest = seat_digest(s)
+        out.push(move s)
+    }
+    fn actions(m: Self, s: SeatWalk, mut out: Vec<SeatAct>) {
+        out = [.Lock, .Inhibit, .Focus, .Leave, .Tick]
+        for i in 0..m.inputs.len() {
+            if !s.down.contains(m.inputs[i]) { out.push(.Press(i)); continue }
+            out.push(.Release(i))
+            if !m.inputs[i].starts_with("Mouse") { out.push(.Repeat(i)) }
+        }
+    }
+    fn step(m: Self, s: SeatWalk, a: SeatAct) -> Option<SeatWalk> { if s.fault.is_empty() { .Some(seat_step(m, s, a)) } else { .None } }
+    fn check(_m: Self, s: SeatWalk, mut broken: Vec<verify.FailureId>) {
+        if !s.fault.is_empty() { broken.push(verify.FailureId.invariant(s.fault, .Custom("seat"))) }
+    }
+}
+
+@timeout(secs: 180)
+test "KeyMachine laws hold over every interleaving of press, release, repeat, lock, inhibit, focus, leave and time" {
+    let groups: Vec<(Vec<str>, u64, u64)> = [
+        (["A", "U", "M", "C"], 12_960, 154_680),
+        (["B", "N", "M"], 4_548, 46_792),
+        (["L", "P", "C"], 1_920, 19_520),
+        (["MouseLeft", "MouseRight", "M"], 15_840, 138_600),
+        (["MouseLeft", "MouseRight", "A"], 10_680, 93_720),
+        (["WheelUp", "WheelDown", "M", "C"], 720, 7_500),
+    ]
+    for (inputs, states, edges) in groups {
+        let run = verify.spec<SeatModel, SeatWalk, SeatAct>(seat_model(inputs, .Clean)?).try_explore(.{ name: "key_machine" })
+        run.verdict.assert_proved()
+        assert run.space.is_exhausted() && run.space.states_len() == states && run.space.generated_edges() == edges
+    }
+}
+
+priv fn seat_broken(fault: SeatFault, inputs: Vec<str>) -> verify.Proof<SeatAct> fails { ConfigError } {
+    verify.spec<SeatModel, SeatWalk, SeatAct>(seat_model(inputs, fault)?).try_explore(.{ name: "key_machine" }).verdict
+}
+
+test "each KeyMachine law catches the fault it is for" {
+    verify.assert_all_break([
+        verify.breaks("client release dropped", seat_broken(.Stuck, ["C"])?, op: .Some("a client never keeps a stuck key")),
+        verify.breaks("swallowed release forwarded", seat_broken(.Leak, ["U"])?, op: .Some("a swallowed press leaks no release")),
+        verify.breaks("lock ignored", seat_broken(.Locked, ["U"])?, op: .Some("a locked seat fires nothing of the desktop")),
+        verify.breaks("inhibitor ignored", seat_broken(.Inhibited, ["A"])?, op: .Some("an inhibited surface keeps its shortcuts")),
+        verify.breaks("repeat flag ignored", seat_broken(.Repeats, ["L"])?, op: .Some("a repeat fires only what repeats")),
+        verify.breaks("no cooldown", seat_broken(.EarlyFire, ["A"])?, op: .Some("nothing fires while it cools")),
+        verify.breaks("cooldown too long", seat_broken(.LateFire, ["A"])?, op: .Some("the bind that is meant fires when it may")),
+        verify.breaks("universal ignored", seat_broken(.Modal, ["U", "M"])?, op: .Some("the bind that is meant fires when it may")),
+    ])
+}

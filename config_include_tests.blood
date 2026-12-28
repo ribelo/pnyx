@@ -1,0 +1,205 @@
+namespace bleed
+
+priv fn tree(files: Vec<(str, str)>) -> Map<str, str> {
+    let map: Map<str, str> = Map.new()
+    for f in files { map.insert(f.0.clone(), f.1.clone()) }
+    map
+}
+
+priv fn load_tree(files: Vec<(str, str)>) -> ResolvedConfigBundle fails { ConfigError } {
+    provide { FileProvider.Memory(tree(files)) } { load_config_bundle("/c/main.toml")? }
+}
+
+priv fn tree_error(files: Vec<(str, str)>) -> ConfigError {
+    let _ = load_tree(files) catch { e => return e }
+    ConfigError { message: "", path: "accepted" }
+}
+
+test "a file without includes loads as it always did" {
+    let bundle = load_tree([("/c/main.toml", "input.natural_scroll=true")])?
+    assert bundle.config.input.natural_scroll == .Some(true) && bundle.config.binds.len() == 15
+    assert bundle.files == ["/c/main.toml"] && bundle.watch_dirs == ["/c"]
+    assert tree_error([("/c/other.toml", "")]).message == "no such file"
+}
+
+test "includes come first in their order, then own keys, and paths start at the including file" {
+    let bundle = load_tree([
+        ("/c/main.toml", "layout.window_swallow=true\ninclude=['parts/a.toml','/etc/b.toml']\n[input]\nxkb_layout='pl'\n[decoration.blur]\npasses=3"),
+        ("/c/parts/a.toml", "include=['../deep/x.toml']\n[input]\nxkb_layout='us'\nrepeat_rate_hz=20\nrepeat_delay_ms=200\n[decoration]\ndim_inactive=0.5\n[decoration.blur]\npasses=2\nxray=true"),
+        ("/c/deep/x.toml", "[input]\nrepeat_rate_hz=10\naccel=0.5"),
+        ("/etc/b.toml", "[input]\nrepeat_delay_ms=300"),
+    ])?
+    let input = bundle.config.input
+    assert input.xkb_layout == .Some("pl") && input.repeat_rate_hz == .Some(20) && input.repeat_delay_ms == .Some(300) && input.accel == .Some(0.5)
+    let d = bundle.config.decoration
+    assert d.blur.passes == 3 && d.blur.xray && d.dim_inactive == 0.5 && bundle.config.layout.window_swallow
+    assert bundle.files == ["/c/main.toml", "/c/parts/a.toml", "/c/deep/x.toml", "/etc/b.toml"]
+    assert bundle.watch_dirs == ["/c", "/c/parts", "/c/deep", "/etc"]
+}
+
+test "sections with many entries append, and an entry with a known name or chord is overridden" {
+    let bundle = load_tree([
+        ("/c/main.toml", """
+            include = ['base.toml']
+            [[window-rule]]
+            app_id = 'own'
+            [[layer-rule]]
+            blur = false
+            [[workspace]]
+            name = 'chat'
+            output = 'DP-2'
+            [[workspace]]
+            name = 'mail'
+            [[output]]
+            name = 'DP-1'
+            axis = 'vertical'
+            [binds]
+            'mod+q' = { action = 'focus-next', repeat = false }
+            'Super+N' = 'focus-prev'
+            [submaps.m]
+            h = 'focus-next'
+            [submaps.own]
+            [[gesture]]
+            kind = 'swipe3'
+            direction = 'left'
+            action = 'workspace-prev'
+            [agents]
+            sockets = ['b']
+            [[agents.rules]]
+            level = 'allow'
+            """),
+        ("/c/base.toml", """
+            [[window_rule]]
+            app_id = 'base'
+            [[layer_rule]]
+            blur = true
+            [[workspace]]
+            name = 'chat'
+            [outputs.DP-1]
+            scale_x120 = 150
+            axis = 'horizontal'
+            [outputs.DP-2]
+            [binds]
+            'Super+Q' = { action = 'close-window', cooldown_ms = 5 }
+            'Super+M' = 'enter-submap m'
+            [submaps.m]
+            H = 'focus-prev'
+            L = 'focus-next'
+            [[gesture]]
+            kind = 'swipe3'
+            direction = 'left'
+            action = 'workspace-next'
+            [[gesture]]
+            kind = 'swipe4'
+            action = 'workspace-next'
+            [agents]
+            worlds = ['a']
+            [[agents.rules]]
+            level = 'deny'
+            """),
+    ])?
+    let c = bundle.config
+    assert c.window_rules.len() == 2 && c.window_rules[0].matcher.matches(WindowMatchInfo { app_id: "base" }) && c.window_rules[1].matcher.matches(WindowMatchInfo { app_id: "own" })
+    assert [r.blur for r in c.layer_rules] == [.Some(true), .Some(false)]
+    assert c.workspaces == [NamedWorkspaceConfig { name: "chat", output: .Some("DP-2") }, NamedWorkspaceConfig { name: "mail" }]
+    assert c.outputs.len() == 2 && c.outputs[0].name == "DP-1" && c.outputs[0].scale_x120 == .Some(150) && c.outputs[0].axis == .Some(.Vertical)
+    assert c.binds.len() == 3 && c.binds[0].action is .FocusNext && !c.binds[0].flags.repeat && c.binds[0].flags.cooldown_ms == 0
+    assert c.binds[1].chord.key == "M" && c.binds[2].chord.key == "N"
+    assert c.submaps.len() == 2 && c.submaps[0].binds.len() == 2 && c.submaps[0].binds[0].action is .FocusNext && c.submaps[1].name == "own"
+    assert c.gestures.len() == 2 && c.gestures[0].action is .WorkspacePrev && c.gestures[1].kind == .Swipe4
+    assert c.agents.sockets == ["b"] && [r.level for r in c.agents.policy_table.rules] == [.Deny, .Allow]
+}
+
+test "a submap may live in another file than the bind that enters it" {
+    let files: Vec<(str, str)> = [("/c/main.toml", "include=['a.toml','b.toml']"), ("/c/a.toml", "binds.R='enter-submap m'"), ("/c/b.toml", "submaps.m.X='exit-submap'")]
+    assert load_tree(files)?.config.submaps.len() == 1
+    files[2].1 = "submaps.n.X='exit-submap'"
+    let e = tree_error(files)
+    assert e.path == "/c/main.toml: binds.R" && e.message.contains("unknown submap 'm'")
+}
+
+test "an optional file may be missing and its directory is watched, a required one may not" {
+    let bundle = load_tree([("/c/main.toml", "include_optional=['local/x/y.toml','/none.toml','here.toml']"), ("/c/here.toml", "dvr.enabled=false")])?
+    assert !bundle.config.dvr.enabled && bundle.files == ["/c/main.toml", "/c/here.toml"] && bundle.watch_dirs == ["/c", "/"]
+    let e = tree_error([("/c/main.toml", "include=['here.toml','gone.toml']"), ("/c/here.toml", "")])
+    assert e == ConfigError { path: "/c/main.toml: include[1]", message: "no such file 'gone.toml'" }
+    assert tree_error([("/c/main.toml", "include_optional=['here.toml']"), ("/c/here.toml", "x=1")]).path == "/c/here.toml: x"
+}
+
+test "a cycle is named from the main file on, a file reached twice is not one" {
+    let e = tree_error([("/c/main.toml", "include=['a.toml']"), ("/c/a.toml", "include_optional=['b.toml']"), ("/c/b.toml", "include=['./x/../a.toml']")])
+    assert e.path == "/c/b.toml: include[0]" && e.message == "include cycle: /c/main.toml -> /c/a.toml -> /c/b.toml -> /c/a.toml"
+    assert tree_error([("/c/main.toml", "include=['main.toml']")]).message.ends_with("/c/main.toml -> /c/main.toml")
+    let bundle = load_tree([("/c/main.toml", "include=['base.toml','a.toml','b.toml']"), ("/c/base.toml", "stage.name='base'\n[[window-rule]]"),
+        ("/c/a.toml", "include=['base.toml']\nstage.name='a'"), ("/c/b.toml", "include=['base.toml']")])?
+    assert bundle.config.stage.name == "a" && bundle.config.window_rules.len() == 1 && bundle.files.len() == 4
+}
+
+priv fn chain_of(depth: u64) -> Vec<(str, str)> {
+    let files: Vec<(str, str)> = [("/c/main.toml", "include=['1.toml']")]
+    for i in 1..=depth { files.push(("/c/$i.toml", if i == depth { "" } else { "include=['${i + 1}.toml']" })) }
+    files
+}
+
+priv fn fan_of(count: u64) -> Vec<(str, str)> {
+    let names: Vec<str> = []
+    let files: Vec<(str, str)> = []
+    for i in 0..count { names.push("'$i.toml'"); files.push(("/c/$i.toml", "")) }
+    files.push(("/c/main.toml", "include=[${std.text.join(names, ",")}]"))
+    files
+}
+
+test "depth 10, 256 included files and 4 MiB are allowed and one more is not" {
+    assert load_tree(chain_of(10))?.files.len() == 11
+    let deep = tree_error(chain_of(11))
+    assert deep.path == "/c/10.toml: include[0]" && deep.message.contains("deeper than 10")
+    assert load_tree(fan_of(256))?.files.len() == 257
+    let wide = tree_error(fan_of(257))
+    assert wide.path == "/c/main.toml: include[256]" && wide.message.contains("256 included files")
+    let main = "include=['a.toml']"
+    let room = 4_194_304 - main.len()
+    assert load_tree([("/c/main.toml", main.clone()), ("/c/a.toml", "#${"x".repeat(room - 1)}")])?.files.len() == 2
+    let big = tree_error([("/c/main.toml", main), ("/c/a.toml", "#${"x".repeat(room)}")])
+    assert big.path == "/c/a.toml" && big.message.contains("4194304 bytes")
+}
+
+test "one bad file anywhere fails the whole load and is named" {
+    for (bad, path) in [("[input", "/c/bad.toml:1:"), ("input.typo=1", "/c/bad.toml: input.typo"), ("[[window-rule]]\ntitle_regex='('", "/c/bad.toml: window-rule[0].title_regex"),
+        ("include=3", "/c/bad.toml: include"), ("include=['']", "/c/bad.toml: include[0]"), ("[[workspace]]", "/c/bad.toml: workspace[0].name")] {
+        let e = tree_error([("/c/main.toml", "include=['good.toml','bad.toml']\ndvr.enabled=false"), ("/c/good.toml", "dvr.ram_mib=64"), ("/c/bad.toml", bad.clone())])
+        assert e.path.starts_with(path) && !e.message.is_empty()
+    }
+    // Outside a file there is nothing to include from.
+    assert (try parse_bleed_config("include=['a.toml']")) is .Err(e) && e.path == "include"
+}
+
+test "the dump lists the files and the merged keys, and reads back as JSON" {
+    let bundle = load_tree([("/c/main.toml", "include=['a.toml']\nstage.width=1280"), ("/c/a.toml", "stage.width=640\nstage.name='A \"b\"'")])?
+    let dump = dump_config_bundle(bundle)
+    let raw = std.text.join([l.trim() for l in dump.lines()], "").replace("\": ", "\":")
+    assert raw == r#"{"files":["/c/main.toml","/c/a.toml"],"watch_dirs":["/c"],"config":{"stage":{"width":1280,"name":"A \"b\""}}}"#
+    assert dump.lines().len() > 8
+}
+
+test "live files: a linked configuration keeps its neighbours, and links do not hide a cycle" {
+    provide { std.sys.Host, FileProvider.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("include")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.sys.Fs.resolve(tmp.path())?
+        for d in ["home", "store"] { std.sys.Fs.make_dir_all("$dir/$d")? }
+        std.sys.write_text("$dir/store/123.toml", "include=['near.toml']\ninclude_optional=['later/x.toml']")?
+        std.sys.write_text("$dir/home/near.toml", "stage.width=640")?
+        std.sys.Fs.symlink("$dir/store/123.toml", "$dir/home/config.toml")?
+        let bundle = load_config_bundle("$dir/home/config.toml")?
+        assert bundle.config.stage.width == 640 && bundle.files == ["$dir/store/123.toml", "$dir/home/near.toml"]
+        assert bundle.watch_dirs == ["$dir/home", "$dir/store"]
+        std.sys.write_text("$dir/home/near.toml", "include=['config.toml']")?
+        assert (try load_config_bundle("$dir/home/config.toml")) is .Err(e) && e.message.starts_with("include cycle: ")
+        std.sys.write_text("$dir/home/near.toml", "stage.width=1")?
+        assert (try load_config_bundle("$dir/home/config.toml")) is .Err(e) && e.path == "$dir/home/near.toml: stage.width"
+        std.sys.Fs.write("$dir/home/near.toml", [0xff])?
+        assert (try load_config_bundle("$dir/home/config.toml")) is .Err(e) && e.message.contains("UTF-8")
+        assert (try load_config_bundle("$dir/home")) is .Err(e) && e.message.contains("regular file")
+        assert (try load_config_bundle("$dir/none.toml")) is .Err(e) && e.message == "no such file"
+    }
+}

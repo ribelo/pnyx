@@ -97,7 +97,9 @@ pub struct ShaderConfig {
     pub budget_ms: f32 = 4.0
 }
 
-@derive(Copy, std.Eq, std.Show)
+/// The presets are what the cycle-width and cycle-height actions step through, in
+/// this order, as shares of the output.
+@derive(std.Eq, std.Show)
 pub struct LayoutConfig {
     pub default_layout: LayoutKind = .Scrolling
     pub workspace_policy: WorkspacePolicy = .Dynamic
@@ -106,6 +108,28 @@ pub struct LayoutConfig {
     pub window_swallow: bool = false
     pub default_pseudotile_width: u32 = 800
     pub default_pseudotile_height: u32 = 600
+    pub column_width_presets: Vec<f32> = [0.3333, 0.5, 0.6667]
+    pub window_height_presets: Vec<f32> = [0.3333, 0.5, 0.6667]
+}
+
+/// [[layer-rule]] for bars, launchers and other layer surfaces. Without a
+/// namespace_regex it matches them all.
+pub struct LayerRule {
+    pub namespace_regex: Option<RuleRegex> = .None
+    pub block_out: Vec<BlockOut> = []
+    pub blur: Option<bool> = .None
+}
+
+priv fn layer_rule_matches(rule: LayerRule, name: str) -> bool {
+    if rule.namespace_regex is .Some(regex) { regex.is_match(name) } else { true }
+}
+
+/// [[workspace]] names a workspace that outlives its windows. `output` is where
+/// it lives while that output is connected.
+@derive(std.Eq, std.Show)
+pub struct NamedWorkspaceConfig {
+    pub name: str
+    pub output: Option<str> = .None
 }
 
 /// [dvr] sets a per-Agent-World RAM budget and independent capture clocks.
@@ -156,6 +180,8 @@ pub struct BleedConfig {
     pub outputs: Vec<OutputConfig> = []
     pub input: DeviceInputConfig = DeviceInputConfig {}
     pub window_rules: Vec<WindowRule> = []
+    pub layer_rules: Vec<LayerRule> = []
+    pub workspaces: Vec<NamedWorkspaceConfig> = []
     pub binds: Vec<KeybindEntry> = []
     pub submaps: Vec<SubmapConfig> = []
     pub gestures: Vec<GestureBind> = []
@@ -487,13 +513,17 @@ priv fn config_input(value: toml.Value) -> DeviceInputConfig fails { ConfigError
             "repeat_delay_ms" => cfg.repeat_delay_ms = .Some(config_uint(e.value, p, 0, std.i32.MAX.to_u32())?),
             "xkb_layout" => cfg.xkb_layout = .Some(config_name(e.value, p)?),
             "xkb_variant" => cfg.xkb_variant = .Some(config_text(e.value, p)?),
+            "focus_follows_mouse" => cfg.focus_follows_mouse = config_bool(e.value, p)?,
+            "warp_mouse_to_focus" => cfg.warp_mouse_to_focus = config_bool(e.value, p)?,
             _ => fail unknown_field(p),
         }
     }
     cfg
 }
 
+/// A bare integer is short for fixed_px.
 priv fn config_width(value: toml.Value, path: str) -> ColumnWidthSpec fails { ConfigError } {
+    if value is .Int(_) { return .FixedPx { px: config_uint(value, path, 1, std.i32.MAX.to_u32())?.to_i32() } }
     let fields = config_table(value, path)?
     if fields.len() != 1 { fail config_problem(path, "set exactly one of proportion or fixed_px") }
     let e = fields[0]
@@ -511,6 +541,75 @@ priv fn config_width(value: toml.Value, path: str) -> ColumnWidthSpec fails { Co
     }
 }
 
+priv fn config_int(value: toml.Value, path: str) -> i32 fails { ConfigError } {
+    if value is .Int(v) && v >= std.i32.MIN.to_i64() && v <= std.i32.MAX.to_i64() { return v.to_i32() }
+    fail config_problem(path, "expected a 32-bit integer")
+}
+
+priv fn config_regex(value: toml.Value, path: str) -> RuleRegex fails { ConfigError } {
+    RuleRegex.compile(config_name(value, path)?, path)?
+}
+
+priv fn config_tag(name: str, path: str) -> str fails { ConfigError } {
+    if name.is_empty() || name.split_whitespace() != [name.clone()] || name.starts_with("+") || name.starts_with("-") {
+        fail config_problem(path, "expected a tag without spaces or a leading sign")
+    }
+    name.clone()
+}
+
+/// '+tag' adds a tag to a matching window, '-tag' takes it away.
+priv fn config_tag_changes(value: toml.Value, path: str, mut rule: WindowRule) fails { ConfigError } {
+    for item in config_array(value, path)? {
+        let change = config_name(item, path)?
+        if !change.starts_with("+") && !change.starts_with("-") { fail config_problem(path, "expected '+tag' or '-tag'") }
+        let tag = config_tag(change[1..].clone(), path)?
+        if rule.add_tags.contains(tag) || rule.remove_tags.contains(tag) { fail config_problem(path, "duplicate tag '$tag'") }
+        if change.starts_with("+") { rule.add_tags.push(move tag) } else { rule.remove_tags.push(move tag) }
+    }
+}
+
+priv fn config_block_out(value: toml.Value, path: str) -> Vec<BlockOut> fails { ConfigError } {
+    let targets: Vec<BlockOut> = []
+    for item in config_array(value, path)? {
+        let target: BlockOut = match config_name(item, path)? {
+            "agent" | "agents" => .Agent,
+            "screencast" => .Screencast,
+            _ => fail config_problem(path, "expected agent or screencast"),
+        }
+        if targets.contains(target) { fail config_problem(path, "duplicate block-out target") }
+        targets.push(target)
+    }
+    targets
+}
+
+priv fn config_layer(value: toml.Value, path: str) -> LayerRule fails { ConfigError } {
+    let rule = LayerRule {}
+    for e in config_table(value, path)? {
+        let p = "$path.${e.key}"
+        match e.key {
+            "namespace_regex" => rule.namespace_regex = .Some(config_regex(e.value, p)?),
+            "block_out" => rule.block_out = config_block_out(e.value, p)?,
+            "blur" => rule.blur = .Some(config_bool(e.value, p)?),
+            _ => fail unknown_field(p),
+        }
+    }
+    rule
+}
+
+priv fn config_workspace(value: toml.Value, path: str) -> NamedWorkspaceConfig fails { ConfigError } {
+    let ws = NamedWorkspaceConfig { name: "" }
+    for e in config_table(value, path)? {
+        let p = "$path.${e.key}"
+        match e.key {
+            "name" => ws.name = config_name(e.value, p)?,
+            "output" => ws.output = .Some(config_name(e.value, p)?),
+            _ => fail unknown_field(p),
+        }
+    }
+    if ws.name.is_empty() { fail config_problem("$path.name", "missing workspace name") }
+    ws
+}
+
 priv fn config_window(value: toml.Value, path: str) -> WindowRule fails { ConfigError } {
     let selectors: Vec<WindowPredicate> = []
     let rule = WindowRule { matcher: .AllOf { items: [] } }
@@ -522,20 +621,23 @@ priv fn config_window(value: toml.Value, path: str) -> WindowRule fails { Config
             "title_contains" => selectors.push(.TitleContains { needle: config_name(e.value, p)? }),
             "output" => selectors.push(.Output { name: config_name(e.value, p)? }),
             "spawn_token" => selectors.push(.SpawnToken { token: config_name(e.value, p)? }),
+            "app_id_regex" => selectors.push(.AppIdRegex { regex: config_regex(e.value, p)? }),
+            "title_regex" => selectors.push(.TitleRegex { regex: config_regex(e.value, p)? }),
+            "match_tags" => {
+                for item in config_array(e.value, p)? { selectors.push(.Tag { name: config_tag(config_name(item, p)?, p)? }) }
+            }
+            "is_floating" => selectors.push(.IsFloating { expected: config_bool(e.value, p)? }),
+            "is_window_cast_target" => selectors.push(.IsWindowCastTarget { expected: config_bool(e.value, p)? }),
+            "tags" => config_tag_changes(e.value, p, mut rule)?,
+            "open_floating" => rule.open_floating = .Some(config_bool(e.value, p)?),
+            "open_focused" => rule.open_focused = .Some(config_bool(e.value, p)?),
+            "default_height" => rule.default_height = .Some(config_uint(e.value, p, 1, std.i32.MAX.to_u32())?),
+            "default_float_x" => rule.default_float_x = .Some(config_int(e.value, p)?),
+            "default_float_y" => rule.default_float_y = .Some(config_int(e.value, p)?),
             "default_width" => rule.default_width = .Some(config_width(e.value, p)?),
             "floating" => rule.floating = config_bool(e.value, p)?,
             "pinned" => rule.pinned = config_bool(e.value, p)?,
-            "block_out" => {
-                for item in config_array(e.value, p)? {
-                    let target: BlockOut = match config_name(item, p)? {
-                        "agent" | "agents" => .Agent,
-                        "screencast" => .Screencast,
-                        _ => fail config_problem(p, "expected agent or screencast"),
-                    }
-                    if rule.block_out.contains(target) { fail config_problem(p, "duplicate block-out target") }
-                    rule.block_out.push(target)
-                }
-            },
+            "block_out" => rule.block_out = config_block_out(e.value, p)?,
             _ => fail unknown_field(p),
         }
     }
@@ -580,6 +682,17 @@ priv fn config_kind(value: toml.Value, path: str) -> LayoutKind fails { ConfigEr
     }
 }
 
+priv fn config_presets(value: toml.Value, path: str) -> Vec<f32> fails { ConfigError } {
+    let presets: Vec<f32> = []
+    for item in config_array(value, path)? {
+        let share = config_number(item, path)?
+        if !(share > 0.0 && share <= 1.0) || share.to_f32() == 0.0 { fail config_problem(path, "expected positive shares up to 1") }
+        presets.push(share.to_f32())
+    }
+    if presets.is_empty() { fail config_problem(path, "expected at least one share") }
+    presets
+}
+
 priv fn parse_layout(value: toml.Value, mut layout: LayoutConfig) fails { ConfigError } {
     for e in config_table(value, "layout")? {
         let path = "layout.${e.key}"
@@ -597,6 +710,8 @@ priv fn parse_layout(value: toml.Value, mut layout: LayoutConfig) fails { Config
             "window_swallow" => layout.window_swallow = config_bool(e.value, path)?,
             "default_pseudotile_width" => layout.default_pseudotile_width = config_uint(e.value, path, 1, std.u32.MAX)?,
             "default_pseudotile_height" => layout.default_pseudotile_height = config_uint(e.value, path, 1, std.u32.MAX)?,
+            "column_width_presets" => layout.column_width_presets = config_presets(e.value, path)?,
+            "window_height_presets" => layout.window_height_presets = config_presets(e.value, path)?,
             _ => fail unknown_field(path),
         }
     }
@@ -833,9 +948,22 @@ priv fn config_action(value: toml.Value, path: str) -> BleedAction fails { Confi
     }
 }
 
+/// MouseLeft, WheelUp and the like need no trigger of their own. Mouse<code>
+/// is a further button by its evdev code, such as Mouse275.
+priv fn chord_trigger(key: str) -> BindTrigger {
+    let name = std.text.ascii_lower_str(key)
+    if WHEEL_KEYS.any({ w => std.text.eq_ignore_ascii_case(w, name) }) { return .Wheel }
+    if name.starts_with("mouse") {
+        let rest = name[5..]
+        if rest == "left" || rest == "right" || rest == "middle" || !rest.is_empty() && std.bytes.of_str(rest).all({ c => c >= '0' && c <= '9' }) { return .Button }
+    }
+    .Key
+}
+
 priv fn config_bind(move chord: KeyChord, value: toml.Value, path: str) -> KeybindEntry fails { ConfigError } {
+    let trigger = chord_trigger(chord.key)
     if value.get("action") is .Some(action) {
-        let bind = KeybindEntry { chord, action: config_action(action, "$path.action")? }
+        let bind = KeybindEntry { chord, trigger, action: config_action(action, "$path.action")? }
         for e in config_table(value, path)? {
             let p = "$path.${e.key}"
             match e.key {
@@ -845,6 +973,8 @@ priv fn config_bind(move chord: KeyChord, value: toml.Value, path: str) -> Keybi
                 "allow_inhibiting" => bind.flags.allow_inhibiting = config_bool(e.value, p)?,
                 "non_consuming" => bind.flags.non_consuming = config_bool(e.value, p)?,
                 "catchall" => bind.flags.catchall = config_bool(e.value, p)?,
+                "submap_universal" if path.starts_with("binds.") => bind.flags.submap_universal = config_bool(e.value, p)?,
+                "submap_universal" => fail config_problem(p, "only a bind of [binds] can reach into submaps"),
                 "cooldown_ms" => bind.flags.cooldown_ms = config_uint(e.value, p, 0, std.u32.MAX)?,
                 "trigger" => bind.trigger = match config_name(e.value, p)? {
                     "key" => .Key, "button" => .Button, "wheel" => .Wheel, "switch" => .Switch,
@@ -854,9 +984,13 @@ priv fn config_bind(move chord: KeyChord, value: toml.Value, path: str) -> Keybi
                 _ => fail unknown_field(p),
             }
         }
+        // A pointer trigger on a key that no pointer sends would never fire.
+        if bind.trigger != trigger && (trigger != .Key || bind.trigger == .Wheel || bind.trigger == .Button) && !bind.flags.catchall {
+            fail config_problem(path, "the trigger does not fit '${bind.chord.key}'")
+        }
         return bind
     }
-    KeybindEntry { chord, action: config_action(value, path)? }
+    KeybindEntry { chord, trigger, action: config_action(value, path)? }
 }
 
 priv fn config_binds(value: toml.Value, path: str) -> Vec<KeybindEntry> fails { ConfigError } {
@@ -934,14 +1068,47 @@ priv fn validate_submap_refs(action: BleedAction, maps: Vec<SubmapConfig>, path:
 ///   kind = 'swipe3'
 ///   direction = 'left'
 ///   action = 'workspace-next'
+///   [[window-rule]]
+///   app_id_regex = '^org\.(gnome|kde)\.'
+///   match_tags = ['work']
+///   tags = ['+desk', '-new']
+///   open_focused = false
+///   default_width = 900
+///   [[layer-rule]]
+///   namespace_regex = '^waybar$'
+///   blur = true
+///   [[workspace]]
+///   name = 'chat'
+///   output = 'DP-1'
+/// A bind key can be MouseLeft, MouseRight, MouseMiddle or WheelUp, WheelDown,
+/// WheelLeft, WheelRight. submap_universal = true keeps a bind of [binds] alive
+/// inside every submap that has none of its own for the chord.
 /// Spawn strings split on whitespace, never via a shell. Use an argv array for
 /// exact argument boundaries. An omitted gesture direction is a wildcard.
 pub fn parse_bleed_config(toml_text: str) -> BleedConfig fails { ConfigError } {
     let root = toml.parse(toml_text) catch {
         err => fail config_problem("TOML ${err.line}:${err.col}", err.msg),
     }
+    config_whole(root)?
+}
+
+/// One file may name a submap that another file of the same configuration has, so
+/// the references and the default keymap wait for the whole of it.
+priv fn config_whole(root: toml.Value) -> BleedConfig fails { ConfigError } {
+    let cfg = config_part(root)?
+    if root.get("binds").is_none() { cfg.binds = default_bleed_config().binds }
+    // Resolve only after everything is known. Forward references and
+    // cycles between named submaps are valid, dangling targets are not.
+    for b in cfg.binds { validate_submap_refs(b.action, cfg.submaps, "binds.${b.chord.key}")? }
+    for m in cfg.submaps {
+        for b in m.binds { validate_submap_refs(b.action, cfg.submaps, "submaps.${m.name}.${b.chord.key}")? }
+    }
+    for i in 0..cfg.gestures.len() { validate_submap_refs(cfg.gestures[i].action, cfg.submaps, "gesture[$i].action")? }
+    cfg
+}
+
+priv fn config_part(root: toml.Value) -> BleedConfig fails { ConfigError } {
     let cfg = BleedConfig {}
-    let has_binds = false
     for e in config_table(root, "root")? {
         match e.key {
             "layout" => parse_layout(e.value, mut cfg.layout)?,
@@ -1001,10 +1168,20 @@ pub fn parse_bleed_config(toml_text: str) -> BleedConfig fails { ConfigError } {
                     cfg.window_rules.push(config_window(item, path)?)
                 }
             },
-            "binds" => {
-                has_binds = true
-                cfg.binds = config_binds(e.value, e.key)?
+            "layer-rule" | "layer_rule" => {
+                for item in config_array(e.value, e.key)? {
+                    cfg.layer_rules.push(config_layer(item, "layer-rule[${cfg.layer_rules.len()}]")?)
+                }
             },
+            "workspace" => {
+                for item in config_array(e.value, e.key)? {
+                    let path = "workspace[${cfg.workspaces.len()}]"
+                    let ws = config_workspace(item, path)?
+                    if (cfg.workspaces.any { old => old.name == ws.name }) { fail config_problem(path, "duplicate workspace '${ws.name}'") }
+                    cfg.workspaces.push(move ws)
+                }
+            },
+            "binds" => cfg.binds = config_binds(e.value, e.key)?,
             "submaps" => {
                 for sub in config_table(e.value, e.key)? {
                     let path = "submaps.${sub.key}"
@@ -1031,14 +1208,6 @@ pub fn parse_bleed_config(toml_text: str) -> BleedConfig fails { ConfigError } {
             _ => fail unknown_field(e.key),
         }
     }
-    if !has_binds { cfg.binds = default_bleed_config().binds }
-    // Resolve only after the entire file is known. Forward references and
-    // cycles between named submaps are valid, dangling targets are not.
-    for b in cfg.binds { validate_submap_refs(b.action, cfg.submaps, "binds.${b.chord.key}")? }
-    for m in cfg.submaps {
-        for b in m.binds { validate_submap_refs(b.action, cfg.submaps, "submaps.${m.name}.${b.chord.key}")? }
-    }
-    for i in 0..cfg.gestures.len() { validate_submap_refs(cfg.gestures[i].action, cfg.submaps, "gesture[$i].action")? }
     cfg
 }
 

@@ -456,3 +456,102 @@ test "M13 spectacle defaults, presets, switches, bad values, rollback and typed 
         assert (try parse_bleed_config("[binds]\nX = { $bad }")).is_err()
     }
 }
+
+test "M15 window rules match by regex, tag, floating and cast state, and say how a window opens" {
+    let cfg = parse_bleed_config("""
+        [[window-rule]]
+        app_id_regex = '^(steam|gamescope)$'
+        title_regex = '\\d+ fps'
+        tags = ['+game', '-new']
+        [[window-rule]]
+        match_tags = ['game']
+        is_floating = false
+        is_window_cast_target = true
+        open_floating = false
+        open_focused = false
+        default_width = 900
+        default_height = 700
+        default_float_x = -20
+        default_float_y = 40
+        block_out = ['screencast']
+        [[window-rule]]
+        match_tags = ['new']
+        tags = ['+late']
+        """)?
+    let rules = cfg.window_rules
+    let info = WindowMatchInfo { app_id: "steam", title: "60 fps", tags: ["new"] }
+    assert rules[0].matcher.matches(info) && !rules[0].matcher.matches(WindowMatchInfo { app_id: "steamy", title: "60 fps" })
+    assert !rules[0].matcher.matches(WindowMatchInfo { app_id: "steam", title: "fps" })
+    assert rule_tags(rules, info) == ["game"] && rule_tags(rules, WindowMatchInfo { tags: ["new"] }) == ["new", "late"]
+    info.tags = rule_tags(rules, info)
+    assert !rules[1].matcher.matches(info)
+    info.is_window_cast_target = true
+    assert rules[1].matcher.matches(info)
+    info.is_floating = true
+    assert !rules[1].matcher.matches(info)
+    let r = rules[1]
+    assert r.open_floating == .Some(false) && r.open_focused == .Some(false) && r.default_width == .Some(.FixedPx { px: 900 })
+    assert r.default_height == .Some(700) && r.default_float_x == .Some(-20) && r.default_float_y == .Some(40)
+    assert rules[0].open_floating.is_none() && rules[0].default_height.is_none()
+    for (bad, key) in [("app_id_regex='('", "app_id_regex"), ("title_regex='${"a".repeat(257)}'", "title_regex"), ("title_regex=''", "title_regex"), ("tags=['game']", "tags"),
+        ("tags=['+a','-a']", "tags"), ("tags=['+']", "tags"), ("tags=['+a b']", "tags"), ("match_tags=['+a']", "match_tags"), ("is_floating=1", "is_floating"),
+        ("default_width=0", "default_width"), ("default_height=0", "default_height"), ("default_float_x=2147483648", "default_float_x")] {
+        assert config_rejected("[[window-rule]]\n$bad", "window-rule[0].$key")
+    }
+}
+
+test "M15 rules that differ in a new field are different, so a reload applies them" {
+    let base = parse_bleed_config("[[window-rule]]\napp_id_regex='a'")?.window_rules
+    assert base == parse_bleed_config("[[window-rule]]\napp_id_regex='a'")?.window_rules
+    for other in ["app_id_regex='b'", "title_regex='a'", "match_tags=['a']", "is_floating=true", "is_window_cast_target=true"] {
+        assert base != parse_bleed_config("[[window-rule]]\n$other")?.window_rules
+    }
+    for field in ["tags=['+a']", "tags=['-a']", "open_floating=true", "open_focused=true", "default_height=1", "default_float_x=1", "default_float_y=1"] {
+        assert base != parse_bleed_config("[[window-rule]]\napp_id_regex='a'\n$field")?.window_rules
+    }
+}
+
+test "M15 layer rules, named workspaces, pointer policies and presets" {
+    let none = parse_bleed_config("")?
+    assert none.layer_rules.is_empty() && none.workspaces.is_empty() && !none.input.focus_follows_mouse && !none.input.warp_mouse_to_focus
+    assert none.layout.column_width_presets == [0.3333, 0.5, 0.6667] && none.layout.window_height_presets == [0.3333, 0.5, 0.6667]
+    let cfg = parse_bleed_config("""
+        input = { focus_follows_mouse = true, warp_mouse_to_focus = true }
+        layout = { column_width_presets = [0.25, 1], window_height_presets = [0.5] }
+        layer-rule = [{ namespace_regex = '^bar', block_out = ['agent'], blur = true }, {}]
+        [[workspace]]
+        name = 'chat'
+        output = 'DP-1'
+        [[workspace]]
+        name = 'mail'
+        """)?
+    assert cfg.input.focus_follows_mouse && cfg.input.warp_mouse_to_focus
+    assert cfg.layout.column_width_presets == [0.25, 1.0] && cfg.layout.window_height_presets == [0.5]
+    assert cfg.layer_rules.len() == 2 && cfg.layer_rules[0].block_out == [.Agent] && cfg.layer_rules[0].blur == .Some(true)
+    assert layer_rule_matches(cfg.layer_rules[0], "bar-top") && !layer_rule_matches(cfg.layer_rules[0], "sidebar") && layer_rule_matches(cfg.layer_rules[1], "any")
+    assert cfg.workspaces == [NamedWorkspaceConfig { name: "chat", output: .Some("DP-1") }, NamedWorkspaceConfig { name: "mail" }]
+    for (bad, key) in [("[[layer-rule]]\nnamespace_regex='['", "layer-rule[0].namespace_regex"), ("[[layer-rule]]\nx=1", "layer-rule[0].x"), ("[[workspace]]", "workspace[0].name"),
+        ("workspace=[{name='a'},{name='a'}]", "workspace[1]"), ("layout.column_width_presets=[]", "column_width_presets"), ("layout.window_height_presets=[0]", "window_height_presets"),
+        ("layout.column_width_presets=[1.5]", "column_width_presets"), ("input.focus_follows_mouse='yes'", "focus_follows_mouse")] {
+        assert config_rejected(bad, key)
+    }
+}
+
+test "M15 pointer chords need no trigger, and one that could never fire is refused" {
+    let cfg = parse_bleed_config("""
+        [binds]
+        'Super+MouseLeft' = 'toggle-floating'
+        mouseright = { action = 'close-window' }
+        Mouse275 = 'focus-prev'
+        'Super+WheelUp' = { action = 'workspace-prev', submap_universal = true }
+        Any = { action = 'focus-next', trigger = 'wheel', catchall = true }
+        Q = { action = 'focus-next', submap_universal = false }
+        Lid = { action = 'focus-next', trigger = 'switch' }
+        """)?
+    assert [b.trigger for b in cfg.binds] == [.Button, .Button, .Button, .Wheel, .Wheel, .Key, .Switch]
+    assert [b.flags.submap_universal for b in cfg.binds] == [false, false, false, true, false, false, false]
+    for bad in ["binds.Q = { action = 'focus-next', trigger = 'wheel' }", "binds.Q = { action = 'focus-next', trigger = 'button' }", "binds.MouseLeft = { action = 'focus-next', trigger = 'key' }",
+        "submaps.m.Q = { action = 'focus-next', submap_universal = true }"] {
+        assert (try parse_bleed_config(bad)).is_err()
+    }
+}

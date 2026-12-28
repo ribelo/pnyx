@@ -52,6 +52,9 @@ pub struct WindowMatchInfo {
     pub title: str = ""
     pub output_name: str = ""
     pub spawn_token: str = ""
+    pub tags: Vec<str> = []
+    pub is_floating: bool = false
+    pub is_window_cast_target: bool = false
 }
 
 /// A rule tree from compositor configuration, evaluated against window metadata.
@@ -61,6 +64,11 @@ pub enum WindowPredicate {
     TitleContains { needle: str }
     Output { name: str }
     SpawnToken { token: str }
+    AppIdRegex { regex: RuleRegex }
+    TitleRegex { regex: RuleRegex }
+    Tag { name: str }
+    IsFloating { expected: bool }
+    IsWindowCastTarget { expected: bool }
     AllOf { items: Vec<WindowPredicate> }
     AnyOf { items: Vec<WindowPredicate> }
 }
@@ -73,19 +81,46 @@ pub fn WindowPredicate.matches(p: WindowPredicate, info: WindowMatchInfo) -> boo
         .TitleContains { needle } => info.title.contains(needle),
         .Output { name } => info.output_name == name,
         .SpawnToken { token } => info.spawn_token == token,
+        .AppIdRegex { regex } => regex.is_match(info.app_id),
+        .TitleRegex { regex } => regex.is_match(info.title),
+        .Tag { name } => info.tags.contains(name),
+        .IsFloating { expected } => info.is_floating == expected,
+        .IsWindowCastTarget { expected } => info.is_window_cast_target == expected,
         .AllOf { items } => items.all { item => item.matches(info) },
         .AnyOf { items } => items.any { item => item.matches(info) },
     }
 }
 
+/// `floating` holds for as long as the rule matches. The `open_` and `default_`
+/// fields speak only for the moment a window maps: None leaves the choice to the
+/// other rules and the compositor.
 pub struct WindowRule {
     pub matcher: WindowPredicate
     pub default_width: Option<ColumnWidthSpec> = .None
+    pub default_height: Option<u32> = .None
+    pub default_float_x: Option<i32> = .None
+    pub default_float_y: Option<i32> = .None
+    pub open_floating: Option<bool> = .None
+    pub open_focused: Option<bool> = .None
+    pub add_tags: Vec<str> = []
+    pub remove_tags: Vec<str> = []
     pub target_workspace: Option<WorkspaceId> = .None
     pub target_output: Option<OutputId> = .None
     pub floating: bool = false
     pub pinned: bool = false
     pub block_out: Vec<BlockOut> = []
+}
+
+/// The tags of a window once every rule has spoken. One pass, in order: a rule
+/// sees what the rules before it did, never what a later one does.
+priv fn rule_tags(rules: [WindowRule], info: WindowMatchInfo) -> Vec<str> {
+    let seen = info.clone()
+    for rule in rules {
+        if !rule.matcher.matches(seen) { continue }
+        seen.tags.retain { tag => !rule.remove_tags.contains(tag) }
+        for tag in rule.add_tags { if !seen.tags.contains(tag) { seen.tags.push(tag.clone()) } }
+    }
+    seen.tags
 }
 
 @derive(Copy, std.Eq, std.Hash, std.Show)

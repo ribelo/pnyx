@@ -1,0 +1,259 @@
+/// `include` and `include_optional` in the TOML configuration. Loading is a pure
+/// function of what FileProvider answers: it yields a whole configuration and
+/// every file behind it, or one error and nothing else.
+///
+/// The files a file includes come before its own keys, in the order it lists
+/// them, and a later value wins. merge_rule says what winning means where a key
+/// holds more than one value. A file reached twice counts once, where it was first.
+namespace bleed
+
+priv const INCLUDE_MAX_DEPTH: u64 = 10
+priv const INCLUDE_MAX_FILES: u64 = 256
+priv const INCLUDE_MAX_BYTES: u64 = 4_194_304
+
+/// The files a configuration can name. Errors carry the path they are about.
+pub service FileProvider {
+    /// Refuses a file longer than `limit` bytes, without reading it where it can.
+    fn read_text(path: str, limit: u64) -> str fails { ConfigError }
+    fn exists(path: str) -> bool fails { ConfigError }
+    /// One name for a file or directory, whatever links and dots lead to it.
+    fn canonicalize(path: str) -> str fails { ConfigError }
+}
+
+priv fn too_large(path: str) -> ConfigError { config_problem(path, "the configuration exceeds $INCLUDE_MAX_BYTES bytes") }
+
+/// Files by absolute path. Every directory on the way to one exists.
+pub layer FileProvider.Memory(files: Map<str, str>): FileProvider {
+    fn read_text(path: str, limit: u64) -> str fails { ConfigError } {
+        let .Some(text) = files.get_view(path) else { fail config_problem(path, "no such file") }
+        if text.len() > limit { fail too_large(path) }
+        text.clone()
+    }
+
+    fn exists(path: str) -> bool fails { ConfigError } {
+        let name = std.path.normalize(path)
+        name == "/" || files.keys_view().any({ k => k == name || k.starts_with("$name/") })
+    }
+
+    fn canonicalize(path: str) -> str fails { ConfigError } { std.path.normalize(path) }
+}
+
+pub layer FileProvider.Live: FileProvider needs { std.sys.Fs } {
+    fn read_text(path: str, limit: u64) -> str fails { ConfigError } {
+        let stat = std.sys.Fs.stat(path) catch { io => fail config_problem(path, "${io.kind}") }
+        if stat.kind != .File { fail config_problem(path, "not a regular file") }
+        if stat.len > limit { fail too_large(path) }
+        let text = std.sys.Fs.read_text(path) catch {
+            std.sys.IoError { kind, .. } => fail config_problem(path, "$kind"),
+            std.Malformed { .. } => fail config_problem(path, "not UTF-8 text"),
+        }
+        if text.len() > limit { fail too_large(path) }
+        text
+    }
+
+    fn exists(path: str) -> bool fails { ConfigError } {
+        std.sys.Fs.exists(path) catch { io => fail config_problem(path, "${io.kind}") }
+    }
+
+    fn canonicalize(path: str) -> str fails { ConfigError } {
+        std.sys.Fs.resolve(path) catch { io => fail config_problem(path, "${io.kind}") }
+    }
+}
+
+priv struct ResolvedConfigBundle {
+    priv config: BleedConfig
+    /// Canonical paths in the order they were reached, the main file first.
+    priv files: Vec<str>
+    /// Canonical directories in which a change can alter the result. They hold the
+    /// files, the links to them, and the optional files that are not there yet.
+    priv watch_dirs: Vec<str>
+    priv merged: toml.Value
+}
+
+/// Indented JSON of the files and the merged keys. A key that is missing from
+/// `config` has its default.
+priv fn dump_config_bundle(bundle: ResolvedConfigBundle) -> str {
+    let raw = "{\"files\":${std.json.encode(bundle.files)},\"watch_dirs\":${std.json.encode(bundle.watch_dirs)},\"config\":${toml.encode_json(bundle.merged, false)}}"
+    std.json.format_pretty(raw) ?? raw
+}
+
+@derive(Copy)
+priv enum MergeRule {
+    /// The later value takes the place of the earlier one, whole.
+    Replace
+    /// A table: each key by its own rule.
+    Fields
+    /// An array: the later items follow the earlier ones.
+    Append
+    /// An array of tables that share a name: a known name merges, a new one follows.
+    Named
+    /// [[gesture]]: a known kind and direction is replaced, a new one follows.
+    Gestures
+    /// A keymap: a known chord is replaced, however it is spelled, a new one follows.
+    Binds
+}
+
+/// The schema of merging, by path from the root. Anything unlisted is replaced.
+priv fn merge_rule(path: str) -> MergeRule {
+    match path {
+        "layout" | "decoration" | "decoration.blur" | "shader" | "spectacle" | "hooks" | "stage" | "dvr" | "agents" | "input" | "submaps" => .Fields,
+        "window-rule" | "layer-rule" | "agents.rules" | "agents.allow" | "agents.ask" | "agents.deny" => .Append,
+        "output" | "workspace" => .Named,
+        "gesture" => .Gestures,
+        "binds" => .Binds,
+        _ => if path.starts_with("submaps.") { .Binds } else { .Replace },
+    }
+}
+
+/// `mod+q` and `Super+Q` are one chord. The key has been parsed once by now.
+priv fn chord_id(key: str) -> str {
+    let chord = config_chord(key, "") catch { ConfigError { .. } => return key.clone() }
+    "${chord.mods.bits} ${std.text.ascii_lower_str(chord.key)}"
+}
+
+priv fn item_id(rule: MergeRule, item: toml.Value) -> str {
+    if rule is .Named { return item.get_str("name") ?? "" }
+    "${item.get_str("kind") ?? ""} ${item.get_str("direction") ?? ""}"
+}
+
+/// Two spellings of one key are one entry from here on: [outputs.X] is an [[output]].
+priv fn canonical_entries(move entry: toml.Entry) -> toml.Entry {
+    match entry.key {
+        "window_rule" => entry.key = "window-rule",
+        "layer_rule" => entry.key = "layer-rule",
+        "output" if entry.value is .Table(_) => entry.value = .Array { items: [entry.value.clone()] },
+        "outputs" => {
+            let items: Vec<toml.Value> = []
+            if entry.value is .Table(outputs) {
+                for o in outputs {
+                    let fields: Vec<toml.Entry> = [toml.Entry { key: "name", value: .Str { v: o.key.clone() } }]
+                    if o.value is .Table(own) { for f in own { fields.push(f.clone()) } }
+                    items.push(.Table { entries: fields })
+                }
+            }
+            entry = toml.Entry { key: "output", value: .Array { items } }
+        }
+        "agents" => {
+            let fields: Vec<toml.Entry> = []
+            if entry.value is .Table(own) {
+                for f in own { fields.push(toml.Entry { key: if f.key == "sockets" { "worlds" } else { f.key.clone() }, value: f.value.clone() }) }
+            }
+            entry.value = .Table { entries: fields }
+        }
+        _ => {}
+    }
+    entry
+}
+
+priv fn merge_entry(mut into: Vec<toml.Entry>, move entry: toml.Entry, base: str) {
+    let path = if base.is_empty() { entry.key.clone() } else { "$base.${entry.key}" }
+    let known = if merge_rule(base) is .Binds {
+        let id = chord_id(entry.key)
+        into.find_index { old => chord_id(old.key) == id }
+    } else { into.find_index { old => old.key == entry.key } }
+    let .Some(i) = known else { into.push(move entry); return }
+    if merge_rule(base) is .Binds { into[i] = move entry; return }
+    let old = std.mem.replace(mut into[i].value, .Bool { v: false })
+    into[i].value = merge_value(move old, entry.value, path)
+}
+
+priv fn merge_value(move old: toml.Value, next: toml.Value, path: str) -> toml.Value {
+    let rule = merge_rule(path)
+    match rule {
+        .Replace => next.clone(),
+        .Fields | .Binds => {
+            let .Table(was) = old else { return next.clone() }
+            let .Table(own) = next else { return next.clone() }
+            let entries = was.clone()
+            for e in own { merge_entry(mut entries, e.clone(), path) }
+            .Table { entries }
+        }
+        .Append | .Named | .Gestures => {
+            let .Array(was) = old else { return next.clone() }
+            let .Array(own) = next else { return next.clone() }
+            let items = was.clone()
+            for item in own {
+                let known = if rule is .Append { Option<u64>.None } else {
+                    let id = item_id(rule, item)
+                    items.find_index { had => item_id(rule, had) == id }
+                }
+                let .Some(i) = known else { items.push(item.clone()); continue }
+                if rule is .Gestures { items[i] = item.clone(); continue }
+                let .Table(own_fields) = item else { continue }
+                let .Table(had) = items[i] else { continue }
+                let fields = had.clone()
+                for f in own_fields { merge_entry(mut fields, f.clone(), "$path.item") }
+                items[i] = .Table { entries: fields }
+            }
+            .Array { items }
+        }
+    }
+}
+
+priv struct IncludeWalk {
+    priv files: Vec<str> = []
+    priv watch_dirs: Vec<str> = []
+    /// From the main file down to the one being read.
+    priv open: Vec<str> = []
+    priv bytes: u64 = 0
+    priv merged: Vec<toml.Entry> = []
+}
+
+/// A directory that is missing cannot be watched, but the one it will appear in can.
+priv fn watch_parent(mut walk: IncludeWalk, path: str) needs { FileProvider } fails { ConfigError } {
+    let dir = std.path.parent(path) ?? "/"
+    while !dir.is_empty() && !FileProvider.exists(dir)? { dir = std.path.parent(dir) ?? "/" }
+    let real = FileProvider.canonicalize(if dir.is_empty() { "." } else { dir })?
+    if !walk.watch_dirs.contains(real) { walk.watch_dirs.push(move real) }
+}
+
+/// `path` is how the file was named, and relative includes start from there: a
+/// configuration linked into a store keeps its neighbours. `at` is where it was named.
+priv fn include_file(mut walk: IncludeWalk, path: str, at: str) needs { FileProvider } fails { ConfigError } {
+    watch_parent(mut walk, path)?
+    let real = FileProvider.canonicalize(path)?
+    if walk.open.contains(real) {
+        let names = walk.open.clone()
+        names.push(real.clone())
+        fail config_problem(at, "include cycle: ${std.text.join(names, " -> ")}")
+    }
+    if walk.files.contains(real) { return }
+    if walk.open.len() > INCLUDE_MAX_DEPTH { fail config_problem(at, "includes nest deeper than $INCLUDE_MAX_DEPTH") }
+    if walk.files.len() > INCLUDE_MAX_FILES { fail config_problem(at, "more than $INCLUDE_MAX_FILES included files") }
+    let text = FileProvider.read_text(real, INCLUDE_MAX_BYTES - walk.bytes)?
+    walk.bytes += text.len()
+    watch_parent(mut walk, real)?
+    walk.files.push(real.clone())
+    walk.open.push(real.clone())
+    let root = toml.parse(text) catch { err => fail config_problem("$real:${err.line}:${err.col}", err.msg) }
+    let own: Vec<toml.Entry> = []
+    for e in config_table(root, real)? {
+        if e.key != "include" && e.key != "include_optional" { own.push(e.clone()); continue }
+        let names = config_array(e.value, "$real: ${e.key}")?
+        for i in 0..names.len() {
+            let place = "$real: ${e.key}[$i]"
+            let name = config_name(names[i], place)?
+            let target = std.path.join(std.path.parent(path) ?? "", name)
+            if FileProvider.exists(target)? { include_file(mut walk, target, place)?; continue }
+            if e.key == "include" { fail config_problem(place, "no such file '$name'") }
+            watch_parent(mut walk, target)?
+        }
+    }
+    // Alone, so that an error names the file it is in.
+    let alone = toml.Value.Table { entries: own }
+    let _ = config_part(alone) catch { e => fail config_problem("$real: ${e.path}", e.message) }
+    if alone is .Table(entries) {
+        for e in entries { merge_entry(mut walk.merged, canonical_entries(e.clone()), "") }
+    }
+    walk.open.truncate(walk.open.len() - 1)
+}
+
+/// Reads `path` and everything it includes. Any error, in any file, is the only result.
+priv fn load_config_bundle(path: str) -> ResolvedConfigBundle needs { FileProvider } fails { ConfigError } {
+    if !FileProvider.exists(path)? { fail config_problem(path, "no such file") }
+    let walk = IncludeWalk {}
+    include_file(mut walk, path, path)?
+    let merged = toml.Value.Table { entries: walk.merged }
+    let config = config_whole(merged) catch { e => fail config_problem("${walk.files[0]}: ${e.path}", e.message) }
+    ResolvedConfigBundle { config, files: walk.files, watch_dirs: walk.watch_dirs, merged }
+}

@@ -18,6 +18,32 @@ pub struct BindFlags {
     pub non_consuming: bool = false
     pub catchall: bool = false
     pub cooldown_ms: u32 = 0
+    /// A global bind that also fires in a submap with no bind of its own for the chord.
+    pub submap_universal: bool = false
+}
+
+/// What the seat calls the four directions of a wheel. One press is one notch.
+priv const WHEEL_KEYS: [str; 4] = ["WheelUp", "WheelDown", "WheelLeft", "WheelRight"]
+
+/// A key, button or notch that is down, by the trigger it came from.
+priv struct HeldTrigger { priv trigger: BindTrigger, priv key: str }
+
+priv fn is_held(list: Vec<HeldTrigger>, trigger: BindTrigger, key: str) -> bool {
+    list.any { h => h.trigger == trigger && std.text.eq_ignore_ascii_case(h.key, key) }
+}
+
+priv fn drop_held(mut list: Vec<HeldTrigger>, trigger: BindTrigger, key: str) {
+    list.retain { h => h.trigger != trigger || !std.text.eq_ignore_ascii_case(h.key, key) }
+}
+
+/// An on_release bind between its press and its release.
+priv struct DeferredBind {
+    priv input: HeldTrigger
+    priv action: BleedAction
+    priv non_consuming: bool
+    priv allow_inhibiting: bool
+    priv cooldown_ms: u32
+    priv id: str
 }
 
 pub struct KeyMachine {
@@ -26,14 +52,15 @@ pub struct KeyMachine {
     priv trigger: BindTrigger = .Key
     priv held_signals: Vec<(str, str)> = []
     priv signals: Vec<ControlEvent> = []
-    priv deferred: Vec<(str, BleedAction, bool)> = []
+    priv deferred: Vec<DeferredBind> = []
+    // Keyed by bind_id: a cooldown belongs to the bind, not to the key.
     priv last_fire: Map<str, u64> = Map.new()
     priv passthrough: Vec<BleedAction> = []
     pub active_submap: Option<str> = .None
     pub locked: bool = false
     priv forwarded_to: Option<WinId> = .None
-    priv forwarded_keys: Vec<str> = []
-    priv swallowed_keys: Vec<str> = []
+    priv forwarded_keys: Vec<HeldTrigger> = []
+    priv swallowed_keys: Vec<HeldTrigger> = []
     // The seat has one repeat timer. A mode or lock transition cancels its
     // ownership, even if the destination has a binding for the very same key.
     priv repeating: Option<KeyChord> = .None
@@ -65,10 +92,11 @@ priv fn release_signals(mut engine: KeyMachine, key: Option<str>) {
     }
 }
 
-/// The departing surface owns any outstanding client releases.
+/// The surface that loses the keyboard owns any outstanding key releases. A pressed
+/// button grabs the pointer, so its release still goes to the surface it went down on.
 pub fn KeyMachine.focus_changed(mut engine: KeyMachine, target: Option<WinId>) {
     if engine.forwarded_to != target {
-        engine.forwarded_keys.clear()
+        engine.forwarded_keys.retain { h => h.trigger != .Key }
         engine.forwarded_to = target
     }
 }
@@ -101,10 +129,14 @@ priv fn flatten_bind(action: BleedAction, mut actions: Vec<BleedAction>) {
     }
 }
 
-priv fn consume_bind(mut engine: KeyMachine, config: BleedConfig, key: str, action: BleedAction) -> KeyMatchOutcome {
-    if !(engine.swallowed_keys.any { k => std.text.eq_ignore_ascii_case(k, key) }) {
-        engine.swallowed_keys.push(key.clone())
+priv fn claim_input(mut engine: KeyMachine, key: str) {
+    if !is_held(engine.swallowed_keys, engine.trigger, key) {
+        engine.swallowed_keys.push(HeldTrigger { trigger: engine.trigger, key: key.clone() })
     }
+}
+
+priv fn consume_bind(mut engine: KeyMachine, config: BleedConfig, key: str, action: BleedAction) -> KeyMatchOutcome {
+    claim_input(mut engine, key)
     let actions: Vec<BleedAction> = []
     flatten_bind(action, mut actions)
     let entered_submap: Option<str> = .None
@@ -139,41 +171,76 @@ priv fn consume_bind(mut engine: KeyMachine, config: BleedConfig, key: str, acti
     .Consumed { actions, entered_submap, exited_submap }
 }
 
-priv fn match_binds(mut engine: KeyMachine, config: BleedConfig, binds: Vec<KeybindEntry>, mods: ModMask,
-                    key: str, phase: KeyPhase) -> KeyMatchOutcome {
-    for entry in binds {
-        if entry.trigger != engine.trigger || entry.chord.mods != mods { continue }
-        if !entry.flags.catchall && !std.text.eq_ignore_ascii_case(entry.chord.key, key) { continue }
-        if engine.locked && !entry.flags.allow_when_locked || engine.inhibited && entry.flags.allow_inhibiting { break }
-        if phase == .Repeat && (!entry.flags.repeat || entry.flags.on_release) { return .SwallowedRelease }
-        if entry.flags.cooldown_ms != 0 {
-            let token = "$mods:$key"
-            if engine.last_fire.lookup(token) is .Some(t) && engine.now_ms.saturating_sub(t) < entry.flags.cooldown_ms.to_u64() {
-                if phase == .Press { engine.swallowed_keys.push(key.clone()) }
-                return .SwallowedRelease
-            }
-            engine.last_fire.insert(token, engine.now_ms)
-        }
-        if entry.flags.on_release {
-            engine.deferred.push((key.clone(), entry.action.clone(), entry.flags.non_consuming))
-            if entry.flags.non_consuming { return .PassToClient }
-            engine.swallowed_keys.push(key.clone())
-            return .Consumed { actions: [], entered_submap: .None, exited_submap: false }
-        }
-        if phase == .Press && entry.flags.repeat { engine.repeating = .Some(KeyChord { mods, key: key.clone() }) }
-        let result = consume_bind(mut engine, config, key, entry.action)
-        if entry.flags.non_consuming {
-            engine.swallowed_keys.retain { k => !std.text.eq_ignore_ascii_case(k, key) }
-            if result is .Consumed { actions, .. } { engine.passthrough = actions.clone() }
-            return .PassToClient
-        }
-        return result
+/// The first bind for the chord. A keysym never holds a space, so the parts of
+/// an id cannot run into each other.
+priv fn find_bind(binds: Vec<KeybindEntry>, trigger: BindTrigger, mods: ModMask, key: str, universal: bool) -> Option<u64> {
+    binds.find_index { b => b.trigger == trigger && b.chord.mods == mods && (b.flags.submap_universal || !universal) &&
+        (b.flags.catchall || std.text.eq_ignore_ascii_case(b.chord.key, key)) }
+}
+
+priv fn bind_id(entry: KeybindEntry, submap: str) -> str {
+    "${entry.trigger} ${entry.chord.mods.bits} ${std.text.ascii_lower_str(entry.chord.key)} $submap"
+}
+
+priv fn cooling(engine: KeyMachine, id: str, cooldown_ms: u32) -> bool {
+    cooldown_ms != 0 && engine.last_fire.lookup(id) is .Some(at) && engine.now_ms.saturating_sub(at) < cooldown_ms.to_u64()
+}
+
+/// A press or repeat of a chord that `entry` is bound to. An empty submap is [binds].
+priv fn press_bind(mut engine: KeyMachine, config: BleedConfig, entry: KeybindEntry, submap: str,
+                   key: str, phase: KeyPhase) -> KeyMatchOutcome {
+    let flags = entry.flags
+    if engine.locked && !flags.allow_when_locked || engine.inhibited && flags.allow_inhibiting {
+        return if phase == .Repeat { .SwallowedRelease } else { .PassToClient }
     }
-    if phase == .Repeat { return .SwallowedRelease }
+    if phase == .Repeat && (!flags.repeat || flags.on_release) { return .SwallowedRelease }
+    let id = bind_id(entry, submap)
+    if cooling(engine, id, flags.cooldown_ms) {
+        if phase == .Press {
+            // The client gets the key of a non_consuming bind whether or not it fires.
+            if flags.non_consuming { return .PassToClient }
+            claim_input(mut engine, key)
+        }
+        return .SwallowedRelease
+    }
+    if flags.on_release {
+        engine.deferred.push(DeferredBind { input: HeldTrigger { trigger: engine.trigger, key: key.clone() }, action: entry.action.clone(),
+            non_consuming: flags.non_consuming, allow_inhibiting: flags.allow_inhibiting, cooldown_ms: flags.cooldown_ms, id })
+        if flags.non_consuming { return .PassToClient }
+        claim_input(mut engine, key)
+        return .Consumed { actions: [], entered_submap: .None, exited_submap: false }
+    }
+    if flags.cooldown_ms != 0 { engine.last_fire.insert(move id, engine.now_ms) }
+    // Only keys repeat. A click leaves the timer of a held key alone.
+    if phase == .Press && flags.repeat && engine.trigger == .Key {
+        engine.repeating = .Some(KeyChord { mods: entry.chord.mods, key: key.clone() })
+    }
+    let result = consume_bind(mut engine, config, key, entry.action)
+    if flags.non_consuming {
+        drop_held(mut engine.swallowed_keys, engine.trigger, key)
+        if result is .Consumed { actions, .. } { engine.passthrough = actions.clone() }
+        return .PassToClient
+    }
+    result
+}
+
+/// The release of an on_release bind. It fires unless a surface began to inhibit
+/// shortcuts, or a twin of the bind fired, while the key was down.
+priv fn release_deferred(mut engine: KeyMachine, config: BleedConfig, bind: DeferredBind, key: str) -> KeyMatchOutcome {
+    let result = KeyMatchOutcome.SwallowedRelease
+    if !(engine.inhibited && bind.allow_inhibiting) && !cooling(engine, bind.id, bind.cooldown_ms) {
+        if bind.cooldown_ms != 0 { engine.last_fire.insert(bind.id.clone(), engine.now_ms) }
+        result = consume_bind(mut engine, config, key, bind.action)
+    }
+    drop_held(mut engine.swallowed_keys, engine.trigger, key)
+    release_signals(mut engine, .Some(key.clone()))
+    if !bind.non_consuming { return result }
+    if result is .Consumed { actions, .. } { engine.passthrough = actions.clone() }
     .PassToClient
 }
 
-/// Lookup is modal, never layered. The seat supplies the same base keysym on
+/// Lookup is modal: inside a submap only its own binds and the submap_universal ones
+/// of [binds] count, in that order. The seat supplies the same base keysym on
 /// down and up, even if a modifier changed. Unclaimed input goes to the seat's
 /// current client (the lock surface while locked).
 pub fn KeyMachine.on_key(mut engine: KeyMachine, config: BleedConfig, mods: ModMask, key: str,
@@ -181,62 +248,84 @@ pub fn KeyMachine.on_key(mut engine: KeyMachine, config: BleedConfig, mods: ModM
     engine.on_trigger(config, .Key, mods, key, phase)
 }
 
+/// A pointer button by its evdev code, never with a Repeat.
+priv fn press_button(mut engine: KeyMachine, config: BleedConfig, mods: ModMask, code: u32, pressed: bool) -> KeyMatchOutcome {
+    let key = match code { 272 => "MouseLeft", 273 => "MouseRight", 274 => "MouseMiddle", _ => "Mouse$code" }
+    engine.on_trigger(config, .Button, mods, key, if pressed { .Press } else { .Release })
+}
+
+/// One notch of a wheel, down and up at once. The larger axis names it; positive
+/// is down and right. PassToClient hands the scroll to the client.
+priv fn turn_wheel(mut engine: KeyMachine, config: BleedConfig, mods: ModMask, dx: f64, dy: f64) -> KeyMatchOutcome {
+    let key = if dy < 0.0 && -dy >= dx.abs() { WHEEL_KEYS[0] } else if dy > 0.0 && dy >= dx.abs() { WHEEL_KEYS[1] }
+        else if dx < 0.0 { WHEEL_KEYS[2] } else if dx > 0.0 { WHEEL_KEYS[3] } else { return .PassToClient }
+    let down = engine.on_trigger(config, .Wheel, mods, key, .Press)
+    let up = engine.on_trigger(config, .Wheel, mods, key, .Release)
+    // An on_release bind speaks on the way up. Anything else has spoken by then.
+    if up is .Consumed { .. } { up } else { down }
+}
+
 pub fn KeyMachine.on_trigger(mut engine: KeyMachine, config: BleedConfig, trigger: BindTrigger, mods: ModMask,
                              key: str, phase: KeyPhase) -> KeyMatchOutcome {
-    let outcome = match_trigger(mut engine, config, trigger, mods, key, phase)
+    engine.trigger = trigger
+    let outcome = match_trigger(mut engine, config, mods, key, phase)
+    // A caller that consumes a bind of its own accord speaks of a key.
+    engine.trigger = .Key
     if phase == .Press {
-        engine.forwarded_keys.retain { k => !std.text.eq_ignore_ascii_case(k, key) }
-        if outcome is .PassToClient { engine.forwarded_keys.push(key.clone()) }
+        drop_held(mut engine.forwarded_keys, trigger, key)
+        if outcome is .PassToClient { engine.forwarded_keys.push(HeldTrigger { trigger, key: key.clone() }) }
     }
     if phase == .Release {
-        let owed = engine.forwarded_keys.any { k => std.text.eq_ignore_ascii_case(k, key) }
-        engine.forwarded_keys.retain { k => !std.text.eq_ignore_ascii_case(k, key) }
+        let owed = is_held(engine.forwarded_keys, trigger, key)
+        drop_held(mut engine.forwarded_keys, trigger, key)
         if !owed && outcome is .PassToClient { return .SwallowedRelease }
     }
     outcome
 }
 
-priv fn match_trigger(mut engine: KeyMachine, config: BleedConfig, trigger: BindTrigger, mods: ModMask,
-                      key: str, phase: KeyPhase) -> KeyMatchOutcome {
-    engine.trigger = trigger
-    let held = engine.swallowed_keys.any { k => std.text.eq_ignore_ascii_case(k, key) }
+priv fn match_trigger(mut engine: KeyMachine, config: BleedConfig, mods: ModMask, key: str, phase: KeyPhase) -> KeyMatchOutcome {
+    let trigger = engine.trigger
+    let held = is_held(engine.swallowed_keys, trigger, key)
     if phase == .Release {
-        if engine.deferred.find({ pair => std.text.eq_ignore_ascii_case(pair.0, key) }) is .Some(pair) {
-            engine.deferred.retain { p => !std.text.eq_ignore_ascii_case(p.0, key) }
-            let result = consume_bind(mut engine, config, key, pair.1)
-            engine.swallowed_keys.retain { k => !std.text.eq_ignore_ascii_case(k, key) }
-            release_signals(mut engine, .Some(key.clone()))
-            if !pair.2 { return result }
-            if result is .Consumed { actions, .. } { engine.passthrough = actions.clone() }
-            return .PassToClient
+        if trigger == .Key && engine.repeating is .Some(chord) && std.text.eq_ignore_ascii_case(chord.key, key) { engine.repeating = .None }
+        if engine.deferred.find_index({ d => d.input.trigger == trigger && std.text.eq_ignore_ascii_case(d.input.key, key) }) is .Some(i) {
+            let bind = engine.deferred[i].clone()
+            engine.deferred.retain { d => d.input.trigger != trigger || !std.text.eq_ignore_ascii_case(d.input.key, key) }
+            return release_deferred(mut engine, config, bind, key)
         }
         release_signals(mut engine, .Some(key.clone()))
-        if engine.repeating is .Some(chord) && std.text.eq_ignore_ascii_case(chord.key, key) {
-            engine.repeating = .None
-        }
         if !held { return .PassToClient }
-        engine.swallowed_keys.retain { k => !std.text.eq_ignore_ascii_case(k, key) }
+        drop_held(mut engine.swallowed_keys, trigger, key)
         return .SwallowedRelease
     }
     if phase == .Repeat {
         if !held { return .PassToClient }
         let .Some(chord) = engine.repeating else { return .SwallowedRelease }
-        if mods != chord.mods || !std.text.eq_ignore_ascii_case(chord.key, key) { return .SwallowedRelease }
+        if trigger != .Key || mods != chord.mods || !std.text.eq_ignore_ascii_case(chord.key, key) { return .SwallowedRelease }
     }
     if !engine.locked && engine.active_submap is .Some(name) {
         for m in config.submaps {
             if m.name != name { continue }
-            if mods.bits == 0 && std.text.eq_ignore_ascii_case(key, "Escape") {
+            if trigger == .Key && mods.bits == 0 && std.text.eq_ignore_ascii_case(key, "Escape") {
                 return consume_bind(mut engine, config, key, .ExitSubmap)
             }
-            return match_binds(mut engine, config, m.binds, mods, key, phase)
+            if find_bind(m.binds, trigger, mods, key, false) is .Some(i) {
+                return press_bind(mut engine, config, m.binds[i], m.name, key, phase)
+            }
+            if find_bind(config.binds, trigger, mods, key, true) is .Some(i) {
+                return press_bind(mut engine, config, config.binds[i], "", key, phase)
+            }
+            return if phase == .Repeat { .SwallowedRelease } else { .PassToClient }
         }
         // A successful live reload can remove the active submap.
         engine.active_submap = .None
         engine.repeating = .None
         if phase == .Repeat { return .SwallowedRelease }
     }
-    match_binds(mut engine, config, config.binds, mods, key, phase)
+    if find_bind(config.binds, trigger, mods, key, false) is .Some(i) {
+        return press_bind(mut engine, config, config.binds[i], "", key, phase)
+    }
+    if phase == .Repeat { .SwallowedRelease } else { .PassToClient }
 }
 
 /// Exact directions take precedence over a kind-wide binding. This is a pure
