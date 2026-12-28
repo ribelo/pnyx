@@ -707,6 +707,42 @@ test "each selector routes a window by its own metadata" {
     }
 }
 
+test "M26 a column that on-overflow put in the middle stays there, at either end of the strip" {
+    let l = LayoutState.new()
+    l.add_output(oid(1), MonitorInfo { name: "A", width: 1280, height: 800 }, .Horizontal)?
+    configure_columns(mut l, LayoutConfig { center_focused_column: .OnOverflow, default_column_width: .Some(.Proportion { ratio: 0.6 }) })
+    for id in 1..=2 { let _ = l.map_window_by(oid(1), wid(id), RuleOutcome {}, HALF)? }
+    for (id, step) in [(2u64, 0i32), (1, -1), (2, 1)] {
+        l.focus_column_delta(step)?
+        for _ in 0..4 {
+            assert l.compute_geometry(oid(1), 8)?.find({ g => g.0 == wid(id) }) is .Some((_, r)) && (2 * r.x + r.w.to_i32() - 1280).abs() <= 1
+            l.settle_camera(oid(1), 8)?
+        }
+    }
+}
+
+test "M26 gaps, struts, sizes and places are logical: twice the pixels at scale 2, and as they are at scale 1" {
+    let config = LayoutConfig { gaps: 8, struts: StrutsConfig { left: 4, right: 4 }, default_column_width: .Some(.FixedPx { px: 440 }) }
+    let rule = RuleOutcome { width: .Some(.FixedPx { px: 440 }), window_height: .Some(.FixedPx { px: 640 }), position: .Some(FloatingPosition { relative_to: .BottomRight, x: 24, y: 24 }) }
+    for unit in [1u32, 2] {
+        let l = LayoutState.new()
+        l.add_output(oid(1), MonitorInfo { name: "A", width: 1920 * unit, height: 1080 * unit, scale_x120: 120 * unit }, .Horizontal)?
+        configure_columns(mut l, config)
+        let o: view OutputState = l.outputs[0]
+        let k = unit.to_i32()
+        assert scaled_gap(l, o) == 8 * unit && own_struts(o) == StrutsConfig { left: 4 * unit, right: 4 * unit }
+        let float = open_float(o, wid(9), rule)
+        assert float.rect == PixelRect { x: (1920 - 440 - 24) * k, y: (1080 - 640 - 24) * k, w: 440 * unit, h: 640 * unit }
+        let _ = l.map_window_by(oid(1), wid(1), RuleOutcome {}, HALF)?
+        let gap = scaled_gap(l, l.outputs[0])
+        assert l.compute_geometry(oid(1), gap)? == [(wid(1), PixelRect { x: 12 * k, y: 8 * k, w: 440 * unit, h: (1080 - 16) * unit })]
+        // Another scale keeps the logical width.
+        set_output_scale(mut l.outputs[0], 240)
+        refresh_output(mut l.outputs[0])
+        assert l.compute_geometry(oid(1), scaled_gap(l, l.outputs[0]))?[0].1.w == 880
+    }
+}
+
 test "later rules win on place and width, a workspace beats an output, and flags add up" {
     let l = test_layout(2)?
     l.map_window(oid(1), wid(1), HALF)?
@@ -722,7 +758,8 @@ test "later rules win on place and width, a workspace beats an output, and flags
     assert l.map_window_with_rules(oid(1), wid(3), WindowMatchInfo { app_id: "app" }, rules, HALF)? == oid(1)
     assert output_text(l, 1) == "[1][3*]|@[2*]|"
     assert l.focused_window() == .Some(wid(2))
-    assert l.outputs[0].workspaces[0].columns[1].width_spec is .FixedPx { px } && px == 640
+    // 640 logical units, on an output of scale 1.5.
+    assert l.outputs[0].workspaces[0].columns[1].width_spec is .FixedPx { px } && px == 960
     assert l.outputs[0].workspaces[0].columns[1].windows[0].block_out == [BlockOut.Agent]
 
     // The workspace closes: the rule falls back to its output, then to the default one.
@@ -733,7 +770,7 @@ test "later rules win on place and width, a workspace beats an output, and flags
     assert l.map_window_with_rules(oid(1), wid(4), WindowMatchInfo {}, rules, HALF)? == oid(1)
     assert l.map_window_with_rules(oid(1), wid(5), WindowMatchInfo {}, [], .FixedPx { px: 77 })? == oid(1)
     assert output_text(l, 1) == "@[2][4][5*]|[3*]|"
-    assert l.outputs[0].workspaces[0].columns[2].width_spec is .FixedPx { px } && px == 77
+    assert l.outputs[0].workspaces[0].columns[2].width_spec is .FixedPx { px } && px == 116
 
     let before = layout_key(l)
     assert (try l.map_window_with_rules(oid(9), wid(6), WindowMatchInfo {}, rules, HALF)).err() == .Some(.UnknownOutput { output_id: oid(9) })

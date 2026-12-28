@@ -94,6 +94,7 @@ test "overview samples live neighbor buffers and scales an entire strip into the
     assert normal.draws.quads.len() == 1
     assert normal.draws.quads[0].buffer_id == 102
     input.overview_active = true
+    input.zoom_factor = 0.3
     let cards = build_output_scene(l, f, input)?
     assert_scene_header(cards.draws)
     assert cards.draws.quads.len() == 3
@@ -103,13 +104,49 @@ test "overview samples live neighbor buffers and scales an entire strip into the
     assert above.buffer_id == 101
     assert below.buffer_id == 103
     assert active.buffer_id == 102
-    assert active.width < normal.draws.quads[0].width
-    assert active.width > above.width
+    assert active.width == 108 && above.width == 108
     assert above.y >= 0
     assert above.y + above.height.to_i32() < active.y
     assert active.y + active.height.to_i32() < below.y
     assert below.y + below.height.to_i32() <= 600
     assert cards.draws.rects.any({ r => r.rgba8 == FOCUS_RGBA && r.width > active.width })
+}
+
+test "M26 the overview has the zoom, the backdrop, the shadow and the shell surfaces that it is configured with" {
+    let l = scene_layout()?
+    let f = FloatingLayerState.new()
+    let input = SceneBuildInput { output_id: SCENE_OUT, windows: [scene_meta(1)], overview_active: true, zoom_factor: 0.55, backdrop_rgba8: 0x1e2326ff,
+        card_shadow: .Some(ShadowConfig { offset_x: 0, offset_y: 8, softness: 32, spread: 4, color: 0x00000066 }) }
+    let opaque = build_output_scene(l, f, input)?
+    assert opaque.draws.rects[0].rgba8 == 0x1e2326ff && opaque.draws.quads[0].width == 198
+    assert opaque.draws.rects.any({ r => r.rgba8 == DESK_RGBA && r == DrawRect { x: 180, y: 135, width: 440, height: 330, rgba8: DESK_RGBA, z: r.z } })
+    // Both workspaces have a shadow, scaled along.
+    assert opaque.cards.len() == 2
+    let (_, shade) = opaque.cards[1]
+    assert (shade.shadow_radius_px - 19.8).abs() < 0.01 && (shade.shadow_offset_y - 4.4).abs() < 0.01 && shade.shadow_color == 0x00000066 && shade.border_width_px == 0.0
+    // A transparent workspace shows the backdrop, and its edge is no slab over it.
+    input.bg_rgba8 = 0
+    let clear = build_output_scene(l, f, input)?
+    assert !clear.draws.rects.any({ r => r.z != 0 && r.rgba8 & 255 != 0 && r.width > 6 && r.height > 6 })
+    // Outside of the overview the two colors are one.
+    input.overview_active = false
+    assert build_output_scene(l, f, input)?.draws.rects[0].rgba8 == 0x1e2326ff
+    assert over(0xffffff80, 0x000000ff) == 0x808080ff && over(DESK_RGBA, 0x1e2326ff) == DESK_RGBA && over(0, 0x1e2326ff) == 0x1e2326ff
+}
+
+test "M26 draw_border_with_background fills the ground behind a window in the color of its border" {
+    let l = scene_layout()?
+    let f = FloatingLayerState.new()
+    let meta = scene_meta(1)
+    let d = DecorationConfig { border_width_px: 2.0, active_border_color_a: 0xa7c080ff, inactive_border_color: 0x374145ff }
+    assert window_backing(d, WindowLook {}).is_none() && window_backing(d, WindowLook { draw_border_with_background: .Some(false) }).is_none()
+    meta.backing = window_backing(d, WindowLook { draw_border_with_background: .Some(true), border_inactive_color: .Some(0xe67e80ff) })
+    assert meta.backing == .Some((0xa7c080ff, 0xe67e80ff))
+    let input = SceneBuildInput { output_id: SCENE_OUT, sdf: true, windows: [move meta] }
+    let scene = build_output_scene(l, f, input)?
+    let quad = scene.draws.quads[0]
+    assert scene.backings.len() == 1 && scene.backings[0] == (1u32, WinId { raw: 1 })
+    assert scene.draws.rects[1] == DrawRect { x: quad.x, y: quad.y, width: quad.width, height: quad.height, rgba8: 0xa7c080ff, z: 1 } && quad.z == 2
 }
 
 test "a moving vertical camera culls the hidden tile but not its offscreen capture or overview thumbnail" {
@@ -155,6 +192,7 @@ test "capture excludes blocked buffer IDs from metadata, layout rules and aliase
     input.redaction = .Some(.Agent)
     for overview in [false, true] {
         input.overview_active = overview
+        input.zoom_factor = if overview { 0.3 } else { 1.0 }
         let agent = build_output_scene(l, f, input)?
         assert_scene_header(agent.draws)
         assert agent.draws.quads.len() == 1

@@ -463,20 +463,81 @@ static HwModeC mode_info(const drmModeModeInfo *m) {
     return (HwModeC){m->hdisplay, m->vdisplay, den ? (num + den / 2) / den : 0,
                      !!(m->type & DRM_MODE_TYPE_PREFERRED)};
 }
-static uint32_t edid_key(int fd, uint32_t id, char *out) {
+// The makers of monitors by their PNP ID, in the words of hwdata. Any other goes by "PNP(XYZ)".
+static const struct {
+    char id[4];
+    const char *name;
+} makers[] = {
+    {"ACI", "Ancor Communications Inc"}, {"ACR", "Acer Technologies"},
+    {"APP", "Apple Computer Inc"},       {"AUO", "AU Optronics"},
+    {"AUS", "ASUSTek COMPUTER INC"},     {"BOE", "BOE"},
+    {"CMN", "Chimei Innolux Corporation"}, {"DEL", "Dell Inc."},
+    {"ENC", "Eizo Nanao Corporation"},   {"FUS", "Fujitsu Siemens Computers GmbH"},
+    {"GBT", "GIGA-BYTE TECHNOLOGY CO., LTD."}, {"GSM", "LG Electronics"},
+    {"HKC", "HKC OVERSEAS LIMITED"},     {"HPN", "HP Inc."},
+    {"HWP", "Hewlett Packard"},          {"IOD", "I-O Data Device Inc"},
+    {"IVM", "iiyama Corporation"},       {"LEN", "Lenovo Group Limited"},
+    {"LGD", "LG Display"},               {"MEI", "Panasonic Industry Company"},
+    {"MSI", "Microstep"},                {"NEC", "NEC Corporation"},
+    {"PHL", "Philips Consumer Electronics Company"}, {"SAM", "Samsung Electric Company"},
+    {"SDC", "Samsung Display Corp."},    {"SHP", "Sharp Corporation"},
+    {"SNY", "Sony"},                     {"VIZ", "VIZIO, Inc"},
+    {"VSC", "ViewSonic Corporation"},    {"WAC", "Wacom Tech"},
+    {"XMI", "Xiaomi Corporation"},
+};
+// The text of the first display descriptor of this kind, without the padding around it.
+static void edid_text(const uint8_t *p, uint8_t kind, char out[14]) {
+    for (unsigned d = 54; d < 126; d += 18) {
+        if (p[d] || p[d + 1] || p[d + 2] || p[d + 3] != kind)
+            continue;
+        unsigned n = 0;
+        for (unsigned i = d + 5; i < d + 18 && p[i] && p[i] != '\n'; i++)
+            if (p[i] > ' ' ? p[i] < 127 : p[i] == ' ' && n)
+                out[n++] = (char)p[i];
+        while (n && out[n - 1] == ' ')
+            n--;
+        out[n] = 0;
+        return;
+    }
+}
+// Make, model and serial number on a line each, as libdisplay-info has them. Without a descriptor the
+// numbers of the header stand in. Returns the length, or 0 when the block says nothing.
+int bleed_hw_edid_identity(const uint8_t *p, size_t n, uint8_t *out, size_t cap) {
+    static const uint8_t magic[8] = {0, 255, 255, 255, 255, 255, 255, 0};
+    if (n < 128 || memcmp(p, magic, sizeof magic))
+        return 0;
+    char id[4] = {'@' + ((p[8] >> 2) & 31), '@' + ((p[8] & 3) << 3 | p[9] >> 5), '@' + (p[9] & 31), 0};
+    char make[12] = "", model[14] = "", serial[14] = "";
+    if (id[0] >= 'A' && id[0] <= 'Z' && id[1] >= 'A' && id[1] <= 'Z' && id[2] >= 'A' && id[2] <= 'Z')
+        snprintf(make, sizeof make, "PNP(%s)", id);
+    const char *maker = make;
+    for (unsigned i = 0; i < sizeof makers / sizeof *makers; i++)
+        if (!strcmp(makers[i].id, id))
+            maker = makers[i].name;
+    edid_text(p, 0xfc, model);
+    if (!*model)
+        snprintf(model, sizeof model, "0x%04X", (unsigned)(p[10] | p[11] << 8));
+    edid_text(p, 0xff, serial);
+    uint32_t number = p[12] | p[13] << 8 | p[14] << 16 | (uint32_t)p[15] << 24;
+    if (!*serial && number)
+        snprintf(serial, sizeof serial, "0x%08X", number);
+    int len = snprintf((char *)out, cap, "%s\n%s\n%s", maker, model, serial);
+    return len > 0 && (size_t)len < cap ? len : 0;
+}
+// The identity follows the key and always ends with a NUL. "said" counts both.
+static uint32_t edid_key(int fd, uint32_t id, char *out, size_t cap, uint32_t *said) {
     uint64_t blob = 0;
     prop(fd, id, DRM_MODE_OBJECT_CONNECTOR, "EDID", &blob);
-    if (!blob)
-        return 0;
-    drmModePropertyBlobPtr b = drmModeGetPropertyBlob(fd, blob);
-    if (!b)
-        return 0;
+    drmModePropertyBlobPtr b = blob ? drmModeGetPropertyBlob(fd, blob) : NULL;
     // EDID bytes 8..15: manufacturer, product code and serial, in wire order.
-    if (b->length >= 16)
-        for (int j = 0; j < 8; j++)
-            sprintf(out + 2 * j, "%02x", ((uint8_t *)b->data)[8 + j]);
-    uint32_t n = b->length >= 16 ? 16 : 0;
-    drmModeFreePropertyBlob(b);
+    uint32_t n = b && b->length >= 16 ? 16 : 0;
+    for (uint32_t j = 0; j < n / 2; j++)
+        sprintf(out + 2 * j, "%02x", ((uint8_t *)b->data)[8 + j]);
+    int len = b ? bleed_hw_edid_identity(b->data, b->length, (uint8_t *)out + n, cap - n) : 0;
+    out[n + len] = 0;
+    *said = len + 1;
+    if (b)
+        drmModeFreePropertyBlob(b);
     return n;
 }
 static int scanout_formats(int fd, uint32_t blob, uint32_t fourcc, uint64_t *mods, size_t cap, uint32_t *count) {
@@ -632,7 +693,8 @@ int bleed_hw_drm_enumerate(int fd, uint32_t maj, uint32_t min, HwConnectorC *row
     // Reserve all active encoder bindings before assigning inactive connectors.
     for (int i = 0; i < res->count_connectors; i++) {
         drmModeConnectorPtr p = conn[i] = drmModeGetConnector(fd, res->connectors[i]);
-        if (!p || namecap - name_at < 64 || (size_t)p->count_modes > modecap - mode_at)
+        // A name of 45 bytes, the key, and the longest identity: 36 and twice 13 with two line ends and a NUL.
+        if (!p || namecap - name_at < 160 || (size_t)p->count_modes > modecap - mode_at)
             goto done;
         HwConnectorC *a = &rows[i];
         *a = (HwConnectorC){.connector_id = p->connector_id,
@@ -646,8 +708,9 @@ int bleed_hw_drm_enumerate(int fd, uint32_t maj, uint32_t min, HwConnectorC *row
         if (a->name_len >= 46)
             goto done;
         name_at += a->name_len;
-        a->edid_len = edid_key(fd, p->connector_id, (char *)names + name_at);
-        name_at += a->edid_len;
+        uint32_t said = 0;
+        a->edid_len = edid_key(fd, p->connector_id, (char *)names + name_at, namecap - name_at, &said);
+        name_at += a->edid_len + said;
         for (int j = 0; j < p->count_modes; j++)
             modes[mode_at++] = mode_info(&p->modes[j]);
         if (!a->connected)
@@ -1123,7 +1186,9 @@ int bleed_hw_input_next_event(struct input *ctx, HwInputEventC *out) {
     }
     return 0;
 }
-int bleed_hw_input_apply_device_config(struct input *ctx, uint64_t id, double accel, int natural, int tap) {
+// A touchpad without a keyboard beside it, or one that cannot tap, does without "dwt" and "middle".
+int bleed_hw_input_apply_device_config(struct input *ctx, uint64_t id, double accel, int natural, int tap, int dwt,
+                                       int middle) {
     struct source *s = ctx->sources;
     while (s && s->id != id)
         s = s->next;
@@ -1143,26 +1208,73 @@ int bleed_hw_input_apply_device_config(struct input *ctx, uint64_t id, double ac
     if (tap >= 0 && libinput_device_config_tap_set_enabled(d, tap ? LIBINPUT_CONFIG_TAP_ENABLED
                                                                   : LIBINPUT_CONFIG_TAP_DISABLED))
         return 2;
+    if (dwt >= 0 && libinput_device_config_dwt_is_available(d) &&
+        libinput_device_config_dwt_set_enabled(d, dwt ? LIBINPUT_CONFIG_DWT_ENABLED : LIBINPUT_CONFIG_DWT_DISABLED))
+        return 2;
+    if (middle >= 0 && libinput_device_config_tap_get_finger_count(d) &&
+        libinput_device_config_tap_set_button_map(d, middle ? LIBINPUT_CONFIG_TAP_MAP_LMR : LIBINPUT_CONFIG_TAP_MAP_LRM))
+        return 2;
     return 0;
 }
-int64_t bleed_hw_xkb_keymap(const uint8_t *layout, size_t n, const uint8_t *variant, size_t m, uint8_t *out,
-                            size_t cap) {
-    char *l = text(layout, n), *v = m ? text(variant, m) : NULL;
-    if (!l || (m && !v)) {
-        free(l);
-        free(v);
-        return -EINVAL;
+// Rules, model, layout, variant and options, each with its NUL. A keymap needs a layout.
+static bool rule_names(const uint8_t *text, size_t n, struct xkb_rule_names *out) {
+    const char *part[5], *at = (const char *)text, *end = at + n;
+    for (int i = 0; i < 5; i++) {
+        const char *stop = at < end ? memchr(at, 0, end - at) : NULL;
+        if (!stop)
+            return false;
+        part[i] = at;
+        at = stop + 1;
     }
-    struct xkb_rule_names names = {.layout = l, .variant = v ? v : ""};
+    *out = (struct xkb_rule_names){part[0], part[1], part[2], part[3], part[4]};
+    return at == end && *part[2];
+}
+static struct xkb_keymap *compile_keymap(const struct xkb_rule_names *names) {
     struct xkb_context *ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
-    struct xkb_keymap *map = ctx ? xkb_keymap_new_from_names(ctx, &names, XKB_KEYMAP_COMPILE_NO_FLAGS) : NULL;
-    free(l);
-    free(v);
+    struct xkb_keymap *map = ctx ? xkb_keymap_new_from_names(ctx, names, XKB_KEYMAP_COMPILE_NO_FLAGS) : NULL;
+    if (ctx)
+        xkb_context_unref(ctx);
+    return map;
+}
+static xkb_keysym_t base_sym(struct xkb_keymap *map, uint32_t code) {
+    const xkb_keysym_t *syms;
+    return xkb_keymap_key_get_syms_by_level(map, code + 8, 0, 0, &syms) == 1 ? syms[0] : XKB_KEY_NoSymbol;
+}
+// The keys that the options turn into another key of the keyboard, as pairs of evdev codes: with caps:escape
+// that is 58 and 1. Returns how many pairs there are.
+int bleed_hw_xkb_remaps(const uint8_t *text, size_t n, uint32_t *pairs, size_t cap) {
+    struct xkb_rule_names names, plain;
+    if (!rule_names(text, n, &names))
+        return -EINVAL;
+    plain = names;
+    plain.options = "";
+    struct xkb_keymap *map = compile_keymap(&names), *before = compile_keymap(&plain);
+    int count = map && before ? 0 : -EINVAL;
+    for (uint32_t code = 1; count >= 0 && code < 248; code++) {
+        xkb_keysym_t now = base_sym(map, code);
+        if (now == XKB_KEY_NoSymbol || now == base_sym(before, code))
+            continue;
+        for (uint32_t to = 1; to < 248 && (size_t)(2 * count + 2) <= cap; to++)
+            if (base_sym(before, to) == now) {
+                pairs[2 * count] = code;
+                pairs[2 * count++ + 1] = to;
+                break;
+            }
+    }
+    if (map)
+        xkb_keymap_unref(map);
+    if (before)
+        xkb_keymap_unref(before);
+    return count;
+}
+int64_t bleed_hw_xkb_keymap(const uint8_t *text, size_t n, uint8_t *out, size_t cap) {
+    struct xkb_rule_names names;
+    if (!rule_names(text, n, &names))
+        return -EINVAL;
+    struct xkb_keymap *map = compile_keymap(&names);
     char *keymap = map ? xkb_keymap_get_as_string(map, XKB_KEYMAP_FORMAT_TEXT_V1) : NULL;
     if (map)
         xkb_keymap_unref(map);
-    if (ctx)
-        xkb_context_unref(ctx);
     if (!keymap)
         return -EINVAL;
     size_t len = strlen(keymap);

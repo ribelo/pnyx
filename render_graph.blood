@@ -43,13 +43,35 @@ priv fn has_sdf(d: DecorationConfig) -> bool {
     d.corner_radius_px > 0.0 || d.border_width_px > 0.0 || d.focus_ring_width_px > 0.0 || d.shadow_radius_px > 0.0 || d.dim_inactive > 0.0
 }
 
-priv fn window_style(d: DecorationConfig, focused: bool) -> SdfDecorStyle {
-    SdfDecorStyle { corner_radius_px: d.corner_radius_px, squircle_power: d.squircle_power, border_width_px: d.border_width_px,
-        border_color_a: if focused { d.active_border_color_a } else { d.inactive_border_color },
-        border_color_b: if focused { d.active_border_color_b } else { d.inactive_border_color }, border_angle_deg: d.active_border_angle_deg,
-        focus_ring_width_px: if focused { d.focus_ring_width_px } else { 0.0 }, focus_ring_color: d.focus_ring_color,
-        shadow_radius_px: d.shadow_radius_px, shadow_offset_x: d.shadow_offset_x, shadow_offset_y: d.shadow_offset_y,
-        shadow_color: d.shadow_color, dim_alpha: if focused { 0.0 } else { d.dim_inactive }, clip_to_geometry: d.clip_to_geometry }
+/// The decoration of a window as the configuration has it and its rules change it. Its lengths are logical.
+priv fn window_style(d: DecorationConfig, focused: bool, look: WindowLook = WindowLook {}, scale_x120: u32 = 120) -> SdfDecorStyle {
+    let unit = scale_x120.to_f32() / 120.0
+    let own = if focused { look.border_active_color } else { look.border_inactive_color }
+    let style = SdfDecorStyle { corner_radius_px: (look.corner_radius_px ?? d.corner_radius_px) * unit, squircle_power: d.squircle_power, border_width_px: d.border_width_px * unit,
+        border_color_a: own ?? (if focused { d.active_border_color_a } else { d.inactive_border_color }),
+        border_color_b: own ?? (if focused { d.active_border_color_b } else { d.inactive_border_color }), border_angle_deg: d.active_border_angle_deg,
+        focus_ring_width_px: if focused && d.focus_ring_enabled != .Some(false) { d.focus_ring_width_px * unit } else { 0.0 }, focus_ring_color: d.focus_ring_color,
+        shadow_radius_px: d.shadow_radius_px * unit, shadow_offset_x: d.shadow_offset_x * unit, shadow_offset_y: d.shadow_offset_y * unit,
+        shadow_color: d.shadow_color, dim_alpha: if focused { 0.0 } else { d.dim_inactive }, clip_to_geometry: look.clip_to_geometry ?? d.clip_to_geometry }
+    let .Some(s) = look.shadow else { return style }
+    let shade = if s.enabled { shadow_style(s, focused, unit) } else { SdfDecorStyle {} }
+    SdfDecorStyle { shadow_radius_px: shade.shadow_radius_px, shadow_offset_x: shade.shadow_offset_x, shadow_offset_y: shade.shadow_offset_y, shadow_color: shade.shadow_color, ..style }
+}
+
+/// Only the shadow. It fades out over its softness, which begins where the spread ends.
+priv fn shadow_style(s: ShadowConfig, focused: bool, unit: f32) -> SdfDecorStyle {
+    let reach = std.num.max(0i64, s.softness.to_i64() + s.spread.to_i64())
+    SdfDecorStyle { shadow_radius_px: reach.to_f32() * unit, shadow_offset_x: s.offset_x.to_f32() * unit, shadow_offset_y: s.offset_y.to_f32() * unit,
+        shadow_color: if focused { s.color } else { s.inactive_color ?? s.color } }
+}
+
+/// Whether the rules alone give a window a decoration.
+priv fn has_look(look: WindowLook) -> bool { look.shadow is .Some(s) && s.enabled || (look.corner_radius_px ?? 0.0) > 0.0 }
+
+/// With draw_border_with_background the color of the border also fills the ground behind the window.
+priv fn window_backing(d: DecorationConfig, look: WindowLook) -> Option<(u32, u32)> {
+    if look.draw_border_with_background != .Some(true) || d.border_width_px <= 0.0 { return .None }
+    .Some((look.border_active_color ?? d.active_border_color_a, look.border_inactive_color ?? d.inactive_border_color))
 }
 
 priv fn surface_blur(c: bwl.Compositor, surface: bwl.SurfaceId, rect: PixelRect, z: u32, mut plan: FramePlanInput) -> bool {
@@ -99,10 +121,12 @@ priv fn plan_surface_color(c: bwl.Compositor, surface: bwl.SurfaceId, z: u32, mu
         if (color != ColorDesc {}) { plan.surface_colors.push((z,move color)) }
     }
 }
-/// The ambient border replaces only the border of "base". Its corners, shadow, ring and dimming stay.
+/// The ambient border replaces only the border of "base". Its corners, shadow, ring and dimming stay. A window that is
+/// cast keeps the border that a rule colors.
 priv fn telemetry(r: BleedRuntime,id: WinId,targets: Vec<WinId>,base: SdfDecorStyle = SdfDecorStyle {}) -> Option<SdfDecorStyle> {
+    let colored = base.border_width_px > 0.0 && r.windows.any({ w => w.id == id && (w.look.border_active_color.is_some() || w.look.border_inactive_color.is_some()) })
     let color: u32 = if r.agents.queue.pending.any({ a => a.request.win_id == .Some(id) }) { 0xc8964bff }
-        else if targets.contains(id) { 0xa83846ff }
+        else if targets.contains(id) { if colored { return .None } else { 0xa83846ff } }
         else if r.windows.any({ w => w.id == id && w.status is .Some(text) && !text.is_empty() }) { 0x4c8a96ff }
         else { return .None }
     .Some(SdfDecorStyle { border_width_px: 2.0,border_color_a: color,border_color_b: color,..base })
@@ -120,11 +144,11 @@ priv fn build_frame_plan(r: BleedRuntime, scene: BuiltScene, tap: CaptureTap, re
         if r.output_colors.get_view(id) is .Some(color) {
             plan.sink_color = color.to_owned()
             if color.transfer == .Pq { plan.blend = .Linear }
-            else if output_name(r.layout, id) is .Some(name) { plan.blend = output_config(r.config.outputs, name).blend_space }
+            else if output_name(r.layout, id) is .Some(name) { plan.blend = settings_of(r, name).blend_space }
         }
     }
     let ambient = tap == .Presented && redaction.is_none() && !r.keys.locked
-    let targets: Vec<WinId> = if ambient { stage_ids(r,r.stage) } else { [] }
+    let targets: Vec<WinId> = if ambient { cast_windows(r,r.stage) } else { [] }
     if ambient {
         for (id,z) in scene.agent_bands {
             if telemetry(r,id,targets) is .Some(style) { plan.decor_items.push((z,style)) }
@@ -135,8 +159,11 @@ priv fn build_frame_plan(r: BleedRuntime, scene: BuiltScene, tap: CaptureTap, re
         if w.redacted { plan.block_out.push(w.z); continue }
         plan_surface_color(r.c,surface_of(w.win_id),w.z,mut plan)
         if tap == .Canonical { continue }
-        let decorated = has_sdf(d) || (r.shader_gen.is_some() && r.config.shader.slot == .Decoration)
-        let base = if decorated { window_style(d,w.focused) } else { SdfDecorStyle {} }
+        let own = r.windows.find_index { win => win.id == w.win_id }
+        let look = if own is .Some(i) { r.windows[i].look.clone() } else { WindowLook {} }
+        let decorated = has_sdf(d) || has_look(look) || (r.shader_gen.is_some() && r.config.shader.slot == .Decoration)
+        let base = if decorated { window_style(d,w.focused,look,scene.scale_x120) } else { SdfDecorStyle {} }
+        for (z,id) in scene.backings { if id == w.win_id { plan.decor_items.push((z,SdfDecorStyle { corner_radius_px: base.corner_radius_px,squircle_power: base.squircle_power })) } }
         let style: Option<SdfDecorStyle> = .None
         if w.fullscreen && w.opacity == 255 { plan.opaque_fullscreen = true }
         else {
@@ -150,6 +177,7 @@ priv fn build_frame_plan(r: BleedRuntime, scene: BuiltScene, tap: CaptureTap, re
         let requested = d.client_blur && surface_blur(r.c,surface_of(w.win_id),w.rect,w.z,mut plan)
         if !requested && d.blur.enabled && w.opacity < 255 { plan.blur_rects.push((w.z,w.rect)) }
     }
+    if tap == .Presented { for item in scene.cards { plan.decor_items.push(item) } }
     for (z,surface,rect) in scene.shells {
         plan_surface_color(r.c,surface,z,mut plan)
         if tap != .Presented { continue }

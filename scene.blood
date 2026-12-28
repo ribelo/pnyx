@@ -8,6 +8,8 @@ pub struct WindowRenderMeta {
     pub is_agent_world: bool = false
     pub opacity: u32 = 255
     pub block_out: Vec<BlockOut> = []
+    /// Fill behind the window with the first of these while it has the focus, else with the second.
+    pub backing: Option<(u32, u32)> = .None
 }
 
 pub struct HudButtonSpec {
@@ -49,7 +51,15 @@ pub struct SceneBuildInput {
     pub ghost_cursors: Vec<GhostCursorSpec> = []
     pub redaction: Option<BlockOut> = .None
     pub redactions: Vec<BlockOut> = []
-    pub bg_rgba8: u32 = 0x11151cff
+    /// Of the workspaces. The backdrop shows as far as it is transparent.
+    pub bg_rgba8: u32 = DESK_RGBA
+    /// Behind the workspaces of the overview. Opaque.
+    pub backdrop_rgba8: u32 = DESK_RGBA
+    pub card_shadow: Option<ShadowConfig> = .None
+    /// The whole output seen from the area that windows have. None is that area.
+    priv frame: Option<PixelRect> = .None
+    /// The shell surfaces that lie in every workspace of the overview, seen from the same place.
+    priv floor: Vec<ShellQuad> = []
 }
 
 @derive(Copy, std.Eq, std.Show)
@@ -77,6 +87,10 @@ pub struct BuiltScene {
     priv hud_decor: Vec<(u32, SdfDecorStyle)> = []
     /// Only a Presented frame of the Human's screens has any.
     priv spectacle: Vec<SpectacleDraw> = []
+    /// The shadows of the workspaces in the overview, and what fills the ground behind a window, by z.
+    priv cards: Vec<(u32, SdfDecorStyle)> = []
+    priv backings: Vec<(u32, WinId)> = []
+    priv scale_x120: u32 = 120
     pub windows: Vec<WindowBand> = []
     pub shells: Vec<(u32,bwl.SurfaceId,PixelRect)> = []
     /// Of those, the ones whose [[layer-rule]] says yes or no to blur, by z.
@@ -88,7 +102,9 @@ pub struct BuiltScene {
     pub hud_hits: Vec<HudHitRect> = []
 }
 
+/// The gap between tiles unless [layout] says otherwise.
 priv const SCENE_GAP: u32 = 8
+priv const DESK_RGBA: u32 = 0x11151cff
 priv const FOCUS_RGBA: u32 = 0x98b5caff
 priv const AGENT_RGBA: u32 = 0xad7786ff
 priv const BLOCKED_RGBA: u32 = 0x242931ff
@@ -162,9 +178,10 @@ priv fn LayoutState.project_workspace(
     let o: view OutputState = layout.outputs[holding_output(layout, output_id)?]
     let .Some(index) = workspace_index(o, workspace_id) else { fail .UnknownWorkspace { workspace_id } }
     let ws: view WorkspaceState = o.workspaces[index]
-    let tiles = workspace_geometry(o, ws, SCENE_GAP)
+    let gap = scaled_gap(layout, o)
+    let tiles = workspace_geometry(o, ws, gap)
     let .Some(sample) = camera else { return tiles }
-    let delta = ws.layout.camera_delta(viewport(o), SCENE_GAP, sample)
+    let delta = ws.layout.camera_delta(viewport(o), gap, sample)
     if delta == 0 { return tiles }
     for (_, rect) in mut tiles {
         match o.axis {
@@ -199,33 +216,34 @@ priv fn SceneTransform.apply(t: SceneTransform, r: PixelRect) -> PixelRect {
     }
 }
 
-/// Fit the whole strip, not just the current viewport, in an overview card. The
-/// active card and its two neighbors stack across the scrolling axis. Keep the
-/// output center fixed when applying the magnifier to the resulting arrangement.
+/// A workspace of the overview has the size that the zoom gives it, or less if its whole strip would not fit
+/// otherwise. The active one is in the middle, and its two neighbors stack across the scrolling axis.
 priv fn scene_transform(o: OutputState, tiles: [(WinId, PixelRect)], offset: i32, input: SceneBuildInput) -> SceneTransform {
     let size = math.Vec2.new(o.width.to_f32(), o.height.to_f32())
     let center = size.scale(0.5)
     let zoom = input.zoom_factor.to_f64()
     if !input.overview_active { return SceneTransform { origin: center, center, scale: zoom } }
-    let left: i64 = 0
-    let top: i64 = 0
-    let right = o.width.to_i64()
-    let bottom = o.height.to_i64()
+    let x_axis = o.axis is .Horizontal
+    let whole = PixelRect { x: 0, y: 0, w: o.width, h: o.height }
+    let view_len = axis_len(whole, x_axis)
+    let (low, high) = (0i64, view_len)
     for (_, r) in tiles {
-        left = std.num.min(left, r.x.to_i64())
-        top = std.num.min(top, r.y.to_i64())
-        right = std.num.max(right, r.x.to_i64() + r.w.to_i64())
-        bottom = std.num.max(bottom, r.y.to_i64() + r.h.to_i64())
+        low = std.num.min(low, axis_start(r, x_axis))
+        high = std.num.max(high, axis_start(r, x_axis) + axis_len(r, x_axis))
     }
-    let origin = math.Vec2.new((left + right).to_f32(), (top + bottom).to_f32()).scale(0.5)
-    let cross: f32 = if offset == 0 { 0.46 } else { 0.21 }
-    let horizontal = o.axis is .Horizontal
-    let card = if horizontal { math.Vec2.new(0.94, cross) } else { math.Vec2.new(cross, 0.94) }
-    let bounds = card.mul(size)
-    let fit = std.num.min(bounds.x.to_f64() / (right - left).to_f64(), bounds.y.to_f64() / (bottom - top).to_f64())
-    let step = if horizontal { math.Vec2.new(0.0, size.y) } else { math.Vec2.new(size.x, 0.0) }
-    let shift = step.scale(0.37 * offset.to_f32()).scale(input.zoom_factor)
-    SceneTransform { origin, center: center.add(shift), scale: fit * zoom }
+    let middle = ((low + high).to_f64() / 2.0).to_f32()
+    let step = 1.1f32 * offset.to_f32() * input.zoom_factor
+    let (origin, shift) = if x_axis { (math.Vec2.new(middle, center.y), math.Vec2.new(0.0, size.y * step)) }
+        else { (math.Vec2.new(center.x, middle), math.Vec2.new(size.x * step, 0.0)) }
+    SceneTransform { origin, center: center.add(shift), scale: std.num.min(zoom, 0.94 * view_len.to_f64() / (high - low).to_f64()) }
+}
+
+/// One color over another that is opaque.
+priv fn over(top: u32, bottom: u32) -> u32 {
+    let a = top & 255
+    let out: u32 = 255
+    for at in [24u32, 16, 8] { out = out | (((((top >> at) & 255) * a + ((bottom >> at) & 255) * (255 - a) + 127) / 255) << at) }
+    out
 }
 
 priv fn padded(r: PixelRect, pad: u32) -> PixelRect {
@@ -278,6 +296,10 @@ priv fn draw_window(
     if meta.is_agent_world { scene.draws.outline(r, 4, AGENT_RGBA) }
     if focused && (!input.sdf || fullscreen) { scene.draws.outline(r, 2, FOCUS_RGBA) }
     let redacted = buffers.blocked.contains(meta.buffer_id)
+    if meta.backing is .Some((with, without)) && !fullscreen && !redacted {
+        scene.backings.push((scene.draws.next_z(), id))
+        scene.draws.solid(r, if focused { with } else { without })
+    }
     scene.windows.push(WindowBand { z: scene.draws.next_z(), win_id: id, focused, fullscreen, redacted, rect: r, opacity: meta.opacity })
     scene.draws.content(r, meta.buffer_id, meta.opacity, redacted)
 }
@@ -287,6 +309,27 @@ priv fn scene_fullscreen(ws: WorkspaceState, policy: FullscreenFloatPolicy) -> O
     let .Some(col) = ws.columns.get_view(index) else { return .None }
     let .Some(win) = col.windows.get_view(col.focused_slot) else { return .None }
     if win.fullscreen { .Some(FullscreenContext { win_id: win.win_id, policy }) } else { .None }
+}
+
+/// The ground of a workspace in the overview: its shadow, edge and background, and the wallpaper that belongs to it.
+priv fn draw_card(mut scene: BuiltScene, input: SceneBuildInput, o: OutputState, t: SceneTransform, edge: u32) {
+    let frame = t.apply(input.frame ?? PixelRect { x: 0, y: 0, w: o.width, h: o.height })
+    if input.card_shadow is .Some(s) && s.enabled {
+        scene.cards.push((scene.draws.next_z(), shadow_style(s, true, (o.scale_x120.to_f64() / 120.0 * t.scale).to_f32())))
+    }
+    if input.bg_rgba8 & 255 == 255 {
+        scene.draws.solid(padded(frame, 3), edge)
+        scene.draws.solid(frame, input.bg_rgba8)
+    } else {
+        // A slab for the edge would cover the backdrop.
+        scene.draws.solid(frame, input.bg_rgba8)
+        scene.draws.outline(frame, 3, edge)
+    }
+    for q in input.floor {
+        let rect = t.apply(q.rect)
+        note_shell(mut scene, ShellQuad { rect, ..q }, scene.draws.next_z())
+        scene.draws.content(rect, q.buffer, 255, q.hidden)
+    }
 }
 
 priv fn draw_workspace(
@@ -305,11 +348,7 @@ priv fn draw_workspace(
     }
     let offset: i32 = if active { 0 } else if index < o.active_workspace { -1 } else { 1 }
     let t = scene_transform(o, tiles, offset, input)
-    if input.overview_active {
-        let frame = t.apply(PixelRect { x: 0, y: 0, w: o.width, h: o.height })
-        scene.draws.solid(padded(frame, 3), if active { FOCUS_RGBA } else { 0x404853ff })
-        scene.draws.solid(frame, input.bg_rgba8)
-    }
+    if input.overview_active { draw_card(mut scene, input, o, t, if active { FOCUS_RGBA } else { 0x404853ff }) }
     let visible = floats.visible_on(o.id, ws.id, fullscreen)
     let focus: Option<WinId> = .None
     if active && layout.focused_output == .Some(o.id) {
@@ -414,8 +453,8 @@ pub fn build_output_scene(layout: LayoutState, floats: FloatingLayerState, input
     let o: view OutputState = layout.outputs[holding_output(layout, input.output_id)?]
     if !o.connected { fail .OutputDisconnected { output_id: o.id } }
     if !(input.zoom_factor > 0.0 && input.zoom_factor <= std.f32.MAX) { fail .InvalidMode }
-    let scene = BuiltScene { draws: new_draws(o.id, o.width, o.height)? }
-    scene.draws.solid(PixelRect { x: 0, y: 0, w: o.width, h: o.height }, input.bg_rgba8)
+    let scene = BuiltScene { draws: new_draws(o.id, o.width, o.height)?, scale_x120: o.scale_x120 }
+    scene.draws.solid(PixelRect { x: 0, y: 0, w: o.width, h: o.height }, if input.overview_active { input.backdrop_rgba8 } else { over(input.bg_rgba8, input.backdrop_rgba8) })
     let buffers = scene_buffers(layout, input)?
     if o.active_workspace >= o.workspaces.len() { fail .InvalidMode }
     if input.overview_active {
@@ -509,15 +548,19 @@ priv fn crop_laggards(mut r: BleedRuntime, mut scene: BuiltScene) needs { BleedV
     for w in r.windows {
         if w.late_serial.is_none() || w.buffer == 0 || w.world != 1 { continue }
         let .Some(band) = scene.windows.find({ b => b.win_id == w.id && !b.redacted }) else { continue }
-        let width = std.num.min(w.rect.w,w.width)
-        let height = std.num.min(w.rect.h,w.height)
+        // What bwl drew has a pixel for a logical unit. A client's own buffer has those of its output.
+        let unit: u64 = if w.buffer < GPU_BASE { w.scale_x120.to_u64() } else { 120 }
+        let src_w = std.num.min((w.rect.w.to_u64()*120/unit).to_u32(),w.width)
+        let src_h = std.num.min((w.rect.h.to_u64()*120/unit).to_u32(),w.height)
+        let width = (src_w.to_u64()*unit/120).to_u32()
+        let height = (src_h.to_u64()*unit/120).to_u32()
         if width == 0 || height == 0 || band.rect.w == 0 || band.rect.h == 0 { continue }
         let layer = layer_source(mut r,w,.Window(w.id.raw),.None,0,0,scene.film_views) catch {
             RendererError.OutOfMemory => continue,
             e => fail e,
         }
         let .Some(image) = layer.levels.get_cloned(0) else { fail .SubmitFailed }
-        let src = PixelRect { x: 0,y: 0,w: width,h: height }
+        let src = PixelRect { x: 0,y: 0,w: src_w,h: src_h }
         let rect = PixelRect { x: band.rect.x, y: band.rect.y,
             w: std.num.max(1,(band.rect.w.to_u64()*width.to_u64()/w.rect.w.to_u64()).to_u32()),
             h: std.num.max(1,(band.rect.h.to_u64()*height.to_u64()/w.rect.h.to_u64()).to_u32()) }

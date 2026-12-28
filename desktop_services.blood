@@ -120,7 +120,7 @@ priv fn cast_draws(r: BleedRuntime, q: bwl.ScreencopyRequest) -> OutputDrawList 
         draws.header.quad_count = draws.quads.len().to_u32()
     }
     // A lock screen shows no human pointer, so a capture must not reveal it.
-    if !q.overlay_cursor || (human && r.keys.locked) { return draws }
+    if !q.overlay_cursor || (human && (r.keys.locked || r.cursor_hidden)) { return draws }
     let pos: Option<PointerPos> = .None
     if human { pos = .Some(PointerPos { x: r.pointer.x - output_origin(r.layout, OutputId { raw: id }).to_f64(), y: r.pointer.y }) }
     else { for v in r.agents.visuals { if v.world == world && v.visible { pos = .Some(v.pos) } } }
@@ -249,7 +249,7 @@ priv enum Reload { Idle, Rejected, Applied }
 
 /// The first connected output whose configured mode it does not have.
 priv fn unsupported_mode(connectors: Vec<ConnectorState>, configs: Vec<OutputConfig>) -> Option<str> {
-    for c in connectors { if kms_mode(c, output_config(configs, c.name)).is_none() { return .Some(c.name.clone()) } }
+    for c in connectors { if kms_mode(c, output_settings(configs, connector_identity(c))).is_none() { return .Some(c.name.clone()) } }
     .None
 }
 
@@ -355,6 +355,41 @@ priv fn desktop_env(path: str, display: str) -> Vec<str> needs { std.sys.Env } {
     env
 }
 
+/// Puts the variables of [environment], and the cursor of [cursor], over those of the session. The ones that tie a
+/// program to its World are not for a configuration to change.
+priv fn configure_env(mut env: Vec<str>, config: BleedConfig) {
+    let own: Vec<(str, str)> = []
+    if config.cursor.xcursor_theme is .Some(theme) { own.push(("XCURSOR_THEME", theme.clone())) }
+    if config.cursor.xcursor_theme.is_some() || config.cursor.xcursor_size != (CursorConfig {}).xcursor_size { own.push(("XCURSOR_SIZE", "${config.cursor.xcursor_size}")) }
+    for key in config.environment.keys_view() { if config.environment.lookup(key) is .Some(value) { own.push((key.clone(), value)) } }
+    for (key, value) in own {
+        if key == "WAYLAND_DISPLAY" || key == "WAYLAND_SOCKET" || key == "DISPLAY" || key == "BLEED_SOCKET" { continue }
+        env.retain { v => !v.starts_with("$key=") }
+        env.push("$key=$value")
+    }
+}
+
+// The pointer on the screen.
+
+priv fn hide_cursor(mut r: BleedRuntime) { if !r.cursor_hidden { r.cursor_hidden = true; r.dirty = true } }
+
+/// The Human moved the mouse or pressed something on it.
+priv fn wake_cursor(mut r: BleedRuntime) {
+    r.pointer_at = r.now
+    if r.cursor_hidden { r.cursor_hidden = false; r.dirty = true }
+}
+
+/// When the pointer has rested for as long as hide_after_inactive_ms allows. Never, while that is 0 or it is hidden.
+priv fn cursor_deadline(r: BleedRuntime) -> u64 {
+    let ms = r.config.cursor.hide_after_inactive_ms.to_u64()
+    if ms == 0 || r.cursor_hidden { std.u64.MAX } else { r.pointer_at.saturating_add(ms * 1_000_000) }
+}
+
+priv fn tick_cursor(mut r: BleedRuntime) {
+    if r.pointer_at == 0 { r.pointer_at = r.now }
+    if r.now >= cursor_deadline(r) { hide_cursor(mut r) }
+}
+
 // systemd-run finds the user manager through the session's XDG_RUNTIME_DIR, so
 // only the satellite itself may see the directory of the World's sockets.
 priv fn satellite_command(world: u64, socket: str, display: str, fd: i32, scoped: bool) -> std.sys.Command {
@@ -451,11 +486,12 @@ priv fn service_tick(mut r: BleedRuntime, events: Vec<bwl.CompositorEvent>, mut 
     }
     if !applied { return false }
     if r.keys.active_submap is .Some(name) && !(r.config.submaps.any { m => m.name == name }) { r.keys.active_submap = .None }
-    for o in mut r.layout.outputs {
-        let cfg = output_config(r.config.outputs, o.name)
-        o.axis = cfg.axis ?? o.axis
-        o.scale_x120 = cfg.scale_x120 ?? o.scale_x120
+    for i in 0..r.layout.outputs.len() {
+        let cfg = settings_of(r, r.layout.outputs[i].name)
+        r.layout.outputs[i].axis = cfg.axis ?? r.layout.outputs[i].axis
+        set_output_scale(mut r.layout.outputs[i], cfg.scale_x120 ?? r.layout.outputs[i].scale_x120)
     }
+    order_outputs(mut r.layout, r.config.outputs, r.connectors)
     if !r.kms_mode {
         let rows = desktop_outputs(r.layout)
         for output in move rows { r.c.apply_output_change(HUMAN, .Updated { output }) ?? () }
@@ -503,15 +539,18 @@ priv struct ShellQuad {
     /// Its rules keep it from whoever this scene is for.
     priv hidden: bool = false
     priv blur: Option<bool> = .None
+    /// It lies behind the workspaces of the overview.
+    priv backdrop: bool = false
 }
 
-/// All matching [[layer-rule]] tables as one: block_out adds up, the last blur wins.
+/// All matching [[layer-rule]] tables as one: block_out adds up, one is enough for the backdrop, the last blur wins.
 priv fn layer_policy(rules: Vec<LayerRule>, name: str) -> LayerRule {
     let policy = LayerRule {}
     for rule in rules {
         if !layer_rule_matches(rule, name) { continue }
         for kind in rule.block_out { if !policy.block_out.contains(kind) { policy.block_out.push(kind) } }
         if rule.blur.is_some() { policy.blur = rule.blur }
+        policy.place_within_backdrop = policy.place_within_backdrop || rule.place_within_backdrop
     }
     policy
 }
@@ -536,11 +575,12 @@ priv fn usable(c: bwl.Compositor, o: OutputState) -> PixelRect {
 priv fn desktop_geometry(layout: LayoutState, output: OutputId, area: PixelRect) -> Vec<(WinId, PixelRect)> fails { LayoutError } {
     let i = holding_output(layout, output)?
     let o: view OutputState = layout.outputs[i]
-    if area.w == o.width && area.h == o.height { return layout.compute_geometry(output, SCENE_GAP)? }
+    let gap = scaled_gap(layout, o)
+    if area.w == o.width && area.h == o.height { return layout.compute_geometry(output, gap)? }
     let adjusted = layout.clone()
     adjusted.outputs[i].width = area.w
     adjusted.outputs[i].height = area.h
-    let tiles = adjusted.compute_geometry(output, SCENE_GAP)?
+    let tiles = adjusted.compute_geometry(output, gap)?
     for (_, rect) in mut tiles { rect.x = rect.x.saturating_add(area.x); rect.y = rect.y.saturating_add(area.y) }
     tiles
 }
@@ -560,11 +600,20 @@ priv fn note_shell(mut scene: BuiltScene, q: ShellQuad, z: u32) {
 
 /// The renderer merges three independently sorted ABI arrays by z. Insert the
 /// lower shell planes after the clear, then windows, upper planes and the HUD.
+/// In the overview a lower plane lies in every workspace, unless its rules put it in the backdrop.
 priv fn merge_desktop(layout: LayoutState, floats: FloatingLayerState, move input: SceneBuildInput,
     area: PixelRect, shell: Vec<ShellQuad>) -> BuiltScene fails { LayoutError } {
     let i = holding_output(layout, input.output_id)?
     let o: view OutputState = layout.outputs[i]
     let banners = std.mem.take(mut input.hud_banners)
+    input.frame = .Some(PixelRect { x: -area.x, y: -area.y, w: o.width, h: o.height })
+    if input.overview_active {
+        for level in [bwl.LayerLevel.Background, bwl.LayerLevel.Bottom] {
+            for q in shell {
+                if q.level == level && !q.backdrop { input.floor.push(ShellQuad { rect: PixelRect { x: q.rect.x.saturating_sub(area.x), y: q.rect.y.saturating_sub(area.y), ..q.rect }, ..q }) }
+            }
+        }
+    }
     let scene = if o.width == area.w && o.height == area.h {
         build_output_scene(layout, floats, input)?
     } else {
@@ -576,17 +625,23 @@ priv fn merge_desktop(layout: LayoutState, floats: FloatingLayerState, move inpu
     scene.draws.header.width = o.width
     scene.draws.header.height = o.height
     let windows = std.mem.take(mut scene.draws.quads)
+    let floor = std.mem.take(mut scene.shells)
+    let floor_blur = std.mem.take(mut scene.shell_blur)
     // z=0 is always the opaque desktop clear.
     let below = OutputDrawList { header: scene.draws.header }
     let lower: u32 = 0
     for level in [bwl.LayerLevel.Background, bwl.LayerLevel.Bottom] {
         for q in shell {
-            if q.level != level { continue }
+            if q.level != level || input.overview_active && !q.backdrop { continue }
             append_shell(mut below, q)
             lower += 1
             note_shell(mut scene, q, lower)
         }
     }
+    for (z, surface, rect) in floor { scene.shells.push((z + lower, surface, PixelRect { x: rect.x.saturating_add(area.x), y: rect.y.saturating_add(area.y), ..rect })) }
+    for (z, blur) in floor_blur { scene.shell_blur.push((z + lower, blur)) }
+    scene.cards = [(z + lower, style) for (z, style) in scene.cards]
+    scene.backings = [(z + lower, id) for (z, id) in scene.backings]
     for q in below.quads { scene.draws.quads.push(DrawQuad { z: q.z + 1, ..q }) }
     for rect in mut scene.draws.rects {
         if rect.z == 0 { rect.width = o.width; rect.height = o.height; continue }
@@ -721,6 +776,7 @@ priv fn desktop_scene(r: BleedRuntime, move input: SceneBuildInput) -> BuiltScen
         let .Some(quad) = shell_quad(r, layer.state.surface, layer.state.level, layer.rect, full, o.scale_x120) else { continue }
         let policy = layer_policy(r.config.layer_rules, layer.name)
         quad.blur = policy.blur
+        quad.backdrop = policy.place_within_backdrop
         quad.hidden = policy.block_out.any { kind => input.redaction == .Some(kind) || input.redactions.contains(kind) }
         shell.push(quad)
     }
@@ -1027,8 +1083,15 @@ priv fn dialog_place(r: BleedRuntime, id: WinId) -> Option<DialogPlace> {
 priv fn natural_rule(size: WindowSize) -> RuleOutcome {
     let rule = RuleOutcome { floating: true }
     if size.w > 0 { rule.width = .Some(.FixedPx { px: layout_px(size.w.to_i64()) }) }
-    if size.h > 0 { rule.height = .Some(size.h) }
+    if size.h > 0 { rule.window_height = .Some(.FixedPx { px: layout_px(size.h.to_i64()) }) }
     rule
+}
+
+/// The size of a client, at least one by one, in pixels of an output.
+priv fn pixels_on(l: LayoutState, output: OutputId, size: WindowSize) -> WindowSize {
+    let scale: u32 = 120
+    for o in l.outputs { if o.id == output { scale = o.scale_x120 } }
+    WindowSize { w: std.num.max(1, scale_len(scale, size.w)), h: std.num.max(1, scale_len(scale, size.h)) }
 }
 
 /// Follows a window that became a dialog, or got another parent, while it was open. One that is a dialog no more
@@ -1052,12 +1115,12 @@ priv fn place_dialog(mut r: BleedRuntime, id: WinId) needs { bwl.SocketIo } {
         r.floats.add_floating(r.layout, move f) ?? ()
     } else {
         let kept = r.floats.windows.find { f => f.win_id == id }
-        if kept is .Some(f) { size = WindowSize { w: f.rect.w, h: f.rect.h } }
         // Its own dialogs stay with it through the move.
         let own = [f.win_id for f in r.floats.windows if f.parent_win == .Some(id)]
         if tiled { r.layout.unmap_window(id) ?? () } else { r.floats.remove_floating(r.layout, id) ?? () }
         r.floats.sync_with_layout(r.layout)
         let .Some(to) = dialog_place(r, id) else { return }
+        size = if kept is .Some(f) { WindowSize { w: f.rect.w, h: f.rect.h } } else { pixels_on(r.layout, to.output, size) }
         r.floats.add_modal_dialog(r.layout, id, to.output, to.workspace, to.parent, to.rect, size.w, size.h) ?? ()
         for f in mut r.floats.windows { if own.contains(f.win_id) { f.parent_win = .Some(id) } }
         r.floats.sync_with_layout(r.layout)
@@ -1590,11 +1653,22 @@ priv fn start_shot(mut r: BleedRuntime, shot: HudShot) -> HudCapture needs { Ren
     HudCapture { cap, width: area.w, height: area.h, since: r.now }
 }
 
-/// Where the picture goes besides the clipboard. Two of one second get a number.
+/// Where the picture goes besides the clipboard: into the folder of the command line, where two of one second get a
+/// number, or else to screenshot_path.
 priv fn shot_path(r: BleedRuntime, id: u64) -> Option<str> needs { std.sys.Clock } {
-    let .Some(folder) = r.screenshot_dir else { return .None }
+    let .Some(folder) = r.screenshot_dir else {
+        let .Some(template) = r.config.screenshot_path else { return .None }
+        let now = std.sys.Clock.wall()
+        return .Some(expand_path(template, r.home, std.time.local(now) ?? std.time.at_offset(now, 0)))
+    }
     let when = std.time.local(std.sys.Clock.wall()) ?? return .Some(std.path.join(folder, "bleed-$id.png"))
     .Some(std.path.join(folder, "bleed-${std.time.format_civil(when, "%Y-%m-%d-%H%M%S")}-$id.png"))
+}
+
+/// Puts the time into the fields of strftime, then the home directory into the place of ~ at the start.
+priv fn expand_path(template: str, home: str, when: std.time.DateTime) -> str {
+    let path = std.time.format_civil(when, template)
+    if path == "~" || path.starts_with("~/") { "$home${path[1..]}" } else { path }
 }
 
 /// Moves screenshots on by one step: the GPU copies, a thread encodes, the clipboard gets the PNG. Nothing here waits.

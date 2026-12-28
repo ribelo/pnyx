@@ -118,6 +118,7 @@ pub enum BleedAction {
     ClearDynamicCastTarget
     PowerOffMonitors
     ToggleKeyboardShortcutsInhibit
+    MoveColumnOrMonitor { dir: Direction }
     Chain { actions: Vec<BleedAction> }
 }
 
@@ -426,6 +427,7 @@ priv fn action_spec(action: BleedAction) -> ActionSpec {
         .FocusColumnFirst => spec("FocusColumnFirst", "focus-column-first", "layout", true, "Focus the first column.", ""),
         .FocusColumnLast => spec("FocusColumnLast", "focus-column-last", "layout", true, "Focus the last column.", ""),
         .MoveColumn { .. } => spec("MoveColumn", "move-column", "layout", true, "Exchange this column with the one beside it.", "dir"),
+        .MoveColumnOrMonitor { .. } => spec("MoveColumnOrMonitor", "move-column-or-monitor", "layout", true, "Exchange this column with the one beside it, or send it to the next monitor at the edge.", "dir"),
         .MoveColumnToFirst => spec("MoveColumnToFirst", "move-column-to-first", "layout", true, "Move this column to the start of the workspace.", ""),
         .MoveColumnToLast => spec("MoveColumnToLast", "move-column-to-last", "layout", true, "Move this column to the end of the workspace.", ""),
         .CycleColumnWidthBack => spec("CycleColumnWidthBack", "cycle-column-width-back", "layout", true, "Step back through the column width presets.", ""),
@@ -545,6 +547,7 @@ priv fn action_examples() -> Vec<BleedAction> {
         .FocusColumnFirst,
         .FocusColumnLast,
         .MoveColumn { dir: .Right },
+        .MoveColumnOrMonitor { dir: .Left },
         .MoveColumnToFirst,
         .MoveColumnToLast,
         .CycleColumnWidthBack,
@@ -765,12 +768,12 @@ priv fn desk_float(mut d: DeskSnapshot, id: WinId) fails { LayoutError } {
     if d.floats.windows.find({ w => w.win_id == id }) is .Some(w) {
         d.floats.remove_floating(d.layout, id)?
         d.floats.scratchpads.retain { pad => pad.win_id != id }
-        d.layout.map_window(w.output_id, id, d.layout.settings.default_width ?? .Proportion { ratio: 0.5 })?
+        d.layout.map_window(w.output_id, id, usual_width(d.layout, w.output_id))?
         d.floats.set_focus_layer(d.layout, active_ws(d.layout), .Tiled)?
     } else {
         let p = window_path(d.layout, id)?
         let output = d.layout.outputs[p.output].id
-        let geometry = d.layout.compute_geometry(output, SCENE_GAP)?
+        let geometry = d.layout.compute_geometry(output, scaled_gap(d.layout, d.layout.outputs[p.output]))?
         let w = rule_float(d.layout.outputs[p.output], id, false)
         for (win, rect) in geometry { if win == id { w.rect = rect } }
         d.layout.unmap_window(id)?
@@ -876,7 +879,7 @@ priv fn reduce_desk(mut d: DeskSnapshot, mut ring: DeskUndoRing, a: BleedAction)
         }
         .ConsumeOrExpel { .. } | .CycleColumnWidth | .AdjustColumnWidth { .. } | .CycleWindowHeight | .MaximizeColumn |
         .CycleColumnWidthBack | .ExpandColumnToAvailableWidth | .ResetWindowHeight | .AdjustWindowWidth { .. } | .AdjustWindowHeight { .. } |
-        .MoveColumn { .. } | .MoveColumnToFirst | .MoveColumnToLast |
+        .MoveColumn { .. } | .MoveColumnOrMonitor { .. } | .MoveColumnToFirst | .MoveColumnToLast |
         .ToggleWindowedFullscreen | .CenterColumn | .CenterVisibleColumns => {
             if d.focus is .Some(id) && floating_index(d.floats, id) is .Some(at) { size_float(mut d, at, a); return }
             match a {
@@ -891,6 +894,10 @@ priv fn reduce_desk(mut d: DeskSnapshot, mut ring: DeskUndoRing, a: BleedAction)
                 .AdjustWindowWidth { delta_pct } => d.layout.adjust_window_width(delta_pct)?,
                 .AdjustWindowHeight { delta_pct } => d.layout.adjust_window_height(delta_pct)?,
                 .MoveColumn { dir } => d.layout.move_column(dir)?,
+                .MoveColumnOrMonitor { dir } => {
+                    d.layout.move_column_or_monitor(dir)?
+                    if d.layout.focused_window().is_some() { d.floats.set_focus_layer(d.layout, active_ws(d.layout), .Tiled)? }
+                }
                 .MoveColumnToFirst => d.layout.move_column_to_first()?,
                 .MoveColumnToLast => d.layout.move_column_to_last()?,
                 .ToggleWindowedFullscreen => {
@@ -1011,7 +1018,10 @@ priv fn previous_window(d: DeskSnapshot) -> Option<WinId> {
     .None
 }
 
-/// The sizing actions for a floating window. The others mean nothing to it.
+/// How far one step moves a floating window, in logical units.
+priv const FLOAT_STEP: i32 = 50
+
+/// The sizing and moving actions for a floating window. The others mean nothing to it.
 priv fn size_float(mut d: DeskSnapshot, at: u64, action: BleedAction) {
     let output = d.floats.windows[at].output_id
     let .Some(i) = d.layout.outputs.find_index({ o => o.id == output }) else { return }
@@ -1030,6 +1040,11 @@ priv fn size_float(mut d: DeskSnapshot, at: u64, action: BleedAction) {
             rect.w = (width * std.num.clamp(share, 0.05f32, 1.0f32)).to_u32()
         }
         .CycleWindowHeight => rect.h = (height * next_preset(d.layout.settings.height_presets, rect.h.to_f32() / height)).to_u32(),
+        .MoveColumn { dir } | .MoveColumnOrMonitor { dir } => {
+            let step = o.to_physical_px(if backwards(dir) { -FLOAT_STEP } else { FLOAT_STEP })
+            if lateral(dir) { rect.x = rect.x.saturating_add(step) } else { rect.y = rect.y.saturating_add(step) }
+            rect = slide_inside(rect, o)
+        }
         _ => return,
     }
     d.floats.windows[at].rect = PixelRect { w: std.num.max(1, rect.w), h: std.num.max(1, rect.h), ..rect }

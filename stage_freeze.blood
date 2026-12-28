@@ -9,6 +9,8 @@ priv enum StageTarget {
     Windows { win_ids: Vec<WinId> }
     Workspace { workspace_id: u64 }
     World { world_id: u64 }
+    /// The picture of an output of the Human, whatever it shows.
+    Monitor { output_id: u64 }
 }
 
 @derive(std.Json)
@@ -19,6 +21,7 @@ priv struct StageParams {
     priv handles: Vec<str> = []
     priv workspace_id: Option<u64> = .None
     priv world_id: Option<u64> = .None
+    priv output_id: Option<u64> = .None
 }
 
 @derive(std.Json)
@@ -32,6 +35,8 @@ priv struct StageStatus {
     priv win_ids: Vec<u64> = []
     priv workspace_id: Option<u64> = .None
     priv world_id: Option<u64> = .None
+    @std.Json(omit_empty)
+    priv output_id: Option<u64> = .None
 }
 
 priv fn stage_descriptor(cfg: StageConfig) -> bwl.OutputDescriptor {
@@ -45,8 +50,15 @@ priv fn stage_ids(r: BleedRuntime, target: StageTarget) -> Vec<WinId> {
         .Windows { win_ids } => win_ids.clone(),
         .World { world_id } => if agent_focus(r,world_id) is .Some(id) { [id] } else { [] },
         .Workspace { workspace_id } => workspace_windows(r,WorkspaceId { raw: workspace_id }),
+        .Monitor { output_id } => {
+            let output = OutputId { raw: output_id }
+            if on_desk(r.layout,output) { workspace_windows(r,output_workspace(r.layout,output)) } else { [] }
+        }
     }
 }
+
+/// The windows that are cast themselves, not as a part of their monitor. The rules call them cast targets.
+priv fn cast_windows(r: BleedRuntime, target: StageTarget) -> Vec<WinId> { if target is .Monitor { .. } { [] } else { stage_ids(r,target) } }
 
 /// What the desktop scene draws for this workspace, also while another one is on show:
 /// no swallowed parent, minimized tile or inactive tab, and no float under a fullscreen window.
@@ -55,7 +67,7 @@ priv fn workspace_windows(r: BleedRuntime,id: WorkspaceId) -> Vec<WinId> {
     let o: view OutputState = r.layout.outputs[at]
     let .Some(index) = workspace_index(o,id) else { return [] }
     let ids: Vec<WinId> = []
-    for (tile,_) in workspace_geometry(o,o.workspaces[index],SCENE_GAP) { ids.push(tile) }
+    for (tile,_) in workspace_geometry(o,o.workspaces[index],scaled_gap(r.layout,o)) { ids.push(tile) }
     for f in r.floats.visible_on(o.id,id,scene_fullscreen(o.workspaces[index],r.config.fullscreen_float_policy)) { ids.push(f.win_id) }
     ids
 }
@@ -67,6 +79,7 @@ priv fn stage_status(r: BleedRuntime) -> StageStatus {
         .Windows { .. } => status.mode = "windows",
         .Workspace { workspace_id } => { status.mode = "workspace"; if r.agents.caller == 1 { status.workspace_id = .Some(workspace_id) } }
         .World { world_id } => { status.mode = "world"; if r.agents.caller == 1 || r.agents.caller == world_id { status.world_id = .Some(world_id) } }
+        .Monitor { output_id } => { status.mode = "output"; if r.agents.caller == 1 { status.output_id = .Some(output_id) } }
     }
     for id in stage_ids(r,r.stage) {
         if r.agents.caller == 1 || r.windows.any({ w => w.id == id && w.world == r.agents.caller && !agent_hidden(r,w) }) { status.win_ids.push(id.raw) }
@@ -80,6 +93,11 @@ priv fn stage_windows(ids: Vec<WinId>) -> StageTarget {
 
 priv fn stage_selection(r: BleedRuntime,p: StageParams) -> StageTarget fails { ControlError } {
     let windows = !p.win_ids.is_empty() || !p.handles.is_empty()
+    if p.output_id is .Some(output_id) {
+        if p.mode != "output" || windows || p.workspace_id.is_some() || p.world_id.is_some() { fail .InvalidParams { detail: "invalid Stage target" } }
+        if !on_desk(r.layout,OutputId { raw: output_id }) { fail .UnknownOutput { output_id } }
+        return .Monitor { output_id }
+    }
     if p.mode == "windows" && windows && p.workspace_id.is_none() && p.world_id.is_none() {
         let ids: Vec<WinId> = []
         for raw in p.win_ids {
@@ -172,6 +190,7 @@ priv fn stage_draws(r: BleedRuntime) -> OutputDrawList fails { ControlError } {
     let d = new_draws(OutputId { raw: STAGE_OUTPUT.to_u64() },cfg.width,cfg.height) ?? fail .InvalidParams { detail: "invalid Stage mode" }
     d.solid(PixelRect { x: 0,y: 0,w: cfg.width,h: cfg.height },if r.keys.locked { 0x000000ff } else { 0x11151cff })
     if r.keys.locked { d.header.rect_count = 1; return d }
+    if r.stage is .Monitor { output_id } { return monitor_draws(r,OutputId { raw: output_id },move d) }
     let ids = stage_ids(r,r.stage)
     let blocked = stage_blocked(r)
     for i in 0..ids.len() {
@@ -182,6 +201,44 @@ priv fn stage_draws(r: BleedRuntime) -> OutputDrawList fails { ControlError } {
         if blocked.textures.contains(w.buffer) || (stage_shm(r,w.id) is .Some(id) && blocked.shm.contains(id)) { d.solid(slot,0x000000ff); continue }
         let z = d.next_z()
         d.quads.push(DrawQuad { x: slot.x,y: slot.y,width: slot.w,height: slot.h,buffer_id: w.buffer,opacity: 255,z })
+    }
+    d.header.rect_count = d.rects.len().to_u32()
+    d.header.quad_count = d.quads.len().to_u32()
+    move d
+}
+
+/// Where a part of a picture of this size is once the whole of it fills "place". Neighbours stay neighbours.
+priv fn shrunk(r: PixelRect,width: u32,height: u32,place: PixelRect) -> PixelRect {
+    let x0 = r.x.to_i64()*place.w.to_i64()/width.to_i64()
+    let y0 = r.y.to_i64()*place.h.to_i64()/height.to_i64()
+    let x1 = (r.x.to_i64()+r.w.to_i64())*place.w.to_i64()/width.to_i64()
+    let y1 = (r.y.to_i64()+r.h.to_i64())*place.h.to_i64()/height.to_i64()
+    PixelRect { x: layout_px(place.x.to_i64()+x0),y: layout_px(place.y.to_i64()+y0),w: std.num.max(1i64,x1-x0).to_u32(),h: std.num.max(1i64,y1-y0).to_u32() }
+}
+
+/// A recording of the whole output, as large as it fits. What hangs over its edges stays out of the bars beside it.
+priv fn monitor_draws(r: BleedRuntime,output: OutputId,move d: OutputDrawList) -> OutputDrawList {
+    let cfg: view StageConfig = r.config.stage
+    let scene: Option<BuiltScene> = if on_desk(r.layout,output) { try virtual_scene(r,output,.Some(.Screencast)) } else { .None }
+    if scene is .Some(shown) {
+        let (w,h) = (shown.draws.header.width,shown.draws.header.height)
+        let place = stage_box(cfg,1,0,w,h)
+        for item in shown.draws.rects {
+            let to = shrunk(PixelRect { x: item.x,y: item.y,w: item.width,h: item.height },w,h,place)
+            d.rects.push(DrawRect { x: to.x,y: to.y,width: to.w,height: to.h,z: item.z+1,..item })
+        }
+        for item in shown.draws.quads {
+            let to = shrunk(PixelRect { x: item.x,y: item.y,w: item.width,h: item.height },w,h,place)
+            d.quads.push(DrawQuad { x: to.x,y: to.y,width: to.w,height: to.h,z: item.z+1,..item })
+        }
+        let z = shown.draws.next_z()+1
+        let (right,bottom) = (place.x+place.w.to_i32(),place.y+place.h.to_i32())
+        for bar in [PixelRect { x: 0,y: 0,w: place.x.to_u32(),h: cfg.height },PixelRect { x: right,y: 0,w: cfg.width-right.to_u32(),h: cfg.height },
+            PixelRect { x: 0,y: 0,w: cfg.width,h: place.y.to_u32() },PixelRect { x: 0,y: bottom,w: cfg.width,h: cfg.height-bottom.to_u32() }] {
+            if bar.w == 0 || bar.h == 0 { continue }
+            d.rects.push(DrawRect { x: bar.x,y: bar.y,width: bar.w,height: bar.h,rgba8: DESK_RGBA,z })
+            z += 1
+        }
     }
     d.header.rect_count = d.rects.len().to_u32()
     d.header.quad_count = d.quads.len().to_u32()

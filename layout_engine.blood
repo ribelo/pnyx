@@ -96,7 +96,9 @@ pub struct OutputState {
     pub workspace_policy: WorkspacePolicy = .Dynamic
     pub default_layout: LayoutKind = .Scrolling
     priv orientation: MasterOrientation = .Left
+    /// In pixels, as the last [[LayoutState.settle_camera]] had it.
     priv gap: u32 = 0
+    /// In logical units, as configured.
     priv struts: StrutsConfig = StrutsConfig {}
     priv center: CenterMode = .Never
     pub id: OutputId
@@ -136,6 +138,8 @@ priv struct LayoutSettings {
     priv width_presets: Vec<f32> = [0.3333, 0.5, 0.6667]
     priv height_presets: Vec<f32> = [0.3333, 0.5, 0.6667]
     priv back_and_forth: bool = false
+    /// The gap between tiles in logical units, as every length here.
+    priv gaps: u32 = SCENE_GAP
     /// The width of a new column that no rule speaks of.
     priv default_width: Option<ColumnWidthSpec> = .None
     /// Whether a new column shows tabs.
@@ -403,8 +407,59 @@ priv fn usable_rect(r: PixelRect, struts: StrutsConfig) -> PixelRect {
     PixelRect { x: layout_px(r.x.to_i64() + left.to_i64()), y: layout_px(r.y.to_i64() + top.to_i64()), w: r.w - left - right, h: r.h - top - bottom }
 }
 
+/// The struts in pixels of the output.
+priv fn own_struts(o: OutputState) -> StrutsConfig {
+    let s = o.struts
+    StrutsConfig { left: scale_len(o.scale_x120, s.left), right: scale_len(o.scale_x120, s.right), top: scale_len(o.scale_x120, s.top), bottom: scale_len(o.scale_x120, s.bottom) }
+}
+
+/// The configured gap in pixels of an output.
+priv fn scaled_gap(l: LayoutState, o: OutputState) -> u32 { scale_len(o.scale_x120, l.settings.gaps) }
+
+/// A length of the configuration in pixels of an output. A share stays as it is.
+priv fn scaled_spec(o: OutputState, spec: ColumnWidthSpec) -> ColumnWidthSpec { rescaled(spec, 120, o.scale_x120) }
+
+/// A fixed length that was in pixels of one scale, in those of another.
+priv fn rescaled(spec: ColumnWidthSpec, from: u32, to: u32) -> ColumnWidthSpec {
+    match spec {
+        .FixedPx { px } if from != to && px > 0 => .FixedPx { px: layout_px(std.num.max(1i64, (px.to_i64() * to.to_i64() + from.to_i64() / 2) / from.to_i64())) },
+        _ => spec,
+    }
+}
+
+/// What a rule says of sizes and places, in pixels of the output that the window opens on.
+priv fn scaled_rule(o: OutputState, rule: RuleOutcome) -> RuleOutcome {
+    let own = rule.clone()
+    own.width = rule.width.map { move w => scaled_spec(o, w) }
+    own.window_height = rule.window_height.map { move h => scaled_spec(o, h) }
+    own.height = rule.height.map { move px => scale_len(o.scale_x120, px) }
+    own.x = rule.x.map { move x => o.to_physical_px(x) }
+    own.y = rule.y.map { move y => o.to_physical_px(y) }
+    own.position = rule.position.map { move p => FloatingPosition { x: o.to_physical_px(p.x), y: o.to_physical_px(p.y), ..p } }
+    own
+}
+
+/// Another scale for an output, where fixed lengths keep their logical size. Follow it with refresh_output. A column
+/// that goes to another output keeps its pixels.
+priv fn set_output_scale(mut o: OutputState, scale_x120: u32) {
+    let from = o.scale_x120
+    o.scale_x120 = scale_x120
+    if from == scale_x120 { return }
+    for ws in mut o.workspaces {
+        for col in mut ws.columns {
+            col.width_spec = rescaled(col.width_spec, from, scale_x120)
+            for w in mut col.windows {
+                w.tile.width_spec = rescaled(w.tile.width_spec, from, scale_x120)
+                w.tile.restore_width = w.tile.restore_width.map { move s => rescaled(s, from, scale_x120) }
+                w.tile.height = w.tile.height.map { move s => rescaled(s, from, scale_x120) }
+                if w.saved_placement is .Some(p) { w.saved_placement = .Some(SavedPlacement { width_spec: rescaled(p.width_spec, from, scale_x120), ..p }) }
+            }
+        }
+    }
+}
+
 /// Where the tiles of an output go.
-priv fn viewport(o: OutputState) -> PixelRect { usable_rect(output_bounds(o), o.struts) }
+priv fn viewport(o: OutputState) -> PixelRect { usable_rect(output_bounds(o), own_struts(o)) }
 
 priv fn update_viewport(mut o: OutputState, at: u64) {
     let rect = viewport(o)
@@ -477,7 +532,7 @@ priv fn recenter(mut layout: WorkspaceLayout, mode: CenterMode, x_axis: bool, ar
 /// The windows of a workspace on an output of this size, in strip order. Struts hold back all but a
 /// fullscreen window and one that is maximized to the edges.
 priv fn tiles_in(o: OutputState, ws: WorkspaceState, bounds: PixelRect, gap_px: u32) -> Vec<TilePlacement> {
-    let area = usable_rect(bounds, o.struts)
+    let area = usable_rect(bounds, own_struts(o))
     let x = o.axis is .Horizontal
     let strip = ws.layout.uses(.Scrolling)
     let focus = ws.layout.focused_tile()
@@ -944,7 +999,7 @@ pub fn LayoutState.reconnect_output(mut l: LayoutState, info: MonitorInfo) -> Ou
     if info.description != "" { l.outputs[home].description = info.description.clone() }
     l.outputs[home].width = info.width
     l.outputs[home].height = info.height
-    l.outputs[home].scale_x120 = info.scale_x120
+    set_output_scale(mut l.outputs[home], info.scale_x120)
     l.outputs[home].pending_disconnect_deadline_ms = .None
     l.outputs[home].connected = true
 
@@ -1025,7 +1080,7 @@ pub fn LayoutState.map_window_with_rules(
 }
 
 /// Opens a window as `rule` says. Without a width there, the configured one counts, and
-/// `fallback_width` without that. A target workspace wins over a target output, and is not
+/// `fallback_width` without that, all in logical units. A target workspace wins over a target output, and is not
 /// switched to. A target that is gone or unplugged gives way to the next best, last the default
 /// output, so a stale rule cannot lose a window. What `rule` says of floating is ignored here.
 pub fn LayoutState.map_window_by(mut l: LayoutState, default_output: OutputId, win_id: WinId, rule: RuleOutcome,
@@ -1045,8 +1100,15 @@ pub fn LayoutState.map_window_by(mut l: LayoutState, default_output: OutputId, w
         at = .Some(WindowPath { output, workspace: l.outputs[output].active_workspace, column: 0, slot: 0 })
     }
     let .Some(place) = at else { fail .NoOutput }
-    open_window(mut l, place, win_id, rule.blocked.clone(), rule.width ?? l.settings.default_width ?? fallback_width)?
+    let width = scaled_spec(l.outputs[place.output], rule.width ?? l.settings.default_width ?? fallback_width)
+    open_window(mut l, place, win_id, rule.blocked.clone(), width)?
     l.outputs[place.output].id
+}
+
+/// The width of a new column on an output that no rule speaks of.
+priv fn usual_width(l: LayoutState, output: OutputId) -> ColumnWidthSpec {
+    let own = l.settings.default_width ?? return .Proportion { ratio: 0.5 }
+    if l.outputs.find_index({ o => o.id == output }) is .Some(i) { scaled_spec(l.outputs[i], own) } else { own }
 }
 
 /// Whether a window must be left out of screencasts or hidden from agents.
@@ -1834,6 +1896,7 @@ priv fn configure_columns(mut l: LayoutState, config: LayoutConfig) {
     l.settings.width_presets = config.column_width_presets.clone()
     l.settings.height_presets = config.window_height_presets.clone()
     l.settings.back_and_forth = config.workspace_auto_back_and_forth
+    l.settings.gaps = config.gaps
     l.settings.default_width = config.default_column_width
     l.settings.tabbed = config.default_column_display is .Tabbed
     l.settings.struts = config.struts
@@ -1881,6 +1944,18 @@ pub fn LayoutState.move_column_to_workspace_step(mut l: LayoutState, delta: i32)
 /// Takes the focused column to the next output, and goes there with it.
 pub fn LayoutState.move_column_to_monitor(mut l: LayoutState, dir: Direction) fails { LayoutError } {
     if monitor_beside(l, dir)? is .Some((output, at)) { carry_column(mut l, output, at)? }
+}
+
+/// Exchanges the focused column with the one beside it. From the end of the strip it goes to the next output, all of
+/// it, tabs included. Where there is no strip the focused tile moves alone.
+pub fn LayoutState.move_column_or_monitor(mut l: LayoutState, dir: Direction) fails { LayoutError } {
+    let i = focused_output_index(l)?
+    let o: view OutputState = l.outputs[i]
+    let ws: view WorkspaceState = o.workspaces[o.active_workspace]
+    let f = ws.focused_column ?? return
+    if !ws.layout.uses(.Scrolling) { let _ = l.try_move_direction(dir, .Monitor)?; return }
+    if lateral(dir) == (o.axis is .Horizontal) && layout_step_index(f, if backwards(dir) { -1 } else { 1 }, ws.columns.len()) != f { return l.move_column(dir)? }
+    l.move_column_to_monitor(dir)?
 }
 
 pub fn LayoutState.focus_monitor(mut l: LayoutState, dir: Direction) fails { LayoutError } {

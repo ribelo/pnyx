@@ -169,8 +169,10 @@ pub shareable extern service BleedHw {
     priv fn input_suspend(raw: u64) = "bleed_hw_input_suspend";
     priv fn input_resume(raw: u64) -> i32 = "bleed_hw_input_resume";
     priv fn input_next_event(raw: u64, mut event: HwInputEventC) -> i32 = "bleed_hw_input_next_event";
-    priv fn input_apply_device_config(raw: u64, id: u64, accel: f64, natural: i32, tap: i32) -> i32 = "bleed_hw_input_apply_device_config";
-    priv fn xkb_keymap(layout: [u8], variant: [u8], mut out: [u8]) -> i64 = "bleed_hw_xkb_keymap";
+    priv fn input_apply_device_config(raw: u64, id: u64, accel: f64, natural: i32, tap: i32, dwt: i32, middle: i32) -> i32 = "bleed_hw_input_apply_device_config";
+    priv fn edid_identity(edid: [u8], mut out: [u8]) -> i32 = "bleed_hw_edid_identity";
+    priv fn xkb_keymap(names: [u8], mut out: [u8]) -> i64 = "bleed_hw_xkb_keymap";
+    priv fn xkb_remaps(names: [u8], mut pairs: [u32]) -> i32 = "bleed_hw_xkb_remaps";
 }
 
 pub fn LibseatHandle.open_live() -> LibseatHandle needs { BleedHw } fails { SessionError } {
@@ -259,6 +261,15 @@ pub fn DrmDevice.close_readonly(move device: DrmDevice) needs { BleedHw } {
     BleedHw.drm_close(DrmDevice.into_raw(move device).to_i32())
 }
 
+/// Make, model and serial number come on a line each.
+priv fn name_monitor(mut c: ConnectorState, said: str) {
+    let parts = said.split("\n")
+    c.edid_make = parts.get_cloned(0) ?? ""
+    c.edid_model = parts.get_cloned(1) ?? ""
+    c.edid_serial = parts.get_cloned(2) ?? ""
+    c.edid_description = std.text.join(parts.filter { p => !p.is_empty() }, " ")
+}
+
 priv fn decode_connector(a: HwConnectorC, names: Vec<u8>, modes: Vec<HwModeC>, mods: Vec<u64>) -> ConnectorState fails { DisplayError } {
     let start = a.name_at.to_u64()
     let end = start + a.name_len.to_u64()
@@ -271,11 +282,14 @@ priv fn decode_connector(a: HwConnectorC, names: Vec<u8>, modes: Vec<HwModeC>, m
         found.push(DisplayMode { width: m.width, height: m.height, refresh_mhz: m.refresh_mhz, preferred: m.preferred != 0 })
     }
     let offset = a.mod_at.to_u64()
-    ConnectorState {
+    let c = ConnectorState {
         connector_id: a.connector_id, name: move name, edid_key: move edid_key, connected: a.connected != 0,
         crtc_id: a.crtc_id, primary_plane_id: a.primary_plane_id, cursor_plane_id: a.cursor_plane_id,
         modes: move found, fourcc: 0x34325258, scanout_modifiers: mods.slice(offset, offset+a.mod_count.to_u64())
     }
+    let said = end + a.edid_len.to_u64()
+    name_monitor(mut c, std.text.from_utf8_slice(names[said..std.bytes.find_byte(names, said, names.len(), 0)]) ?? "")
+    c
 }
 
 /// Keep device-only extensions outside Display, which also models headless Worlds.
@@ -345,7 +359,7 @@ pub layer Display.Drm: Display needs { BleedHw } {
         let rows = Vec.filled<HwConnectorC>(32, HwConnectorC {})
         let modes = Vec.filled<HwModeC>(4096, HwModeC {})
         let mods = Vec.filled<u64>(4096, 0)
-        let names = Vec.filled<u8>(2048, 0)
+        let names = Vec.filled<u8>(8192, 0)
         let count: u32 = 0
         drm_status(BleedHw.drm_enumerate(device.raw().to_i32(), gpu_id.primary_major, gpu_id.primary_minor,
             mut rows, mut modes, mut mods, mut names, mut count))?
@@ -410,15 +424,48 @@ pub fn InputHandle.resume(handle: InputHandle) needs { BleedHw } fails { InputEr
     if BleedHw.input_resume(handle.raw) != 0 { fail .DeviceRemoved }
 }
 
-pub fn xkb_keymap(layout: str, variant: str) -> str needs { BleedHw } fails { InputError } {
+/// What a keymap is made from, as in setxkbmap. Empty rules and an empty model stand for the usual ones.
+pub struct XkbNames {
+    pub rules: str = ""
+    pub model: str = ""
+    pub layout: str = "us"
+    pub variant: str = ""
+    pub options: str = ""
+}
+
+priv fn xkb_names(input: DeviceInputConfig) -> XkbNames {
+    XkbNames { rules: input.xkb_rules.clone() ?? "", model: input.xkb_model.clone() ?? "", layout: input.xkb_layout.clone() ?? "us", variant: input.xkb_variant.clone() ?? "",
+        options: input.xkb_options.clone() ?? "" }
+}
+
+priv fn XkbNames.packed(n: XkbNames) -> Vec<u8> { std.bytes.of_str("${n.rules}\0${n.model}\0${n.layout}\0${n.variant}\0${n.options}\0") }
+
+pub fn xkb_keymap(layout: str, variant: str) -> str needs { BleedHw } fails { InputError } { compile_keymap(XkbNames { layout: layout.clone(), variant: variant.clone() })? }
+
+pub fn compile_keymap(names: XkbNames) -> str needs { BleedHw } fails { InputError } {
+    let wanted = names.packed()
     let bytes = Vec.filled<u8>(131072, 0)
-    let n = BleedHw.xkb_keymap(layout, variant, mut bytes)
+    let n = BleedHw.xkb_keymap(wanted, mut bytes)
     if n <= 0 { fail .InvalidConfig }
     if n.to_u64() > bytes.len() {
         bytes = Vec.filled<u8>(n.to_u64(), 0)
-        if BleedHw.xkb_keymap(layout, variant, mut bytes) != n { fail .InvalidConfig }
+        if BleedHw.xkb_keymap(wanted, mut bytes) != n { fail .InvalidConfig }
     }
     std.text.from_utf8_slice(bytes[0..n.to_u64()]) catch { std.Malformed {} => fail .InvalidConfig }
+}
+
+/// The keys that xkb_options makes into another key, by their evdev codes: caps:escape makes 1 of 58.
+priv fn keymap_remaps(names: XkbNames) -> Vec<(u32, u32)> needs { BleedHw } fails { InputError } {
+    if names.options.is_empty() { return [] }
+    let pairs = Vec.filled<u32>(496, 0)
+    let n = BleedHw.xkb_remaps(names.packed(), mut pairs)
+    if n < 0 { fail .InvalidConfig }
+    [(pairs[2 * i], pairs[2 * i + 1]) for i in 0..n.to_u64()]
+}
+
+priv fn remapped(remaps: Vec<(u32, u32)>, code: u32) -> u32 {
+    for (from, to) in remaps { if from == code { return to } }
+    code
 }
 
 priv fn decode_input(ev: HwInputEventC) -> Option<InputEvent> {
@@ -468,8 +515,9 @@ pub layer Input.Libinput(handle: InputHandle): Input needs { BleedHw } {
 
     fn apply_device_config(mut state: InputState, device: InputDeviceId, config: DeviceInputConfig) fails { InputError } {
         if config.accel is .Some(a) && !(a >= -1.0 && a <= 1.0) { fail .InvalidConfig }
+        let middle = if config.tap_button_map is .Some(name) { if name == "left-middle-right" { 1i32 } else { 0 } } else { -1 }
         let rc = BleedHw.input_apply_device_config(handle.raw, device.raw, config.accel ?? 2.0,
-            setting(config.natural_scroll), setting(config.tap_to_click))
+            setting(config.natural_scroll), setting(config.tap_to_click), setting(config.dwt), middle)
         match rc {
             0 => provide { Input.Scripted } { Input.apply_device_config(mut state, device, config)? },
             1 => fail .DeviceRemoved,
