@@ -160,6 +160,7 @@ pub linear struct BleedRuntime {
     priv night_override: Option<u32> = .None
     priv config_error: Option<HudBannerSpec> = .None
     priv kms_mode: bool = false
+    priv trace_keys: bool = false
     /// Fixed for the session, even as physical connectors disappear and reappear.
     priv agent_base: u64 = GPU_BASE
     priv pending_tokens: Vec<SpawnSlot> = []
@@ -201,8 +202,11 @@ pub linear struct BleedRuntime {
     /// The desk at the last reflow, to notice what the Human left.
     priv visited: DeskVisit = DeskVisit {}
     priv agents: AgentWmState = AgentWmState {}
+    /// Global logical desktop coordinates, including negative positions.
     priv pointer: PointerPos = PointerPos {}
     priv pointer_host: Option<OutputId> = .None
+    /// Client currently holding the Human pointer focus, for cursor resolution.
+    priv pointer_client: Option<bwl.ClientId> = .None
     /// Where the pointer was before the event at hand.
     priv pointer_last: PointerPos = PointerPos {}
     /// Scrolled by a bound wheel and short of a notch.
@@ -230,6 +234,7 @@ pub linear struct BleedRuntime {
     priv events: ControlRing = ControlRing {}
     priv releases: Vec<(bwl.SurfaceId, u32, i32, u64)> = []
     priv hud: Vec<DesktopHudHit> = []
+    /// Physical rectangles local to the tagged output, in paint order.
     priv hits: Vec<(WinId, PixelRect, OutputId)> = []
     priv casts: ScreencastState = ScreencastState {}
     /// The desk may have other workspaces than `desk_told`, what the pagers know.
@@ -259,6 +264,10 @@ pub linear struct BleedRuntime {
     /// Per-client takeover maps supersede the World keymap.
     priv unicode_keymaps: Set<u64> = Set.new()
     /// The Human's pointer is not drawn, since they type or let it rest.
+    priv cursor_cache: CursorThemeCache = CursorThemeCache.new()
+    priv cursors: Vec<CursorTexture> = []
+    priv cursor_epoch: u64 = 0
+    priv cursor_due: u64 = std.u64.MAX
     priv cursor_hidden: bool = false
     /// When they last moved or pressed it.
     priv pointer_at: u64 = 0
@@ -327,13 +336,58 @@ priv fn output_workspace(layout: LayoutState, output: OutputId) -> WorkspaceId {
 
 priv fn home_output(l: LayoutState) -> OutputId { l.focused_output ?? DESKTOP }
 
-priv fn output_origin(layout: LayoutState, id: OutputId) -> i32 {
-    let x: i32 = 0
+/// The desktop is logical; drawing and hit rectangles are local to a physical output.
+@derive(Copy)
+priv struct OutputSpace {
+    priv bounds: PixelRect
+    priv scale: f64
+}
+
+/// Resolve automatic placement while walking outputs. A mode change, scale change or
+/// disconnect changes the next origin immediately, without a second layout to invalidate.
+priv fn next_space(o: OutputState, mut right: i32) -> OutputSpace {
+    let x = o.logical_x ?? right
+    let w = logical_px(o.width, o.scale_x120)
+    let h = logical_px(o.height, o.scale_x120)
+    if o.connected { right = std.num.max(right, x.saturating_add(w)) }
+    OutputSpace { bounds: PixelRect { x, y: o.logical_y, w: w.to_u32(), h: h.to_u32() }, scale: o.scale_x120.to_f64() / 120.0 }
+}
+
+priv fn output_space(layout: LayoutState, id: OutputId) -> OutputSpace {
+    let right: i32 = 0
     for o in layout.outputs {
-        if o.id == id { break }
-        if o.connected { x = x.saturating_add(o.width.to_i32()) }
+        let space = next_space(o, mut right)
+        if o.id == id { return space }
     }
-    x
+    OutputSpace { bounds: PixelRect { x: 0, y: 0, w: 0, h: 0 }, scale: 1.0 }
+}
+
+priv fn local_point(s: OutputSpace, p: PointerPos) -> PointerPos {
+    PointerPos { x: (p.x - s.bounds.x.to_f64()) * s.scale, y: (p.y - s.bounds.y.to_f64()) * s.scale }
+}
+
+priv fn desktop_point(s: OutputSpace, p: PointerPos) -> PointerPos {
+    PointerPos { x: s.bounds.x.to_f64() + p.x / s.scale, y: s.bounds.y.to_f64() + p.y / s.scale }
+}
+
+/// Project a point in a gap onto the nearest connected rectangle. Right and bottom
+/// are exclusive: the last addressable Wayland fixed-point coordinate is just inside.
+priv fn clamp_pointer(layout: LayoutState, p: PointerPos) -> PointerPos {
+    let right: i32 = 0
+    let best = p
+    let distance = -1.0f64
+    for o in layout.outputs {
+        if !o.connected { continue }
+        let b = next_space(o, mut right).bounds
+        if b.w == 0 || b.h == 0 { continue }
+        if contains_point(b, p) { return p }
+        let (left, top) = (b.x.to_f64(), b.y.to_f64())
+        let x = std.num.clamp(p.x, left, left + b.w.to_f64() - 1.0 / 256.0)
+        let y = std.num.clamp(p.y, top, top + b.h.to_f64() - 1.0 / 256.0)
+        let d = (x - p.x) * (x - p.x) + (y - p.y) * (y - p.y)
+        if distance < 0.0 || d < distance { distance = d; best = PointerPos { x, y } }
+    }
+    best
 }
 
 priv fn BleedRuntime.is_float(r: BleedRuntime, id: WinId) -> bool {
@@ -757,6 +811,7 @@ priv fn BleedRuntime.unmap_surface(mut r: BleedRuntime, surface: bwl.SurfaceId, 
     forget_stage_window(mut r,id)
     retire_handle(mut r.handles, id)
     r.hud_state.forget_window(id)
+    if r.pointer_client == .Some(client) && !(r.windows.any { w => w.client == client && w.id != id }) { r.pointer_client = .None }
     if !(r.windows.any { w => w.client == client && w.id != id }) { let _ = r.last_ping.remove(client.raw); r.c.reset_client_ping(client) }
     lifecycle_mark(mut r,world,.Unmap,id)
     r.windows.retain { w => w.id != id }
@@ -821,7 +876,7 @@ priv fn BleedRuntime.spawn(mut r: BleedRuntime, world: u64, argv: Vec<str>)
     let path = r.worlds[index].socket_path
     let display = ""
     for x in r.satellites { if x.world == world { display = x.display.clone() } }
-    let (args, env) = spawn_args(world, argv, path, display)
+    let (args, env) = if world == 1 { (argv.clone(), desktop_env(path, display, r.control_path)) } else { spawn_args(world, argv, path, display) }
     let token = r.c.mint_activation_token(bwl.WorldId { raw: world })
     configure_env(mut env, r.config)
     env.retain { v => !v.starts_with("XDG_ACTIVATION_TOKEN=") }
@@ -831,7 +886,10 @@ priv fn BleedRuntime.spawn(mut r: BleedRuntime, world: u64, argv: Vec<str>)
     if r.kms_mode && BleedHw.child_restore_nofile() != 0 { fail .BackendFailed { detail: "restore child NOFILE" } }
     defer { if r.kms_mode && BleedHw.raise_nofile() != 0 { r.done = true } }
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true }) catch {
-        e => fail .BackendFailed { detail: "spawn: $e" }
+        e => {
+            if r.kms_mode { BleedHw.kms_log("spawn ${argv[0]}: $e") }
+            fail .BackendFailed { detail: "spawn: $e" }
+        }
     }
     let now = r.now
     r.pending_tokens.retain { t => t.expires > now }
@@ -843,12 +901,12 @@ priv fn BleedRuntime.spawn(mut r: BleedRuntime, world: u64, argv: Vec<str>)
 /// Starts what the configuration wants started with the session, one time. What cannot start is told on the screen, and
 /// everything else starts all the same.
 priv fn start_programs(mut r: BleedRuntime) needs { DesktopServices, std.sys.Process, BleedHw, std.sys.Env } {
-    if r.export_pending {
+    if r.export_pending && r.kms_mode {
         let display = ""
         for x in r.satellites { if x.world == 1 { display = x.display.clone() } }
         for world in r.worlds {
             if world.world_id != 1 { continue }
-            let (names, env) = session_env_exports(r.config, world.socket_path, display)
+            let (names, env) = session_env_exports(r.config, world.socket_path, display, r.control_path)
             DesktopServices.export_session_env(names, env)
         }
         r.export_pending = false
@@ -953,6 +1011,12 @@ priv fn commit_desk(mut r: BleedRuntime, move desk: DeskSnapshot) needs { bwl.So
         if visible == slot.visible { continue }
         if slot.visible { start_open(mut r, slot.win_id, false) }
         else { let _ = start_close(mut r, slot.win_id, false) }
+    }
+    for o in mut desk.layout.outputs {
+        if r.layout.outputs.find_index({ current => current.id == o.id }) is .Some(i) {
+            o.logical_x = r.layout.outputs[i].logical_x
+            o.logical_y = r.layout.outputs[i].logical_y
+        }
     }
     r.layout = move desk.layout
     r.layout.arrange_outputs(order)
@@ -1225,10 +1289,139 @@ priv fn evdev_name(code: u32) -> str {
     "evdev-$code"
 }
 
-priv fn draw_cursor(mut draws: OutputDrawList, x: i32, y: i32) {
-    draws.rects.push(DrawRect { x, y, width: 12, height: 4, rgba8: 0xffffffff, z: 0xffffffff })
-    draws.rects.push(DrawRect { x, y, width: 4, height: 12, rgba8: 0xffffffff, z: 0xffffffff })
-    draws.header.rect_count += 2
+/// One retained texture per output, not per motion event or animation frame.
+/// DMA-BUF textures belong to bwl and are never retired by the cursor cache.
+priv struct CursorTexture {
+    priv output: OutputId
+    priv source: bwl.CursorImageState
+    priv scale: u32
+    priv commit: u64
+    priv version: u64
+    priv started: u64
+    priv due: u64 = std.u64.MAX
+    priv buffer: u64 = 0
+    priv width: u32 = 0
+    priv height: u32 = 0
+    priv hx: i32 = 0
+    priv hy: i32 = 0
+}
+
+priv const CURSOR_TEX_BASE: u64 = 0x3000_0000_0000_0000
+
+priv fn cursor_source(r: BleedRuntime) -> bwl.CursorImageState {
+    if r.cursor_hidden { return .Hidden }
+    if r.hud_state.mode is .Screenshot { .. } || r.hud_state.mode is .ColorPicker { .. } { return .Named { shape: .Crosshair } }
+    if r.drag is .Some(d) && d.edges != 0 {
+        let shape: bwl.CursorShape = match d.edges {
+            5 | 10 => .NwseResize, 6 | 9 => .NeswResize, 1 | 2 => .NsResize, _ => .EwResize,
+        }
+        return .Named { shape }
+    }
+    let arrow: bwl.CursorImageState = .Named { shape: .Default }
+    if r.overview || !(r.hud_state.mode is .None) { return arrow }
+    let .Some(output) = pointer_output(r.layout, r.pointer) else { return arrow }
+    let pos = local_point(output_space(r.layout, output), r.pointer)
+    if r.hud.any({ h => h.output == output && contains_point(h.rect, pos) }) || r.hud_hits.any({ h => h.output == output && contains_point(h.rect, pos) }) { return arrow }
+    let .Some(client) = r.pointer_client else { return arrow }
+    r.c.cursor_image(client)
+}
+
+priv fn cursor_px(n: i32, scale: u32) -> i32 { layout_px(n.to_i64() * scale.to_i64() / 120) }
+
+priv fn resolve_texture(mut r: BleedRuntime, mut t: CursorTexture) needs { std.sys.Fs, std.sys.Env, Renderer, bwl.ScmSys, bwl.DmabufBackend } fails { RendererError } {
+    let id = CURSOR_TEX_BASE + t.output.raw
+    match t.source {
+        .Hidden => return,
+        .Named { shape } => {
+            let px = std.num.clamp(r.config.cursor.xcursor_size.to_u64() * t.scale.to_u64() / 120, 1, 512).to_u32()
+            let loaded = if shape == .Default { r.cursor_cache.resolve_name(r.config.cursor.xcursor_theme, cursor_shape_names(shape), px) }
+                else { r.cursor_cache.resolve(r.config.cursor.xcursor_theme, shape, px) }
+            let frame = loaded.frame_at(r.now.saturating_sub(t.started) / 1_000_000)
+            if loaded.next_frame_delay_ms() is .Some(first) {
+                let ms = if r.now == t.started { first } else { std.num.max(1, frame.delay_ms) }
+                t.due = r.now.saturating_add(ms.to_u64() * 1_000_000)
+            }
+            t.width = frame.width
+            t.height = frame.height
+            t.hx = frame.hotspot_x
+            t.hy = frame.hotspot_y
+            import_canvas(mut r.renderer, id, bwl.PixelCanvas { width: frame.width, height: frame.height, rgba: frame.rgba })?
+            t.buffer = id
+        }
+        .Surface { surface_id, hotspot_x, hotspot_y } => {
+            let .Some(buffer) = r.c.surface_buffer(surface_id) else { return }
+            t.hx = cursor_px(hotspot_x, t.scale)
+            t.hy = cursor_px(hotspot_y, t.scale)
+            if buffer is .Gpu { handle, width, height, .. } {
+                let factor = 1u64
+                for l in r.c.surface_layers(surface_id) { if l.surface == surface_id { factor = std.num.max(1, l.scale).to_u64() } }
+                t.width = std.num.clamp(width.to_u64() * t.scale.to_u64() / (120 * factor), 1, 65535).to_u32()
+                t.height = std.num.clamp(height.to_u64() * t.scale.to_u64() / (120 * factor), 1, 65535).to_u32()
+                t.buffer = handle.raw
+                return
+            }
+            let .Ok(shot) = try r.c.capture_surface(surface_id, false) else { return }
+            t.width = std.num.clamp(shot.canvas.width.to_u64() * t.scale.to_u64() / 120, 1, 65535).to_u32()
+            t.height = std.num.clamp(shot.canvas.height.to_u64() * t.scale.to_u64() / 120, 1, 65535).to_u32()
+            import_canvas(mut r.renderer, id, move shot.canvas)?
+            t.buffer = id
+        }
+    }
+}
+
+priv fn sync_cursors(mut r: BleedRuntime) needs { std.sys.Fs, std.sys.Env, Renderer, bwl.ScmSys, bwl.DmabufBackend } fails { RendererError } {
+    let source = cursor_source(r)
+    let commit: u64 = 0
+    if source is .Surface { surface_id, .. } {
+        commit = r.c.surface_commit(surface_id) ?? 0
+    }
+    r.cursor_due = std.u64.MAX
+    let outputs = [(o.id, o.scale_x120) for o in r.layout.outputs if o.connected]
+    let old = std.mem.take(mut r.cursors)
+    for t in old {
+        if t.buffer == CURSOR_TEX_BASE + t.output.raw && !(outputs.any { o => o.0 == t.output }) { retire_texture(mut r.renderer, t.buffer)? }
+    }
+    for (output, scale) in outputs {
+        let started = r.now
+        if old.find({ t => t.output == output }) is .Some(prev) {
+            if prev.source == source && prev.scale == scale && prev.commit == commit && prev.version != 0 {
+                if prev.due > r.now {
+                    r.cursor_due = std.num.min(r.cursor_due, prev.due)
+                    r.cursors.push(prev)
+                    continue
+                }
+                started = prev.started
+            }
+            if prev.buffer == CURSOR_TEX_BASE + output.raw { retire_texture(mut r.renderer, prev.buffer)? }
+        }
+        r.cursor_epoch += 1
+        let t = CursorTexture { output, source, scale, commit, version: r.cursor_epoch, started }
+        resolve_texture(mut r, mut t)?
+        r.cursor_due = std.num.min(r.cursor_due, t.due)
+        r.cursors.push(t)
+        r.dirty = true
+    }
+}
+
+/// Test the bitmap, not the hotspot, against each head. Negative origins clip
+/// naturally on the plane and in the renderer at mixed-scale seams.
+priv fn cursor_quad(t: CursorTexture, pos: PointerPos, width: u32, height: u32) -> Option<DrawQuad> {
+    if t.buffer == 0 { return .None }
+    let x = pos.x - t.hx.to_f64()
+    let y = pos.y - t.hy.to_f64()
+    if x >= width.to_f64() || y >= height.to_f64() || x + t.width.to_f64() <= 0.0 || y + t.height.to_f64() <= 0.0 { return .None }
+    .Some(DrawQuad { buffer_id: t.buffer, x: x.floor().to_i32(), y: y.floor().to_i32(), width: t.width, height: t.height, opacity: 255, z: std.u32.MAX })
+}
+
+priv fn output_cursor(r: BleedRuntime, output: OutputId, header: OutputDrawHeader) -> Option<DrawQuad> {
+    if r.cursor_hidden { return .None }
+    let .Some(t) = r.cursors.find({ item => item.output == output }) else { return .None }
+    cursor_quad(t, local_point(output_space(r.layout, output), r.pointer), header.width, header.height)
+}
+
+priv fn append_cursor(mut draws: OutputDrawList, quad: DrawQuad) {
+    draws.quads.push(quad)
+    draws.header.quad_count += 1
 }
 
 priv fn contains_point(rect: PixelRect, pos: PointerPos) -> bool {
@@ -1237,13 +1430,22 @@ priv fn contains_point(rect: PixelRect, pos: PointerPos) -> bool {
 
 priv fn BleedRuntime.drag_to(mut r: BleedRuntime, drag: Drag) needs { bwl.SocketIo } {
     if !r.is_float(drag.id) { r.drag_tile(drag); return }
-    let dx = (r.pointer.x - drag.pos.x).round().to_i64()
-    let dy = (r.pointer.y - drag.pos.y).round().to_i64()
+    let output = if drag.edges == 0 { pointer_output(r.layout, r.pointer) ?? drag.output } else { drag.output }
+    let source = output_space(r.layout, drag.output)
     let rect = drag.initial
     if drag.edges == 0 {
-        rect.x = layout_px(rect.x.to_i64() + dx)
-        rect.y = layout_px(rect.y.to_i64() + dy)
+        // Keep the grab offset and size in logical units across a scale change.
+        let destination = output_space(r.layout, output)
+        let anchor = local_point(source, drag.pos)
+        let here = local_point(destination, r.pointer)
+        let ratio = destination.scale / source.scale
+        rect.x = layout_px((here.x - (anchor.x - rect.x.to_f64()) * ratio).round().to_i64())
+        rect.y = layout_px((here.y - (anchor.y - rect.y.to_f64()) * ratio).round().to_i64())
+        rect.w = std.num.max(1, (rect.w.to_f64() * ratio).round().to_u32())
+        rect.h = std.num.max(1, (rect.h.to_f64() * ratio).round().to_u32())
     } else {
+        let dx = ((r.pointer.x - drag.pos.x) * source.scale).round().to_i64()
+        let dy = ((r.pointer.y - drag.pos.y) * source.scale).round().to_i64()
         let w = rect.w.to_i64()
         let h = rect.h.to_i64()
         if drag.edges & 12 != 0 { rect.w = std.num.clamp(w + (if drag.edges & 4 != 0 { -dx } else { dx }), 1, 16384).to_u32() }
@@ -1251,9 +1453,6 @@ priv fn BleedRuntime.drag_to(mut r: BleedRuntime, drag: Drag) needs { bwl.Socket
         if drag.edges & 4 != 0 { rect.x = layout_px(rect.x.to_i64() + w - rect.w.to_i64()) }
         if drag.edges & 1 != 0 { rect.y = layout_px(rect.y.to_i64() + h - rect.h.to_i64()) }
     }
-    // The rectangle is local to the output it started on. The pointer may have left it.
-    let output = if drag.edges == 0 { pointer_output(r.layout, r.pointer) ?? drag.output } else { drag.output }
-    rect.x = layout_px(rect.x.to_i64() + output_origin(r.layout, drag.output).to_i64() - output_origin(r.layout, output).to_i64())
     let workspace = output_workspace(r.layout, output)
     let crossed = false
     for w in mut r.floats.windows {
@@ -1280,8 +1479,9 @@ pub fn BleedRuntime.drag_tile(mut r: BleedRuntime, drag: Drag) needs { bwl.Socke
     let output = r.layout.outputs[p.output].id
     let horizontal = r.layout.outputs[p.output].axis == .Horizontal
     let scrolls = r.layout.outputs[p.output].workspaces[p.workspace].layout.uses(.Scrolling)
-    let (dx, dy) = (r.pointer.x - drag.pos.x, r.pointer.y - drag.pos.y)
+    let space = output_space(r.layout, output)
     if drag.edges != 0 {
+        let (dx, dy) = ((r.pointer.x - drag.pos.x) * space.scale, (r.pointer.y - drag.pos.y) * space.scale)
         let gain_x = if drag.edges & 4 != 0 { -dx } else { dx }
         let gain_y = if drag.edges & 1 != 0 { -dy } else { dy }
         if scrolls {
@@ -1301,7 +1501,7 @@ pub fn BleedRuntime.drag_tile(mut r: BleedRuntime, drag: Drag) needs { bwl.Socke
         r.layout.move_column_to_output(drag.id, under) ?? ()
         return reflow(mut r) ?? ()
     }
-    let local = PointerPos { x: r.pointer.x - output_origin(r.layout, output).to_f64(), y: r.pointer.y }
+    let local = local_point(space, r.pointer)
     if scrolls {
         let at = if horizontal { local.x } else { local.y }
         if column_middle(r, p, true) is .Some(middle) && at > middle { r.layout.swap_column(drag.id, true) ?? return }
@@ -1358,8 +1558,10 @@ priv fn grab_window(mut r: BleedRuntime, button: u32) -> bool needs { bwl.Socket
     if (try r.select_window(id)).is_err() { return false }
     let edges: u32 = 0
     if button == 273 {
-        edges = if r.pointer.x < rect.x.to_f64() + rect.w.to_f64() / 2.0 { 4 } else { 8 }
-        edges = edges | (if r.pointer.y < rect.y.to_f64() + rect.h.to_f64() / 2.0 { 1u32 } else { 2u32 })
+        let .Some(output) = pointer_output(r.layout, r.pointer) else { return false }
+        let local = local_point(output_space(r.layout, output), r.pointer)
+        edges = if local.x < rect.x.to_f64() + rect.w.to_f64() / 2.0 { 4 } else { 8 }
+        edges = edges | (if local.y < rect.y.to_f64() + rect.h.to_f64() / 2.0 { 1u32 } else { 2u32 })
     }
     start_drag(mut r, id, edges, button)
     true
@@ -1368,8 +1570,9 @@ priv fn grab_window(mut r: BleedRuntime, button: u32) -> bool needs { bwl.Socket
 /// The topmost window at a point of the desktop, and where it was drawn last.
 priv fn window_at(r: BleedRuntime, pos: PointerPos) -> Option<(WinId, PixelRect)> {
     let found: Option<(WinId, PixelRect)> = .None
-    let under = pointer_output(r.layout, pos)
-    for (id, rect, output) in r.hits { if under == .Some(output) && contains_point(rect, pos) { found = .Some((id, rect)) } }
+    let .Some(under) = pointer_output(r.layout, pos) else { return .None }
+    let local = local_point(output_space(r.layout, under), pos)
+    for (id, rect, output) in r.hits { if under == output && contains_point(rect, local) { found = .Some((id, rect)) } }
     found
 }
 
@@ -1458,21 +1661,26 @@ priv fn warp_pointer(mut r: BleedRuntime) needs { bwl.SocketIo } {
     if !r.config.input.warp_mouse_to_focus || r.keys.locked || r.overview || r.drag.is_some() || !r.buttons.is_empty() { return }
     let .Some(id) = r.focus else { return }
     let .Some(w) = r.windows.find({ w => w.id == id }) else { return }
-    let rect = PixelRect { x: w.rect.x.saturating_add(target_origin(r, id)), ..w.rect }
-    if rect.w == 0 || rect.h == 0 || r.config.input.warp_mouse_mode is .CenterXY && contains_point(rect, r.pointer) { return }
-    r.pointer = PointerPos { x: rect.x.to_f64() + rect.w.to_f64() / 2.0, y: rect.y.to_f64() + rect.h.to_f64() / 2.0 }
+    let .Some(output) = human_output(r, id) else { return }
+    let space = output_space(r.layout, output)
+    let rect = w.rect
+    if rect.w == 0 || rect.h == 0 || r.config.input.warp_mouse_mode is .CenterXY && contains_point(space.bounds, r.pointer) && contains_point(rect, local_point(space, r.pointer)) { return }
+    let center = PointerPos { x: rect.x.to_f64() + rect.w.to_f64() / 2.0, y: rect.y.to_f64() + rect.h.to_f64() / 2.0 }
+    r.pointer = clamp_pointer(r.layout, desktop_point(space, center))
     r.pointer_last = r.pointer
     r.dirty = true
     let .Some((x, y)) = surface_point(r, id, rect) else { return }
     let time = runtime_ms(r)
-    r.c.inject_pointer_move(surface_of(id), time, x, y) ?? ()
+    if (try r.c.inject_pointer_move(surface_of(id), time, x, y)).is_ok() { r.pointer_client = .Some(w.client) }
 }
 
 /// The pointer as the client of a window drawn at `rect` counts it.
 priv fn surface_point(r: BleedRuntime, id: WinId, rect: PixelRect) -> Option<(bwl.Fixed, bwl.Fixed)> {
     let .Some(win) = r.c.window_snapshot(surface_of(id)) else { return .None }
-    .Some((bwl.Fixed.from_f64((r.pointer.x - rect.x.to_f64()) * win.width.to_f64() / rect.w.to_f64()),
-        bwl.Fixed.from_f64((r.pointer.y - rect.y.to_f64()) * win.height.to_f64() / rect.h.to_f64())))
+    let .Some(output) = pointer_output(r.layout, r.pointer) else { return .None }
+    let local = local_point(output_space(r.layout, output), r.pointer)
+    .Some((bwl.Fixed.from_f64((local.x - rect.x.to_f64()) * win.width.to_f64() / rect.w.to_f64()),
+        bwl.Fixed.from_f64((local.y - rect.y.to_f64()) * win.height.to_f64() / rect.h.to_f64())))
 }
 
 priv fn pointer_event(mut r: BleedRuntime, event: bwl.ClientEvent) needs { bwl.SocketIo, bwl.ScmSys } fails { bwl.CompositorError } {
@@ -1509,11 +1717,13 @@ priv fn aim_pointer(mut r: BleedRuntime, event: bwl.ClientEvent) needs { bwl.Soc
             r.layout.focus_output(output) ?? ()
             reflow(mut r) ?? ()
         }
+        r.pointer_client = .None
         return r.c.leave_pointer(HUMAN)?
     }
     if r.config.agents.enabled && r.windows.any({ w => w.id == id && w.world != 1 }) { return }
     let surface = surface_of(id)
     let .Some((x, y)) = surface_point(r, id, rect) else { return }
+    let owner = r.windows.find({ w => w.id == id }).map({ move w => w.client })
     match event {
         .PointerButton { button, pressed, .. } => {
             if pressed {
@@ -1533,6 +1743,7 @@ priv fn aim_pointer(mut r: BleedRuntime, event: bwl.ClientEvent) needs { bwl.Soc
             r.c.inject_pointer_move(surface, time, x, y)?
         }
     }
+    r.pointer_client = owner
 }
 
 /// Whether the strip would move by more than focus_follows_mouse_max_scroll_pct of the view for this window.
@@ -1616,12 +1827,6 @@ priv fn inject_synthetic_key(mut r: BleedRuntime, world: u64, surface: bwl.Surfa
     r.c.inject_modifiers(surface, bwl.ModifierState { depressed, latched: 0, locked: 0, group: window_group(r, WinId { raw: surface.raw }) })?
 }
 
-priv fn target_origin(r: BleedRuntime, id: WinId) -> i32 {
-    if find_window(r.layout, id) is .Some(p) { return output_origin(r.layout, r.layout.outputs[p.output].id) }
-    if r.floats.windows.find({ f => f.win_id == id }) is .Some(f) { return output_origin(r.layout, f.output_id) }
-    0
-}
-
 /// Pin a guarded human batch to its surface. Global hit testing would otherwise
 /// redirect a button to the overview, a HUD button or an overlapping client.
 priv fn human_target_input(mut r: BleedRuntime, id: WinId, rect: PixelRect, req: ControlInputRequest, local: bool)
@@ -1629,16 +1834,17 @@ priv fn human_target_input(mut r: BleedRuntime, id: WinId, rect: PixelRect, req:
     select_target(mut r, id)?
     let time = runtime_ms(r)
     let surface = surface_of(id)
-    let left = rect.x.to_f64() + target_origin(r, id).to_f64()
-    let top = rect.y.to_f64()
+    let space = output_space(r.layout, human_output(r, id) ?? home_output(r.layout))
+    let corner = desktop_point(space, PointerPos { x: rect.x.to_f64(), y: rect.y.to_f64() })
+    let (left, top) = (corner.x, corner.y)
     let warp = false
     if req is .PointerMotion { x, y, .. } {
         let pos = if local { PointerPos { x: x + left, y: y + top } } else { PointerPos { x, y } }
         if !(pos.x.abs() <= 8_000_000.0 && pos.y.abs() <= 8_000_000.0) { fail .InvalidParams { detail: "invalid coordinates" } }
-        r.pointer = pos
+        r.pointer = clamp_pointer(r.layout, pos)
     } else if req is .PointerScroll { .. } | .PointerButton { .. } {
-        if r.pointer.x < left || r.pointer.x >= left + rect.w.to_f64() || r.pointer.y < top || r.pointer.y >= top + rect.h.to_f64() {
-            r.pointer = PointerPos { x: left + (rect.w / 2).to_f64(), y: top + (rect.h / 2).to_f64() }
+        if !contains_point(rect, local_point(space, r.pointer)) {
+            r.pointer = clamp_pointer(r.layout, PointerPos { x: left + (rect.w / 2).to_f64() / space.scale, y: top + (rect.h / 2).to_f64() / space.scale })
             warp = true
         }
     }
@@ -1672,7 +1878,7 @@ priv fn dispatch_input(mut r: BleedRuntime, req: ControlInputRequest) needs { Bl
                 return human_target_input(mut r, w.id, w.rect, req, true)?
             }
             if !(x.abs() <= 8_000_000.0 && y.abs() <= 8_000_000.0) { fail .InvalidParams { detail: "invalid coordinates" } }
-            r.pointer = PointerPos { x, y }
+            r.pointer = clamp_pointer(r.layout, PointerPos { x, y })
             .PointerMotion { time_ms, sx: bwl.Fixed.from_f64(x), sy: bwl.Fixed.from_f64(y) }
         }
         .PointerScroll { dx_x10, dy_x10, .. } => .PointerScroll { time_ms, dx: scroll_fixed(dx_x10), dy: scroll_fixed(dy_x10) },
@@ -1690,14 +1896,14 @@ priv fn desktop_output(width: u32, height: u32, scale_x120: u32) -> bwl.OutputDe
     bwl.OutputDescriptor { id: 1, name: "BLEED-1", width, height, scale_x120 }
 }
 
-/// The virtual outputs side by side, in logical units.
+/// The outputs at their desktop positions, in logical units.
 priv fn desktop_outputs(layout: LayoutState) -> Vec<bwl.OutputDescriptor> {
     let x: i32 = 0
     let rows: Vec<bwl.OutputDescriptor> = []
     for o in layout.outputs {
         if !o.connected { continue }
-        rows.push(bwl.OutputDescriptor { id: o.id.raw.to_u32(), name: o.name.clone(), logical_x: x, ..desktop_output(o.width, o.height, o.scale_x120) })
-        x = x.saturating_add(logical_px(o.width, o.scale_x120))
+        let b = next_space(o, mut x).bounds
+        rows.push(bwl.OutputDescriptor { id: o.id.raw.to_u32(), name: o.name.clone(), logical_x: b.x, logical_y: b.y, ..desktop_output(o.width, o.height, o.scale_x120) })
     }
     rows
 }
@@ -1720,6 +1926,7 @@ priv struct HeadKey {
     priv mode: (u32, u32, u32)
     priv scale_x120: u32
     priv x: i32
+    priv y: i32
     priv vrr: bool
 }
 
@@ -1807,8 +2014,8 @@ priv fn virtual_heads(r: BleedRuntime) -> Vec<HeadKey> {
     for o in r.layout.outputs {
         let mhz: u32 = 60_000
         for d in told { if d.id.to_u64() == o.id.raw { mhz = d.refresh_mhz } }
-        keys.push(HeadKey { id: o.id, enabled: o.connected, powered: true, mode: (o.width, o.height, mhz), scale_x120: o.scale_x120, x: if o.connected { x } else { 0 }, vrr: false })
-        if o.connected { x = x.saturating_add(logical_px(o.width, o.scale_x120)) }
+        let b = next_space(o, mut x).bounds
+        keys.push(HeadKey { id: o.id, enabled: o.connected, powered: true, mode: (o.width, o.height, mhz), scale_x120: o.scale_x120, x: b.x, y: b.y, vrr: false })
     }
     keys
 }
@@ -1859,7 +2066,7 @@ priv fn announce_heads(mut r: BleedRuntime, keys: Vec<HeadKey>) {
             modes.push(bwl.OutputMode { width: key.mode.0, height: key.mode.1, refresh_mhz: key.mode.2, preferred: modes.is_empty() })
         }
         heads.push(bwl.OutputHead { id: key.id.raw.to_u32(), name, modes, current_mode: current.map { move i => i.to_u32() },
-            enabled: key.enabled, logical_x: key.x, scale_x120: key.scale_x120, adaptive_sync: key.vrr })
+            enabled: key.enabled, logical_x: key.x, logical_y: key.y, scale_x120: key.scale_x120, adaptive_sync: key.vrr })
     }
     let before = r.c.output_heads(HUMAN)
     r.c.set_output_heads(HUMAN, heads) ?? ()
@@ -1899,12 +2106,14 @@ priv fn output_identity(connectors: Vec<ConnectorState>, name: str) -> OutputIde
 /// The configuration of an output of the session.
 priv fn settings_of(r: BleedRuntime, name: str) -> OutputConfig { output_settings(r.config.outputs, output_identity(r.connectors, name)) }
 
-/// Puts the outputs that have an x in the configuration in that order. Without gaps between them, the order is all
-/// there is to their places.
+/// Keep explicit coordinates verbatim and append automatic outputs after the rightmost edge.
 priv fn order_outputs(mut l: LayoutState, configs: Vec<OutputConfig>, connectors: Vec<ConnectorState>) {
     let rows: Vec<(i32, OutputId)> = []
-    for o in l.outputs {
-        let .Some(x) = output_settings(configs, output_identity(connectors, o.name)).x else { continue }
+    for o in mut l.outputs {
+        let cfg = output_settings(configs, output_identity(connectors, o.name))
+        o.logical_x = cfg.x
+        o.logical_y = cfg.y ?? 0
+        let .Some(x) = cfg.x else { continue }
         let at = rows.find_index({ row => row.0 > x }) ?? rows.len()
         layout_insert_at(mut rows, at, (x, o.id))
     }
@@ -1917,6 +2126,10 @@ priv fn startup_output(l: LayoutState, configs: Vec<OutputConfig>, connectors: V
     .None
 }
 
+priv fn trace_key(r: BleedRuntime, code: u32, key: u32, outcome: str) needs { BleedHw } {
+    BleedHw.kms_log("key code=$code name=${evdev_name(key)} mods=${r.mods.bits} outcome=$outcome")
+}
+
 priv fn dispatch_key(mut r: BleedRuntime, code: u32, phase: KeyPhase)
     needs { BleedHw, bwl.SocketIo, bwl.ScmSys, std.sys.Env, std.sys.Process } {
     let key = remapped(r.remaps, code)
@@ -1925,10 +2138,14 @@ priv fn dispatch_key(mut r: BleedRuntime, code: u32, phase: KeyPhase)
         r.monitors_wake = true
         if r.config.cursor.hide_when_typing { hide_cursor(mut r) }
     }
-    if hud_key(mut r, evdev_name(key), phase) { return }
+    if hud_key(mut r, evdev_name(key), phase) {
+        if r.trace_keys && phase == .Press { trace_key(r, code, key, "hud") }
+        return
+    }
     if key == 1 {
         if r.agents.portal_escape { if phase == .Release { r.agents.portal_escape = false }; return }
         if phase == .Press && r.mods.bits == 0 && r.agents.portal_takeover.is_some() {
+            if r.trace_keys { trace_key(r, code, key, "portal-escape") }
             r.agents.portal_escape = true
             release_portal(mut r)
             return
@@ -1939,6 +2156,9 @@ priv fn dispatch_key(mut r: BleedRuntime, code: u32, phase: KeyPhase)
     ready_keys(mut r)
     let before = r.focus
     let outcome = runtime_key(mut r, key, phase)
+    if r.trace_keys && phase == .Press {
+        trace_key(r, code, key, match outcome { .PassToClient => "client", .Consumed { .. } => "bound", .SwallowedRelease => "swallowed" })
+    }
     run_outcome(mut r, outcome)
     hud_escape(mut r)
     if r.focus != before { warp_pointer(mut r) }
@@ -2011,6 +2231,7 @@ priv fn desktop_host_event(mut r: BleedRuntime, output_id: OutputId, event: bwl.
             let .Ok(i) = try holding_output(r.layout, output_id) else { return }
             if width > 0 { r.layout.outputs[i].width = width }
             if height > 0 { r.layout.outputs[i].height = height }
+            r.pointer = clamp_pointer(r.layout, r.pointer)
             let descriptors = desktop_outputs(r.layout)
             for output in move descriptors { r.c.apply_output_change(HUMAN, .Updated { output }) ?? () }
             reflow(mut r) ?? ()
@@ -2038,12 +2259,14 @@ priv fn desktop_host_event(mut r: BleedRuntime, output_id: OutputId, event: bwl.
         }
         .PointerEnter { sx, sy } | .PointerMotion { sx, sy, .. } => {
             r.pointer_host = .Some(output_id)
-            r.pointer = PointerPos { x: sx.to_f64() + output_origin(r.layout, output_id).to_f64(), y: sy.to_f64() }
+            let space = output_space(r.layout, output_id)
+            r.pointer = clamp_pointer(r.layout, desktop_point(space, PointerPos { x: sx.to_f64(), y: sy.to_f64() }))
             human_pointer(mut r, event) ?? ()
         }
         .PointerButton { .. } | .PointerScroll { .. } => human_pointer(mut r, event) ?? (),
         .PointerLeave => if r.pointer_host == .Some(output_id) {
             r.pointer_host = .None
+            r.pointer_client = .None
             r.c.leave_pointer(HUMAN) ?? ()
         }
     }
@@ -2054,6 +2277,7 @@ priv fn BleedRuntime.desktop_event(mut r: BleedRuntime, event: bwl.DesktopEvent,
     if shell_event(mut r, event) { reflow(mut r) ?? () }
     if r.keys.locked { end_all_leases(mut r) }
     match event {
+        .CursorChanged { client, .. } => { if r.pointer_client == .Some(client) { r.dirty = true } }
         .SyncAcquireWanted { surface, commit_seq, timeline, fd, point } => {
             let efd = BleedVk.syncobj_arm_eventfd(raw, fd, point)
             if efd < 0 { r.c.reject_timeline(mut poller, timeline); return }
@@ -2082,7 +2306,7 @@ priv fn BleedRuntime.desktop_event(mut r: BleedRuntime, event: bwl.DesktopEvent,
         .MoveRequested { surface, .. } | .ResizeRequested { surface, .. } => {
             let id = WinId { raw: surface.raw }
             if (try r.select_window(id)).is_err() { return }
-            if !r.is_float(id) { r.toggle_float(id) ?? () }
+            if event is .ResizeRequested { .. } && !r.is_float(id) { r.toggle_float(id) ?? () }
             let edges = if event is .ResizeRequested { edges: value, .. } { value } else { 0u32 }
             start_drag(mut r, id, edges, 0)
         }
@@ -2115,6 +2339,7 @@ priv fn client_events(mut r: BleedRuntime, mut k: KmsRuntime, events: Vec<bwl.Co
                 r.unmap_surface(surface, client)
             }
             .ClientDisconnected { client } => {
+                if r.pointer_client == .Some(client) { r.pointer_client = .None }
                 if r.windows.any({ w => w.client == client && r.resize.members.any({ m => m.id == w.id }) }) { release_resize(mut r) }
                 let _ = r.last_ping.remove(client.raw)
                 let _ = r.unicode_keymaps.remove(client.raw)
@@ -2151,6 +2376,8 @@ priv fn pump_events(mut r: BleedRuntime, mut k: KmsRuntime, mut poller: std.sys.
         for i in 0..r.dvrs.len() { if r.dvrs[i].purge { purge_recorder(mut r,handle,i) } }
         apply_layout_config(mut r.layout, r.config.layout)?
         r.layout.adopt_workspaces(r.config.workspaces)
+        r.cursor_cache.clear()
+        for t in mut r.cursors { t.version = 0 }
         reload_colors(mut r)
         reload_pads(mut r)
         refresh_motion(mut r)
@@ -2229,9 +2456,10 @@ priv fn virtual_scene(r: BleedRuntime, output_id: OutputId, redaction: Option<Bl
 }
 
 priv fn pointer_output(layout: LayoutState, pos: PointerPos) -> Option<OutputId> {
+    let right: i32 = 0
     for o in layout.outputs {
         if !o.connected { continue }
-        let rect = PixelRect { x: output_origin(layout, o.id), y: 0, w: o.width, h: o.height }
+        let rect = next_space(o, mut right).bounds
         if contains_point(rect, pos) { return .Some(o.id) }
     }
     .None
@@ -2240,7 +2468,7 @@ priv fn pointer_output(layout: LayoutState, pos: PointerPos) -> Option<OutputId>
 priv fn hud_at(r: BleedRuntime, pos: PointerPos) -> Option<DesktopHudHit> {
     if r.hud.is_empty() { return .None }
     let .Some(output) = pointer_output(r.layout, pos) else { return .None }
-    let local = PointerPos { x: pos.x - output_origin(r.layout, output).to_f64(), y: pos.y }
+    let local = local_point(output_space(r.layout, output), pos)
     r.hud.find { h => h.output == output && contains_point(h.rect, local) }
 }
 
@@ -2261,7 +2489,6 @@ priv fn frame_scene(mut r: BleedRuntime, output: OutputId) -> BuiltScene fails {
     }
     filmstrip(r,mut scene)?
     lease_banner(r,mut scene)?
-    let origin = output_origin(r.layout, output)
     r.hud.retain { h => h.output != output }
     for hit in scene.hud_hits {
         let ask: Option<u64> = if hit.banner_index == 0 { front_ask(r.agents.queue) } else { .None }
@@ -2271,11 +2498,12 @@ priv fn frame_scene(mut r: BleedRuntime, output: OutputId) -> BuiltScene fails {
     for q in scene.draws.quads {
         for w in r.windows {
             if w.buffer == q.buffer_id && !(r.closing.any { c => c.id == w.id && !c.owned }) {
-                r.hits.push((w.id, PixelRect { x: q.x.saturating_add(origin), y: q.y, w: q.width, h: q.height }, output))
+                r.hits.push((w.id, PixelRect { x: q.x, y: q.y, w: q.width, h: q.height }, output))
             }
         }
     }
     hud_overlay(mut r, mut scene, output)
+    if !r.kms_mode && output_cursor(r, output, scene.draws.header) is .Some(quad) { append_cursor(mut scene.draws, quad); scene.hud = true }
     move scene
 }
 
@@ -2458,9 +2686,8 @@ priv fn control_windows(r: BleedRuntime) -> Vec<ControlWindowInfo> {
         let hit = r.hits.find { h => h.0 == w.id && (w.world != 1 || h.2.raw == output_id) }
         let occluded = hit.is_none()
         let rect = w.rect
-        if hit is .Some((_, shown, output)) {
+        if hit is .Some((_, shown, _)) {
             rect = shown
-            rect.x = rect.x.saturating_sub(output_origin(r.layout, output))
         } else if w.world != 1 && agent_projection(r, w) is .Some(slot) {
             occluded = false
             rect = slot
@@ -2527,12 +2754,112 @@ priv fn runtime_shot(mut r: BleedRuntime, target: ControlShotTarget, format: str
         bytes_base64: .Some(std.enc.base64_str(encoded, .Standard)) }
 }
 
+/// Streams and one-shot queries share the same visibility boundary. A synthetic
+/// seat has no access to the physical monitor and workspace topology.
+priv fn msg_snapshot(mut r: BleedRuntime, caller: u64, outputs: bool) -> MsgStateSnapshot fails { ControlError } {
+    let state = MsgStateSnapshot {}
+    let windows = control_windows(r)
+    if caller != 1 {
+        if !r.config.agents.enabled || !(r.agents.visuals.any { v => v.world == caller }) { fail .UnknownWorld { world_id: caller } }
+        let saved = std.mem.replace(mut r.agents.caller, caller)
+        defer { r.agents.caller = saved }
+        filter_agent_windows(mut r, mut windows)?
+    }
+    let urgent = Set.new<u64>()
+    for w in r.windows { if urgent_window(w) { let _ = urgent.insert(w.id.raw) } }
+    let active = Map.new<u64,u64>()
+    let alerts = Set.new<u64>()
+    for w in windows {
+        if w.world_id != caller { continue }
+        let is_urgent = urgent.contains(w.win_id)
+        state.windows.push(MsgWindow { id: w.win_id, title: .Some(w.title.clone()), app_id: .Some(w.app_id.clone()), workspace_id: w.workspace_id, is_focused: w.focused, is_urgent })
+        if w.workspace_id is .Some(id) {
+            if is_urgent { let _ = alerts.insert(id) }
+            if w.focused { active.insert(id, w.win_id) }
+        }
+    }
+    if caller != 1 { return state }
+    let right: i32 = 0
+    for o in r.layout.outputs {
+        let focused = o.connected && r.layout.focused_output == .Some(o.id)
+        if focused { state.focused_output = .Some(o.name.clone()) }
+        if outputs {
+            let space = next_space(o, mut right)
+            let b = space.bounds
+            let info = MsgOutput { name: o.name.clone(), make: "", model: "" }
+            for c in r.connectors {
+                if c.name != o.name { continue }
+                info.make = c.edid_make.clone()
+                info.model = c.edid_model.clone()
+                if !c.edid_serial.is_empty() { info.serial = .Some(c.edid_serial.clone()) }
+            }
+            for h in r.c.output_heads(HUMAN) {
+                if h.id.to_u64() != o.id.raw { continue }
+                for m in h.modes { info.modes.push(MsgMode { width: m.width, height: m.height, refresh_rate: m.refresh_mhz, is_preferred: m.preferred }) }
+                if o.connected && h.current_mode is .Some(i) { info.current_mode = .Some(i.to_u64()) }
+            }
+            if o.connected {
+                info.logical = .Some(MsgLogical { x: b.x, y: b.y, width: b.w, height: b.h, scale: space.scale })
+                if info.modes.is_empty() {
+                    info.modes.push(MsgMode { width: o.width, height: o.height, refresh_rate: 60000, is_preferred: true })
+                    info.current_mode = .Some(0)
+                }
+            }
+            state.outputs.insert(o.name.clone(), move info)
+        }
+        if !o.connected { continue }
+        for i in 0..o.workspaces.len() {
+            let ws: view WorkspaceState = o.workspaces[i]
+            let is_active = i == o.active_workspace
+            let id = ws.id.raw
+            let selected = active.lookup(id)
+            if selected.is_none() && ws.focused_column is .Some(col) && ws.columns.get_view(col) is .Some(c) && c.windows.get_view(c.focused_slot) is .Some(win) && !win.tile.minimized {
+                selected = .Some(win.win_id.raw)
+            }
+            state.workspaces.push(MsgWorkspace { id, idx: i + 1, name: ws.name.clone(), output: .Some(o.name.clone()), is_active, is_focused: focused && is_active,
+                is_urgent: alerts.contains(id), active_window_id: selected })
+        }
+    }
+    state
+}
+
+priv fn apply_msg_action(mut r: BleedRuntime, action: MsgAction) needs { bwl.SocketIo } fails { ControlError } {
+    if r.agents.caller != 1 || r.keys.locked { fail .BackendFailed { detail: "unlocked human control required" } }
+    match action {
+        .FocusMonitor { connector } => {
+            let .Some(i) = r.layout.outputs.find_index({ o => o.connected && o.name == connector }) else { fail .InvalidParams { detail: "unknown connector" } }
+            let id = r.layout.outputs[i].id
+            r.layout.focus_output(id) ?? fail .UnknownOutput { output_id: id.raw }
+            reflow(mut r) ?? fail .BackendFailed { detail: "cannot focus monitor" }
+        }
+        .FocusWindow { id } => {
+            if !(r.windows.any { w => w.world == 1 && w.id.raw == id }) { fail .UnknownWindow { win_id: id } }
+            r.select_window(WinId { raw: id }) ?? fail .UnknownWindow { win_id: id }
+        }
+        .PowerOnMonitors => {
+            r.monitors_off = false
+            r.monitors_wake = true
+            for o in r.layout.outputs { if o.connected { r.power_asks.push((o.id, true)) } }
+        }
+    }
+    r.dirty = true
+}
+
 // The simulation backend has no access to the poller or live linear handles.
 // Share its wire schema and errors; execute batches in order on the owner thread.
 priv fn runtime_rpc(mut r: BleedRuntime, mut k: KmsRuntime, req: jsonrpc.Request, mut out: std.bytes.Bytes)
     needs { CgroupFreezer, Display, Renderer, BleedVk, bwl.SocketIo, bwl.ScmSys, std.sys.Env, std.sys.Process, BleedHw } fails { ControlError } {
     let caller = r.agents.caller
     if caller != 1 && (!r.config.agents.enabled || !(r.agents.visuals.any { v => v.world == caller })) { fail .UnknownWorld { world_id: caller } }
+    if decode_msg_query(req)? is .Some(query) {
+        if query is .Stream { fail .InvalidParams { detail: "stream requires a dedicated connection" } }
+        let state = msg_snapshot(mut r, caller, query is .Outputs || query is .FocusedOutput)?
+        return encode_msg_result(req.id, query, state, mut out)
+    }
+    if req.method == "msg_action" {
+        apply_msg_action(mut r, decode_msg_action(req)?)?
+        return jsonrpc.encode_result_null_into(req.id, mut out)
+    }
     match req.method {
         "hello" => {
             let p: HelloParams = optional_params(req)?
@@ -2646,12 +2973,44 @@ priv linear struct ControlPeer {
     priv sent: u64 = 0
     priv held: Option<HeldInput> = .None
     priv deadline: Option<u64> = .None
+    priv stream: Option<MsgStateSnapshot> = .None
     priv pending: Option<PeerJob> = .None
     priv attachment: i32 = -1
 }
 
+/// Retain the unsent tail across EAGAIN. Snapshot advances on enqueue, not
+/// write completion: a fragmented send must never repeat an event.
+priv fn queue_msg_lines(mut peer: ControlPeer, lines: Vec<str>) -> bool {
+    if lines.is_empty() { return true }
+    if peer.sent != 0 {
+        let old = std.mem.replace(mut peer.tx, std.bytes.Bytes.new())
+        peer.tx.push_bytes(old.view_of()[peer.sent..old.len()])
+        peer.sent = 0
+    }
+    for line in lines {
+        if peer.tx.len() + line.len() >= 1_048_576 { return false }
+        peer.tx.push_str(line)
+        peer.tx.push_byte('\n')
+    }
+    true
+}
+
+priv fn advance_stream(mut peer: ControlPeer, mut r: BleedRuntime) -> bool needs { std.sys.Net } {
+    if !peer_connected(mut peer) { return false }
+    let .Some(prev) = std.mem.replace(mut peer.stream, .None) else { return false }
+    let next = msg_snapshot(mut r, peer.world, false) ?? return false
+    if !queue_msg_lines(mut peer, diff_msg_events(prev, next)) { return false }
+    peer.stream = .Some(move next)
+    if peer.tx.len() == 0 { return true }
+    let n = std.sys.Net.send_from(peer.fd, peer.tx, peer.sent) catch { e => return e.kind is .WouldBlock }
+    peer.sent += n
+    if peer.sent == peer.tx.len() { peer.tx.clear(); peer.sent = 0 }
+    n != 0
+}
+
 priv fn advance_control_peer(mut peer: ControlPeer, mut r: BleedRuntime, mut k: KmsRuntime) -> bool
     needs { CgroupFreezer, Display, std.sys.Net, Renderer, BleedVk, bwl.SocketIo, bwl.ScmSys, std.sys.Env, std.sys.Process, BleedHw } {
+    if peer.stream.is_some() { return advance_stream(mut peer, mut r) }
     if peer.pending.is_some() && !peer_connected(mut peer) { return false }
     if peer.pending.is_some() { return advance_job(mut peer, mut r) }
     if peer.tx.len() == 0 {
@@ -2662,6 +3021,20 @@ priv fn advance_control_peer(mut peer: ControlPeer, mut r: BleedRuntime, mut k: 
         let sent = std.text.from_utf8_slice(peer.rx.view_of()[0..end]) catch { std.Malformed { .. } => return false }
         let line = drop_null_params(sent)
         r.agents.caller = peer.world
+        if (try jsonrpc.parse_incoming(line)) is .Ok(.Single { item: .Request { request } }) && (try decode_msg_query(request)) is .Ok(.Some(.Stream)) {
+            let snapshot = try msg_snapshot(mut r, peer.world, false)
+            r.agents.caller = 1
+            match move snapshot {
+                .Err(e) => { agent_rpc_error(request, e, mut peer.tx); peer.tx.push_byte('\n'); return send_control_reply(mut peer) }
+                .Ok(state) => {
+                    encode_msg_result(request.id, .Stream, state, mut peer.tx)
+                    peer.tx.push_byte('\n')
+                    if !queue_msg_lines(mut peer, initial_msg_events(state)) { return false }
+                    peer.stream = .Some(move state)
+                    return true
+                }
+            }
+        }
         if begin_job(mut peer, mut r, line) {
             r.agents.caller = 1
             return true
@@ -2726,6 +3099,7 @@ priv fn close_runtime(move r: BleedRuntime, mut poller: std.sys.Poller)
     for w in r.windows {
         if w.buffer != 0 && w.buffer < GPU_BASE { retire_texture(mut r.renderer, w.buffer) ?? () }
     }
+    for t in r.cursors { if t.buffer == CURSOR_TEX_BASE + t.output.raw { retire_texture(mut r.renderer, t.buffer) ?? () } }
     for tex in r.shell_textures { retire_texture(mut r.renderer, tex.surface.raw) ?? () }
     let BleedRuntime { c, children, watchers, satellites, guard, text_shaper, screenshot_worker, .. } = move r
     TextShaperClient.close(move text_shaper)
@@ -2816,6 +3190,8 @@ priv fn start_runtime(cfg: RuntimeConfig, handle: RendererHandle, mut poller: st
     r.text_shaper.timeout_ns = 300_000_000
     if broken is .Some(e) { r.config_error = .Some(config_banner("Config ${e.path}: ${e.message}")) }
     reload_colors(mut r)
+    r.pointer = clamp_pointer(r.layout, r.pointer)
+    r.pointer_last = r.pointer
     move r
 }
 
@@ -2823,7 +3199,7 @@ priv fn start_runtime(cfg: RuntimeConfig, handle: RendererHandle, mut poller: st
 /// presentation policy that differ between physical and synthetic outputs.
 priv service DisplayDriver {
     fn open(mut k: KmsRuntime, mut r: BleedRuntime, mut poller: std.sys.Poller) fails { InputError, SessionError, std.sys.IoError };
-    fn prepare(mut k: KmsRuntime, mut r: BleedRuntime) -> u64 fails { SessionError, InputError, DisplayError, RendererError, LayoutError, bwl.CompositorError };
+    fn prepare_polled(mut k: KmsRuntime, mut r: BleedRuntime, mut poller: std.sys.Poller) -> u64 fails { SessionError, InputError, DisplayError, RendererError, LayoutError, bwl.CompositorError, std.sys.IoError };
     fn reload(mut k: KmsRuntime, mut r: BleedRuntime) fails { LayoutError, bwl.CompositorError };
     /// Answers what display settings and power managers asked for, and tells them of the outputs as they are now.
     fn configure(mut k: KmsRuntime, mut r: BleedRuntime, nested: bool);
@@ -2844,7 +3220,7 @@ priv fn close_host(move host: NestedHost, mut poller: std.sys.Poller) needs { st
 
 priv layer VirtualDriver: DisplayDriver needs { Renderer, BleedHw, BleedVk, bwl.SocketIo, bwl.ScmSys, std.sys.Poll, std.sys.Net } {
     fn open(mut k: KmsRuntime, mut r: BleedRuntime, mut poller: std.sys.Poller) { sync_keyboard(mut r, false) }
-    fn prepare(mut k: KmsRuntime, mut r: BleedRuntime) -> u64 {
+    fn prepare_polled(mut k: KmsRuntime, mut r: BleedRuntime, mut poller: std.sys.Poller) -> u64 {
         for o in r.layout.outputs {
             if o.connected && !r.blocked_hosts.contains(o.id) && (r.dirty || r.pending_hosts.contains(o.id)) { return 0 }
         }
@@ -2906,7 +3282,7 @@ priv fn finish_present(mut r: BleedRuntime, generation: u64) needs { Renderer, B
     if Renderer.counters(r.renderer).device_gen != generation { release_resize(mut r) }
 }
 
-priv fn drive_desktop(cfg: RuntimeConfig, handle: RendererHandle, signals: std.sys.SignalWatcher, stop: std.sync.Atomic<bool>)
+priv fn drive_desktop(cfg: RuntimeConfig, handle: RendererHandle, signals: std.sys.SignalWatcher, stop: std.sync.Atomic<bool>, drm_events: bool = false)
     needs { CgroupFreezer, DisplayDriver, Display, BleedHw, DesktopServices, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Signals, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process,
         bwl.ScmSys, bwl.SocketIo, bwl.DmabufBackend, Renderer, BleedVk, std.sys.Threads, std.sys.ProcSys }
     fails { ConfigError, RendererError, std.sys.IoError, std.Malformed, bwl.CompositorError, bwl.ClientError, LayoutError, InputError, SessionError, DisplayError } {
@@ -2932,8 +3308,11 @@ priv fn drive_desktop(cfg: RuntimeConfig, handle: RendererHandle, signals: std.s
     if r.config.agents.enabled { agent_listeners(r, mut agent_sockets)? }
     let peers = Vec.new_linear<ControlPeer>()
     defer Vec.drain_with(move peers) { move peer => close_peer(move peer, mut r) }
-    let k = KmsRuntime {}
+    let k = KmsRuntime { drm_events }
     defer DisplayDriver.close(mut k)
+    defer kms_unwatch(k, mut poller)
+    std.sys.Poll.register(mut poller, listener.borrow().raw_fd(), std.sys.Token { raw: 0x7400000000000004 }, std.sys.Interest.of(.Readable))?
+    defer { std.sys.Poll.deregister(mut poller, listener.borrow().raw_fd()) ?? () }
     DisplayDriver.open(mut k, mut r, mut poller)?
     let releases = Vec.new_linear<KmsRelease>()
     defer Vec.drain_with(move releases) { move rel => kms_close_release(move rel) }
@@ -2952,7 +3331,7 @@ priv fn drive_desktop(cfg: RuntimeConfig, handle: RendererHandle, signals: std.s
         if cfg.max_frames is .Some(n) && r.seq >= n { break }
         if std.sys.Signals.try_recv(signals)?.is_some() { break }
         r.now = std.sys.Clock.now()
-        let wait_ns = DisplayDriver.prepare(mut k, mut r)?
+        let wait_ns = DisplayDriver.prepare_polled(mut k, mut r, mut poller)?
         if !r.kms_mode { edge_frame(mut r) }
         begin_frame_graveyard(handle)?
         errdefer { flush_graveyard(handle) ?? () }
@@ -2980,6 +3359,7 @@ priv fn drive_desktop(cfg: RuntimeConfig, handle: RendererHandle, signals: std.s
         open_encoder(mut r)
         hud_work(mut r, mut poller)
         DisplayDriver.configure(mut k, mut r, cfg.nested)
+        sync_cursors(mut r)?
         if cfg.max_frames.is_some() { r.dirty = true }
         DisplayDriver.present(mut k, mut r, handle.raw(), mut poller, mut releases, mut hosts)?
         finish_present(mut r, generation)
@@ -3001,7 +3381,7 @@ priv fn run_until(cfg: RuntimeConfig, stop: std.sync.Atomic<bool>)
         let handle = RendererHandle.open_vulkan(cfg.prefer_software)?
         defer RendererHandle.close_vulkan(move handle)
         provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop } {
-            provide { Display.Headless, VirtualDriver, SessionActivation } { drive_desktop(cfg, handle, signals, stop)? }
+            provide { Display.Headless, VirtualDriver } { drive_desktop(cfg, handle, signals, stop)? }
         }
     }
 }
@@ -4149,10 +4529,11 @@ priv fn edge_frame(mut r: BleedRuntime) needs { bwl.SocketIo } {
     let .Some(i) = r.layout.outputs.find_index({ o => o.id == output }) else { return }
     let o: view OutputState = r.layout.outputs[i]
     let unit = 120.0 / o.scale_x120.to_f64()
-    let x = r.pointer.x - output_origin(r.layout, output).to_f64()
-    let (main, cross, length, breadth) = if o.axis is .Horizontal { (x, r.pointer.y, o.width, o.height) } else { (r.pointer.y, x, o.height, o.width) }
-    let action = dnd_edge_tick(mut r.dnd_edge, r.config.edge_gestures, true, main * unit, cross * unit,
-        length.to_f64() * unit, breadth.to_f64() * unit, r.now / 1_000_000)
+    let b = output_space(r.layout, output).bounds
+    let (x, y) = (r.pointer.x - b.x.to_f64(), r.pointer.y - b.y.to_f64())
+    let (main, cross, length, breadth) = if o.axis is .Horizontal { (x, y, b.w, b.h) } else { (y, x, b.h, b.w) }
+    let action = dnd_edge_tick(mut r.dnd_edge, r.config.edge_gestures, true, main, cross,
+        length.to_f64(), breadth.to_f64(), r.now / 1_000_000)
     match action {
         .None => (),
         .ScrollView { delta_px } => pan_drag(mut r, i, drag, delta_px / unit),

@@ -1,0 +1,126 @@
+namespace bleed
+
+// Three 2x1 images, interleaved by nominal size, with asymmetric partially transparent pixels.
+priv fn example_xcursor() -> Vec<u8> {
+    let words: Vec<u32> = [0x72756358, 16, 0x10000, 3,
+        XCUR_IMAGE, 48, 52, XCUR_IMAGE, 24, 96, XCUR_IMAGE, 48, 140,
+        36, XCUR_IMAGE, 48, 1, 2, 1, 1, 0, 30, 0x80402010, 0xff012345,
+        36, XCUR_IMAGE, 24, 1, 2, 1, 0, 0, 0, 0xffabcdef, 0x00010203,
+        36, XCUR_IMAGE, 48, 1, 2, 1, 0, 0, 70, 0xffffffff, 0]
+    let bytes: Vec<u8> = []
+    for word in words { bytes.push_u32_le(word) }
+    bytes
+}
+
+test "Xcursor selects the nearest size and decodes each animation frame to straight RGBA" {
+    let bytes = example_xcursor()
+    let small = parse_xcursor(bytes, 32) ?? []
+    assert small.len() == 1 && small[0].rgba == [171, 205, 239, 255, 0, 0, 0, 0]
+    for target in [36u32, 47, 48, std.u32.MAX] {
+        let frames = parse_xcursor(bytes, target) ?? []
+        assert frames.len() == 2 && frames[0].width == 2 && frames[0].height == 1
+        assert frames[0].hotspot_x == 1 && frames[0].hotspot_y == 0 && frames[1].hotspot_x == 0
+        assert frames[0].rgba == [128, 64, 32, 128, 1, 35, 69, 255]
+        let cursor = LoadedCursor { frames: move frames, theme: "sample", name: "wait", nominal_size: 48 }
+        assert cursor.next_frame_delay_ms() == .Some(30)
+        assert cursor.frame_at(29).delay_ms == 30 && cursor.frame_at(30).delay_ms == 70
+        assert cursor.frame_at(99).delay_ms == 70 && cursor.frame_at(100).delay_ms == 30
+    }
+}
+
+test "Xcursor rejects every truncation and invalid TOC or image fields" {
+    let bytes = example_xcursor()
+    for n in 0..bytes.len() { assert parse_xcursor(bytes.view_of()[..n], 48).is_none() }
+    let invalid: Vec<(u64, u32)> = [(0, 0), (4, 15), (4, std.u32.MAX), (12, 4097), (24, std.u32.MAX), (24, 4),
+        (52, 35), (52, std.u32.MAX), (56, 1), (60, 24), (64, 2), (68, 0), (68, 513), (72, 0), (72, std.u32.MAX),
+        (76, 2), (80, 1), (140, 0)]
+    for change in invalid {
+        let bad = bytes.clone()
+        bad.put_u32_le(change.0, change.1)
+        assert parse_xcursor(bad, 48).is_none()
+    }
+}
+
+test "Xcursor resolves legacy aliases through cyclic and multiple inherited themes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("xcursor")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        for name in ["Child", "Loop", "Parent"] { std.sys.Fs.make_dir_all("$root/$name/cursors")? }
+        std.sys.write_text("$root/Child/index.theme", "[Icon Theme]\nInherits = Loop, Absent: Parent\n")?
+        std.sys.write_text("$root/Loop/index.theme", "[Icon Theme]\nInherits=Child\n")?
+        std.sys.Fs.write("$root/Parent/cursors/left_ptr", example_xcursor())?
+        let dirs = [root.clone()]
+        let .Some(cursor) = find_cursor(dirs, "Child", cursor_shape_names(.Default), 27) else { fail std.NotFound {} }
+        assert cursor.name == "left_ptr" && cursor.theme == "Parent" && cursor.nominal_size == 24
+        assert cursor.next_frame_delay_ms().is_none()
+        assert find_cursor(dirs, "Child", cursor_shape_names(.Text), 24).is_none()
+    }
+}
+
+test "Xcursor covers all 36 wp-cursor-shape names with distinct primary names and aliases" {
+    let shapes: Vec<bwl.CursorShape> = [.Default, .ContextMenu, .Help, .Pointer, .Progress, .Wait, .Cell, .Crosshair,
+        .Text, .VerticalText, .Alias, .Copy, .Move, .NoDrop, .NotAllowed, .Grab, .Grabbing, .EResize, .NResize, .NeResize,
+        .NwResize, .SResize, .SeResize, .SwResize, .WResize, .EwResize, .NsResize, .NeswResize, .NwseResize, .ColResize,
+        .RowResize, .AllScroll, .ZoomIn, .ZoomOut, .DndAsk, .AllResize]
+    let seen = Set.new<str>()
+    for shape in shapes {
+        let names = cursor_shape_names(shape)
+        assert names.len() >= 2 && !names[0].is_empty() && seen.insert(names[0].clone())
+    }
+    assert seen.len() == 36
+}
+
+priv fn check_cursor_frame(frame: CursorFrame, size: u32) {
+    assert frame.width == size && frame.height == size && frame.rgba.len() == size.to_u64() * size.to_u64() * 4
+    assert frame.hotspot_x >= 0 && frame.hotspot_x < size.to_i32()
+    assert frame.hotspot_y >= 0 && frame.hotspot_y < size.to_i32()
+    let (opaque, clear) = (false, false)
+    for i in 0..frame.rgba.len() / 4 {
+        let a = frame.rgba[i * 4 + 3]
+        if a == 255 { opaque = true }
+        if a == 0 { clear = true }
+    }
+    assert opaque && clear
+}
+
+test "Xcursor fallback sprites have an outline, transparent background and distinct silhouettes at both scales" {
+    let shapes: Vec<bwl.CursorShape> = [.Default, .Text, .Crosshair, .EwResize, .NsResize, .NwseResize, .NeswResize]
+    for size in [24u32, 48] {
+        let saved: Vec<Vec<u8>> = []
+        for shape in shapes {
+            let frame = fallback_cursor(shape, size)
+            check_cursor_frame(frame, size)
+            assert !saved.contains(frame.rgba)
+            let pixels = [std.bytes.load_u32_le(frame.rgba, i * 4) for i in 0..frame.rgba.len() / 4]
+            assert pixels.contains(0xff000000) && pixels.contains(0xffffffff)
+            saved.push(move frame.rgba)
+        }
+    }
+}
+
+test "Xcursor heisenbug Adwaita decodes real arrow, I-beam, hand, resize and crosshair at 1x and 2x" {
+    provide { std.sys.Host } {
+        let dir = "/etc/profiles/per-user/ribelo/share/icons"
+        if std.sys.Fs.exists("$dir/Adwaita/cursors/default")? {
+            let cache = CursorThemeCache.new()
+            let roots = [dir]
+            let shapes: Vec<bwl.CursorShape> = [.Default, .Text, .Pointer, .EwResize, .Crosshair]
+            for size in [24u32, 48] {
+                for shape in shapes {
+                    let names = cursor_shape_names(shape)
+                    let cursor = cache.resolve(.Some("Adwaita"), shape, size)
+                    assert cursor.theme == "Adwaita" && cursor.name == names[0] && cursor.nominal_size == size
+                    let frame = cursor.frame_at(0)
+                    check_cursor_frame(frame, size)
+                    let .Some(real) = find_cursor(roots, "Adwaita", names, size) else { fail std.NotFound {} }
+                    assert real.frame_at(0).rgba == frame.rgba
+                    assert cache.resolve_name(.Some("Adwaita"), names, size).frame_at(0).rgba == frame.rgba
+                }
+            }
+            assert cache.entries.len() == 10
+            cache.clear()
+            assert cache.entries.is_empty()
+        }
+    }
+}

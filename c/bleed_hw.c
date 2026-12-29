@@ -31,6 +31,10 @@
 
 // Only the main loop controls the watchdog. Its borrowed fd must be cleared
 // before closing a card (the fd number may immediately be recycled).
+void bleed_hw_kms_log(const uint8_t *message, size_t len) {
+    fprintf(stderr, "bleed KMS: %.*s\n", (int)(len > INT_MAX ? INT_MAX : len), (const char *)message);
+}
+
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t wake = PTHREAD_COND_INITIALIZER;
 static pthread_t guard;
@@ -1051,7 +1055,10 @@ int bleed_hw_drm_commit_crtc(int fd, uint32_t crtc, uint32_t primary, uint32_t c
     drmModeAtomicReqPtr q = drmModeAtomicAlloc();
     if (!q)
         return MODESET;
-    uint32_t blob = 0, hdr = 0, flags = c->test_only ? DRM_MODE_ATOMIC_TEST_ONLY : DRM_MODE_ATOMIC_NONBLOCK;
+    const bool flip = !c->test_only && on && !mode;
+    uint32_t blob = 0, hdr = 0, flags = c->test_only ? DRM_MODE_ATOMIC_TEST_ONLY : 0;
+    if (flip)
+        flags |= DRM_MODE_ATOMIC_NONBLOCK | DRM_MODE_PAGE_FLIP_EVENT;
     int rc = MODESET;
     if (c->set_hdr) {
         struct hdr_output_metadata meta = {.hdmi_metadata_type1 = {
@@ -1066,7 +1073,7 @@ int bleed_hw_drm_commit_crtc(int fd, uint32_t crtc, uint32_t primary, uint32_t c
         (c->max_bpc && r->bpc && !add(q, r->connector, r->bpc, c->max_bpc)) ||
         (c->set_vrr && !add(q, crtc, r->vrr, c->vrr)))
         goto done;
-    if (!c->test_only && !add(q, crtc, r->out_fence, (uintptr_t)out))
+    if (flip && r->out_fence && !add(q, crtc, r->out_fence, (uintptr_t)out))
         goto done;
     if (mode || !on) {
         flags |= DRM_MODE_ATOMIC_ALLOW_MODESET;
@@ -1094,7 +1101,7 @@ int bleed_hw_drm_commit_crtc(int fd, uint32_t crtc, uint32_t primary, uint32_t c
         if (cursor_fb ? !place(q, &r->cursor, crtc, x, y, w, h) : !add(q, cursor, r->cursor.crtc, 0))
             goto done;
     }
-    rc = display_error(drmModeAtomicCommit(fd, q, flags, NULL), async);
+    rc = display_error(drmModeAtomicCommit(fd, q, flags, flip ? (void *)(uintptr_t)crtc : NULL), async);
     if (!rc)
         *seq = c->test_only ? r->seq : ++r->seq; // submission cookie, not a vblank timestamp
     else if (*out >= 0) {
@@ -1110,6 +1117,52 @@ done:
     return rc;
 }
 
+// drmHandleEvent synchronously calls back with the commit cookie, not a drain
+// context. Keep the output slice only for the duration of this call.
+typedef struct {
+    uint32_t crtc_id, seq, tv_sec, tv_nsec;
+} HwPageFlipC;
+struct flip_batch {
+    HwPageFlipC *out;
+    size_t cap, count;
+};
+static _Thread_local struct flip_batch *draining;
+static void record_flip(int fd, unsigned seq, unsigned sec, unsigned usec, unsigned crtc, void *cookie) {
+    (void)fd;
+    struct flip_batch *b = draining;
+    if (b && b->count < b->cap)
+        b->out[b->count++] = (HwPageFlipC){crtc ? crtc : (uint32_t)(uintptr_t)cookie, seq, sec, usec * 1000};
+}
+int bleed_hw_drm_handle_events(int fd, HwPageFlipC *out, size_t cap, uint32_t *count) {
+    // libdrm reads at most 4096 bytes in one call. Leave space for a full
+    // batch even when more than one poll succeeds. Only this loop reads fd.
+    const size_t batch = 4096 / sizeof(struct drm_event_vblank);
+    *count = 0;
+    if (fd < 0 || !out || cap < batch || cap > UINT32_MAX)
+        return INVALID;
+    struct flip_batch b = {out, cap, 0};
+    struct pollfd p = {.fd = fd, .events = POLLIN};
+    drmEventContext ctx = {.version = 3, .page_flip_handler2 = record_flip};
+    while (cap - b.count >= batch) {
+        int ready = poll(&p, 1, 0);
+        if (ready < 0 && errno == EINTR)
+            continue;
+        if (!ready)
+            break;
+        if (ready < 0 || !(p.revents & POLLIN))
+            return LOST;
+        draining = &b;
+        int rc = drmHandleEvent(fd, &ctx);
+        draining = NULL;
+        if (rc && (errno == EAGAIN || errno == EINTR))
+            break;
+        if (rc)
+            return LOST;
+        *count = (uint32_t)b.count;
+    }
+    return 0;
+}
+
 // Device IDs never reuse a removed libinput pointer. Device refs are held
 // until DEVICE_REMOVED, even while the application drains queued events.
 struct source {
@@ -1119,6 +1172,7 @@ struct source {
 };
 struct input {
     struct libinput *li;
+    char *pending_seat;
     struct seat *seat;
     struct source *sources;
     uint64_t next;
@@ -1162,6 +1216,7 @@ static void remove_source(struct source **p) {
     free(s);
 }
 void bleed_hw_input_close(struct input *ctx) {
+    free(ctx->pending_seat);
     while (ctx->sources)
         remove_source(&ctx->sources);
     if (ctx->li)
@@ -1182,10 +1237,10 @@ struct input *bleed_hw_input_open_udev(struct seat *s, const uint8_t *name, size
         ctx->li = libinput_udev_create_context(&iface, ctx, u);
         udev_unref(u);
     }
-    char *seat_name = text(name, len);
-    bool ok = ctx->li && seat_name && !libinput_udev_assign_seat(ctx->li, seat_name);
-    free(seat_name);
-    if (!ok) {
+    // The context's poll fd is stable, but assigning the seat opens devices
+    // immediately. Wait for libseat's first enable before doing that.
+    ctx->pending_seat = text(name, len);
+    if (!ctx->li || !ctx->pending_seat) {
         bleed_hw_input_close(ctx);
         return NULL;
     }
@@ -1203,8 +1258,18 @@ struct input *bleed_hw_input_open_path(void) {
     return ctx;
 }
 int bleed_hw_input_fd(struct input *ctx) { return libinput_get_fd(ctx->li); }
-void bleed_hw_input_suspend(struct input *ctx) { libinput_suspend(ctx->li); }
-int bleed_hw_input_resume(struct input *ctx) { return libinput_resume(ctx->li); }
+void bleed_hw_input_suspend(struct input *ctx) {
+    if (!ctx->pending_seat)
+        libinput_suspend(ctx->li);
+}
+int bleed_hw_input_resume(struct input *ctx) {
+    if (!ctx->pending_seat)
+        return libinput_resume(ctx->li);
+    int rc = libinput_udev_assign_seat(ctx->li, ctx->pending_seat);
+    free(ctx->pending_seat);
+    ctx->pending_seat = NULL;
+    return rc;
+}
 static int translate(struct input *ctx, struct libinput_event *e, HwInputEventC *out) {
     enum libinput_event_type type = libinput_event_get_type(e);
     struct libinput_device *dev = libinput_event_get_device(e);

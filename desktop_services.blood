@@ -120,11 +120,7 @@ priv fn cast_draws(r: BleedRuntime, q: bwl.ScreencopyRequest) -> OutputDrawList 
     }
     // A lock screen shows no human pointer, so a capture must not reveal it.
     if !q.overlay_cursor || (human && (r.keys.locked || r.cursor_hidden)) { return draws }
-    let pos: Option<PointerPos> = .None
-    if human { pos = .Some(PointerPos { x: r.pointer.x - output_origin(r.layout, OutputId { raw: id }).to_f64(), y: r.pointer.y }) }
-    else { for v in r.agents.visuals { if v.world == world && v.visible { pos = .Some(v.pos) } } }
-    let screen = PixelRect { x: 0, y: 0, w: draws.header.width, h: draws.header.height }
-    if pos is .Some(p) && contains_point(screen, p) { draw_cursor(mut draws, p.x.to_i32(), p.y.to_i32()) }
+    if human && output_cursor(r, OutputId { raw: id }, draws.header) is .Some(quad) { append_cursor(mut draws, quad) }
     draws
 }
 
@@ -384,11 +380,19 @@ priv fn listen_x11(dir: str, world: ControlWorldInfo, mut poller: std.sys.Poller
     fail std.sys.io_of(std.os.EADDRINUSE, socket)
 }
 
-priv fn desktop_env(path: str, display: str) -> Vec<str> needs { std.sys.Env } {
-    let env: Vec<str> = ["WAYLAND_DISPLAY=$path", "XDG_CURRENT_DESKTOP=bleed"]
+priv fn desktop_key(key: str) -> bool {
+    key == "WAYLAND_DISPLAY" || key == "WAYLAND_SOCKET" || key == "DISPLAY" || key == "XDG_CURRENT_DESKTOP" || key == "XDG_SESSION_TYPE" || key == "BLEED_SOCKET"
+}
+
+priv fn desktop_env(path: str, display: str, control_path: str = "") -> Vec<str> needs { std.sys.Env } {
+    let wayland = if std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") is .Some(dir) && (std.path.parent(path) ?? "") == dir {
+        std.path.file_name(path) ?? path.clone()
+    } else { path.clone() }
+    let env: Vec<str> = ["WAYLAND_DISPLAY=$wayland", "XDG_CURRENT_DESKTOP=bleed", "XDG_SESSION_TYPE=wayland"]
+    if !control_path.is_empty() { env.push("BLEED_SOCKET=$control_path") }
     if !display.is_empty() { env.push("DISPLAY=$display") }
     for (key, value) in std.sys.Env.vars() {
-        if key != "WAYLAND_DISPLAY" && key != "WAYLAND_SOCKET" && key != "DISPLAY" && key != "XDG_CURRENT_DESKTOP" && key != "BLEED_SOCKET" {
+        if !desktop_key(key) {
             env.push("$key=$value")
         }
     }
@@ -404,7 +408,7 @@ priv fn configured_values(config: BleedConfig) -> Vec<(str, str)> {
     for key in config.environment.keys_view() { if config.environment.lookup(key) is .Some(value) { own.push((key.clone(), value)) } }
     own.retain { pair =>
         let key = pair.0
-        key != "WAYLAND_DISPLAY" && key != "WAYLAND_SOCKET" && key != "DISPLAY" && key != "BLEED_SOCKET" && key != "XDG_CURRENT_DESKTOP"
+        !desktop_key(key)
     }
     own
 }
@@ -417,18 +421,50 @@ priv fn configure_env(mut env: Vec<str>, config: BleedConfig) {
 }
 
 /// Only named session variables are published. The tools themselves inherit the bus address and PATH as usual.
-priv fn session_env_exports(config: BleedConfig, wayland: str, xdisplay: str) -> (Vec<str>, Vec<str>) needs { std.sys.Env } {
-    let env = desktop_env(wayland, xdisplay)
+priv fn session_env_exports(config: BleedConfig, wayland: str, xdisplay: str, control_path: str = "") -> (Vec<str>, Vec<str>) needs { std.sys.Env } {
+    let env = desktop_env(wayland, xdisplay, control_path)
     configure_env(mut env, config)
-    let names: Vec<str> = ["WAYLAND_DISPLAY", "XDG_CURRENT_DESKTOP"]
+    let names: Vec<str> = ["WAYLAND_DISPLAY", "XDG_CURRENT_DESKTOP", "XDG_SESSION_TYPE"]
+    if !control_path.is_empty() { names.push("BLEED_SOCKET") }
     if !xdisplay.is_empty() { names.push("DISPLAY") }
     for (key, _) in configured_values(config) { if !names.contains(key) { names.push(key.clone()) } }
     (names, env)
 }
 
-/// The session entry points install this over the desktop services. Embedded desktops never change the host bus.
-priv layer SessionActivation: DesktopServices needs { DesktopServices, std.sys.Process } {
+/// Compare socket paths, never a basename with its absolute spelling. An
+/// unrecognised systemctl shell escape is not permission to replace a session.
+priv fn session_available(manager: str, env: Vec<str>) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let prefix = "WAYLAND_DISPLAY="
+    let dir = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+    for line in manager.lines() {
+        if !line.starts_with(prefix) { continue }
+        let active = line[prefix.len()..].clone()
+        if active.is_empty() || env.contains(line) { return true }
+        if active.contains("'") || active.contains("\\") || active.contains("\"") { return false }
+        let path = std.path.join(dir, active)
+        for entry in env {
+            if entry.starts_with(prefix) && std.path.join(dir, entry[prefix.len()..].clone()) == path { return true }
+        }
+        return !(std.sys.Fs.exists(path) ?? true)
+    }
+    true
+}
+
+priv fn may_export_session(env: Vec<str>) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if std.sys.Env.var("XDG_SESSION_DESKTOP") == .Some("bleed") || std.sys.Env.var("BLEED_FORCE_SESSION_EXPORT").is_some() { return true }
+    if (std.sys.Fs.read_text("/proc/self/cgroup") ?? "").lines().any({ line => line.ends_with("/bleed.service") }) { return true }
+    let cmd = std.sys.argv_command(["systemctl", "--user", "show-environment"])
+    cmd.stdout = .Capture
+    cmd.stderr = .Null
+    std.sys.timeout(mut cmd, 500_000_000)
+    let result = std.sys.Process.run(cmd) catch { std.sys.IoError { .. } | std.sys.Nonzero { .. } => return false }
+    session_available(result.stdout, env)
+}
+
+/// Installed only by run_kms. Recheck ownership on reload as well as startup.
+priv layer SessionActivation: DesktopServices needs { DesktopServices, std.sys.Process, std.sys.Env, std.sys.Fs } {
     fn export_session_env(names: Vec<str>, env: Vec<str>) {
+        if !may_export_session(env) { return }
         let helpers: Vec<Vec<str>> = [["dbus-update-activation-environment", "--systemd"], ["systemctl", "--user", "import-environment"]]
         for args in move helpers {
             for name in names { args.push(name.clone()) }
@@ -453,14 +489,17 @@ priv fn wake_cursor(mut r: BleedRuntime) {
 }
 
 /// When the pointer has rested for as long as hide_after_inactive_ms allows. Never, while that is 0 or it is hidden.
-priv fn cursor_deadline(r: BleedRuntime) -> u64 {
+priv fn cursor_deadline(r: BleedRuntime) -> u64 { std.num.min(r.cursor_due, hide_deadline(r)) }
+
+priv fn hide_deadline(r: BleedRuntime) -> u64 {
     let ms = r.config.cursor.hide_after_inactive_ms.to_u64()
     if ms == 0 || r.cursor_hidden { std.u64.MAX } else { r.pointer_at.saturating_add(ms * 1_000_000) }
 }
 
 priv fn tick_cursor(mut r: BleedRuntime) {
     if r.pointer_at == 0 { r.pointer_at = r.now }
-    if r.now >= cursor_deadline(r) { hide_cursor(mut r) }
+    if r.now >= hide_deadline(r) { hide_cursor(mut r) }
+    if r.now >= r.cursor_due { r.dirty = true }
 }
 
 // systemd-run finds the user manager through the session's XDG_RUNTIME_DIR, so
@@ -568,6 +607,7 @@ priv fn service_tick(mut r: BleedRuntime, events: Vec<bwl.CompositorEvent>, mut 
         set_output_scale(mut r.layout.outputs[i], mut r.floats, cfg.scale_x120 ?? r.layout.outputs[i].scale_x120)
     }
     order_outputs(mut r.layout, r.config.outputs, r.connectors)
+    r.pointer = clamp_pointer(r.layout, r.pointer)
     if !r.kms_mode {
         let rows = desktop_outputs(r.layout)
         for output in move rows { r.c.apply_output_change(HUMAN, .Updated { output }) ?? () }
@@ -1310,7 +1350,8 @@ priv fn hud_output(r: BleedRuntime) -> OutputId {
 
 /// The pointer in pixels of the output.
 priv fn hud_point(r: BleedRuntime, output: OutputId) -> (i32, i32) {
-    (layout_px(r.pointer.x.floor().to_i64() - output_origin(r.layout, output).to_i64()), layout_px(r.pointer.y.floor().to_i64()))
+    let p = local_point(output_space(r.layout, output), r.pointer)
+    (layout_px(p.x.floor().to_i64()), layout_px(p.y.floor().to_i64()))
 }
 
 priv fn hud_toast(mut r: BleedRuntime, move text: str, accent_rgba8: u32 = HUD_ACCENT) {
@@ -1386,10 +1427,9 @@ priv fn hud_pointer(mut r: BleedRuntime, event: bwl.ClientEvent) -> bool needs {
         },
         _ => if open {
             let windows: Vec<(WinId, PixelRect)> = []
-            let origin = output_origin(r.layout, output)
             for i in 0..r.hits.len() {
                 let (id, rect, on) = r.hits[r.hits.len() - 1 - i]
-                if on == output && r.windows.any({ w => w.id == id && w.world == 1 }) { windows.push((id, PixelRect { x: rect.x.saturating_sub(origin), ..rect })) }
+                if on == output && r.windows.any({ w => w.id == id && w.world == 1 }) { windows.push((id, rect)) }
             }
             reply = hud_pointer_move(mut r.hud_state, windows, at, x, y)
         },
@@ -1896,8 +1936,8 @@ priv fn shell_point(pos: PointerPos, rect: PixelRect, scale: u32) -> (bwl.Fixed,
 @derive(Copy)
 priv struct ShellTarget {
     priv surface: bwl.SurfaceId
-    priv rect: PixelRect
-    priv scale: u32
+    priv client: bwl.ClientId
+    priv point: (bwl.Fixed, bwl.Fixed)
     /// Whether a press gives it the keyboard.
     priv demand: bool = false
 }
@@ -1907,34 +1947,33 @@ priv struct ShellTarget {
 /// Input regions decide, and a popup counts wherever it is.
 priv fn shell_target(r: BleedRuntime, window_hit: bool) -> Option<ShellTarget> {
     let target: Option<ShellTarget> = .None
-    let origin: i32 = 0
-    for o in r.layout.outputs {
-        if !o.connected { continue }
-        let edge = origin.saturating_add(layout_px(o.width.to_i64()))
-        if r.pointer.x >= origin.to_f64() && r.pointer.x < edge.to_f64() {
-            if r.keys.locked {
-                for l in lock_surfaces(r.c) {
-                    if l.output.to_u64() == o.id.raw {
-                        target = .Some(ShellTarget { surface: l.surface, rect: PixelRect { x: origin, y: 0, w: o.width, h: o.height }, scale: o.scale_x120 })
-                    }
-                }
-            } else {
-                let layers = r.c.layer_surfaces(HUMAN)
-                for level in [bwl.LayerLevel.Background, bwl.LayerLevel.Bottom, bwl.LayerLevel.Top, bwl.LayerLevel.Overlay] {
-                    if window_hit && (level == .Background || level == .Bottom) { continue }
-                    for l in layers {
-                        if l.output.to_u64() != o.id.raw || l.state.level != level { continue }
-                        let rect = physical(l.rect, o.scale_x120)
-                        rect.x = rect.x.saturating_add(origin)
-                        let (x, y) = shell_point(r.pointer, rect, o.scale_x120)
-                        if !r.c.surface_accepts_input(l.state.surface, x, y) { continue }
-                        target = .Some(ShellTarget { surface: l.state.surface, rect, scale: o.scale_x120, demand: l.state.keyboard == .OnDemand })
+    let .Some(output) = pointer_output(r.layout, r.pointer) else { return .None }
+    let .Ok(i) = try output_index(r.layout, output) else { return .None }
+    let o: view OutputState = r.layout.outputs[i]
+    let local = local_point(output_space(r.layout, output), r.pointer)
+    if r.keys.locked {
+        match r.c.session_lock(HUMAN) {
+            .Locking { client, lock_surfaces } | .Locked { client, lock_surfaces } => {
+                for l in lock_surfaces {
+                    if l.output.to_u64() == output.raw {
+                        target = .Some(ShellTarget { surface: l.surface, client, point: shell_point(local, output_bounds(o), o.scale_x120) })
                     }
                 }
             }
-            break
+            _ => (),
         }
-        origin = edge
+    } else {
+        let layers = r.c.layer_surfaces(HUMAN)
+        for level in [bwl.LayerLevel.Background, bwl.LayerLevel.Bottom, bwl.LayerLevel.Top, bwl.LayerLevel.Overlay] {
+            if window_hit && (level == .Background || level == .Bottom) { continue }
+            for l in layers {
+                if l.output.to_u64() != output.raw || l.state.level != level { continue }
+                let rect = physical(l.rect, o.scale_x120)
+                let (x, y) = shell_point(local, rect, o.scale_x120)
+                if !r.c.surface_accepts_input(l.state.surface, x, y) { continue }
+                target = .Some(ShellTarget { surface: l.state.surface, client: l.client, point: (x, y), demand: l.state.keyboard == .OnDemand })
+            }
+        }
     }
     target
 }
@@ -1949,13 +1988,17 @@ priv fn shell_pointer(mut r: BleedRuntime, event: bwl.ClientEvent, window_hit: b
         r.on_demand_layer = demand
         focus_keyboard(mut r)
     }
-    let .Some(ShellTarget { surface, rect, scale, .. }) = target else { return r.keys.locked }
-    let (x, y) = shell_point(r.pointer, rect, scale)
+    let .Some(ShellTarget { surface, client, point, .. }) = target else {
+        if r.keys.locked { r.pointer_client = .None }
+        return r.keys.locked
+    }
+    let (x, y) = point
     match event {
         .PointerButton { button, pressed, .. } => r.c.inject_pointer_button(surface, time, button, pressed, x, y)?,
         .PointerScroll { dx, dy, .. } => r.c.inject_pointer_scroll(surface, time, dx, dy, x, y)?,
         _ => r.c.inject_pointer_move(surface, time, x, y)?,
     }
+    r.pointer_client = .Some(client)
     true
 }
 

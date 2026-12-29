@@ -1,0 +1,90 @@
+namespace bleed
+
+test "msg queries accept either JSON flag and map event-stream to stream" {
+    for (name, query) in [("windows", MsgQuery.Windows), ("outputs", .Outputs), ("workspaces", .Workspaces),
+        ("focused-output", .FocusedOutput), ("focused-window", .FocusedWindow), ("event-stream", .Stream)] {
+        assert decode_msg_query(parse_msg(["msg", name.clone()])?)? == .Some(query)
+        for flag in ["-j", "--json"] { assert decode_msg_query(parse_msg(["msg", flag.clone(), name.clone()])?)? == .Some(query) }
+    }
+    assert parse_msg(["msg", "event-stream"])?.method == "stream"
+    let invalid: Vec<Vec<str>> = [["msg"], ["msg", "-j"], ["msg", "action"], ["msg", "windows", "1"], ["msg", "foo"],
+        ["msg", "action", "focus-workspace", "0"], ["msg", "action", "focus-window", "12"], ["msg", "action", "focus-window", "--id", "0"],
+        ["msg", "action", "spawn", "--"], ["msg", "action", "quit", "oops"], ["msg", "action", "bogus"]]
+    for bad in invalid {
+        assert (try parse_msg(bad)).is_err()
+    }
+}
+
+priv fn standard_msg(verb: str, args: Vec<str> = []) -> BleedAction fails { ControlError } {
+    let req = parse_msg_action(verb, args)?
+    assert req.method == "action"
+    control_params<ControlActionParams>(req)?.action
+}
+
+test "msg actions preserve argv and distinguish stable targets from directional moves" {
+    assert standard_msg("focus-workspace", ["3"])? == BleedAction.FocusWorkspace { index: 3 }
+    assert standard_msg("focus-workspace", ["dev work"])? == BleedAction.FocusWorkspaceNamed { name: "dev work" }
+    assert standard_msg("focus-workspace-down")? == .WorkspaceNext
+    assert standard_msg("focus-workspace-up")? == .WorkspacePrev
+    assert standard_msg("power-off-monitors")? == .PowerOffMonitors
+    assert standard_msg("quit")? == .RequestExit
+    assert standard_msg("toggle-overview")? == .ToggleOverview
+    assert standard_msg("focus-monitor", ["right"])? == BleedAction.FocusMonitor { dir: .Right }
+    assert standard_msg("spawn", ["--", "term", "--foo", "", "one two"])? == BleedAction.Spawn { argv: ["term", "--foo", "", "one two"] }
+    assert standard_msg("set-output-hdr", ["8", "true"])? == BleedAction.SetOutputHdr { output_id: 8, enabled: true }
+    assert standard_msg("move-column", ["left"])? == BleedAction.MoveColumn { dir: .Left }
+    assert standard_msg("zoom-set", ["1.5"])? == BleedAction.ZoomSet { factor: 1.5 }
+    assert standard_msg("chain", [r#"["FocusNext","ToggleFloating"]"#])? == BleedAction.Chain { actions: [.FocusNext, .ToggleFloating] }
+    let req = parse_msg(["msg", "--json", "action", "focus-window", "--id", "12"])?
+    assert req.method == "msg_action" && decode_msg_action(req)? == MsgAction.FocusWindow { id: 12 }
+    assert decode_msg_action(parse_msg(["msg", "action", "focus-monitor", "DP-4"])?)? == MsgAction.FocusMonitor { connector: "DP-4" }
+    assert decode_msg_action(parse_msg(["msg", "action", "power-on-monitors"])?)? == .PowerOnMonitors
+}
+
+priv fn mock_msg(listener: std.os.Fd, chunks: Vec<str>) -> str needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    let peer = std.sys.Unix.accept(listener)?
+    defer std.sys.Net.close_quiet(move peer)
+    let buf = std.bytes.Bytes.new()
+    while std.bytes.find_byte(buf, 0, buf.len(), '\n') == buf.len() {
+        if std.sys.Net.recv(peer, mut buf)? == 0 { break }
+    }
+    for chunk in chunks { std.sys.Net.send(peer, chunk)? }
+    buf.into_str_lossy().trim()
+}
+
+priv fn run_mock_msg(args: Vec<str>, chunks: Vec<str>) -> (u8, str, str)
+    needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError } {
+    provide { std.sys.Stdio.Capture } {
+        let dir = std.r#test.TempDir.with_prefix("msg")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("c.sock")?
+        let listener = std.sys.Unix.listen(path, 4)?
+        defer std.sys.Net.close_quiet(move listener)
+        scope {
+            let server = fork { mock_msg(listener, chunks)? }
+            let rc = try msg_cli(args, path)
+            let sent = server.join()?
+            ((move rc)?, sent, std.text.from_utf8_lossy(std.sys.Stdio.Capture.stdout_bytes()))
+        }
+    }
+}
+
+@timeout(ms: 10000)
+test "msg live Unix client unwraps query results and streams split and coalesced records" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let state = msg_fixture()
+        let out = std.bytes.Bytes.new()
+        encode_msg_result(jsonrpc.Id.int(1), .Windows, state, mut out)
+        let (rc, sent, stdout) = run_mock_msg(["msg", "--json", "windows"], [out.into_str_lossy(), "\n"])?
+        assert rc == 0 && sent == jsonrpc.encode_request(parse_msg(["msg", "windows"])?)?
+        assert stdout == "${std.json.encode(state.windows)}\n"
+        let initial = initial_msg_events(state)
+        let tail = r#"{"WindowFocusChanged":{"id":null}}"#
+        let ack = r#"{"jsonrpc":"2.0","id":1,"result":null}"#
+        let (code, req, text) = run_mock_msg(["msg", "-j", "event-stream"], ["$ack\n${initial[0]}\n${initial[1]}\n${tail[0..4]}", "${tail[4..]}\n"])?
+        assert code == 0 && req == jsonrpc.encode_request(msg_request("stream"))?
+        assert text == "${initial[0]}\n${initial[1]}\n$tail\n"
+        let (bad, _, partial) = run_mock_msg(["msg", "event-stream"], ["$tail\n{bad"])?
+        assert bad == 1 && partial == "$tail\n"
+    }
+}

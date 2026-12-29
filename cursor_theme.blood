@@ -1,0 +1,332 @@
+/// Xcursor theme lookup, image decoding and the last-resort cursor sprites.
+namespace bleed
+
+/// Tight, row-major R, G, B, A bytes with straight (unassociated) alpha, ready for
+/// ImportedBufferDesc.Shm. Vulkan samples R8G8B8A8_UNORM and uses SRC_ALPHA
+/// for the source color. A transparent cursor-plane render premultiplies once there.
+pub struct CursorFrame {
+    pub width: u32
+    pub height: u32
+    pub hotspot_x: i32
+    pub hotspot_y: i32
+    pub delay_ms: u32
+    pub rgba: Vec<u8>
+}
+
+/// The selected file's theme, name and nominal size, not necessarily its bitmap extent.
+pub struct LoadedCursor {
+    pub frames: Vec<CursorFrame>
+    pub theme: str
+    pub name: str
+    pub nominal_size: u32
+}
+
+priv const XCUR_IMAGE: u32 = 0xfffd0002
+priv const XCUR_LIMIT: u64 = 16_777_216
+
+priv fn straight_channel(channel: u32, alpha: u32) -> u8 {
+    if alpha == 0 { return 0 }
+    std.num.min(255, ((channel & 255) * 255 + alpha / 2) / alpha).to_u8()
+}
+
+/// All positions and lengths on disk are u32. Widen before adding offsets; bound
+/// the two dimensions before multiplying. Never decode a partial animation.
+priv fn xcursor_chunk(bytes: [u8], at: u64, nominal: u32, remaining: u64) -> Option<CursorFrame> {
+    if at + 36 > bytes.len() { return .None }
+    let header = std.bytes.load_u32_le(bytes, at).to_u64()
+    if header < 36 || std.bytes.load_u32_le(bytes, at + 4) != XCUR_IMAGE ||
+        std.bytes.load_u32_le(bytes, at + 8) != nominal || std.bytes.load_u32_le(bytes, at + 12) != 1 { return .None }
+    let width = std.bytes.load_u32_le(bytes, at + 16)
+    let height = std.bytes.load_u32_le(bytes, at + 20)
+    let x = std.bytes.load_u32_le(bytes, at + 24)
+    let y = std.bytes.load_u32_le(bytes, at + 28)
+    if width == 0 || width > 512 || height == 0 || height > 512 || x >= width || y >= height { return .None }
+    let count = width.to_u64() * height.to_u64()
+    let start = at + header
+    if count * 4 > remaining || start + count * 4 > bytes.len() { return .None }
+    let rgba = Vec.with_capacity<u8>(count * 4)
+    for i in 0..count {
+        // Xcursor stores premultiplied ARGB words (B,G,R,A on disk).
+        let pixel = std.bytes.load_u32_le(bytes, start + i * 4)
+        let a = pixel >> 24
+        rgba.push(straight_channel(pixel >> 16, a))
+        rgba.push(straight_channel(pixel >> 8, a))
+        rgba.push(straight_channel(pixel, a))
+        rgba.push(a.to_u8())
+    }
+    .Some(CursorFrame { width, height, hotspot_x: x.to_i32(), hotspot_y: y.to_i32(),
+        delay_ms: std.bytes.load_u32_le(bytes, at + 32), rgba: move rgba })
+}
+
+priv fn xcursor_images(bytes: [u8], target_px: u32) -> Option<(u32, Vec<CursorFrame>)> {
+    if bytes.len() < 16 || std.bytes.load_u32_le(bytes, 0) != 0x72756358 { return .None }
+    let header = std.bytes.load_u32_le(bytes, 4).to_u64()
+    let count = std.bytes.load_u32_le(bytes, 12).to_u64()
+    let end = header + count * 12
+    if header < 16 || count > 4096 || end > bytes.len() { return .None }
+    let chosen: u32 = 0
+    let distance = std.u64.MAX
+    let positions: Vec<u64> = []
+    for i in 0..count {
+        let entry = header + i * 12
+        if std.bytes.load_u32_le(bytes, entry) != XCUR_IMAGE { continue }
+        let size = std.bytes.load_u32_le(bytes, entry + 4)
+        let delta = (size.to_i64() - target_px.to_i64()).unsigned_abs()
+        if delta < distance || (delta == distance && size > chosen) {
+            distance = delta
+            chosen = size
+            positions.clear()
+        }
+        if size == chosen { positions.push(std.bytes.load_u32_le(bytes, entry + 8).to_u64()) }
+    }
+    if positions.is_empty() { return .None }
+    // Bound decoded storage too: multiple TOC entries can alias one large chunk.
+    let remaining = XCUR_LIMIT
+    let frames: Vec<CursorFrame> = []
+    for pos in positions {
+        if pos < end { return .None }
+        let .Some(frame) = xcursor_chunk(bytes, pos, chosen, remaining) else { return .None }
+        remaining -= frame.rgba.len()
+        frames.push(move frame)
+    }
+    .Some((chosen, move frames))
+}
+
+/// Select the nearest nominal size (larger wins ties), preserving TOC animation order.
+priv fn parse_xcursor(bytes: [u8], target_px: u32) -> Option<Vec<CursorFrame>> {
+    let .Some(images) = xcursor_images(bytes, target_px) else { return .None }
+    .Some(move images.1)
+}
+
+/// Playback loops in milliseconds. Zero-duration frames occupy one millisecond.
+pub fn LoadedCursor.frame_at(cursor: LoadedCursor, elapsed_ms: u64) -> CursorFrame {
+    let cycle: u64 = 0
+    for frame in cursor.frames { cycle += std.num.max(1, frame.delay_ms).to_u64() }
+    if cycle == 0 { return fallback_cursor(.Default, cursor.nominal_size) }
+    let t = elapsed_ms % cycle
+    for frame in cursor.frames {
+        let duration = std.num.max(1, frame.delay_ms).to_u64()
+        if t < duration { return frame.clone() }
+        t -= duration
+    }
+    cursor.frames[0].clone()
+}
+
+/// Initial wakeup for an animation. After advancing, use the selected frame's delay.
+pub fn LoadedCursor.next_frame_delay_ms(cursor: LoadedCursor) -> Option<u32> {
+    if cursor.frames.len() < 2 { return .None }
+    .Some(std.num.max(1, cursor.frames[0].delay_ms))
+}
+
+/// CSS names first, followed by legacy X11 theme aliases, in preference order.
+pub fn cursor_shape_names(shape: bwl.CursorShape) -> Vec<str> {
+    match shape {
+        .Default => ["default", "left_ptr", "arrow"]
+        .ContextMenu => ["context-menu", "context_menu", "left_ptr"]
+        .Help => ["help", "question_arrow", "whats_this"]
+        .Pointer => ["pointer", "hand2", "hand1", "pointing_hand"]
+        .Progress => ["progress", "left_ptr_watch", "half-busy"]
+        .Wait => ["wait", "watch", "busy"]
+        .Cell => ["cell", "plus", "crosshair"]
+        .Crosshair => ["crosshair", "cross", "tcross"]
+        .Text => ["text", "xterm", "ibeam"]
+        .VerticalText => ["vertical-text", "vertical_text", "xterm"]
+        .Alias => ["alias", "dnd-link", "link"]
+        .Copy => ["copy", "dnd-copy", "copy_arrow"]
+        .Move => ["move", "fleur", "size_all", "dnd-move"]
+        .NoDrop => ["no-drop", "dnd-none", "not-allowed", "forbidden"]
+        .NotAllowed => ["not-allowed", "forbidden", "crossed_circle"]
+        .Grab => ["grab", "openhand", "open_hand"]
+        .Grabbing => ["grabbing", "closedhand", "closed_hand"]
+        .EResize => ["e-resize", "right_side", "right_arrow", "ew-resize"]
+        .NResize => ["n-resize", "top_side", "up_arrow", "ns-resize"]
+        .NeResize => ["ne-resize", "top_right_corner", "nesw-resize"]
+        .NwResize => ["nw-resize", "top_left_corner", "nwse-resize"]
+        .SResize => ["s-resize", "bottom_side", "down_arrow", "ns-resize"]
+        .SeResize => ["se-resize", "bottom_right_corner", "nwse-resize"]
+        .SwResize => ["sw-resize", "bottom_left_corner", "nesw-resize"]
+        .WResize => ["w-resize", "left_side", "left_arrow", "ew-resize"]
+        .EwResize => ["ew-resize", "sb_h_double_arrow", "h_double_arrow", "size_hor"]
+        .NsResize => ["ns-resize", "sb_v_double_arrow", "v_double_arrow", "size_ver"]
+        .NeswResize => ["nesw-resize", "fd_double_arrow", "size_bdiag"]
+        .NwseResize => ["nwse-resize", "bd_double_arrow", "size_fdiag"]
+        .ColResize => ["col-resize", "split_h", "sb_h_double_arrow"]
+        .RowResize => ["row-resize", "split_v", "sb_v_double_arrow"]
+        .AllScroll => ["all-scroll", "fleur", "size_all"]
+        .ZoomIn => ["zoom-in", "zoom_in", "magnify"]
+        .ZoomOut => ["zoom-out", "zoom_out", "magnify"]
+        .DndAsk => ["dnd-ask", "question_arrow", "help"]
+        .AllResize => ["all-resize", "size_all", "fleur", "move"]
+    }
+}
+
+// Geometry on a 24 px grid, with an extra pixel of outline on every edge.
+priv fn resize_ink(x: i32, y: i32) -> bool {
+    (x <= 9 && y <= 1) || (x >= 5 && x <= 9 && y <= 9 - x)
+}
+
+@derive(Copy)
+priv enum CursorSprite { Arrow, Beam, VerticalBeam, Cross, Horizontal, Vertical, Rising, Falling, All }
+
+priv fn cursor_sprite(shape: bwl.CursorShape) -> CursorSprite {
+    match shape {
+        .Text => .Beam
+        .VerticalText => .VerticalBeam
+        .Crosshair | .Cell => .Cross
+        .EResize | .WResize | .EwResize | .ColResize => .Horizontal
+        .NResize | .SResize | .NsResize | .RowResize => .Vertical
+        .NeswResize | .NeResize | .SwResize => .Rising
+        .NwseResize | .NwResize | .SeResize => .Falling
+        .AllScroll | .Move | .AllResize => .All
+        _ => .Arrow
+    }
+}
+
+priv fn sprite_ink(sprite: CursorSprite, x: i32, y: i32) -> bool {
+    let (a, b) = ((x - 12).abs(), (y - 12).abs())
+    match sprite {
+        .Beam => (a <= 1 && b <= 9) || (a <= 5 && b >= 8 && b <= 9)
+        .VerticalBeam => (b <= 1 && a <= 9) || (b <= 5 && a >= 8 && a <= 9)
+        .Cross => (a == 0 && b <= 9) || (b == 0 && a <= 9)
+        .Horizontal => resize_ink(a, b)
+        .Vertical => resize_ink(b, a)
+        .Rising => resize_ink((x - y).abs() * 2 / 3, (x + y - 24).abs() * 2 / 3)
+        .Falling => resize_ink((x + y - 24).abs() * 2 / 3, (x - y).abs() * 2 / 3)
+        .All => resize_ink(a, b) || resize_ink(b, a)
+        .Arrow => {
+            // Triangular head, notch and a slanted stem.
+            let head = x >= 3 && x <= y + 1 && y <= 14 && x <= 15
+            let tail = x >= 3 && x + y <= 21 && y > 14
+            let stem = y >= 12 && y <= 20 && x * 2 >= y + 2 && x * 2 <= y + 8
+            head || tail || stem
+        }
+    }
+}
+
+/// Nearest-neighbor monochrome fallback. The tip or center stays at the hotspot.
+pub fn fallback_cursor(shape: bwl.CursorShape, target_px: u32) -> CursorFrame {
+    let size = std.num.clamp(target_px, 1, 512)
+    let sprite = cursor_sprite(shape)
+    let centered = !(sprite is .Arrow)
+    let rgba = Vec.with_capacity<u8>(size.to_u64() * size.to_u64() * 4)
+    for row in 0..size {
+        for col in 0..size {
+            let (x, y) = ((col * 24 / size).to_i32(), (row * 24 / size).to_i32())
+            if sprite_ink(sprite, x, y) {
+                rgba.push_u32_le(0xffffffff)
+            } else {
+                let border = false
+                for dx in -1i32..=1 {
+                    for dy in -1i32..=1 { if sprite_ink(sprite, x + dx, y + dy) { border = true } }
+                }
+                rgba.push_u32_le(if border { 0xff000000 } else { 0 })
+            }
+        }
+    }
+    CursorFrame { width: size, height: size, hotspot_x: if centered { size / 2 } else { size * 3 / 24 }.to_i32(),
+        hotspot_y: if centered { size / 2 } else { size * 2 / 24 }.to_i32(), delay_ms: 0, rgba: move rgba }
+}
+
+priv fn add_cursor_path(mut dirs: Vec<str>, path: str) {
+    if !path.is_empty() && !dirs.contains(path) { dirs.push(path.clone()) }
+}
+
+priv fn cursor_paths() -> Vec<str> needs { std.sys.Env } {
+    let dirs: Vec<str> = []
+    let home = std.sys.Env.var("HOME") ?? ""
+    for dir in (std.sys.Env.var("XCURSOR_PATH") ?? "").split(":") {
+        if dir == "~" || dir.starts_with("~/") {
+            if !home.is_empty() { add_cursor_path(mut dirs, "$home${dir[1..]}") }
+        } else { add_cursor_path(mut dirs, dir) }
+    }
+    if !home.is_empty() { add_cursor_path(mut dirs, "$home/.icons") }
+    let data = std.sys.Env.var("XDG_DATA_HOME") ?? ""
+    if !data.is_empty() { add_cursor_path(mut dirs, "$data/icons") }
+    else if !home.is_empty() { add_cursor_path(mut dirs, "$home/.local/share/icons") }
+    let xdg = std.sys.Env.var("XDG_DATA_DIRS") ?? ""
+    let system = if xdg.is_empty() { "/usr/local/share:/usr/share" } else { xdg.clone() }
+    for dir in system.split(":") { if !dir.is_empty() { add_cursor_path(mut dirs, "$dir/icons") } }
+    if std.sys.Env.var("USER") is .Some(user) { add_cursor_path(mut dirs, "/etc/profiles/per-user/$user/share/icons") }
+    add_cursor_path(mut dirs, "/run/current-system/sw/share/icons")
+    dirs
+}
+
+priv fn cursor_component(s: str) -> bool { !s.is_empty() && s != "." && s != ".." && !s.contains("/") }
+
+priv fn cursor_parents(index: str) -> Vec<str> {
+    for line in index.lines() {
+        let fields = line.split("=")
+        if fields.len() != 2 || fields[0].trim() != "Inherits" { continue }
+        let names = fields[1].replace(":", ",").split(",")
+        return [s.trim() for s in names if cursor_component(s.trim())]
+    }
+    []
+}
+
+/// Depth-first in Inherits order. Use an explicit stack and visit each theme once,
+/// including the two last-resort themes if they were already inherited.
+priv fn find_cursor(dirs: [str], theme: str, names: [str], target_px: u32) -> Option<LoadedCursor> needs { std.sys.Fs } {
+    let stack: Vec<str> = ["default", "Adwaita", theme.clone()]
+    let seen = Set.new<str>()
+    while stack.try_pop() is .Some(current) {
+        if !cursor_component(current) || !seen.insert(current.clone()) { continue }
+        let parents: Vec<str> = []
+        for dir in dirs {
+            let base = "$dir/$current"
+            for name in names {
+                if !cursor_component(name) { continue }
+                let .Ok(data) = try std.sys.Fs.read_regular_bounded("$base/cursors/$name", XCUR_LIMIT) else { continue }
+                if xcursor_images(data.view_of(), target_px) is .Some(images) {
+                    return .Some(LoadedCursor { frames: move images.1, theme: current.clone(), name: name.clone(), nominal_size: images.0 })
+                }
+            }
+            if parents.is_empty() {
+                if (try std.sys.Fs.read_regular_bounded("$base/index.theme", 65_536)) is .Ok(index) {
+                    parents = cursor_parents(index.to_str() ?? "")
+                }
+            }
+        }
+        while parents.try_pop() is .Some(parent) { stack.push(move parent) }
+    }
+    .None
+}
+
+/// Call clear after reloading the configuration or installing a new theme. Cache
+/// misses include generated sprites so missing files never cause per-frame I/O.
+pub struct CursorThemeCache {
+    priv entries: Map<str, LoadedCursor>
+}
+
+pub fn CursorThemeCache.new() -> CursorThemeCache { CursorThemeCache { entries: Map.new() } }
+
+pub fn CursorThemeCache.clear(mut cache: CursorThemeCache) { cache.entries.clear() }
+
+priv fn resolve_cursor(mut cache: CursorThemeCache, theme: Option<str>, names: [str], shape: bwl.CursorShape, target_px: u32)
+    -> LoadedCursor needs { std.sys.Fs, std.sys.Env } {
+    let requested = theme ?? (std.sys.Env.var("XCURSOR_THEME") ?? "default")
+    let key = "$target_px:${requested.len()}:$requested"
+    for name in names { key.push(":${name.len()}:$name") }
+    if cache.entries.lookup(key) is .Some(cursor) { return cursor }
+    let loaded = find_cursor(cursor_paths(), requested, names, target_px) ?? LoadedCursor {
+        frames: [fallback_cursor(shape, target_px)], theme: "builtin", name: cursor_shape_names(shape)[0].clone(),
+        nominal_size: std.num.clamp(target_px, 1, 512) }
+    cache.entries.insert(move key, loaded.clone())
+    loaded
+}
+
+pub fn CursorThemeCache.resolve(mut cache: CursorThemeCache, theme: Option<str>, shape: bwl.CursorShape, target_px: u32)
+    -> LoadedCursor needs { std.sys.Fs, std.sys.Env } {
+    resolve_cursor(mut cache, theme, cursor_shape_names(shape), shape, target_px)
+}
+
+pub fn CursorThemeCache.resolve_name(mut cache: CursorThemeCache, theme: Option<str>, names: [str], target_px: u32)
+    -> LoadedCursor needs { std.sys.Fs, std.sys.Env } {
+    let shape: bwl.CursorShape = .Default
+    if !names.is_empty() {
+        let candidates: Vec<bwl.CursorShape> = [.Text, .VerticalText, .Crosshair, .EwResize, .NsResize, .NwseResize, .NeswResize, .AllResize]
+        for candidate in candidates {
+            if cursor_shape_names(candidate).contains(names[0]) { shape = candidate; break }
+        }
+    }
+    resolve_cursor(mut cache, theme, names, shape, target_px)
+}

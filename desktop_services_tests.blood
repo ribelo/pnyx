@@ -314,7 +314,7 @@ priv fn count_rgb(pixels: Vec<u8>, red: u8, green: u8, blue: u8) -> u64 {
 }
 
 priv fn check_live_cast(mut r: BleedRuntime, mut poller: std.sys.Poller, handle: RendererHandle)
-    needs { DesktopServices, std.sys.Process, std.sys.Poll, std.sys.Clock, std.sys.Fs, bwl.ScmSys, bwl.SocketIo, bwl.DmabufBackend, Renderer, BleedVk }
+    needs { std.sys.Env, DesktopServices, std.sys.Process, std.sys.Poll, std.sys.Clock, std.sys.Fs, bwl.ScmSys, bwl.SocketIo, bwl.DmabufBackend, Renderer, BleedVk }
     fails { std.sys.IoError, RendererError, LayoutError, ControlError } {
     let until = std.sys.Clock.now() + 10_000_000_000
     while r.windows.len() != 3 || (r.windows.any { w => w.buffer == 0 }) {
@@ -351,10 +351,11 @@ priv fn check_live_cast(mut r: BleedRuntime, mut poller: std.sys.Poller, handle:
     assert crop_rgba(cast, 400, 300, area) == .Some(move cropped)
     assert (try cast_draws(r, bwl.ScreencopyRequest { output: 2, ..request })).is_err()
     r.pointer = PointerPos { x: 200.0, y: 299.0 }
-    let base = cast_draws(r, request)?.header.rect_count
-    assert cast_draws(r, bwl.ScreencopyRequest { overlay_cursor: true, ..request })?.header.rect_count == base + 2
-    r.pointer.y = 300.0
-    assert cast_draws(r, bwl.ScreencopyRequest { overlay_cursor: true, ..request })?.header.rect_count == base
+    sync_cursors(mut r)?
+    let base = cast_draws(r, request)?.header.quad_count
+    assert cast_draws(r, bwl.ScreencopyRequest { overlay_cursor: true, ..request })?.header.quad_count == base + 1
+    r.pointer.y = 900.0
+    assert cast_draws(r, bwl.ScreencopyRequest { overlay_cursor: true, ..request })?.header.quad_count == base
 
     let whole = bwl.Rect { x: 0, y: 0, width: 1280, height: 800 }
     let own = bwl.ScreencopyRequest { r#region: whole, ..cast_request(robot, 2, 2, false) }
@@ -852,4 +853,27 @@ test "M16 R1 live dialogs that change behind the lock move nothing until it open
             } }
         }
     } }
+}
+
+test "World 1 session and child use the runtime basename, preserve outside paths and protect control and session type" {
+    let vars = std.sys.EnvMap.from_in(.Exact, [("XDG_RUNTIME_DIR", "/run/user/7"), ("XDG_SESSION_TYPE", "x11"), ("BLEED_SOCKET", "old")])?
+    provide { std.sys.Env.Fixed(move vars), std.sys.MemFs } {
+        let config = BleedConfig {}
+        config.environment.insert("BLEED_SOCKET", "wrong")
+        config.environment.insert("XDG_SESSION_TYPE", "wrong")
+        let ctl = "/run/user/7/control"
+        let local = desktop_env("/run/user/7/bleed-0", "", ctl)
+        let (names, env) = session_env_exports(config, "/run/user/7/bleed-0", "", ctl)
+        assert env == local && env.contains("WAYLAND_DISPLAY=bleed-0")
+        assert names.contains("BLEED_SOCKET") && names.contains("XDG_SESSION_TYPE")
+        assert env.contains("BLEED_SOCKET=$ctl") && env.contains("XDG_SESSION_TYPE=wayland")
+        assert env.count({ line => line.starts_with("BLEED_SOCKET=") || line.starts_with("XDG_SESSION_TYPE=") }) == 2
+        for path in ["/other/bleed-0", "/run/user/7/nested/bleed-0"] { assert desktop_env(path, "", ctl).contains("WAYLAND_DISPLAY=$path") }
+        std.sys.Fs.make_dir_all("/run/user/7")?
+        std.sys.write_text("/run/user/7/outer", "")?
+        assert !session_available("X=1\nWAYLAND_DISPLAY=outer\n", env)
+        assert !session_available("WAYLAND_DISPLAY=/run/user/7/outer", env)
+        assert session_available("WAYLAND_DISPLAY=/run/user/7/bleed-0", env)
+        assert session_available("WAYLAND_DISPLAY=gone", env)
+    }
 }

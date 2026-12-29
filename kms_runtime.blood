@@ -17,6 +17,14 @@ priv struct KmsSlotTarget {
     priv device_gen: u64 = 0
 }
 
+@derive(Copy)
+priv struct CursorSlot {
+    priv fb: u32 = 0
+    priv version: u64 = 0
+    priv generation: u64 = 0
+    priv fence: i32 = -1
+}
+
 priv struct KmsHead {
     priv id: OutputId
     priv connector: ConnectorState
@@ -35,12 +43,16 @@ priv struct KmsHead {
     priv cursor_disabled: bool = false
     priv async_capable: bool = false
     priv hardware_cursor: bool = false
-    priv cursor: Option<CursorCommit> = .None
+    priv cursor_slots: [CursorSlot; 2] = [CursorSlot {}, CursorSlot {}]
+    priv cursor_front: u32 = 0
+    priv cursor_caps: Option<(u32, u32)> = .None
     priv targets: [KmsSlotTarget; 2] = [KmsSlotTarget {}, KmsSlotTarget {}]
     priv front: u32 = 0
     priv retiring: u32 = 0
     priv slot: u64 = 0
     priv fence: i32 = -1
+    priv event_driven: bool = false
+    /// Local release cookie, independent of the kernel vblank sequence.
     priv seq: u64 = 0
     priv direct: Option<WinId> = .None
     priv retiring_direct: Option<WinId> = .None
@@ -48,6 +60,9 @@ priv struct KmsHead {
 }
 
 priv struct KmsRuntime {
+    priv drm_events: bool = false
+    priv flips: Vec<HwPageFlipC> = []
+    priv last_error: str = ""
     priv seat: SessionState = SessionState { poll_descriptor: -1 }
     priv input: InputState = InputState { poll_descriptor: -1 }
     priv card: Option<SeatDevice> = .None
@@ -148,7 +163,7 @@ priv layer KmsIo.Live(input: InputHandle, raw: u64, timeout: u32, formats: Vec<b
     fn arm(fd: i32, restarting: bool) fails { SessionError, InputError } {
         if restarting && BleedHw.watchdog_start(timeout, -1) != 0 { fail .OpenFailed }
         BleedHw.watchdog_set_drm_fd(fd)
-        if restarting { input.resume()? }
+        input.resume()?
     }
     fn pause(fd: i32) {
         input.suspend()
@@ -217,7 +232,11 @@ priv fn kms_dispose(fd: i32, h: KmsHead) needs { KmsIo } {
             retired.push(fb)
         }
     }
-    if h.cursor is .Some(cursor) { KmsIo.retire(fd, cursor.fb_id) }
+    for i in 0..2u64 {
+        let slot = h.cursor_slots[i]
+        if slot.fb != 0 { KmsIo.retire(fd, slot.fb) }
+        if slot.fence >= 0 { KmsIo.close(slot.fence) }
+    }
 }
 
 priv fn kms_hotplug(mut layout: LayoutState, mut floats: FloatingLayerState, now_ms: u64) -> bool {
@@ -280,7 +299,7 @@ priv fn kms_probe(mut k: KmsRuntime, mut layout: LayoutState, mut floats: Floati
             kms_dispose(card.fd, h)
             let _ = k.heads.try_remove(i)
         }
-        k.heads.push(KmsHead { id, connector: c.clone(), mode, async_capable: KmsIo.async_capable(card.fd),
+        k.heads.push(KmsHead { id, event_driven: k.drm_events, connector: c.clone(), mode, async_capable: KmsIo.async_capable(card.fd),
             clock: CrtcFrameClock { crtc_id: c.crtc_id, refresh_mhz: mode.refresh_mhz } })
         changed = true
     }
@@ -309,10 +328,9 @@ priv fn kms_pause(mut k: KmsRuntime) needs { Session, KmsIo } fails { SessionErr
 }
 
 /// Exactly one dispatch, so disable is never acknowledged before pause finishes.
-priv fn kms_dispatch(mut k: KmsRuntime, node: DrmNode, mut layout: LayoutState, mut floats: FloatingLayerState,
-    configs: Vec<OutputConfig>, mut renderer: RendererState, now_ms: u64) -> bool
+priv fn kms_session_event(ev: SessionEvent, mut k: KmsRuntime, node: DrmNode, mut layout: LayoutState, mut floats: FloatingLayerState,
+    configs: Vec<OutputConfig>, mut renderer: RendererState, now_ms: u64)
     needs { Session, Display, KmsIo, Renderer } fails { SessionError, InputError, LayoutError, DisplayError, RendererError } {
-    let .Some(ev) = Session.dispatch(mut k.seat)? else { return false }
     match ev {
         .Disable => kms_pause(mut k)?,
         .Enable => {
@@ -330,7 +348,6 @@ priv fn kms_dispatch(mut k: KmsRuntime, node: DrmNode, mut layout: LayoutState, 
         }
         .DeviceAdded { .. } | .DeviceRemoved { .. } => k.next_probe_ms = 0,
     }
-    true
 }
 
 priv fn kms_next_input(mut k: KmsRuntime, config: DeviceInputConfig, focus: Option<WinId>, now_ms: u64) -> Option<InputEvent>
@@ -342,8 +359,8 @@ priv fn kms_next_input(mut k: KmsRuntime, config: DeviceInputConfig, focus: Opti
             .DeviceAdded { device, kind } => {
                 if kind == .Keyboard { let _ = k.non_keyboards.remove(device) } else { let _ = k.non_keyboards.insert(device) }
                 let options = config.clone()
-                if kind != .Touchpad { options.tap_to_click = .None; options.tap_button_map = .None; options.dwt = .None }
-                if kind is .Keyboard | .Touch { options.accel = .None; options.natural_scroll = .None }
+                if kind != .Touchpad { options.natural_scroll = .None; options.tap_to_click = .None; options.tap_button_map = .None; options.dwt = .None }
+                if kind is .Keyboard | .Touch { options.accel = .None }
                 Input.apply_device_config(mut k.input, device, options) ?? ()
             }
             .DeviceRemoved { device } => {
@@ -383,6 +400,8 @@ priv struct KmsScene {
     priv buffer: u64 = 0
     priv tearing: bool = false
     priv cursor: Option<CursorCommit> = .None
+    priv sprite: Option<DrawQuad> = .None
+    priv retry_cursor: bool = false
 }
 
 priv fn kms_retire_if_uncached(h: KmsHead, fd: i32, fb: u32) needs { KmsIo } {
@@ -390,7 +409,12 @@ priv fn kms_retire_if_uncached(h: KmsHead, fd: i32, fb: u32) needs { KmsIo } {
 }
 
 priv fn kms_complete(mut h: KmsHead, fd: i32, now: u64) -> bool needs { KmsIo } {
-    if h.fence < 0 || !KmsIo.ready(h.fence) { return false }
+    if h.event_driven || h.fence < 0 || !KmsIo.ready(h.fence) { return false }
+    kms_finish(mut h, fd, now)
+    true
+}
+
+priv fn kms_finish(mut h: KmsHead, fd: i32, now: u64) needs { KmsIo } {
     KmsIo.close(h.fence)
     h.fence = -1
     kms_retire_if_uncached(h, fd, h.retiring)
@@ -398,7 +422,6 @@ priv fn kms_complete(mut h: KmsHead, fd: i32, now: u64) -> bool needs { KmsIo } 
     h.retiring_direct = .None
     let crtc = h.clock.crtc_id
     h.clock.presented(crtc, now)
-    true
 }
 
 /// Hold composition for as long as a client captures this head. Leaving direct
@@ -415,9 +438,9 @@ priv fn kms_screencast(mut h: KmsHead, active: bool) {
     h.dirty = true
 }
 
-/// The two scanout slots, the immutable cursor, and the test-only probe slot live in a separate
+/// The two scanout slots, two cursor slots, and the test-only probe slot live in a separate
 /// target range from readbacks. Advance slots only on a successful atomic commit.
-priv fn kms_slot(h: KmsHead) -> u64 { 16 + h.id.raw * 4 }
+priv fn kms_slot(h: KmsHead) -> u64 { 16 + h.id.raw * 5 }
 
 priv fn kms_head_fourcc(h: KmsHead) -> u32 {
     if h.color.bit_depth == 16 { AB4H } else if h.color.bit_depth > 8 { AB30 } else { h.connector.fourcc }
@@ -433,12 +456,8 @@ priv fn kms_frame(mut h: KmsHead, card: SeatDevice, mut renderer: RendererState,
     scene.candidate.capture = scene.candidate.capture || h.capture
     scene.candidate.screencast = scene.candidate.screencast || h.screencast
     let software = plan.software_cursor || (scene.cursor is .Some(c) && c.fb_id == 0)
-    if software && scene.cursor is .Some(c) {
-        draw_cursor(mut scene.draws, c.x, c.y)
-        if h.color.transfer == .Pq {
-            let white = plane_white(h.color)?
-            for rect in mut scene.draws.rects { if rect.z == std.u32.MAX { rect.rgba8 = white } }
-        }
+    if software && scene.sprite is .Some(quad) {
+        append_cursor(mut scene.draws, quad)
         scene.candidate.overlays = true
     }
     let fb: u32 = 0
@@ -480,6 +499,7 @@ priv fn kms_frame(mut h: KmsHead, card: SeatDevice, mut renderer: RendererState,
             let _ = Display.commit_crtc(device, commit) catch {
                 DisplayError.Busy => return .None,
                 e => {
+                    if commit.cursor.is_some() { h.cursor_disabled = true; return .None }
                     if h.fallback || (h.color.bit_depth == 8 && !h.vrr) { fail e }
                     h.rejected = true
                     return .None
@@ -490,6 +510,7 @@ priv fn kms_frame(mut h: KmsHead, card: SeatDevice, mut renderer: RendererState,
     }
     let result = Display.commit_crtc(device, commit) catch {
         DisplayError.Busy => return .None,
+        DisplayError.InvalidArgument if commit.cursor.is_some() => { h.cursor_disabled = true; return .None }
         DisplayError.AsyncFlipUnsupported => { h.async_capable = false; return .None }
         e => fail e
     }
@@ -507,16 +528,14 @@ priv fn kms_frame(mut h: KmsHead, card: SeatDevice, mut renderer: RendererState,
     h.front = fb
     h.direct = if direct { scene.window } else { .None }
     if !direct { h.slot = 1 - h.slot }
-    h.dirty = scene.tearing && h.async_capable && !commit.async_flip
+    h.dirty = scene.retry_cursor || (scene.tearing && h.async_capable && !commit.async_flip)
     h.capture = false
     h.modeset = false
     h.fallback = false
     h.hardware_cursor = commit.cursor.is_some()
-    if h.fence < 0 {
-        h.clock.presented(commit.crtc_id, now)
-        kms_retire_if_uncached(h, card.fd, h.retiring)
-        h.retiring = 0
-        h.retiring_direct = .None
+    h.cursor_front = if commit.cursor is .Some(c) { c.fb_id } else { 0 }
+    if commit.mode.is_some() || (!h.event_driven && h.fence < 0) {
+        kms_finish(mut h, card.fd, now)
     }
     .Some(commit)
 }
@@ -569,6 +588,22 @@ priv fn kms_monitors(mut k: KmsRuntime, mut r: BleedRuntime) needs { Display } {
     }
 }
 
+/// Absolute devices span the bounding box, including negative origins and holes.
+priv fn absolute_pointer(layout: LayoutState, x: f64, y: f64) -> PointerPos {
+    let (left, top) = (std.i32.MAX.to_f64(), std.i32.MAX.to_f64())
+    let (right, bottom) = (std.i32.MIN.to_f64(), std.i32.MIN.to_f64())
+    let edge: i32 = 0
+    for o in layout.outputs {
+        if !o.connected { continue }
+        let b = next_space(o, mut edge).bounds
+        left = std.num.min(left, b.x.to_f64())
+        top = std.num.min(top, b.y.to_f64())
+        right = std.num.max(right, b.x.to_f64() + b.w.to_f64())
+        bottom = std.num.max(bottom, b.y.to_f64() + b.h.to_f64())
+    }
+    PointerPos { x: left + x * (right - left), y: top + y * (bottom - top) }
+}
+
 /// New monitors stand where the configuration puts them. The first ones of the session also decide where the focus and
 /// the pointer start.
 priv fn kms_welcome(k: KmsRuntime, mut r: BleedRuntime) {
@@ -578,9 +613,8 @@ priv fn kms_welcome(k: KmsRuntime, mut r: BleedRuntime) {
     r.outputs_ready = true
     let .Some(id) = startup_output(r.layout, r.config.outputs, connectors) else { return }
     r.layout.focus_output(id) ?? ()
-    for o in r.layout.outputs {
-        if o.id == id { r.pointer = PointerPos { x: output_origin(r.layout, id).to_f64() + o.width.to_f64() / 2.0, y: o.height.to_f64() / 2.0 } }
-    }
+    let b = output_space(r.layout, id).bounds
+    r.pointer = PointerPos { x: b.x.to_f64() + b.w.to_f64() / 2.0, y: b.y.to_f64() + b.h.to_f64() / 2.0 }
     r.pointer_last = r.pointer
 }
 
@@ -644,12 +678,12 @@ priv fn kms_heads(k: KmsRuntime, layout: LayoutState) -> Vec<HeadKey> {
     let x: i32 = 0
     let keys: Vec<HeadKey> = []
     for o in layout.outputs {
+        let b = next_space(o, mut x).bounds
         if k.heads.find_index({ h => h.id == o.id }) is .Some(i) {
             let h: view KmsHead = k.heads[i]
             keys.push(HeadKey { id: o.id, enabled: o.connected, powered: !h.sleeping, mode: (h.mode.width, h.mode.height, h.mode.refresh_mhz),
-                scale_x120: o.scale_x120, x: if o.connected { x } else { 0 }, vrr: h.vrr })
+                scale_x120: o.scale_x120, x: b.x, y: b.y, vrr: h.vrr })
         }
-        if o.connected { x = x.saturating_add(logical_px(o.width, o.scale_x120)) }
     }
     keys
 }
@@ -694,7 +728,7 @@ priv fn kms_try(h: KmsHead, card: SeatDevice) needs { KmsIo, Display } fails { D
     let device = DrmDevice.from_raw(card.fd.to_u64())
     defer DrmDevice.close_noop(move device)
     // Use the dedicated test-only probe slot so live cached scanout targets stay untouched.
-    let fb = kms_color_target(h, card.fd, kms_slot(h) + 3)?
+    let fb = kms_color_target(h, card.fd, kms_slot(h) + 4)?
     defer KmsIo.retire(card.fd, fb)
     let commit = ScanoutCommit { crtc_id: h.clock.crtc_id, mode: .Some(h.mode), fb_id: fb, in_fence_fd: -1, test_only: true }
     kms_properties(h, mut commit)
@@ -895,14 +929,10 @@ priv fn kms_input_batch(mut k: KmsRuntime, mut r: BleedRuntime)
                 hud_buttons_lost(mut r)
             }
             .PointerMotion { .. } | .PointerMotionAbsolute { .. } => {
-                let width = 0.0f64
-                let height = 0.0f64
-                for o in r.layout.outputs { if o.connected { width += o.width.to_f64(); height = std.num.max(height, o.height.to_f64()) } }
-                if width < 1.0 { continue }
+                if !(r.layout.outputs.any { o => o.connected }) { continue }
                 if event is .PointerMotion { dx, dy, .. } { r.pointer.x += dx; r.pointer.y += dy }
-                if event is .PointerMotionAbsolute { x, y, .. } { r.pointer = PointerPos { x: x * width, y: y * height } }
-                r.pointer.x = std.num.clamp(r.pointer.x, 0.0, width - 1.0)
-                r.pointer.y = std.num.clamp(r.pointer.y, 0.0, height - 1.0)
+                if event is .PointerMotionAbsolute { x, y, .. } { r.pointer = absolute_pointer(r.layout, x, y) }
+                r.pointer = clamp_pointer(r.layout, r.pointer)
                 let sx = bwl.Fixed.from_f64(r.pointer.x)
                 let sy = bwl.Fixed.from_f64(r.pointer.y)
                 human_pointer(mut r, .PointerMotion { time_ms: time, sx, sy }) ?? ()
@@ -951,6 +981,7 @@ priv fn kms_input_batch(mut k: KmsRuntime, mut r: BleedRuntime)
 priv fn kms_publish(mut r: BleedRuntime, heads: Vec<KmsHead>) needs { bwl.SocketIo } fails { bwl.CompositorError, LayoutError } {
     apply_layout_config(mut r.layout, r.config.layout)?
     r.layout.adopt_workspaces(r.config.workspaces)
+    r.pointer = clamp_pointer(r.layout, r.pointer)
     let old = r.c.world_outputs(HUMAN)
     for desc in old {
         if desc.capture_only { continue }
@@ -976,7 +1007,7 @@ priv fn kms_adopt(mut r: BleedRuntime, heads: Vec<KmsHead>) needs { bwl.SocketIo
     let keep: Vec<OutputId> = []
     for o in desktop_outputs(r.layout) {
         if !heads.any({ h => h.id.raw == o.id.to_u64() && !h.sleeping }) { continue }
-        if previous.any({ p => p.id == o.id && p.name == o.name && p.width == o.width && p.height == o.height && p.logical_x == o.logical_x && p.scale_x120 == o.scale_x120 }) {
+        if previous.any({ p => p.id == o.id && p.name == o.name && p.width == o.width && p.height == o.height && p.logical_x == o.logical_x && p.logical_y == o.logical_y && p.scale_x120 == o.scale_x120 }) {
             keep.push(OutputId { raw: o.id.to_u64() })
         }
     }
@@ -992,40 +1023,64 @@ priv fn kms_adopt(mut r: BleedRuntime, heads: Vec<KmsHead>) needs { bwl.SocketIo
 }
 
 priv fn needs_cursor(h: KmsHead) -> bool {
-    !h.cursor_disabled && h.cursor.is_none() && h.connector.cursor_plane_id != 0
+    !h.cursor_disabled && h.connector.cursor_plane_id != 0 && h.color.bit_depth == 8 && h.color.transfer != .Pq
 }
-priv fn kms_cursor(mut h: KmsHead, raw: u64, fd: i32, mut renderer: RendererState)
+
+/// The slot with the requested pixels may already be on screen (motion only).
+/// Otherwise only reuse a back slot after both pageflip and upload completion.
+priv fn cursor_slot(h: KmsHead, version: u64, generation: u64) -> u64 {
+    for i in 0..2u64 {
+        let slot = h.cursor_slots[i]
+        if slot.fb != 0 && slot.version == version && slot.generation == generation { return i }
+    }
+    if h.cursor_front != 0 && h.cursor_slots[0].fb == h.cursor_front { 1 } else { 0 }
+}
+
+priv fn kms_cursor(mut h: KmsHead, raw: u64, fd: i32, mut renderer: RendererState, quad: DrawQuad, version: u64) -> Option<CursorCommit>
     needs { BleedHw, BleedVk, Renderer } fails { DisplayError, RendererError } {
-    if !needs_cursor(h) { return }
-    let w: u32 = 0
-    let height: u32 = 0
-    drm_status(BleedHw.drm_cursor_caps(fd, mut w, mut height))?
-    let id = kms_slot(h) + 2
-    let gbm: Option<(u32, u64, u32)> = try kms_gbm_target(raw, fd, id, w, height, bwl.DRM_FORMAT_ARGB8888, [DRM_FORMAT_MOD_LINEAR], true)
-    let fb = if gbm is .Some((gbm_fb, _, _)) { gbm_fb } else { kms_target(raw, fd, id, w, height, bwl.DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_LINEAR)? }
-    errdefer { let _ = BleedHw.drm_rm_fb(fd, fb) }
-    let draws = OutputDrawList { header: OutputDrawHeader { output_id: id, width: w, height, rect_count: 0, quad_count: 0, glyph_count: 0 } }
-    draw_plane_cursor(mut draws, h.color)?
-    let sub = Renderer.submit_output(mut renderer, draws)?
-    defer BleedVk.close_fd(sub.sync_fd)
-    if sub.sync_fd >= 0 && !BleedVk.poll(sub.sync_fd, 1000) { fail .SubmitFailed }
-    h.cursor = .Some(CursorCommit { fb_id: fb, x: 0, y: 0, width: w, height })
+    if h.cursor_caps.is_none() {
+        let w: u32 = 0
+        let height: u32 = 0
+        drm_status(BleedHw.drm_cursor_caps(fd, mut w, mut height))?
+        h.cursor_caps = .Some((w, height))
+    }
+    let .Some((w, height)) = h.cursor_caps else { return .None }
+    if quad.width > w || quad.height > height { return .None }
+    let generation = Renderer.counters(renderer).device_gen
+    let i = cursor_slot(h, version, generation)
+    let id = kms_slot(h) + 2 + i
+    let slot = h.cursor_slots[i]
+    if slot.fence >= 0 {
+        if !BleedVk.poll(slot.fence, 0) { return .None }
+        BleedVk.close_fd(slot.fence)
+        h.cursor_slots[i].fence = -1
+    }
+    if slot.version != version || slot.generation != generation || slot.fb == 0 {
+        if slot.fb != 0 && slot.fb == h.cursor_front { return .None }
+        if slot.fb == 0 || slot.generation != generation {
+            let gbm: Option<(u32, u64, u32)> = try kms_gbm_target(raw, fd, id, w, height, bwl.DRM_FORMAT_ARGB8888, [DRM_FORMAT_MOD_LINEAR], true)
+            let fb = if gbm is .Some((gbm_fb, _, _)) { gbm_fb } else { kms_target(raw, fd, id, w, height, bwl.DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_LINEAR)? }
+            if slot.fb != 0 { let _ = BleedHw.drm_rm_fb(fd, slot.fb) }
+            h.cursor_slots[i] = CursorSlot { fb, generation }
+        }
+        let draws = OutputDrawList { header: OutputDrawHeader { output_id: id, width: w, height, rect_count: 0, quad_count: 0, glyph_count: 0 } }
+        append_cursor(mut draws, DrawQuad { x: 0, y: 0, ..quad })
+        let sub = Renderer.submit_output(mut renderer, draws)?
+        h.cursor_slots[i].version = version
+        if sub.sync_fd >= 0 && !BleedVk.poll(sub.sync_fd, 0) { h.cursor_slots[i].fence = sub.sync_fd; return .None }
+        if sub.sync_fd >= 0 { BleedVk.close_fd(sub.sync_fd) }
+    }
+    .Some(CursorCommit { fb_id: h.cursor_slots[i].fb, x: quad.x, y: quad.y, width: w, height })
 }
 
 priv fn kms_build(mut r: BleedRuntime, h: KmsHead) -> KmsScene needs { Renderer,BleedVk } fails { LayoutError,RendererError } {
     let built = frame_scene(mut r, h.id)?
     crop_laggards(mut r, mut built)?
     spectacle_frame(mut r,mut built,h.id)
-    let origin = output_origin(r.layout, h.id)
-    let edge = origin.saturating_add(h.mode.width.to_i32())
     let graph = desktop_graph(mut r,built,.None)?
     let frame = KmsScene { graph, draws: built.draws }
-    if !r.cursor_hidden && r.pointer.x >= origin.to_f64() && r.pointer.x < edge.to_f64() {
-        let cursor = h.cursor ?? CursorCommit { fb_id: 0, x: 0, y: 0, width: 12, height: 12 }
-        cursor.x = (r.pointer.x - origin.to_f64()).to_i32()
-        cursor.y = std.num.clamp(r.pointer.y, 0.0, h.mode.height.to_f64() - 1.0).to_i32()
-        frame.cursor = .Some(cursor)
-    }
+    frame.sprite = output_cursor(r, h.id, frame.draws.header)
+    if frame.sprite is .Some(q) { frame.cursor = .Some(CursorCommit { fb_id: 0, x: q.x, y: q.y, width: q.width, height: q.height }) }
     for q in frame.draws.quads {
         for w in r.windows {
             if w.buffer != q.buffer_id { continue }
@@ -1073,7 +1128,7 @@ priv fn kms_releases(mut pending: Vec<KmsRelease>, heads: Vec<KmsHead>, mut r: B
     defer BleedVk.close_fd(fence)
     let old = std.mem.replace(mut pending, Vec.new_linear<KmsRelease>())
     for rel in move old {
-        if rel.after is .Some((output, seq)) && (heads.any { h => h.id == output && (h.seq == seq || (h.seq == seq + 1 && h.fence >= 0)) }) {
+        if rel.after is .Some((output, seq)) && (heads.any { h => h.id == output && (h.seq == seq || (h.seq == seq + 1 && h.clock.pending)) }) {
             pending.push_linear(move rel)
             continue
         }
@@ -1084,11 +1139,36 @@ priv fn kms_releases(mut pending: Vec<KmsRelease>, heads: Vec<KmsHead>, mut r: B
     }
 }
 
-priv fn kms_present(mut h: KmsHead, mut r: BleedRuntime) needs { bwl.SocketIo } {
+priv fn kms_flip(mut h: KmsHead, fd: i32, event: HwPageFlipC) -> bool needs { KmsIo } {
+    if !h.event_driven || !h.clock.pending || h.clock.crtc_id != event.crtc_id { return false }
+    kms_finish(mut h, fd, event.tv_sec.to_u64() * 1_000_000_000 + event.tv_nsec.to_u64())
+    true
+}
+
+priv fn kms_drain(mut k: KmsRuntime, mut r: BleedRuntime) needs { KmsIo, BleedHw, bwl.SocketIo } fails { DisplayError } {
+    let .Some(card) = k.card else { return }
+    if !k.drm_events { return }
+    if k.flips.is_empty() { k.flips = Vec.filled<HwPageFlipC>(256, HwPageFlipC {}) }
+    let count: u32 = 0
+    drm_status(BleedHw.drm_handle_events(card.fd, mut k.flips, mut count))?
+    for i in 0..count.to_u64() {
+        let event = k.flips[i]
+        for h in mut k.heads {
+            if kms_flip(mut h, card.fd, event) { kms_present(mut h, mut r, .Some(event)); break }
+        }
+    }
+}
+
+priv fn kms_present(mut h: KmsHead, mut r: BleedRuntime, flip: Option<HwPageFlipC> = .None) needs { bwl.SocketIo } {
     let refresh = (1_000_000_000_000u64 / h.mode.refresh_mhz.to_u64()).to_u32()
     for (surface, commit) in h.presentations {
-        r.c.present_commit(surface, commit, .Presented { tv_sec: r.now / 1_000_000_000,
-            tv_nsec: (r.now % 1_000_000_000).to_u32(), refresh_ns: refresh, seq: h.seq, flags: 0 })
+        if flip is .Some(ev) {
+            r.c.present_commit(surface, commit, .Presented { tv_sec: ev.tv_sec.to_u64(), tv_nsec: ev.tv_nsec,
+                refresh_ns: refresh, seq: ev.seq.to_u64(), flags: 6 })
+        } else {
+            r.c.present_commit(surface, commit, .Presented { tv_sec: r.now / 1_000_000_000,
+                tv_nsec: (r.now % 1_000_000_000).to_u32(), refresh_ns: refresh, seq: h.seq, flags: 0 })
+        }
     }
     h.presentations.clear()
     frame_rendered(mut r, h.id, h.seq)
@@ -1108,20 +1188,21 @@ priv fn kms_human_visibility(mut r: BleedRuntime, output: OutputId, awake: bool)
 
 priv service KmsColorIo {
     fn set_gamma_lut(fd: i32, crtc: u32, entries: [GammaLutEntry]) fails { DisplayError }
-    fn cursor(mut h: KmsHead, raw: u64, fd: i32, mut renderer: RendererState) fails { DisplayError, RendererError }
+    fn cursor(mut h: KmsHead, raw: u64, fd: i32, mut renderer: RendererState, quad: DrawQuad, version: u64) -> Option<CursorCommit> fails { DisplayError, RendererError }
 }
 
 priv layer KmsColorIo.Live: KmsColorIo needs { BleedHw, BleedVk, Renderer } {
     fn set_gamma_lut(fd: i32, crtc: u32, entries: [GammaLutEntry]) fails { DisplayError } {
         drm_status(BleedHw.drm_set_gamma_lut(fd, crtc, entries))?
     }
-    fn cursor(mut h: KmsHead, raw: u64, fd: i32, mut renderer: RendererState) fails { DisplayError, RendererError } {
-        kms_cursor(mut h, raw, fd, mut renderer)?
+    fn cursor(mut h: KmsHead, raw: u64, fd: i32, mut renderer: RendererState, quad: DrawQuad, version: u64) -> Option<CursorCommit> fails { DisplayError, RendererError } {
+        kms_cursor(mut h, raw, fd, mut renderer, quad, version)?
     }
 }
 
 priv fn kms_redraw(mut k: KmsRuntime, mut r: BleedRuntime, raw: u64)
     needs { Renderer, Display, KmsIo, BleedVk, BleedHw, bwl.SocketIo } fails { RendererError, DisplayError, LayoutError } {
+    kms_drain(mut k, mut r)?
     provide { KmsColorIo.Live } { kms_redraw_heads(mut k, mut r, raw)? }
 }
 
@@ -1149,13 +1230,7 @@ priv fn kms_redraw_heads(mut k: KmsRuntime, mut r: BleedRuntime, raw: u64)
         kms_screencast(mut h, cast_active(r.casts, h.id.raw, r.now))
         h.dirty = h.dirty || damage
         if h.sleeping || !h.dirty || !h.clock.due(r.now) { continue }
-        kms_configure_color(mut h, r, card.fd)
-        if h.modeset && needs_cursor(h) {
-            KmsColorIo.cursor(mut h, raw, card.fd, mut r.renderer) catch {
-                RendererError.UnsupportedModifier | RendererError.InvalidDescriptor | DisplayError.InvalidArgument => h.cursor_disabled = true,
-                e => fail e,
-            }
-        }
+        kms_configure_color(mut h, r)
         let gamma = kms_gamma(h, r)
         if gamma != h.gamma_kelvin && h.connector.color_caps.gamma_lut_size > 0 {
             let entries = kms_lut(h.connector.color_caps, gamma)
@@ -1163,6 +1238,15 @@ priv fn kms_redraw_heads(mut k: KmsRuntime, mut r: BleedRuntime, raw: u64)
             h.gamma_kelvin = gamma
         }
         let scene = kms_build(mut r, h)?
+        if needs_cursor(h) && !scene.tearing && scene.sprite is .Some(q) && r.cursors.find({ t => t.output == h.id }) is .Some(t) {
+            let ready = KmsColorIo.cursor(mut h, raw, card.fd, mut r.renderer, q, t.version) catch {
+                RendererError.DeviceLost => fail RendererError.DeviceLost,
+                RendererError.UnsupportedModifier | RendererError.InvalidDescriptor | RendererError.SubmitFailed | RendererError.OutOfMemory | DisplayError.InvalidArgument | DisplayError.ModesetFailed => { h.cursor_disabled = true; .None }
+                e => fail e
+            }
+            if ready.is_some() { scene.cursor = ready }
+            else if !h.cursor_disabled && h.cursor_caps is .Some((w, height)) && q.width <= w && q.height <= height { scene.retry_cursor = true }
+        }
         kms_human_visibility(mut r, h.id, true)
         let shown: Vec<(bwl.SurfaceId, u64)> = []
         for w in r.windows {
@@ -1184,7 +1268,7 @@ priv fn kms_redraw_heads(mut k: KmsRuntime, mut r: BleedRuntime, raw: u64)
             }
             h.presentations = move shown
             cast_touch(mut r.casts, h.id.raw)
-            if h.fence < 0 { kms_present(mut h, mut r) }
+            if !h.clock.pending { kms_present(mut h, mut r) }
         }
     }
     if !(k.heads.any { h => !h.sleeping && (h.dirty || h.clock.pending) }) { confirm_blank(mut r) }
@@ -1194,11 +1278,55 @@ priv fn kms_redraw_heads(mut k: KmsRuntime, mut r: BleedRuntime, raw: u64)
     r.dirty = r.dirty || animating(r)
 }
 
+priv fn kms_unwatch(k: KmsRuntime, mut poller: std.sys.Poller) needs { std.sys.Poll } {
+    if k.drm_events && k.card is .Some(card) { std.sys.Poll.deregister(mut poller, card.fd) ?? () }
+}
+
+priv fn kms_wait(k: KmsRuntime, r: BleedRuntime) -> u64 {
+    if k.paused { return 100_000_000 }
+    let deadline = std.num.min(cursor_deadline(r), edge_deadline(r))
+    deadline = std.num.min(deadline, r.hud_state.deadline_ns(r.now) ?? std.u64.MAX)
+    let next_ms = if k.repeat.key.is_some() { std.num.min(k.next_probe_ms, k.repeat.next_ms) } else { k.next_probe_ms }
+    deadline = std.num.min(deadline, next_ms.checked_mul(1_000_000) ?? std.u64.MAX)
+    for h in k.heads {
+        if h.sleeping || h.clock.pending || !(h.dirty || r.dirty) { continue }
+        deadline = std.num.min(deadline, h.clock.next_ns)
+    }
+    std.num.min(100_000_000, deadline.saturating_sub(r.now))
+}
+
+priv fn kms_failure(mut k: KmsRuntime, message: str) needs { BleedHw } {
+    if k.last_error == message { return }
+    BleedHw.kms_log("present: $message")
+    k.last_error = message.clone()
+}
+
+priv fn kms_draw_checked(mut k: KmsRuntime, mut r: BleedRuntime, raw: u64)
+    needs { Renderer, Display, KmsIo, BleedVk, BleedHw, bwl.SocketIo } fails { RendererError, DisplayError, LayoutError } {
+    kms_redraw(mut k, mut r, raw) catch {
+        RendererError.DeviceLost => { kms_failure(mut k, "RendererError.DeviceLost"); fail RendererError.DeviceLost }
+        RendererError.OutOfMemory => { kms_failure(mut k, "RendererError.OutOfMemory"); fail RendererError.OutOfMemory }
+        RendererError.UnsupportedModifier => { kms_failure(mut k, "RendererError.UnsupportedModifier"); fail RendererError.UnsupportedModifier }
+        RendererError.InvalidDescriptor => { kms_failure(mut k, "RendererError.InvalidDescriptor"); fail RendererError.InvalidDescriptor }
+        RendererError.SubmitFailed => { kms_failure(mut k, "RendererError.SubmitFailed"); fail RendererError.SubmitFailed }
+        RendererError.ReadbackFailed => { kms_failure(mut k, "RendererError.ReadbackFailed"); fail RendererError.ReadbackFailed }
+        DisplayError.PermissionDenied => { kms_failure(mut k, "DisplayError.PermissionDenied"); fail DisplayError.PermissionDenied }
+        DisplayError.Busy => { kms_failure(mut k, "DisplayError.Busy"); fail DisplayError.Busy }
+        DisplayError.ModesetFailed => { kms_failure(mut k, "DisplayError.ModesetFailed"); fail DisplayError.ModesetFailed }
+        DisplayError.AsyncFlipUnsupported => { kms_failure(mut k, "DisplayError.AsyncFlipUnsupported"); fail DisplayError.AsyncFlipUnsupported }
+        DisplayError.DeviceLost => { kms_failure(mut k, "DisplayError.DeviceLost"); fail DisplayError.DeviceLost }
+        DisplayError.InvalidArgument => { kms_failure(mut k, "DisplayError.InvalidArgument"); fail DisplayError.InvalidArgument }
+        e => fail e,
+    }
+    k.last_error = ""
+}
+
 priv layer SeatDriver(node: DrmNode): DisplayDriver needs { Display, Session, Input, Renderer, KmsIo, BleedHw, BleedVk,
     bwl.SocketIo, bwl.ScmSys, std.sys.Poll, std.sys.Process, std.sys.Env, std.sys.Fs } {
     fn open(mut k: KmsRuntime, mut r: BleedRuntime, mut poller: std.sys.Poller) fails { InputError, SessionError, std.sys.IoError } {
         kms_keymap(mut k, mut r)
         r.kms_mode = true
+        r.trace_keys = std.sys.Env.var("BLEED_TRACE_KEYS") == .Some("1")
         r.layout = LayoutState.new()
         let seat_fd = Session.poll_fd(k.seat)?
         let input_fd = Input.poll_fd(k.input)
@@ -1207,11 +1335,17 @@ priv layer SeatDriver(node: DrmNode): DisplayDriver needs { Display, Session, In
         std.sys.Poll.register(mut poller, input_fd, std.sys.Token { raw: 0x7400000000000002 }, std.sys.Interest.of(.Readable))?
         r.agent_base = GPU_BASE
     }
-    fn prepare(mut k: KmsRuntime, mut r: BleedRuntime) -> u64 fails { SessionError, InputError, DisplayError, RendererError, LayoutError, bwl.CompositorError } {
+    fn prepare_polled(mut k: KmsRuntime, mut r: BleedRuntime, mut poller: std.sys.Poller) -> u64 fails { SessionError, InputError, DisplayError, RendererError, LayoutError, bwl.CompositorError, std.sys.IoError } {
         BleedHw.watchdog_kick()
         let now = r.now / 1_000_000
         let changed = false
-        while kms_dispatch(mut k, node, mut r.layout, mut r.floats, r.config.outputs, mut r.renderer, now)? {
+        while Session.dispatch(mut k.seat)? is .Some(ev) {
+            if ev is .Disable { kms_unwatch(k, mut poller) }
+            let opening = ev is .Enable && k.card.is_none()
+            kms_session_event(ev, mut k, node, mut r.layout, mut r.floats, r.config.outputs, mut r.renderer, now)?
+            if opening && k.drm_events && k.card is .Some(card) {
+                std.sys.Poll.register(mut poller, card.fd, std.sys.Token { raw: 0x7400000000000003 }, std.sys.Interest.of(.Readable))?
+            }
             changed = true
             if k.paused {
                 kms_cancel_gesture(mut k, mut r)
@@ -1243,8 +1377,7 @@ priv layer SeatDriver(node: DrmNode): DisplayDriver needs { Display, Session, In
             r.pending_vt = .None
             if (try Session.switch_vt(mut k.seat, vt)).is_err() { r.config_error = .Some(config_banner("Cannot switch to VT $vt")); r.dirty = true }
         }
-        let wait_ns: u64 = if k.paused { 16_000_000 } else if r.dirty { 0 } else { 1_000_000 }
-        std.num.min(wait_ns, std.num.min(cursor_deadline(r), edge_deadline(r)).saturating_sub(r.now))
+        kms_wait(k, r)
     }
     fn reload(mut k: KmsRuntime, mut r: BleedRuntime) fails { LayoutError, bwl.CompositorError } {
         k.next_probe_ms = 0
@@ -1287,7 +1420,7 @@ priv layer SeatDriver(node: DrmNode): DisplayDriver needs { Display, Session, In
         }
         r.releases.clear()
         k.repeat.focus_changed(r.focus)
-        kms_redraw(mut k, mut r, raw) catch {
+        kms_draw_checked(mut k, mut r, raw) catch {
             RendererError.DeviceLost => {
                 release_resize(mut r)
                 k.lost = true
@@ -1295,7 +1428,7 @@ priv layer SeatDriver(node: DrmNode): DisplayDriver needs { Display, Session, In
                 k.lost = false
                 for h in mut k.heads { h.dirty = true; h.modeset = true }
             }
-            RendererError.SubmitFailed if r.shader_gen.is_some() => { shader_failed(mut r); kms_redraw(mut k,mut r,raw)? }
+            RendererError.SubmitFailed if r.shader_gen.is_some() => { shader_failed(mut r); kms_draw_checked(mut k,mut r,raw)? }
             // It passed the test and failed all the same.
             DisplayError.ModesetFailed | DisplayError.InvalidArgument | DisplayError.PermissionDenied | RendererError.UnsupportedModifier |
                 RendererError.InvalidDescriptor | RendererError.OutOfMemory if k.undo.is_some() => kms_settle(mut k, mut r, node.identity, false),
@@ -1336,7 +1469,7 @@ priv fn run_kms(cfg: KmsConfig)
         Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle) } {
         let mods = bwl.DmabufBackend.supported_formats()
         provide { LiveDesktop, KmsIo.Live(input, handle.raw(), cfg.watchdog_ms, mods) } {
-            provide { SeatDriver(node), SessionActivation } { drive_desktop(cfg.desktop, handle, signals, std.sync.Atomic.new(false))? }
+            provide { SeatDriver(node), SessionActivation } { drive_desktop(cfg.desktop, handle, signals, std.sync.Atomic.new(false), true)? }
         }
     }
 }
@@ -1396,7 +1529,7 @@ priv fn kms_lut(caps: ConnectorColorCaps, kelvin: u32) -> Vec<GammaLutEntry> {
     night_lut(kelvin, caps.gamma_lut_size)
 }
 
-priv fn kms_configure_color(mut h: KmsHead, r: BleedRuntime, fd: i32) needs { KmsIo } {
+priv fn kms_configure_color(mut h: KmsHead, r: BleedRuntime) {
     let .Some(desc) = r.output_colors.get_view(h.id) else { return }
     let caps = h.connector.color_caps
     let policy = output_settings(r.config.outputs, connector_identity(h.connector)).vrr
@@ -1404,10 +1537,6 @@ priv fn kms_configure_color(mut h: KmsHead, r: BleedRuntime, fd: i32) needs { Km
         o.workspaces[o.active_workspace].columns.any({ c => c.windows.any({ w => w.fullscreen }) }) })
     let vrr = caps.vrr_capable && caps.has_vrr_enabled && (policy == .On || demand) && !r.rejected_modes.contains(h.id)
     if h.color == desc && h.vrr == vrr { return }
-    if (h.color.transfer != desc.transfer || h.color.sdr_white_nits != desc.sdr_white_nits) && h.cursor is .Some(c) {
-        KmsIo.retire(fd, c.fb_id)
-        h.cursor = .None
-    }
     h.color = desc.to_owned()
     h.vrr = vrr
     h.modeset = true
@@ -1427,16 +1556,4 @@ priv fn kms_degrade(mut h: KmsHead, mut r: BleedRuntime) needs { bwl.SocketIo } 
     r.color_rejection = .Some(h.id)
     r.color_error = .Some(config_banner("$name: using SDR XR24, requested mode rejected"))
     r.dirty = true
-}
-
-priv fn draw_plane_cursor(mut draws: OutputDrawList, desc: ColorDesc) fails { RendererError } {
-    draw_cursor(mut draws, 0, 0)
-    if desc.transfer != .Pq { return }
-    let rgba = plane_white(desc)?
-    for rect in mut draws.rects { rect.rgba8 = rgba }
-}
-
-priv fn plane_white(desc: ColorDesc) -> u32 fails { RendererError } {
-    let white = encode_hdr_cursor_rgba8([255,255,255,255], desc.sdr_white_nits, desc) ?? fail .InvalidDescriptor
-    white[0].to_u32() << 24 | white[1].to_u32() << 16 | white[2].to_u32() << 8 | 255
 }

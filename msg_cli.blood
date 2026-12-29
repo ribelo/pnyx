@@ -1,0 +1,177 @@
+/// Public desktop queries, commands and push events over the control socket.
+namespace bleed
+
+priv const MSG_USAGE: str = "bleed msg [-j|--json] workspaces|windows|outputs|focused-window|focused-output|event-stream|action VERB [ARGS...]"
+
+priv fn msg_request(method: str, params: Option<str> = .None) -> jsonrpc.Request {
+    jsonrpc.Request { id: .Int { value: CONTROL_REQUEST_ID }, method: method.clone(), params: params.clone() }
+}
+
+priv fn msg_target(move action: MsgAction) -> jsonrpc.Request {
+    msg_request("msg_action", .Some(std.json.encode(MsgActionParams { action })))
+}
+
+priv fn msg_standard(move action: BleedAction) -> jsonrpc.Request {
+    msg_request("action", .Some(std.json.encode(ControlActionParams { action })))
+}
+
+/// Positional arguments follow the action catalog's required fields, then
+/// optional fields. A JSON argument object can also specify options by name.
+priv fn catalog_action(verb: str, args: Vec<str>) -> BleedAction fails { ControlError } {
+    let (bind, side) = action_alias(verb)
+    let values = args.clone()
+    if !side.is_empty() {
+        if !values.is_empty() { fail .InvalidParams { detail: "$verb takes no arguments" } }
+        values.push(side)
+    }
+    for example in move action_examples() {
+        let meta = action_spec(example)
+        if meta.bind != bind { continue }
+        let fields = meta.args_schema.properties
+        if fields.is_empty() {
+            if !values.is_empty() { fail .InvalidParams { detail: "$verb takes no arguments" } }
+            return example
+        }
+        let params = ""
+        let keys = meta.args_schema.required.clone()
+        for key in fields.keys_view() { if !keys.contains(key) { keys.push(key.clone()) } }
+        if values.len() == 1 && values[0].starts_with("{") && fields.get_view(keys[0]) is .Some(first) && first.kind != "string" {
+            params = decode_control_json<std.json.Value>(values[0])?.encode()
+        } else {
+            if values.len() < meta.args_schema.required.len() || values.len() > keys.len() {
+                fail .InvalidParams { detail: "$verb arguments: ${std.text.join(keys, " ")}" }
+            }
+            let pairs: Vec<str> = []
+            for i in 0..values.len() {
+                let .Some(field) = fields.get_view(keys[i]) else { fail .InvalidParams { detail: "unknown field" } }
+                let raw = values[i]
+                let encoded = ""
+                if field.kind == "string" {
+                    let value = raw.clone()
+                    let choices = field.values.clone()
+                    for choice in move choices {
+                        if std.text.ascii_lower_str(choice) == std.text.ascii_lower_str(raw) { value = choice.clone() }
+                    }
+                    encoded = std.json.encode(value)
+                } else {
+                    // Validate one complete JSON value before assembling the tagged action.
+                    let value = decode_control_json<std.json.Value>(raw)?
+                    encoded = value.encode()
+                }
+                pairs.push("${std.json.encode(keys[i])}:$encoded")
+            }
+            params = "{${std.text.join(pairs, ",")}}"
+        }
+        return decode_control_json<BleedAction>("{${std.json.encode(meta.name)}:$params}")?
+    }
+    fail .InvalidParams { detail: "unknown action '$verb' (see bleed actions)" }
+}
+
+priv fn parse_msg_action(verb: str, args: Vec<str>) -> jsonrpc.Request fails { ControlError } {
+    match verb {
+        "focus-window" => {
+            if args.len() != 2 || args[0] != "--id" { fail .InvalidParams { detail: "expected focus-window --id ID" } }
+            let id = std.num.parse_u64(args[1]) ?? 0
+            if id == 0 { fail .InvalidParams { detail: "expected positive window id" } }
+            return msg_target(.FocusWindow { id })
+        },
+        "focus-monitor" if args.len() == 1 => {
+            if args[0].trim().is_empty() { fail .InvalidParams { detail: "expected connector name" } }
+            if !(std.text.ascii_lower_str(args[0]) is "up" | "down" | "left" | "right") {
+                return msg_target(.FocusMonitor { connector: args[0].clone() })
+            }
+        },
+        "focus-workspace" if args.len() == 1 => {
+            let target = args[0]
+            if target.trim().is_empty() { fail .InvalidParams { detail: "expected workspace name or index" } }
+            let numeric = true
+            for c in target.chars() { if c < '0' || c > '9' { numeric = false } }
+            if !numeric { return msg_standard(.FocusWorkspaceNamed { name: target.clone() }) }
+            let index = std.num.parse_u64(target) ?? 0
+            if index == 0 { fail .InvalidParams { detail: "expected positive workspace index" } }
+            return msg_standard(.FocusWorkspace { index })
+        },
+        "power-on-monitors" if args.is_empty() => return msg_target(.PowerOnMonitors),
+        "spawn" => {
+            if args.len() < 2 || args[0] != "--" || args[1].is_empty() { fail .InvalidParams { detail: "expected spawn -- PROGRAM [ARGS...]" } }
+            return msg_standard(.Spawn { argv: args.slice(1, args.len()) })
+        },
+        _ => (),
+    }
+    msg_standard(catalog_action(verb, args)?)
+}
+
+priv fn parse_msg(args: Vec<str>) -> jsonrpc.Request fails { ControlError } {
+    let at: u64 = if args.len() > 1 && args[1] is "-j" | "--json" { 2 } else { 1 }
+    if args.len() > at + 1 && args[at] == "action" { return parse_msg_action(args[at + 1], args.slice(at + 2, args.len()))? }
+    if args.len() != at + 1 { fail .InvalidParams { detail: MSG_USAGE } }
+    match args[at] {
+        "workspaces" | "outputs" | "focused-window" | "focused-output" => msg_request(args[at]),
+        "windows" => msg_request("windows", .Some(std.json.encode(MsgView { view: "msg" }))),
+        "event-stream" => msg_request("stream"),
+        _ => fail .InvalidParams { detail: MSG_USAGE },
+    }
+}
+
+/// Accept a JSON-RPC acknowledgement or an immediate first event. Never print
+/// an envelope on the NDJSON stream. write_out goes directly to stdout.
+priv fn print_msg_event(raw: str, first: bool) needs { std.sys.Stdio } fails { ControlError, std.sys.IoError } {
+    if first && (try jsonrpc.parse_response(raw)) is .Ok(reply) {
+        if reply.error() is .Some(e) { fail control_error_from_rpc(e) }
+        if reply.id != jsonrpc.Id.int(CONTROL_REQUEST_ID) { fail .BackendFailed { detail: "wrong stream response id" } }
+        return
+    }
+    let .Ok(.Object { keys, .. }) = try std.json.decode<std.json.Value>(raw) else { fail .BackendFailed { detail: "invalid stream record" } }
+    if keys.len() != 1 { fail .BackendFailed { detail: "expected one event per stream record" } }
+    std.sys.Stdio.write_out("$raw\n")?
+}
+
+/// A recv may split UTF-8 or include the acknowledgement and several events.
+/// Buffer only the unfinished line, and never wait for the next read to print.
+priv fn stream_msg(path: str, req: jsonrpc.Request)
+    needs { std.sys.Net, std.sys.Unix, std.sys.Stdio } fails { ControlError, std.sys.IoError }
+{
+    let request = jsonrpc.encode_request(req) catch { e => fail .InvalidParams { detail: e.message } }
+    let fd = std.sys.Unix.connect(path)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, "$request\n")?
+    let first = true
+    let chunk = std.bytes.Bytes.new()
+    let line = std.bytes.Bytes.new()
+    loop {
+        chunk.clear()
+        if std.sys.Net.recv_upto(fd, mut chunk, CONTROL_READ_CHUNK)? == 0 {
+            if first || line.len() != 0 { fail .BackendFailed { detail: "incomplete stream" } }
+            return
+        }
+        let start: u64 = 0
+        while start < chunk.len() {
+            let end = std.bytes.find_byte(chunk, start, chunk.len(), '\n')
+            if line.len() + end - start > MAX_CONTROL_RESPONSE { fail .BackendFailed { detail: "stream record too large" } }
+            line.push_bytes(chunk.view_of()[start..end])
+            if end < chunk.len() {
+                let raw = line.to_str() catch { _ => fail .BackendFailed { detail: "invalid stream UTF-8" } }
+                print_msg_event(raw, first)?
+                first = false
+                line.clear()
+            }
+            start = end + 1
+        }
+    }
+}
+
+priv fn msg_cli(args: Vec<str>, path: str) -> u8 needs { std.sys.Net, std.sys.Unix, std.sys.Stdio } fails { std.sys.IoError } {
+    let req = parse_msg(args) catch { e => { std.sys.Stdio.eprintln(control_error_message(e)); return 2 } }
+    if req.method == "stream" {
+        stream_msg(path, req) catch {
+            std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("stream '$path': ${kind.message()}"); return 1 },
+            e => { std.sys.Stdio.eprintln(control_error_message(e)); return 1 },
+        }
+        return 0
+    }
+    let reply = ask_control_socket<std.json.Value>(path, req.method, req.params) catch {
+        e => { std.sys.Stdio.eprintln(control_error_message(e)); return 1 }
+    }
+    std.sys.Stdio.write_out("${reply.encode()}\n")?
+    0
+}

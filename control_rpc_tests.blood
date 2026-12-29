@@ -589,3 +589,75 @@ test "M25 null params are none, and every other request stays as it was sent" {
     }
     for line in [r#"{"id":1,"params":{"status":null}}"#,r#"{"id":null,"params":[]}"#,r#"[{"params":null}]"#,"null","{null"] { assert drop_null_params(line) == line }
 }
+
+priv fn msg_result(state: MsgStateSnapshot, query: MsgQuery) -> str fails { jsonrpc.Error } {
+    let out = std.bytes.Bytes.new()
+    encode_msg_result(jsonrpc.Id.int(7), query, state, mut out)
+    let response = jsonrpc.parse_response(out.into_str_lossy())?
+    assert response.id == jsonrpc.Id.int(7)
+    response.decode_result<std.json.Value>()?.encode()
+}
+
+test "msg query replies preserve the legacy windows method and nullable focus" {
+    let s = msg_fixture()
+    assert decode_msg_query(msg_request("windows"))?.is_none()
+    assert decode_msg_query(msg_request("windows", .Some("{}")))?.is_none()
+    assert (try decode_msg_query(msg_request("windows", .Some(r#"{"view":"other"}"#)))).is_err()
+    assert (try decode_msg_query(msg_request("stream", .Some(r#"{"since":7}"#)))).is_err()
+    assert msg_result(s, .Windows)? == std.json.encode(s.windows)
+    assert msg_result(s, .Workspaces)? == std.json.encode(s.workspaces)
+    assert msg_result(s, .FocusedWindow)? == std.json.encode(s.windows[0])
+    assert msg_result(s, .Outputs)? == std.json.encode(s.outputs)
+    assert msg_result(s, .FocusedOutput)? == std.json.encode(s.outputs.get("DP-4")?)
+    for query in [MsgQuery.FocusedWindow, .FocusedOutput, .Stream] { assert msg_result(MsgStateSnapshot {}, query)? == "null" }
+}
+
+test "msg stream bootstrap and deltas match the single-key bar protocol" {
+    let start = msg_fixture()
+    let lines = initial_msg_events(start)
+    assert lines.len() == 2
+    assert std.json.decode<MsgEvent>(lines[0])? == MsgEvent.WorkspacesChanged { workspaces: start.workspaces.clone() }
+    assert std.json.decode<MsgEvent>(lines[1])? == MsgEvent.WindowsChanged { windows: start.windows.clone() }
+    for line in lines { assert !line.contains("\n") }
+    assert diff_msg_events(start, start).is_empty()
+    let next = start.clone()
+    next.workspaces[0].is_active = false
+    next.workspaces[0].is_focused = false
+    next.workspaces[0].is_urgent = true
+    next.workspaces[1].is_active = true
+    next.workspaces[1].is_focused = true
+    next.workspaces[1].active_window_id = .Some(20)
+    next.windows[0].is_focused = false
+    next.windows[0].is_urgent = true
+    next.windows.push(MsgWindow { id: 20, workspace_id: .Some(9), is_focused: true })
+    let delta = diff_msg_events(start, next)
+    assert delta.len() == 6
+    assert delta[0] == r#"{"WorkspaceUrgencyChanged":{"id":8,"urgent":true}}"#
+    assert delta[1] == r#"{"WorkspaceActivated":{"id":9,"focused":true}}"#
+    assert delta[2] == r#"{"WorkspaceActiveWindowChanged":{"workspace_id":9,"active_window_id":20}}"#
+    assert delta[3] == r#"{"WindowUrgencyChanged":{"id":7,"urgent":true}}"#
+    assert std.json.decode<MsgEvent>(delta[4])? == MsgEvent.WindowOpenedOrChanged { window: next.windows[1].clone() }
+    assert delta[5] == r#"{"WindowFocusChanged":{"id":20}}"#
+    let end = next.clone()
+    end.workspaces[1].active_window_id = .None
+    end.windows[0].title = .Some("new")
+    let _ = end.windows.pop()?
+    let closed = diff_msg_events(next, end)
+    assert closed.len() == 4
+    assert closed[0] == r#"{"WorkspaceActiveWindowChanged":{"workspace_id":9,"active_window_id":null}}"#
+    assert std.json.decode<MsgEvent>(closed[1])? == MsgEvent.WindowOpenedOrChanged { window: end.windows[0].clone() }
+    assert closed[2] == r#"{"WindowClosed":{"id":20}}"#
+    assert closed[3] == r#"{"WindowFocusChanged":{"id":null}}"#
+}
+
+test "msg resets workspaces on structural change or loss of global focus" {
+    let start = msg_fixture()
+    let next = start.clone()
+    next.workspaces[0].is_focused = false
+    assert diff_msg_events(start, next) == [initial_msg_events(next)[0].clone()]
+    next.workspaces[0].is_focused = true
+    next.workspaces[1].name = .Some("new")
+    assert diff_msg_events(start, next) == [initial_msg_events(next)[0].clone()]
+    next.workspaces.clear()
+    assert diff_msg_events(start, next) == [r#"{"WorkspacesChanged":{"workspaces":[]}}"#]
+}

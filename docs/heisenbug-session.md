@@ -18,7 +18,7 @@ nix build --accept-flake-config ~/projects/ribelo/bleed#bleed -o /tmp/bleed-pkg
 /tmp/bleed-pkg/bin/bleed --nested --config ~/projects/ribelo/bleed/examples/heisenbug.toml
 ```
 
-Inside the nested window, press `Alt+Return` to launch `alacritty`, `Alt+Space` for overview, `Alt+Shift+Q` to close a window, and `Alt+Shift+E` to quit nested `bleed`.
+Inside the nested window, press `Alt+Return` to launch `alacritty`, `Alt+Space` for overview, `Alt+Shift+Q` to close a window, and `Alt+Shift+E` to open the exit confirmation dialog. Choose Exit to quit or press Escape to cancel.
 
 ## 2. Direct KMS session on TTY2 (real RTX 5070 Ti + dual monitors, `niri` untouched)
 
@@ -29,11 +29,28 @@ Switch to TTY2 (`Ctrl+Alt+F2`), log in as `ribelo`, and launch `bleed --kms` dir
 mkdir -p ~/.config/bleed
 cp ~/projects/ribelo/bleed/examples/heisenbug.toml ~/.config/bleed/config.toml
 
-# Run bleed on TTY2 (press Super+Shift+E to return cleanly to TTY2, or Ctrl+Alt+F1 back to niri)
+# Run bleed on TTY2 (press Super+Shift+E and confirm Exit to return to TTY2, or Ctrl+Alt+F1 back to niri)
 /tmp/bleed-pkg/bin/bleed --kms --config ~/.config/bleed/config.toml 2>~/bleed-kms.log
 ```
 
-`bleed --kms` includes a hardware watchdog (`--watchdog-ms`) and exports `WAYLAND_DISPLAY`, `XDG_CURRENT_DESKTOP=bleed`, `XDG_SESSION_TYPE=wayland`, and `[environment]` to `systemd --user` and D-Bus automatically via built-in `SessionActivation`.
+`bleed --kms` includes a hardware watchdog (`--watchdog-ms`). Applications started by bleed receive `WAYLAND_DISPLAY` (the socket basename under `XDG_RUNTIME_DIR`, otherwise the path), `BLEED_SOCKET` (the control socket), `XDG_CURRENT_DESKTOP=bleed`, `XDG_SESSION_TYPE=wayland` and the configured `[environment]`.
+
+Only KMS installs `SessionActivation`. On startup and reload, it checks whether another live Wayland socket owns the systemd user environment before importing the session variables into systemd and D-Bus. A TTY test alongside niri normally leaves that environment alone. A session identified by `XDG_SESSION_DESKTOP=bleed`, the `bleed.service` cgroup, or an explicit `BLEED_FORCE_SESSION_EXPORT` bypasses this check.
+
+From a terminal launched by bleed:
+
+```sh
+bleed msg -j outputs
+bleed msg -j workspaces
+bleed msg -j windows
+bleed msg -j focused-window
+bleed msg -j action focus-monitor DP-4
+bleed msg -j event-stream
+```
+
+The stream starts with `WorkspacesChanged` and `WindowsChanged` snapshots, followed by one JSON event per line. Use the connector name from `outputs`. The `quit` action opens the same exit confirmation dialog as the key binding.
+
+The example selects Adwaita at 24 logical pixels in `[cursor]`. Named cursors use XCursor images at each output's scale. Clients can supply their own pointer surface and hotspot or hide the pointer. Nested rendering and KMS heads without a usable cursor plane composite the image above the desktop.
 
 ## 3. Declarative NixOS + Home-Manager wiring (`greetd` / display manager)
 
@@ -80,6 +97,6 @@ in
 ### Notes on `heisenbug` helper binds
 
 - **Scratchpads (`Mod+minus`, `Mod+equal`):** Handled natively by `[[scratchpad]]` in `examples/heisenbug.toml` (no external `niri-scratchpad` script needed).
-- **Session environment import:** Handled natively by `bleed`'s `SessionActivation` on startup (no `niri-session-env-import` script needed).
+- **Session environment import:** Guarded by `SessionActivation` on KMS startup and reload (no `niri-session-env-import` script needed).
 - **Quickshell / `swayidle` / `hyprlock`:** Standard `zwlr_layer_shell_v1`, `ext_idle_notifier_v1`, and `ext_session_lock_v1` work directly on `bleed`. If `swayidle.service` or `quickshell.service` is bound to `niri.service` in systemd user units, either launch them from `spawn_at_startup` when testing on TTY2 or add `graphical-session.target` binding in Home-Manager.
 - **Agents:** `[agents]` defaults to `enabled = false` in `examples/heisenbug.toml`; flip `enabled = true` when you want isolated Agent Worlds (`bleed --agent-socket ...` / `skybleed --backend bleed`).

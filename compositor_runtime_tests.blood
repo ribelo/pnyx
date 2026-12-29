@@ -5448,3 +5448,130 @@ priv fn fills_screen(r: BleedRuntime, id: WinId) -> bool {
     let .Some(p) = find_window(r.layout, id) else { return false }
     r.layout.outputs[p.output].workspaces[p.workspace].columns[p.column].windows[p.slot].fullscreen
 }
+
+test "Live pointer client selects wp_cursor_shape then SHM hotspot, no buffer and Hidden" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop } {
+            let cfg = RuntimeConfig { nested: false, human_socket: "human", width: 128, height: 96 }
+            let r = start_runtime(cfg, handle, mut poller, dir)?
+            defer close_runtime(move r, mut poller)
+            let child = wire_peer(dir, """
+                bind('wl_output',35)
+                bind('wl_seat',39,5)
+                send(39,0,33)
+                bind('wp_cursor_shape_manager_v1',40)
+                send(40,1,41,33)
+                window()
+                first=shm(20,21,0xffd32535)
+                attach(10,21)
+                stage('mapped')
+                serial=expect(33,0)[:4]
+                send(41,1,serial,9)
+                stage('text')
+                send(4,0,42)
+                send(33,0,serial,42,3,7)
+                stage('empty')
+                fd=shm(43,44,0xff1cc628,16,16)
+                attach(42,44,w=16,h=16)
+                stage('surface')
+                send(33,0,serial,0,0,0)
+                stage('hidden')
+                """)?
+            defer std.sys.IoChild.abort(move child)
+            wire_stage(mut r, mut poller, handle.raw(), "$dir/mapped")?
+            r.pointer = PointerPos { x: 40.0, y: 50.0 }
+            r.c.inject_pointer_move(surface_of(r.windows[0].id), 1, bwl.Fixed.from_int(40), bwl.Fixed.from_int(50))?
+            r.pointer_client = .Some(r.windows[0].client)
+            std.sys.write_text("$dir/mapped.ok", "")?
+            for name in ["text", "empty", "surface", "hidden"] {
+                wire_stage(mut r, mut poller, handle.raw(), "$dir/$name")?
+                sync_cursors(mut r)?
+                let draws = new_draws(DESKTOP, 128, 96)?
+                let quad = output_cursor(r, DESKTOP, draws.header)
+                if name == "text" { assert cursor_source(r) is .Named { shape: .Text } && quad.is_some() }
+                else if name == "surface" {
+                    let .Some(q) = quad else { assert false; return }
+                    assert q.x == 37 && q.y == 43 && q.width == 16 && q.height == 16
+                    append_cursor(mut draws, q)
+                    assert count_rgb(rendered(mut r, draws)?, 28, 198, 40) == 256
+                } else {
+                    assert quad.is_none()
+                    if name == "hidden" { assert cursor_source(r) is .Hidden }
+                }
+                std.sys.write_text("$dir/$name.ok", "")?
+            }
+        }
+    } }
+}
+
+@timeout(secs: 120)
+test "Live bleed msg JSON and event-stream track workspace focus and window lifecycle exactly once" {
+    provide { std.Unsafe } { provide { std.sys.Host } {
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let _ = std.sys.Process.run(std.sys.argv_command(["blood", "build", "--read-only-store", "--dev", "bleed.main", "-o", "$dir/bleed"]))?
+        std.sys.write_text("$dir/config", "")?
+        let cmd = std.sys.argv_command(["$dir/bleed", "--headless", "--socket-dir", dir.clone(), "--socket", "human", "--control-socket", "$dir/ctl", "--config", "$dir/config", "--width", "256", "--height", "160"])
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Inherit, own_group: true, reset_sigpipe: true })?
+        defer std.sys.IoChild.abort(move child)
+        await_endpoint("$dir/ctl", std.sys.Clock.now() + 10_000_000_000)?
+        let script = """
+            import json,subprocess,select
+            os.environ['BLEED_SOCKET']=str(root/'ctl')
+            cli=[str(root/'bleed'),'msg','-j']
+            def msg(*args):
+                return json.loads(subprocess.check_output(cli+list(args),timeout=4))
+            proc=subprocess.Popen(cli+['event-stream'],stdout=subprocess.PIPE,bufsize=0)
+            events=[]
+            def event(key):
+                while True:
+                    assert select.select([proc.stdout],[],[],4)[0],(key,events)
+                    record=json.loads(proc.stdout.readline())
+                    events.append(record)
+                    if key in record: return record[key]
+            try:
+                ws=event('WorkspacesChanged')['workspaces']
+                assert event('WindowsChanged')['windows']==[]
+                assert len(events)==2 and ws==msg('workspaces') and ws[0]['idx']==1
+                outputs=msg('outputs')
+                connector=ws[0]['output']
+                assert outputs[connector]==msg('focused-output')
+                msg('action','focus-monitor',connector)
+                msg('action','power-on-monitors')
+                assert msg('windows')==[] and msg('focused-window') is None
+                window()
+                send(12,2,text('msg-test'))
+                fd=shm(20,21,0xffd32535)
+                attach(10,21)
+                win=event('WindowOpenedOrChanged')['window']
+                assert win['title']=='msg-test' and event('WindowFocusChanged')['id']==win['id']
+                assert [win]==msg('windows') and win==msg('focused-window')
+                target=msg('workspaces')[1]['id']
+                msg('action','focus-workspace','2')
+                assert event('WorkspaceActivated')['id']==target
+                assert event('WindowFocusChanged')['id'] is None
+                msg('action','focus-window','--id',str(win['id']))
+                assert event('WorkspaceActivated')['id']==ws[0]['id']
+                assert event('WindowFocusChanged')['id']==win['id']
+                sock.close()
+                assert event('WindowClosed')['id']==win['id']
+                assert event('WindowFocusChanged')['id'] is None
+                assert msg('windows')==[]
+                assert not select.select([proc.stdout],[],[],0.1)[0]
+                for name,n in [('WindowOpenedOrChanged',1),('WindowClosed',1),('WindowFocusChanged',4),('WorkspaceActivated',2)]:
+                    assert sum(name in e for e in events)==n,events
+            finally:
+                proc.terminate()
+                proc.wait(timeout=3)
+            """
+        let cmd = std.sys.argv_command(wire_command(dir, script))
+        cmd.stderr = .Inherit
+        let _ = std.sys.Process.run(cmd)?
+    } }
+}

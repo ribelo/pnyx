@@ -1,5 +1,21 @@
 namespace bleed
 
+/// Exactly one dispatch, so disable is never acknowledged before pause finishes.
+priv fn kms_dispatch(mut k: KmsRuntime, node: DrmNode, mut layout: LayoutState, mut floats: FloatingLayerState,
+    configs: Vec<OutputConfig>, mut renderer: RendererState, now_ms: u64) -> bool
+    needs { Session, Display, KmsIo, Renderer } fails { SessionError, InputError, LayoutError, DisplayError, RendererError } {
+    let .Some(ev) = Session.dispatch(mut k.seat)? else { return false }
+    kms_session_event(ev, mut k, node, mut layout, mut floats, configs, mut renderer, now_ms)?
+    true
+}
+
+/// Isolated driver steps have no live card descriptor to watch.
+pub fn DisplayDriver.prepare(mut k: KmsRuntime, mut r: BleedRuntime) -> u64
+    needs { DisplayDriver } fails { SessionError, InputError, DisplayError, RendererError, LayoutError, bwl.CompositorError } {
+    let poller = std.sys.test_poller()
+    DisplayDriver.prepare_polled(mut k, mut r, mut poller) catch { std.sys.IoError { .. } => fail .OpenFailed, e => fail e }
+}
+
 priv fn kms_test_node() -> DrmNode {
     DrmNode { path: "test-card", identity: GpuIdentity { pci_domain: 0, pci_bus: 1, pci_device: 0, pci_function: 0,
         primary_major: 226, primary_minor: 2, render_major: 226, render_minor: 129 } }
@@ -154,6 +170,9 @@ test "KMS refuses direct scanout for capture, HUD, redaction and cursor-clear tr
         let scene = kms_test_scene(h.mode)
         scene.window = .Some(WinId { raw: 8 })
         scene.buffer = 400
+        let arrow = fallback_cursor(.Default, 24)
+        import_canvas(mut r, CURSOR_TEX_BASE, bwl.PixelCanvas { width: 24, height: 24, rgba: arrow.rgba })?
+        scene.sprite = .Some(DrawQuad { buffer_id: CURSOR_TEX_BASE, x: 5, y: 6, width: 24, height: 24, opacity: 255, z: std.u32.MAX })
         scene.cursor = .Some(CursorCommit { fb_id: 8, x: 5, y: 6, width: 256, height: 256 })
         scene.candidate = ScanoutCandidate { surfaces: 1, opaque: true, fullscreen: true, width: 3840, height: 2160,
             fourcc: bwl.DRM_FORMAT_XRGB8888, modifier: 0x0300000000606014 }
@@ -170,7 +189,7 @@ test "KMS refuses direct scanout for capture, HUD, redaction and cursor-clear tr
             assert commit.async_flip == (i == 7)
         }
         assert r.sim.submitted.len() == 6
-        assert r.sim.submitted[4].rects.len() == 2 && r.sim.submitted[5].rects.len() == 2
+        assert r.sim.submitted[4].quads.len() == 1 && r.sim.submitted[5].quads.len() == 1
         kms_pause(mut k)?
     }
 }
@@ -258,7 +277,8 @@ test "RTX Vulkan exports two reusable scanout slots on the PCI-selected GPU with
                     assert dma >= 0 && stride >= 1024
                     let draws = OutputDrawList { header: OutputDrawHeader { output_id: id, width: 256, height: 256,
                         rect_count: 0, quad_count: 0, glyph_count: 0 } }
-                    draw_cursor(mut draws, 0, 0)
+                    draws.rects.push(DrawRect { x: 0, y: 0, width: 256, height: 256, rgba8: 0xffffffff, z: 1 })
+                    draws.header.rect_count = 1
                     let plan = plan_frame(FramePlanInput { blur: KawaseBlurParams { enabled: true }, blur_z: 1 })
                     let result = execute_gpu(raw,plan,draws)?
                     assert result.levels.len() == 1
@@ -693,16 +713,9 @@ priv layer KmsColorIo.MixedRig: KmsColorIo {
         if entries.is_empty() { assert crtc == 83 }
         else { assert entries.len() == 1024 && entries[1023].blue < entries[1023].red }
     }
-    fn cursor(mut h: KmsHead, raw: u64, fd: i32, mut renderer: RendererState) fails { RendererError } {
-        assert h.cursor.is_none()
-        let draws = kms_test_scene(h.mode).draws
-        draw_plane_cursor(mut draws, h.color)?
-        let code = draws.rects[0].rgba8 >> 24
-        if h.color.transfer == .Pq {
-            let nits = eotf(.Pq, code.to_f64() / 255.0) * 10000.0
-            assert nits > 190.0 && nits <= h.color.sdr_white_nits.to_f64()
-        } else { assert code == 255 }
-        h.cursor = .Some(CursorCommit { fb_id: code, x: 0, y: 0, width: 256, height: 256 })
+    fn cursor(mut h: KmsHead, raw: u64, fd: i32, mut renderer: RendererState, quad: DrawQuad, version: u64) -> Option<CursorCommit> {
+        assert h.color.transfer != .Pq
+        .Some(CursorCommit { fb_id: 255, x: quad.x, y: quad.y, width: 256, height: 256 })
     }
 }
 
@@ -748,7 +761,7 @@ test "M12 dual KMS TEST_ONLY, AB30 and AB4H, PQ cursor and validated XR24 recove
                         rig.r.now += 30_000_000
                         kms_redraw_heads(mut rig.k, mut rig.r, rig.raw)?
                         assert rig.k.heads[0].front == AB4H
-                        assert rig.k.heads[0].cursor is .Some(c) && c.fb_id < 255
+                        assert !rig.k.heads[0].hardware_cursor
                         rig.r.color_rejection = .Some(DESKTOP)
                         rig.r.color_error = .Some(config_banner("rejected"))
                         rig.r.config.outputs[0].bit_depth = 8
@@ -759,7 +772,7 @@ test "M12 dual KMS TEST_ONLY, AB30 and AB4H, PQ cursor and validated XR24 recove
                     kms_redraw_heads(mut rig.k, mut rig.r, rig.raw)?
                     assert rig.k.heads[0].front == bwl.DRM_FORMAT_XRGB8888
                     assert rig.r.color_error.is_none()
-                    assert rig.k.heads[0].gamma_kelvin == 4000 && rig.k.heads[0].cursor is .Some(c) && c.fb_id == 255
+                    assert rig.k.heads[0].gamma_kelvin == 4000 && needs_cursor(rig.k.heads[0])
                 }
             }
         }
@@ -801,16 +814,16 @@ test "M12 missing cursor plane composites a PQ software cursor at paper white" {
             h.connector.format_modifiers = [FormatModifiers { fourcc: AB30,modifiers: [22] }]
             h.color = resolve_color(OutputConfig { name: "DP-4" },h.connector.color_caps,true,6500)
             let scene = kms_test_scene(h.mode)
-            scene.cursor = .Some(CursorCommit { fb_id: 0,x: 13,y: 41,width: 12,height: 12 })
+            let frame = fallback_cursor(.Default, 24)
+            import_canvas(mut state, CURSOR_TEX_BASE, bwl.PixelCanvas { width: 24, height: 24, rgba: frame.rgba })?
+            scene.sprite = .Some(DrawQuad { buffer_id: CURSOR_TEX_BASE, x: 13, y: 41, width: 24, height: 24, opacity: 255, z: std.u32.MAX })
+            scene.cursor = .Some(CursorCommit { fb_id: 0,x: 13,y: 41,width: 24,height: 24 })
             let .Some(commit) = kms_frame(mut h,card,mut state,move scene,0)? else { assert false; return }
             assert commit.cursor.is_none() && commit.hdr_metadata.is_some()
         }
-        assert state.sim.submitted.len() == 1 && state.sim.submitted[0].rects.len() == 2
-        for rect in state.sim.submitted[0].rects {
-            assert rect.z == std.u32.MAX && rect.x == 13 && rect.y == 41
-            let nits = eotf(.Pq,(rect.rgba8 >> 24).to_f64()/255.0)*10000.0
-            assert nits > 190.0 && nits <= 203.0
-        }
+        assert state.sim.submitted.len() == 1 && state.sim.submitted[0].quads.len() == 1
+        let q = state.sim.submitted[0].quads[0]
+        assert q.z == std.u32.MAX && q.x == 13 && q.y == 41 && q.width == 24 && q.buffer_id == CURSOR_TEX_BASE
     }
 }
 
@@ -1011,7 +1024,7 @@ test "M13 KMS kill -9 explodes at the refresh of its head alone, survives Device
                 provide { Input.Scripted, SeatDriver(kms_test_node()) } { DisplayDriver.present(mut rig.k,mut rig.r,rig.raw,mut rig.poller,mut releases,mut hosts)? }
                 assert vk_counts(handle).device_gen == base.device_gen+1 && !rig.k.lost
                 rig.r.now += 100_000_000
-                for h in mut rig.k.heads { h.cursor = .None; h.cursor_disabled = false }
+                for h in mut rig.k.heads { h.cursor_disabled = false }
                 kms_redraw_heads(mut rig.k,mut rig.r,rig.raw)?
                 assert rig.r.spectacle.ghosts.is_empty() && !spectacle_active(rig.r.spectacle)
                 assert kms_build(mut rig.r,rig.k.heads[1])?.graph.tier == .Tier0DirectScanout
@@ -1404,6 +1417,158 @@ test "KMS GBM scanout allocation imports into Vulkan and renders 1080p, 4K and c
                 let sub2 = Renderer.submit_output(mut state, draws)?
                 defer BleedVk.close_fd(sub2.sync_fd)
                 if sub2.sync_fd >= 0 { assert BleedVk.poll(sub2.sync_fd, 2000) }
+            }
+        }
+    } }
+}
+
+priv layer KmsIo.DelayedInput(active: std.sync.Atomic<bool>): KmsIo needs { KmsIo } {
+    fn arm(fd: i32, restarting: bool) fails { InputError, SessionError } {
+        KmsIo.arm(fd, restarting)?
+        active.store(true, std.sync.Ordering.Release)
+    }
+    fn pause(fd: i32) { active.store(false, std.sync.Ordering.Release) }
+    ..
+}
+
+priv layer Input.AfterActivation(active: std.sync.Atomic<bool>): Input needs { Input } {
+    fn next_event(mut state: InputState) -> Option<InputEvent> {
+        if !active.load(std.sync.Ordering.Acquire) { return .None }
+        Input.next_event(mut state)
+    }
+    ..
+}
+
+test "KMS inactive start opens input only after Enable and reopens it after a VT switch" {
+    inactive_seat(std.sync.Atomic.new(false))?
+}
+
+priv fn inactive_seat(active: std.sync.Atomic<bool>) fails { InputError, SessionError, RendererError, DisplayError, LayoutError } {
+    provide { Session.Mock, Input.Scripted, Display.KmsTest(false), Renderer.Sim, KmsIo.Scripted } {
+        provide { KmsIo.DelayedInput(active), Input.AfterActivation(active) } {
+            let k = KmsRuntime { seat: SessionState { poll_descriptor: 4 } }
+            let renderer = RendererState.new([])?
+            let layout = LayoutState.new()
+            let floats = FloatingLayerState.new()
+            let device = InputDeviceId { raw: 1 }
+            let config = DeviceInputConfig {}
+            assert !kms_dispatch(mut k, kms_test_node(), mut layout, mut floats, [], mut renderer, 0)?
+            for i in 0..2 {
+                k.input.events = [.DeviceAdded { device, kind: .Keyboard }, kms_test_input(30, true), kms_test_input(30, false)]
+                assert k.paused && !active.load(std.sync.Ordering.Acquire) && k.seat.devices.is_empty()
+                assert kms_next_input(mut k, config, .None, 0)?.is_none() && k.input.events.len() == 3
+                k.seat.events.push(.Enable)
+                assert kms_dispatch(mut k, kms_test_node(), mut layout, mut floats, [], mut renderer, i + 1)?
+                assert kms_next_input(mut k, config, .None, 0)? is .Some(.Key { keycode: 30, pressed: true, .. })
+                assert k.input.configs.contains(device)
+                assert kms_next_input(mut k, config, .None, 0)? is .Some(.Key { keycode: 30, pressed: false, .. })
+                k.seat.events.push(.Disable)
+                assert kms_dispatch(mut k, kms_test_node(), mut layout, mut floats, [], mut renderer, i + 2)?
+            }
+            assert !active.load(std.sync.Ordering.Acquire) && k.card.is_none()
+        }
+    }
+}
+
+test "KMS blocking modeset completes immediately and only its CRTC event retires a later flip" {
+    provide { Session.Mock, Display.KmsTest(false), Renderer.Sim, KmsIo.Scripted } {
+        let k = KmsRuntime { drm_events: true, seat: SessionState { poll_descriptor: 4, events: [.Enable] } }
+        let renderer = RendererState.new([])?
+        let layout = LayoutState.new()
+        let floats = FloatingLayerState.new()
+        assert kms_dispatch(mut k, kms_test_node(), mut layout, mut floats, [], mut renderer, 0)?
+        let .Some(card) = k.card else { assert false; return }
+        for h in mut k.heads {
+            let scene = kms_test_scene(h.mode)
+            assert kms_frame(mut h, card, mut renderer, move scene, 0)?.is_some() && !h.clock.pending
+            h.dirty = true
+            let next = kms_test_scene(h.mode)
+            assert kms_frame(mut h, card, mut renderer, move next, 20_000_000)?.is_some() && h.clock.pending
+            assert h.fence < 0 && !kms_complete(mut h, card.fd, 40_000_000)
+            h.fence = 98
+            assert !kms_complete(mut h, card.fd, 40_000_000)
+            assert !kms_flip(mut h, card.fd, HwPageFlipC { crtc_id: 64 }) && h.clock.pending
+            let event = HwPageFlipC { crtc_id: 83, seq: 314, tv_sec: 1, tv_nsec: 123000 }
+            assert kms_flip(mut h, card.fd, event) && !h.clock.pending && h.fence == -1
+            assert h.clock.next_ns == 1_016_789_667 && h.seq != event.seq.to_u64()
+            assert !kms_flip(mut h, card.fd, event)
+        }
+        kms_pause(mut k)?
+    }
+}
+
+test "KMS natural scrolling is a touchpad setting, never a mouse wheel setting" {
+    provide { Session.Mock, Input.Scripted } {
+        let k = KmsRuntime { paused: false }
+        let mouse = InputDeviceId { raw: 1 }
+        let pad = InputDeviceId { raw: 2 }
+        k.input.events = [.DeviceAdded { device: mouse, kind: .Pointer }, .DeviceAdded { device: pad, kind: .Touchpad }]
+        assert kms_next_input(mut k, DeviceInputConfig { natural_scroll: .Some(true) }, .None, 0)?.is_none()
+        assert k.input.configs.get(mouse)?.natural_scroll.is_none()
+        assert k.input.configs.get(pad)?.natural_scroll == .Some(true)
+    }
+}
+
+test "Mixed-scale cursor seam renders one clipped texture on each head" {
+    let t = CursorTexture { output: DESKTOP, source: .Named { shape: .Default }, scale: 120, commit: 0, version: 1, started: 0,
+        buffer: CURSOR_TEX_BASE, width: 24, height: 24, hx: 4, hy: 3 }
+    let left = OutputSpace { bounds: PixelRect { x: 0, y: 0, w: 100, h: 100 }, scale: 1.0 }
+    let right = OutputSpace { bounds: PixelRect { x: 100, y: 0, w: 100, h: 100 }, scale: 2.0 }
+    let p = PointerPos { x: 98.0, y: 40.0 }
+    let .Some(a) = cursor_quad(t, local_point(left, p), 100, 100) else { assert false; return }
+    let large = CursorTexture { scale: 240, width: 48, height: 48, hx: 8, hy: 6, ..t }
+    let .Some(b) = cursor_quad(large, local_point(right, p), 200, 200) else { assert false; return }
+    assert a.x == 94 && a.y == 37 && b.x == -12 && b.y == 74 && b.width == 48
+    assert cursor_quad(large, PointerPos { x: -40.0, y: 0.0 }, 200, 200).is_none()
+}
+
+@timeout(secs: 60)
+test "Real GBM cursor switches 64 images without rewriting front, leaking fbs or fds" {
+    provide { std.Unsafe } { provide { std.sys.Host, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure, Display.Drm } {
+        let drm = kms_node("0000:01:00.0")?
+        let device = DrmDevice.open_readonly(drm)?
+        defer DrmDevice.close_readonly(move device)
+        let fd = device.raw().to_i32()
+        let .Some(connector) = Display.enumerate_connectors(device, drm.identity)?.find({ c => c.connected && c.cursor_plane_id != 0 }) else { assert false; return }
+        let mode = connector.modes[0]
+        let h = KmsHead { id: DESKTOP, clock: CrtcFrameClock { crtc_id: connector.crtc_id, refresh_mhz: mode.refresh_mhz }, connector, mode }
+        let handle = open_render_node(false, drm.identity.render_major, drm.identity.render_minor)?
+        defer RendererHandle.close_vulkan(move handle)
+        provide { Renderer.Vulkan(handle) } {
+            let state = RendererState.new([])?
+            let cache = CursorThemeCache.new()
+            let seen = Set.new<u32>()
+            let stable = 0u64
+            for i in 1..=64u64 {
+                let size = if i % 2 == 0 { 48u32 } else { 24u32 }
+                let frame = cache.resolve(.Some("Adwaita"), .Default, size).frame_at(0)
+                check_cursor_frame(frame, size)
+                let id = CURSOR_TEX_BASE + 1
+                import_canvas(mut state, id, bwl.PixelCanvas { width: size, height: size, rgba: frame.rgba })?
+                let q = DrawQuad { buffer_id: id, width: size, height: size, x: -5, y: 20, z: std.u32.MAX, opacity: 255 }
+                let at = cursor_slot(h, i, Renderer.counters(state).device_gen)
+                assert h.cursor_front == 0 || h.cursor_slots[at].fb != h.cursor_front
+                let result = kms_cursor(mut h, handle.raw(), fd, mut state, q, i)?
+                // The test waits for GPU completion, the compositor uses a software quad until then.
+                if result.is_none() {
+                    let fence = h.cursor_slots[at].fence
+                    assert fence >= 0 && BleedVk.poll(fence, 2000)
+                    result = kms_cursor(mut h, handle.raw(), fd, mut state, q, i)?
+                }
+                let .Some(plane) = result else { assert false; return }
+                assert plane.x == -5 && plane.y == 20 && h.cursor_front != plane.fb_id
+                h.cursor_front = plane.fb_id
+                let _ = seen.insert(plane.fb_id)
+                assert kms_cursor(mut h, handle.raw(), fd, mut state, DrawQuad { x: 9, ..q }, i)? is .Some(moved) && moved.fb_id == plane.fb_id && moved.x == 9
+                assert kms_cursor(mut h, handle.raw(), fd, mut state, DrawQuad { width: plane.width + 1, ..q }, i)?.is_none()
+                retire_texture(mut state, id)?
+                if i == 4 { stable = open_fds()? }
+                if i > 4 { assert open_fds()? == stable }
+            }
+            assert seen.len() == 2
+            for i in 0..2u64 {
+                assert h.cursor_slots[i].fence == -1
+                assert BleedHw.drm_rm_fb(fd, h.cursor_slots[i].fb) == 0
             }
         }
     } }

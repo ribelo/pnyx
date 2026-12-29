@@ -444,3 +444,130 @@ priv fn socket_shot(path: str, params: str) -> ControlShotOutput
 pub shareable extern service ControlFd {
     fn seals(fd: i32) -> i32 = "bleed_hw_fd_seals";
 }
+
+/// Capture once per commit, after applying the caller's visibility policy.
+/// Output map keys and focused_output are connector names, never EDID descriptions.
+pub struct MsgStateSnapshot {
+    pub workspaces: Vec<MsgWorkspace> = []
+    pub windows: Vec<MsgWindow> = []
+    pub outputs: Map<str, MsgOutput> = Map.new()
+    pub focused_output: Option<str> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct MsgView { priv view: str }
+
+/// Return None for existing control methods (including legacy windows without a view).
+pub fn decode_msg_query(req: jsonrpc.Request) -> Option<MsgQuery> fails { ControlError } {
+    let query: MsgQuery = match req.method {
+        "workspaces" => .Workspaces,
+        "outputs" => .Outputs,
+        "focused-window" => .FocusedWindow,
+        "focused-output" => .FocusedOutput,
+        "stream" => .Stream,
+        "windows" => {
+            if (try no_params(req)).is_ok() { return .None }
+            if control_params<MsgView>(req)?.view != "msg" { fail .InvalidParams { detail: "unknown windows view" } }
+            return .Some(.Windows)
+        },
+        _ => return .None,
+    }
+    no_params(req)?
+    .Some(query)
+}
+
+/// For Stream, queue this ack, then initial_msg_events from the SAME snapshot,
+/// then diff_msg_events for each subsequent commit. Append one LF to each line.
+pub fn encode_msg_result(id: jsonrpc.Id, query: MsgQuery, state: MsgStateSnapshot, mut out: std.bytes.Bytes) {
+    match query {
+        .Workspaces => jsonrpc.encode_result_into(id, state.workspaces, mut out),
+        .Windows => jsonrpc.encode_result_into(id, state.windows, mut out),
+        .Outputs => jsonrpc.encode_result_into(id, state.outputs, mut out),
+        .FocusedWindow => jsonrpc.encode_result_into(id, state.windows.find({ w => w.is_focused }), mut out),
+        .FocusedOutput => {
+            let focused: Option<MsgOutput> = .None
+            if state.focused_output is .Some(name) { focused = state.outputs.lookup(name) }
+            jsonrpc.encode_result_into(id, focused, mut out)
+        },
+        .Stream => jsonrpc.encode_result_null_into(id, mut out),
+    }
+}
+
+pub fn decode_msg_action(req: jsonrpc.Request) -> MsgAction fails { ControlError } {
+    let action = control_params<MsgActionParams>(req)?.action
+    if action is .FocusWindow { id: 0 } { fail .InvalidParams { detail: "expected positive window id" } }
+    if action is .FocusMonitor { connector } && connector.trim().is_empty() { fail .InvalidParams { detail: "expected connector name" } }
+    action
+}
+
+priv fn msg_line(move event: MsgEvent) -> str { std.json.encode(event) }
+
+/// Even an empty desktop sends both lists to reset a reconnecting bar.
+pub fn initial_msg_events(state: MsgStateSnapshot) -> Vec<str> {
+    [msg_line(.WorkspacesChanged { workspaces: state.workspaces.clone() }), msg_line(.WindowsChanged { windows: state.windows.clone() })]
+}
+
+/// Activation implicitly deactivates the previous workspace of that output and,
+/// if focused, clears global focus. Removal of focus without a replacement has
+/// no delta representation, nor do renames, moves or changes of index.
+priv fn reset_msg_workspaces(prev: Vec<MsgWorkspace>, next: Vec<MsgWorkspace>) -> bool {
+    if prev.len() != next.len() { return true }
+    for i in 0..next.len() {
+        let a = prev[i]
+        let b = next[i]
+        if a.id != b.id || a.idx != b.idx || a.name != b.name || a.output != b.output { return true }
+        if a.is_focused && !b.is_focused && !next.any({ w => w.is_focused }) { return true }
+        if a.is_active && !b.is_active && !next.any({ w => w.output == b.output && w.is_active }) { return true }
+    }
+    false
+}
+
+priv fn diff_msg_workspaces(prev: Vec<MsgWorkspace>, next: Vec<MsgWorkspace>, mut lines: Vec<str>) {
+    if reset_msg_workspaces(prev, next) {
+        lines.push(msg_line(.WorkspacesChanged { workspaces: next.clone() }))
+        return
+    }
+    for i in 0..next.len() {
+        let a = prev[i]
+        let b = next[i]
+        if (b.is_active && !a.is_active) || (b.is_focused && !a.is_focused) {
+            lines.push(msg_line(.WorkspaceActivated { id: b.id, focused: b.is_focused }))
+        }
+        if a.active_window_id != b.active_window_id {
+            lines.push(msg_line(.WorkspaceActiveWindowChanged { workspace_id: b.id, active_window_id: b.active_window_id }))
+        }
+        if a.is_urgent != b.is_urgent { lines.push(msg_line(.WorkspaceUrgencyChanged { id: b.id, urgent: b.is_urgent })) }
+    }
+}
+
+/// Incremental NDJSON records without delimiters, ordered deterministically by
+/// snapshot order. A window's new record always precedes a focus event for it.
+pub fn diff_msg_events(prev: MsgStateSnapshot, next: MsgStateSnapshot) -> Vec<str> {
+    let lines: Vec<str> = []
+    diff_msg_workspaces(prev.workspaces, next.workspaces, mut lines)
+    let old = Map.new<u64, u64>()
+    let before: Option<u64> = .None
+    let after: Option<u64> = .None
+    for i in 0..prev.windows.len() {
+        old.insert(prev.windows[i].id, i)
+        if prev.windows[i].is_focused { before = .Some(prev.windows[i].id) }
+    }
+    for w in next.windows {
+        if w.is_focused { after = .Some(w.id) }
+        let .Some(i) = old.remove(w.id) else {
+            lines.push(msg_line(.WindowOpenedOrChanged { window: w.clone() }))
+            continue
+        }
+        let a = prev.windows[i]
+        if a.title != w.title || a.app_id != w.app_id || a.workspace_id != w.workspace_id {
+            lines.push(msg_line(.WindowOpenedOrChanged { window: w.clone() }))
+        }
+        if a.is_urgent != w.is_urgent { lines.push(msg_line(.WindowUrgencyChanged { id: w.id, urgent: w.is_urgent })) }
+    }
+    for w in prev.windows {
+        if old.contains(w.id) { lines.push(msg_line(.WindowClosed { id: w.id })) }
+    }
+    if before != after { lines.push(msg_line(.WindowFocusChanged { id: after })) }
+    lines
+}

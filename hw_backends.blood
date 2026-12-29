@@ -39,6 +39,14 @@ priv struct HwModeC {
 }
 
 @repr(C) @derive(abi.C, Copy)
+priv struct HwPageFlipC {
+    priv crtc_id: u32 = 0
+    priv seq: u32 = 0
+    priv tv_sec: u32 = 0
+    priv tv_nsec: u32 = 0
+}
+
+@repr(C) @derive(abi.C, Copy)
 priv struct HwInputEventC {
     priv device: u64 = 0
     priv time_us: u64 = 0
@@ -162,6 +170,8 @@ pub shareable extern service BleedHw {
     fn drm_set_gamma_lut(fd: i32, crtc: u32, entries: [GammaLutEntry]) -> i32 = "bleed_hw_drm_set_gamma_lut";
     fn drm_create_lease(fd: i32, objects: [u32], mut lessee: u32) -> i32 = "bleed_hw_drm_create_lease";
     fn drm_revoke_lease(fd: i32, lessee: u32) -> i32 = "bleed_hw_drm_revoke_lease";
+    priv fn kms_log(message: [u8]) = "bleed_hw_kms_log";
+    priv fn drm_handle_events(fd: i32, mut events: [HwPageFlipC], mut count: u32) -> i32 = "bleed_hw_drm_handle_events";
     priv fn drm_commit_crtc(fd: i32, crtc: u32, primary: u32, cursor: u32, fb: u32, fence: i32, @ptr mode: Option<[HwModeC]>, cursor_fb: u32, x: i32, y: i32, width: u32, height: u32, async_flip: bool, on: bool, mut color: HwAtomicC, mut out_fence: i32, mut seq: u64) -> i32 = "bleed_hw_drm_commit_crtc";
     priv fn input_open_udev(seat: u64, name: [u8]) -> Option<HwPointer> = "bleed_hw_input_open_udev";
     priv fn input_open_path() -> Option<HwPointer> = "bleed_hw_input_open_path";
@@ -393,6 +403,9 @@ pub layer Display.Drm: Display needs { BleedHw } {
         drm_status(BleedHw.drm_commit_crtc(fd, commit.crtc_id, primary, cursor, commit.fb_id, commit.in_fence_fd,
             if modes.is_empty() { .None } else { .Some(modes.view_of()) }, c.fb_id, c.x, c.y, c.width, c.height,
             commit.async_flip, commit.dpms_on, mut color, mut out_fence_fd, mut pageflip_seq))?
+        if !commit.test_only && commit.mode is .Some(mode) {
+            BleedHw.kms_log("modeset crtc=${commit.crtc_id} ${mode.width}x${mode.height} fb=${commit.fb_id}")
+        }
         CommitOutcome { out_fence_fd, pageflip_seq }
     }
 
@@ -408,6 +421,8 @@ pub layer Display.Drm: Display needs { BleedHw } {
 @repr(transparent)
 pub linear struct InputHandle { priv raw: u64 }
 
+/// Builds an unassigned context. Its stable poll descriptor may be registered
+/// immediately; the first resume assigns the seat and opens its devices.
 pub fn InputHandle.open_udev(seat: LibseatHandle, name: str) -> InputHandle needs { BleedHw } fails { InputError } {
     let .Some(ptr) = BleedHw.input_open_udev(seat.raw(), name) else { fail .Unsupported }
     InputHandle { raw: ptr.raw }
@@ -536,6 +551,7 @@ pub layer Input.Libinput(handle: InputHandle): Input needs { BleedHw } {
         if rc < 0 { state.poll_descriptor = -1 }
         if rc <= 0 { return .None }
         let event = decode_input(ev)
+        if event is .Some(.DeviceAdded { device, kind }) { BleedHw.kms_log("input added id=${device.raw} kind=$kind") }
         if event is .Some(.DeviceRemoved { device }) { let _ = state.configs.remove(device) }
         event
     }

@@ -117,9 +117,9 @@ test "M26 live monitors are found by their EDID: scale, order, workspaces, and t
             let l: view LayoutState = rig.r.layout
             assert [(o.name.clone(), o.scale_x120, o.description.clone()) for o in l.outputs] == [("HDMI-A-2", 120u32, "iiyama Corporation PL2792HN 1179022402802"), ("DP-4", 240, "PNP(BNQ) BenQ RD320U 49R00604019")]
             // The kernel names the other one first. The focus starts here all the same, and the pointer with it.
-            assert l.focused_output == .Some(l.outputs[1].id) && rig.r.pointer.x == 1920.0 + 1920.0 && rig.r.pointer.y == 1080.0
+            assert l.focused_output == .Some(l.outputs[1].id) && rig.r.pointer.x == 960.0 && rig.r.pointer.y == 540.0
             assert named_workspace(l, "voice-overlay") is .Some((0, _)) && named_workspace(l, "scratchpad") is .Some((1, _))
-            assert [(d.name.clone(), d.logical_x) for d in rig.r.c.world_outputs(HUMAN) if !d.capture_only] == [("HDMI-A-2", 0i32), ("DP-4", 1920)]
+            assert [(d.name.clone(), d.logical_x) for d in rig.r.c.world_outputs(HUMAN) if !d.capture_only] == [("HDMI-A-2", -1920i32), ("DP-4", 0)]
             // By one part of it, or by the connector.
             let id = connector_identity(rig.r.connectors[0])
             for (key, fits) in [("model = 'benq rd320u'", true), ("serial = '49R00604019'", true), ("name = 'DP-4'", true), ("model = 'PL2792HN'", false), ("make = 'PNP(BNQ)'\nserial = '1'", false)] {
@@ -220,7 +220,7 @@ default_floating_position = { relative_to = 'bottom-right', x = 24, y = 24 }
                 // The client counts in its own units, and so does the pointer over it.
                 std.sys.write_text("$dir/${names[0]}.ok", "")?
                 rig.until_file("$dir/${names[0]}-heard")?
-                rig.r.pointer = PointerPos { x: 100.0 * k.to_f64(), y: 60.0 * k.to_f64() }
+                rig.r.pointer = PointerPos { x: if k == 1 { -1820.0 } else { 100.0 }, y: 60.0 }
                 assert surface_point(rig.r, id, PixelRect { x: 0, y: 0, w: 440 * u, h: 640 * u }) is .Some((x, y)) && x.to_f64() == 100.0 && y.to_f64() == 60.0
                 rig.add_client(names[1], "0xffd32535")?
                 let tile = app_window(rig.r, names[1])
@@ -380,11 +380,11 @@ test "M26 a nested session drops the outer sockets and publishes only its own di
     let session = std.sys.EnvMap.from_in(.Exact, [("WAYLAND_DISPLAY", "outer"), ("WAYLAND_SOCKET", "7"), ("BLEED_SOCKET", "outer.ctl"), ("DISPLAY", ":10")])?
     provide { std.sys.Env.Fixed(move session) } {
         let local = desktop_env("inner", "")
-        assert local == ["WAYLAND_DISPLAY=inner", "XDG_CURRENT_DESKTOP=bleed"]
+        assert local == ["WAYLAND_DISPLAY=inner", "XDG_CURRENT_DESKTOP=bleed", "XDG_SESSION_TYPE=wayland"]
         let config = BleedConfig {}
-        for name in ["WAYLAND_SOCKET", "BLEED_SOCKET", "WAYLAND_DISPLAY", "DISPLAY"] { config.environment.insert(name.clone(), "stale") }
+        for name in ["WAYLAND_SOCKET", "BLEED_SOCKET", "WAYLAND_DISPLAY", "DISPLAY", "XDG_SESSION_TYPE"] { config.environment.insert(name.clone(), "stale") }
         let (names, env) = session_env_exports(config, "inner", "")
-        assert names == ["WAYLAND_DISPLAY", "XDG_CURRENT_DESKTOP"] && env == local
+        assert names == ["WAYLAND_DISPLAY", "XDG_CURRENT_DESKTOP", "XDG_SESSION_TYPE"] && env == local
     }
 }
 
@@ -413,9 +413,11 @@ test "M26 live startup programs run once with the environment and the cursor of 
             let start = "spawn_at_startup=[['sh','-c','test -f $dir/activation && env > $dir/a.part && echo x >> $dir/a.runs && mv $dir/a.part $dir/a.env'],['$dir/no-such-program']]\nspawn_sh_at_startup=['test -f $dir/activation && env > $dir/b.part; echo x >> $dir/b.runs; mv $dir/b.part $dir/b.env']\n"
             let rig = open_rig(handle, dir, "$start$STARTUP", false)?
             defer close_rig(move rig)
+            rig.r.kms_mode = true
+            rig.r.control_path = "$dir/ctl"
             provide { RecordActivation(dir) } { start_programs(mut rig.r) }
             let advertised = told_env("$dir/activation")?
-            for line in ["WAYLAND_DISPLAY=$dir/human", "XDG_CURRENT_DESKTOP=bleed", "MOZ_ENABLE_WAYLAND=1", "GDK_BACKEND=wayland,x11", "XCURSOR_THEME=Adwaita", "XCURSOR_SIZE=32"] {
+            for line in ["WAYLAND_DISPLAY=$dir/human", "BLEED_SOCKET=$dir/ctl", "XDG_SESSION_TYPE=wayland", "XDG_CURRENT_DESKTOP=bleed", "MOZ_ENABLE_WAYLAND=1", "GDK_BACKEND=wayland,x11", "XCURSOR_THEME=Adwaita", "XCURSOR_SIZE=32"] {
                 assert advertised.contains(line)
             }
             assert advertised.any { line => line.starts_with("DISPLAY=:") }
@@ -423,7 +425,7 @@ test "M26 live startup programs run once with the environment and the cursor of 
             for name in ["a", "b"] {
                 rig.until_file("$dir/$name.env")?
                 let env = told_env("$dir/$name.env")?
-                for line in ["MOZ_ENABLE_WAYLAND=1", "GDK_BACKEND=wayland,x11", "XCURSOR_THEME=Adwaita", "XCURSOR_SIZE=32", "WAYLAND_DISPLAY=$dir/human"] { assert env.contains(line) }
+                for line in ["MOZ_ENABLE_WAYLAND=1", "GDK_BACKEND=wayland,x11", "XCURSOR_THEME=Adwaita", "XCURSOR_SIZE=32", "WAYLAND_DISPLAY=$dir/human", "XDG_SESSION_TYPE=wayland", "BLEED_SOCKET=$dir/ctl"] { assert env.contains(line) }
                 assert env.count({ v => v.starts_with("XCURSOR_SIZE=") }) == 1 && env.any({ v => v.starts_with("XDG_ACTIVATION_TOKEN=") })
             }
             // A reload brings another environment for what is started from then on, and starts nothing by itself.
@@ -523,7 +525,9 @@ test "M26 live the pointer hides while someone types and when it rests, and come
             rig.r.now = 1_000_000_000
             rig.k.input.events = [.PointerMotion { device: mouse, time_us: 0, dx: 30.0, dy: 40.0 }]
             kms_input_batch(mut rig.k, mut rig.r)?
-            assert kms_build(mut rig.r, rig.k.heads[0])?.cursor is .Some(at) && at.x == 30 && at.y == 40
+            sync_cursors(mut rig.r)?
+            let t: view CursorTexture = rig.r.cursors[0]
+            assert kms_build(mut rig.r, rig.k.heads[0])?.cursor is .Some(at) && at.x == 30 - t.hx && at.y == 40 - t.hy
             // A key, whatever it does, but not its release.
             rig.r.dirty = false
             rig.k.input.events = [kms_test_input(30, true)]
@@ -531,14 +535,20 @@ test "M26 live the pointer hides while someone types and when it rests, and come
             assert rig.r.cursor_hidden && rig.r.dirty && kms_build(mut rig.r, rig.k.heads[0])?.cursor.is_none()
             let q = bwl.ScreencopyRequest { frame: bwl.ScreencopyFrameId { raw: 1 }, client: bwl.ClientId { raw: 1 }, world: HUMAN, output: rig.k.heads[0].id.raw.to_u32(),
                 overlay_cursor: true, with_damage: false, r#region: bwl.Rect { x: 0, y: 0, width: 3840, height: 2160 } }
-            let without = cast_draws(rig.r, q)?.rects.len()
+            let without = cast_draws(rig.r, q)?.quads.len()
             for event in [InputEvent.PointerButton { device: mouse, time_us: 0, button: 272, pressed: true }, .PointerMotion { device: mouse, time_us: 0, dx: 1.0, dy: 0.0 }] {
                 rig.r.cursor_hidden = true
                 rig.k.input.events = [kms_test_input(30, false), event]
                 kms_input_batch(mut rig.k, mut rig.r)?
+                sync_cursors(mut rig.r)?
                 assert !rig.r.cursor_hidden && kms_build(mut rig.r, rig.k.heads[0])?.cursor.is_some()
             }
-            assert cast_draws(rig.r, q)?.rects.len() == without + 2
+            assert cast_draws(rig.r, q)?.quads.len() == without + 1
+            // The input, seat and DRM descriptors will wake idle polling.
+            rig.r.dirty = false
+            for h in mut rig.k.heads { h.dirty = false }
+            rig.k.next_probe_ms = rig.r.now / 1_000_000 + 250
+            assert kms_wait(rig.k, rig.r) == 100_000_000
             // At rest it goes after five seconds to the nanosecond, and the loop does not sleep past that.
             let since = rig.r.pointer_at
             assert cursor_deadline(rig.r) == since + 5_000_000_000
@@ -1541,4 +1551,126 @@ test "M26 Caps goes raw to the configured map and as Escape to a takeover, and o
             assert rig.r.overview
         } } }
     } }
+}
+
+test "M26 headless and nested startup never call the activation exporter, even on reload" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Input.Scripted, Display.Headless, KmsIo.Scripted, VirtualDriver } {
+            let rig = open_rig(handle, dir, "", false)?
+            defer close_rig(move rig)
+            provide { RecordActivation(dir) } {
+                for nested in [false, true] {
+                    rig.r.keys.nested = nested
+                    rig.r.started = false
+                    for _ in 0..2 {
+                        rig.r.export_pending = true
+                        start_programs(mut rig.r)
+                        assert rig.r.started && !std.sys.Fs.exists("$dir/activation")?
+                    }
+                }
+            }
+        }
+    } }
+}
+
+priv fn seat_motion(mut rig: LoopRig, dx: f64, dy: f64)
+    needs { Session, Input, BleedHw, bwl.SocketIo, bwl.ScmSys, std.sys.Env, std.sys.Process } fails { SessionError } {
+    rig.k.input.events = [.PointerMotion { device: InputDeviceId { raw: 7 }, time_us: 0, dx, dy }]
+    kms_input_batch(mut rig.k, mut rig.r)?
+}
+
+@timeout(secs: 90)
+test "M26 mixed HiDPI seam, wire positions, tiled client move, hits and warp share one logical desktop" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Input.Scripted } { provide { Display.KmsTest(true), KmsIo.Scripted } { provide { Display.Named, SeatDriver(kms_test_node()) } {
+            let rig = open_rig(handle, dir, TWO_MONITORS, false)?
+            defer close_rig(move rig)
+            seat_up(mut rig)?
+            let left = rig.r.layout.outputs[0].id
+            let right = rig.r.layout.outputs[1].id
+            assert [(h.x, h.y) for h in kms_heads(rig.k, rig.r.layout)] == [(-1920i32, 0i32), (0, 0)]
+            for y in 0..1080 {
+                rig.r.pointer = PointerPos { x: -0.5, y: y.to_f64() }
+                seat_motion(mut rig, 0.5, 0.0)?
+                assert rig.r.pointer.x == 0.0 && rig.r.pointer.y == y.to_f64() && pointer_output(rig.r.layout, rig.r.pointer) == .Some(right)
+                seat_motion(mut rig, -0.5, 0.0)?
+                assert rig.r.pointer.x == -0.5 && rig.r.pointer.y == y.to_f64() && pointer_output(rig.r.layout, rig.r.pointer) == .Some(left)
+            }
+            for x in [-960.0f64, 960.0] {
+                rig.r.pointer = PointerPos { x, y: 540.0 }
+                seat_motion(mut rig, 13.5, -12.25)?
+                assert rig.r.pointer.x == x + 13.5 && rig.r.pointer.y == 527.75
+            }
+            let peer = desk_client(dir, """
+                screens(90,91)
+                bind('zxdg_output_manager_v1',75,3)
+                for obj in (90,91): send(75,1,obj+10,obj)
+                sync()
+                for obj in (90,91):
+                    name=string(latest(obj,4))
+                    at={'HDMI-A-2':(-1920,0),'DP-4':(0,0)}[name]
+                    assert struct.unpack_from('<ii',latest(obj,0))==at
+                    assert struct.unpack('<ii',latest(obj+10,0))==at
+                    assert ints(latest(obj+10,1))==[1920,1080]
+                bind('wl_seat',39,5)
+                window()
+                shm(20,21,0xff2090e0,632,800)
+                attach(10,21,0,0,632,800)
+                stage('tile-ready',60)
+                send(12,5,39,1)
+                sync()
+                stage('tile-moving',60)
+                """)?
+            defer std.sys.IoChild.abort(move peer)
+            rig.until_file("$dir/tile-ready")?
+            let id = rig.r.windows[0].id
+            rig.r.config.input.warp_mouse_to_focus = true
+            rig.r.config.input.warp_mouse_mode = .CenterWindow
+            std.sys.write_text("$dir/tile-ready.ok", "")?
+            rig.until_file("$dir/tile-moving")?
+            assert rig.r.drag is .Some(d) && d.id == id && d.edges == 0 && float_of(rig.r, id).is_none()
+            for (output, x) in [(left, -960.0f64), (right, 960.0)] {
+                seat_motion(mut rig, x - rig.r.pointer.x, 540.0 - rig.r.pointer.y)?
+                assert human_output(rig.r, id) == .Some(output) && find_window(rig.r.layout, id).is_some()
+                end_drag(mut rig.r)
+                rig.r.now += 3_000_000_000
+                let _ = frame_scene(mut rig.r, output)?
+                warp_pointer(mut rig.r)
+                let m = middle(rig.r, id)
+                let scale = if output == left { 1.0f64 } else { 2.0f64 }
+                let origin = if output == left { -1920.0f64 } else { 0.0f64 }
+                assert rig.r.pointer.x == origin + m.x / scale && rig.r.pointer.y == m.y / scale
+                assert window_at(rig.r, rig.r.pointer) is .Some((hit, rect)) && hit == id && contains_point(rect, m)
+                if output == left { start_drag(mut rig.r, id, 0, 272) }
+            }
+        } } }
+    } }
+}
+
+test "M26 output offsets, nearest edge in a gap and automatic placement use logical sizes" {
+    let l = LayoutState.new()
+    let a = OutputId { raw: 1 }
+    let b = OutputId { raw: 2 }
+    l.add_output(a, MonitorInfo { name: "offset", width: 900, height: 600, scale_x120: 180 }, .Horizontal)?
+    l.add_output(b, MonitorInfo { name: "auto", width: 600, height: 500, scale_x120: 240 }, .Horizontal)?
+    order_outputs(mut l, [OutputConfig { name: "offset", x: .Some(-200), y: .Some(-100) }], [])
+    assert [(d.logical_x, d.logical_y) for d in desktop_outputs(l)] == [(-200i32, -100i32), (400, 0)]
+    let p = clamp_pointer(l, PointerPos { x: 410.0, y: -50.0 })
+    assert pointer_output(l, p) == .Some(a) && p.x > 399.0 && p.x < 400.0 && p.y == -50.0
+    let q = clamp_pointer(l, PointerPos { x: 450.0, y: -10.0 })
+    assert pointer_output(l, q) == .Some(b) && q.x == 450.0 && q.y == 0.0
+    let absolute = absolute_pointer(l, 0.5, 0.5)
+    assert absolute.x == 250.0 && absolute.y == 100.0
+    let pixel = local_point(output_space(l, a), absolute)
+    assert pixel.x == 675.0 && pixel.y == 300.0
+    l.disconnect_output(a)?
+    assert output_space(l, b).bounds.x == 0
 }
