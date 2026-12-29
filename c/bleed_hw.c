@@ -27,6 +27,7 @@
 #include <xf86drm.h>
 #include <xf86drmMode.h>
 #include <drm_fourcc.h>
+#include <gbm.h>
 
 // Only the main loop controls the watchdog. Its borrowed fd must be cleared
 // before closing a card (the fd number may immediately be recycled).
@@ -393,20 +394,61 @@ struct route {
     struct plane primary, cursor;
     uint64_t seq;
 };
+struct fb_bo {
+    uint32_t fb;
+    struct gbm_bo *bo;
+    struct fb_bo *next;
+};
 struct card {
     int fd;
     unsigned n;
     struct card *next;
+    struct gbm_device *gbm;
+    struct fb_bo *bos;
     struct route routes[32];
 };
 static struct card *cards;
-static struct route *lookup(int fd, uint32_t crtc) {
+static struct card *find_card(int fd) {
     for (struct card *c = cards; c; c = c->next)
         if (c->fd == fd)
-            for (unsigned i = 0; i < c->n; i++)
-                if (c->routes[i].crtc == crtc)
-                    return &c->routes[i];
+            return c;
     return NULL;
+}
+static struct card *ensure_card(int fd) {
+    struct card *c = find_card(fd);
+    if (c)
+        return c;
+    c = calloc(1, sizeof *c);
+    if (!c)
+        return NULL;
+    c->fd = fd;
+    c->next = cards;
+    cards = c;
+    return c;
+}
+static struct route *lookup(int fd, uint32_t crtc) {
+    struct card *c = find_card(fd);
+    if (!c)
+        return NULL;
+    for (unsigned i = 0; i < c->n; i++)
+        if (c->routes[i].crtc == crtc)
+            return &c->routes[i];
+    return NULL;
+}
+static void forget_fb_bo(int fd, uint32_t fb) {
+    struct card *c = find_card(fd);
+    if (!c || !fb)
+        return;
+    struct fb_bo **p = &c->bos;
+    while (*p && (*p)->fb != fb)
+        p = &(*p)->next;
+    if (*p) {
+        struct fb_bo *b = *p;
+        *p = b->next;
+        if (b->bo)
+            gbm_bo_destroy(b->bo);
+        free(b);
+    }
 }
 static void forget_card(int fd) {
     struct card **p = &cards;
@@ -415,6 +457,15 @@ static void forget_card(int fd) {
     if (*p) {
         struct card *c = *p;
         *p = c->next;
+        while (c->bos) {
+            struct fb_bo *b = c->bos;
+            c->bos = b->next;
+            if (b->bo)
+                gbm_bo_destroy(b->bo);
+            free(b);
+        }
+        if (c->gbm)
+            gbm_device_destroy(c->gbm);
         free(c);
     }
 }
@@ -682,6 +733,7 @@ int bleed_hw_drm_enumerate(int fd, uint32_t maj, uint32_t min, HwConnectorC *row
     if (!res)
         return display_error(-1, false);
     drmModePlaneResPtr planes = drmModeGetPlaneResources(fd);
+    struct card *existing = find_card(fd);
     struct card *card = calloc(1, sizeof *card);
     drmModeConnectorPtr *conn = calloc(res->count_connectors, sizeof *conn);
     uint32_t possible[32] = {0}, taken = 0, mode_at = 0, mod_at = 0, name_at = 0;
@@ -691,8 +743,15 @@ int bleed_hw_drm_enumerate(int fd, uint32_t maj, uint32_t min, HwConnectorC *row
         goto done;
     card->fd = fd;
     // Reserve all active encoder bindings before assigning inactive connectors.
+    // Reuse cached kernel state on periodic reprobes to avoid blocking DDC/EDID I2C stalls.
     for (int i = 0; i < res->count_connectors; i++) {
-        drmModeConnectorPtr p = conn[i] = drmModeGetConnector(fd, res->connectors[i]);
+        drmModeConnectorPtr p = existing ? drmModeGetConnectorCurrent(fd, res->connectors[i])
+                                         : drmModeGetConnector(fd, res->connectors[i]);
+        if (existing && p && p->connection == DRM_MODE_CONNECTED && p->count_modes == 0) {
+            drmModeFreeConnector(p);
+            p = drmModeGetConnector(fd, res->connectors[i]);
+        }
+        conn[i] = p;
         // A name of 45 bytes, the key, and the longest identity: 36 and twice 13 with two line ends and a NUL.
         if (!p || namecap - name_at < 160 || (size_t)p->count_modes > modecap - mode_at)
             goto done;
@@ -765,10 +824,14 @@ int bleed_hw_drm_enumerate(int fd, uint32_t maj, uint32_t min, HwConnectorC *row
         }
     }
     *n = res->count_connectors;
-    forget_card(fd);
-    card->next = cards;
-    cards = card;
-    card = NULL;
+    if (existing) {
+        existing->n = card->n;
+        memcpy(existing->routes, card->routes, sizeof existing->routes);
+    } else {
+        card->next = cards;
+        cards = card;
+        card = NULL;
+    }
     rc = 0;
 done:
     if (conn)
@@ -797,7 +860,98 @@ int bleed_hw_drm_add_fb2(int fd, uint32_t w, uint32_t h, uint32_t format, uint64
     drmCloseBufferHandle(fd, handles[0]);
     return rc;
 }
-int bleed_hw_drm_rm_fb(int fd, uint32_t fb) { return display_error(drmModeRmFB(fd, fb), false); }
+int bleed_hw_gbm_alloc_scanout(int fd, uint32_t w, uint32_t h, uint32_t fourcc, const uint64_t *mods,
+                               size_t mod_count, bool cursor, uint64_t *out_mod, uint32_t *out_stride,
+                               uint32_t *out_offset, uint64_t *out_bytes, int *out_fd, uint32_t *out_fb) {
+    *out_mod = DRM_FORMAT_MOD_INVALID;
+    *out_stride = 0;
+    *out_offset = 0;
+    *out_bytes = 0;
+    *out_fd = -1;
+    *out_fb = 0;
+    if (!w || !h)
+        return INVALID;
+    struct card *c = ensure_card(fd);
+    if (!c)
+        return MODESET;
+    if (!c->gbm) {
+        c->gbm = gbm_create_device(fd);
+        if (!c->gbm)
+            return INVALID;
+    }
+    struct gbm_bo *bo = NULL;
+    if (cursor) {
+        bo = gbm_bo_create(c->gbm, w, h, fourcc, GBM_BO_USE_CURSOR | GBM_BO_USE_WRITE);
+        if (!bo && mods && mod_count)
+            bo = gbm_bo_create_with_modifiers2(c->gbm, w, h, fourcc, mods, (unsigned int)mod_count,
+                                               GBM_BO_USE_SCANOUT | GBM_BO_USE_LINEAR);
+    } else if (mods && mod_count) {
+        bo = gbm_bo_create_with_modifiers2(c->gbm, w, h, fourcc, mods, (unsigned int)mod_count,
+                                           GBM_BO_USE_SCANOUT | GBM_BO_USE_RENDERING);
+    } else {
+        bo = gbm_bo_create(c->gbm, w, h, fourcc, GBM_BO_USE_SCANOUT | GBM_BO_USE_RENDERING);
+    }
+    if (!bo)
+        return INVALID;
+    uint64_t mod = gbm_bo_get_modifier(bo);
+    uint32_t stride = gbm_bo_get_stride_for_plane(bo, 0);
+    uint32_t offset = gbm_bo_get_offset(bo, 0);
+    int dma = gbm_bo_get_fd(bo);
+    if (dma < 0 || !stride) {
+        if (dma >= 0)
+            close(dma);
+        gbm_bo_destroy(bo);
+        return INVALID;
+    }
+    struct stat st = {0};
+    uint64_t bytes = fstat(dma, &st) == 0 && st.st_size > 0 ? (uint64_t)st.st_size : 0;
+    uint32_t handles[4] = {0}, strides[4] = {stride}, offsets[4] = {offset};
+    uint64_t fmods[4] = {mod};
+    uint32_t fb = 0;
+    int rc = drmPrimeFDToHandle(fd, dma, handles);
+    if (rc) {
+        rc = display_error(rc, false);
+        close(dma);
+        gbm_bo_destroy(bo);
+        return rc;
+    }
+    if (mod != DRM_FORMAT_MOD_INVALID) {
+        rc = display_error(drmModeAddFB2WithModifiers(fd, w, h, fourcc, handles, strides, offsets, fmods, &fb,
+                                                      DRM_MODE_FB_MODIFIERS),
+                           false);
+    } else {
+        rc = display_error(drmModeAddFB2(fd, w, h, fourcc, handles, strides, offsets, &fb, 0), false);
+    }
+    drmCloseBufferHandle(fd, handles[0]);
+    if (rc || !fb) {
+        close(dma);
+        gbm_bo_destroy(bo);
+        return rc ? rc : MODESET;
+    }
+    struct fb_bo *entry = calloc(1, sizeof *entry);
+    if (!entry) {
+        drmModeRmFB(fd, fb);
+        close(dma);
+        gbm_bo_destroy(bo);
+        return MODESET;
+    }
+    entry->fb = fb;
+    entry->bo = bo;
+    entry->next = c->bos;
+    c->bos = entry;
+    *out_mod = mod;
+    *out_stride = stride;
+    *out_offset = offset;
+    *out_bytes = bytes;
+    *out_fd = dma;
+    *out_fb = fb;
+    return 0;
+}
+int bleed_hw_drm_rm_fb(int fd, uint32_t fb) {
+    int rc = display_error(drmModeRmFB(fd, fb), false);
+    forget_fb_bo(fd, fb);
+    return rc;
+}
 int bleed_hw_drm_drop_master(int fd) { return display_error(drmDropMaster(fd), false); }
 static bool add(drmModeAtomicReqPtr q, uint32_t obj, uint32_t id, uint64_t value) {
     return id && drmModeAtomicAddProperty(q, obj, id, value) >= 0;

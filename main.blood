@@ -470,8 +470,34 @@ priv fn kms_doctor() needs { BleedHw, Display, std.sys.Stdio } fails { DisplayEr
     }
 }
 
+/// Bare `bleed` starts the compositor directly: `--nested` inside an existing
+/// Wayland/X11 session, or `--kms` on a bare TTY.
+priv fn resolve_launch_args(move args: Vec<str>, has_outer_display: bool) -> Vec<str> {
+    let default_mode = if has_outer_display { "--nested" } else { "--kms" }
+    if args.is_empty() { return [default_mode] }
+    let prefix: Option<str> = match args[0] {
+        "--pci" | "--watchdog-ms" => .Some("--kms")
+        "--software" | "--outputs" | "--width" | "--height" | "--socket-dir" => .Some("--nested")
+        "--config" | "--socket" | "--control-socket" | "--agent-socket" | "--screenshot-dir" => .Some(default_mode)
+        _ => .None
+    }
+    let .Some(mode) = prefix else { return move args }
+    let out: Vec<str> = [mode]
+    for arg in move args { out.push(move arg) }
+    out
+}
+
+priv fn bleed_usage() -> str {
+    "bleed [FLAGS]  (starts --kms on a TTY, or --nested inside an existing Wayland/X11 session)\nbleed 0.0.1-dev (use --help, --version, probe, probe-header, doctor [--shader FILE], shaderc --slot NAME [--out PATH] [--cache-dir DIR] FILE, actions, portals-conf, or mcp [--socket PATH])\nbleed demo [--out DIR] [--preset subtle|crimson|visceral] [--width PX] [--height PX] [--fps 0..120]\nbleed config check|dump --resolved [--config FILE] (check reads every included file, dump prints the merged result as JSON)\nbleed conformance --socket PATH [--json] [--allow-empty]\nbleed stage [--socket PATH] set JSON_PARAMS | add ID_OR_HANDLE | remove ID_OR_HANDLE | clear | status\nbleed world [--socket PATH] freeze|thaw WORLD_ID\nbleed lease [--socket PATH] acquire ID_OR_HANDLE [TTL_MS] | update LEASE_ID TEXT | commit LEASE_ID TEXT | abort LEASE_ID | events (or JSON_PARAMS after the verb)\nbleed spectacle [--socket PATH] off|subtle|crimson|visceral | pulse [ID_OR_HANDLE] | demo [ID_OR_HANDLE] [PRESET] | status (or JSON_PARAMS after pulse and demo)\nbleed thaw-guard (internal pipe reader)\nbleed text-helper (internal: draws CJK, right-to-left and emoji titles over a pipe)\nbleed dvr [--socket PATH] list|step|stats|frame JSON_PARAMS (frame writes binary stdout)\nbleed hello|scene-graph|batch|set-window-status [--socket PATH] [JSON_PARAMS]\nbleed eval [--socket PATH] [--fuel N] [--hook window-map|focus-change --event JSON] <script-or-@file>\nbleed --kms [--pci DDDD:BB:DD.F] [--watchdog-ms MS] [--socket NAME] [--agent-socket NAME]... [--control-socket PATH] [--config FILE] [--screenshot-dir DIR]\nbleed (--nested | --headless) [--socket-dir DIR] [--socket NAME] [--agent-socket NAME]... [--control-socket PATH] [--config FILE] [--screenshot-dir DIR] [--software] [--outputs COUNT] [--width PX] [--height PX]\n"
+}
+
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Signals } fails { std.sys.IoError } {
-    let args = std.os.args()
+    let has_outer_display = std.sys.Env.var_non_empty("WAYLAND_DISPLAY").is_some() || std.sys.Env.var_non_empty("DISPLAY").is_some()
+    let args = resolve_launch_args(std.os.args(), has_outer_display)
+    if args.len() > 0 && args[0] is "--help" | "-h" | "help" {
+        std.sys.Stdio.write_out(bleed_usage())?
+        return 0
+    }
     if args.len() > 0 && args[0] == "shaderc" { return shaderc_main()? }
     if args.len() == 1 && args[0] == "portals-conf" {
         std.sys.Stdio.write_out(bleed_portals_conf())?
@@ -483,6 +509,18 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Uni
         provide { std.Unsafe } { provide { CgroupFreezer.Live, bwl.ScmSys, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Cached } {
             run_kms(cfg) catch {
                 ConfigError { path, message } => { std.sys.Stdio.eprintln("bleed: $path: $message"); return 1 }
+                std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("bleed KMS: I/O error: $kind"); return 1 }
+                DisplayError.PermissionDenied => { std.sys.Stdio.eprintln("bleed KMS: DRM permission denied"); return 1 }
+                DisplayError.DeviceLost => { std.sys.Stdio.eprintln("bleed KMS: DRM device lost"); return 1 }
+                DisplayError.ModesetFailed => { std.sys.Stdio.eprintln("bleed KMS: DRM modeset failed"); return 1 }
+                DisplayError.InvalidArgument => { std.sys.Stdio.eprintln("bleed KMS: DRM invalid argument"); return 1 }
+                RendererError.DeviceLost => { std.sys.Stdio.eprintln("bleed KMS: Vulkan device lost"); return 1 }
+                RendererError.UnsupportedModifier => { std.sys.Stdio.eprintln("bleed KMS: unsupported scanout modifier"); return 1 }
+                RendererError.OutOfMemory => { std.sys.Stdio.eprintln("bleed KMS: renderer out of memory"); return 1 }
+                RendererError.SubmitFailed => { std.sys.Stdio.eprintln("bleed KMS: Vulkan submit failed"); return 1 }
+                SessionError.OpenFailed => { std.sys.Stdio.eprintln("bleed KMS: seat open failed"); return 1 }
+                SessionError.DeviceOpenDenied => { std.sys.Stdio.eprintln("bleed KMS: seat device open denied"); return 1 }
+                InputError.Unsupported => { std.sys.Stdio.eprintln("bleed KMS: libinput unsupported or unavailable"); return 1 }
                 _ => { std.sys.Stdio.eprintln("bleed KMS: seat, display or renderer failed"); return 1 }
             }
         } }
@@ -618,8 +656,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Uni
         }
         return 0
     }
-    std.sys.Stdio.write_out("bleed 0.0.1-dev (use --version, probe, probe-header, doctor [--shader FILE], shaderc --slot NAME [--out PATH] [--cache-dir DIR] FILE, actions, portals-conf, or mcp [--socket PATH])\nbleed demo [--out DIR] [--preset subtle|crimson|visceral] [--width PX] [--height PX] [--fps 0..120]\nbleed config check|dump --resolved [--config FILE] (check reads every included file, dump prints the merged result as JSON)\nbleed conformance --socket PATH [--json] [--allow-empty]\nbleed stage [--socket PATH] set JSON_PARAMS | add ID_OR_HANDLE | remove ID_OR_HANDLE | clear | status\nbleed world [--socket PATH] freeze|thaw WORLD_ID\nbleed lease [--socket PATH] acquire ID_OR_HANDLE [TTL_MS] | update LEASE_ID TEXT | commit LEASE_ID TEXT | abort LEASE_ID | events (or JSON_PARAMS after the verb)\nbleed spectacle [--socket PATH] off|subtle|crimson|visceral | pulse [ID_OR_HANDLE] | demo [ID_OR_HANDLE] [PRESET] | status (or JSON_PARAMS after pulse and demo)\nbleed thaw-guard (internal pipe reader)\nbleed text-helper (internal: draws CJK, right-to-left and emoji titles over a pipe)\nbleed dvr [--socket PATH] list|step|stats|frame JSON_PARAMS (frame writes binary stdout)\nbleed hello|scene-graph|batch|set-window-status [--socket PATH] [JSON_PARAMS]\nbleed eval [--socket PATH] [--fuel N] [--hook window-map|focus-change --event JSON] <script-or-@file>\nbleed --kms [--pci DDDD:BB:DD.F] [--watchdog-ms MS] [--socket NAME] [--agent-socket NAME]... [--control-socket PATH] [--config FILE] [--screenshot-dir DIR]\nbleed (--nested | --headless) [--socket-dir DIR] [--socket NAME] [--agent-socket NAME]... [--control-socket PATH] [--config FILE] [--screenshot-dir DIR] [--software] [--outputs COUNT] [--width PX] [--height PX]\n")?
-    0
+    std.sys.Stdio.eprintln("bleed: unknown command '${args[0]}' (run 'bleed --help')")
+    2
 }
 
 /// `bleed config` loads what the compositor would load, and needs none running.

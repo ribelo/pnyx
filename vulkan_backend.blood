@@ -466,7 +466,7 @@ priv fn vk_image(v: VkDevice, b: VkSpec, sampler: bgpu_vk.Sampler, transfer_dst:
     if b.fd >= 0 {
         explicit.set_plane_layouts(planes)
         ext.p_next = bgpu_vk.At.image_drm_format_modifier_explicit_create_info_ext(explicit)
-        ci.usage = vk_dma_usage(b.usage, transfer_dst)
+        ci.usage = if b.scanout { bgpu_vk.ImageUsageFlags.COLOR_ATTACHMENT } else { vk_dma_usage(b.usage, transfer_dst) }
         v.external.get_memory_fd_properties(dma, b.fd, mut props)?
     } else if b.scanout {
         selected.set_drm_format_modifiers(mods)
@@ -479,13 +479,17 @@ priv fn vk_image(v: VkDevice, b: VkSpec, sampler: bgpu_vk.Sampler, transfer_dst:
     }
     im.image = v.d.create_image(ci)?
     let req = v.d.get_image_memory_requirements(im.image)
-    let flags = if b.fd >= 0 { bgpu_vk.MemoryPropertyFlags {} } else { bgpu_vk.MemoryPropertyFlags.DEVICE_LOCAL }
-    let ai = bgpu_vk.MemoryAllocateInfo { allocation_size: req.size, memory_type_index: vk_memory(v, req.memory_type_bits & props.memory_type_bits, flags)? }
+    let allowed = req.memory_type_bits & props.memory_type_bits
+    let mem_type = if b.fd >= 0 {
+        if b.scanout { vk_memory(v, allowed, bgpu_vk.MemoryPropertyFlags.DEVICE_LOCAL) ?? vk_memory(v, allowed, bgpu_vk.MemoryPropertyFlags {})? }
+        else { vk_memory(v, allowed, bgpu_vk.MemoryPropertyFlags {})? }
+    } else { vk_memory(v, allowed, bgpu_vk.MemoryPropertyFlags.DEVICE_LOCAL)? }
+    let ai = bgpu_vk.MemoryAllocateInfo { allocation_size: req.size, memory_type_index: mem_type }
     let dedicated = bgpu_vk.MemoryDedicatedAllocateInfo { image: im.image }
     let imp = bgpu_vk.ImportMemoryFdInfoKHR { p_next: bgpu_vk.At.memory_dedicated_allocate_info(dedicated), handle_type: dma, fd: -1 }
     let exp = bgpu_vk.ExportMemoryAllocateInfo { p_next: bgpu_vk.At.memory_dedicated_allocate_info(dedicated), handle_types: dma }
     if b.fd >= 0 {
-        if b.bytes < req.size { fail VkFault { code: 4 } }
+        if (!b.scanout || b.bytes != 0) && b.bytes < req.size { fail VkFault { code: 4 } }
         imp.fd = BleedHw.fd_dup_cloexec(b.fd)
         if imp.fd < 0 { fail VkFault { code: 2 } }
         ai.p_next = bgpu_vk.At.import_memory_fd_info_khr(imp)
@@ -750,6 +754,24 @@ priv fn vk_scanout(mut r: VkGpu, id: u64, w: u32, h: u32, fourcc: u32, modifier:
     stride = layout.row_pitch.to_u32()
     offset = layout.offset.to_u32()
     fd = r.device.external.get_memory_fd(bgpu_vk.MemoryGetFdInfoKHR { memory: im.memory, handle_type: bgpu_vk.ExternalMemoryHandleTypeFlags.DMA_BUF_EXT })?
+}
+priv fn vk_import_scanout(mut r: VkGpu, id: u64, w: u32, h: u32, fourcc: u32, modifier: u64, fd: i32, stride: u32, offset: u32, bytes: u64)
+    needs { bgpu_vk.Driver, BleedHw } fails { bgpu_vk.Error, VkFault } {
+    if r.lost { fail VkFault { code: 1 } }
+    if !r.device.dma || fd < 0 || modifier == VK_INVALID_MOD || !r.extent(w, h) || stride == 0 { fail VkFault { code: 3 } }
+    let spec = VkSpec { w, h, format: vk_format(fourcc)?, fd, usage: 2, fourcc, modifier, stride, offset, bytes, scanout: true }
+    let stored = VkSpec { fd: -1, ..spec }
+    for i in 0..r.outputs.len() {
+        let out = r.outputs[i]
+        if out.id != id { continue }
+        r.device.d.queue_wait_idle(r.device.queue)?
+        let gpu = vk_image(r.device, spec, bgpu_vk.Sampler {})?
+        vk_drop_image(r.device, out.gpu)
+        r.outputs[i] = VkOutput { id, spec: stored, gpu, ready: false }
+        return
+    }
+    let gpu = vk_image(r.device, spec, bgpu_vk.Sampler {})?
+    r.outputs.push(VkOutput { id, spec: stored, gpu, ready: false })
 }
 
 priv struct VkDraw {

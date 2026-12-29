@@ -1312,3 +1312,99 @@ test "M17 R1 KMS another VT closes every overlay and keeps the lock of the HUD, 
         }
     } }
 }
+
+priv layer KmsIo.CountTargets(allocs: std.sync.Atomic<u64>, retires: std.sync.Atomic<u64>): KmsIo needs { KmsIo } {
+    fn target(fd: i32, id: u64, mode: DisplayMode, connector: ConnectorState) -> u32 fails { DisplayError, RendererError } {
+        let n = allocs.fetch_add(1, std.sync.Ordering.Relaxed)
+        1000u32 + n.to_u32()
+    }
+    fn retire(fd: i32, fb: u32) {
+        if fb != 0 { let _ = retires.fetch_add(1, std.sync.Ordering.Relaxed) }
+    }
+    ..
+}
+
+priv fn run_kms_slot_cache_test(allocs: std.sync.Atomic<u64>, retires: std.sync.Atomic<u64>)
+    fails { SessionError, InputError, DisplayError, RendererError, LayoutError } {
+    provide { Session.Mock, Input.Scripted, Display.KmsTest(false), Renderer.Sim, KmsIo.Scripted } {
+        provide { KmsIo.CountTargets(allocs, retires) } {
+            let k = KmsRuntime { seat: SessionState { poll_descriptor: 4, events: [.Enable] } }
+            let r = RendererState.new([])?
+            let l = LayoutState.new()
+            let f = FloatingLayerState.new()
+            assert kms_dispatch(mut k, kms_test_node(), mut l, mut f, [], mut r, 0)?
+            let .Some(card) = k.card else { assert false; return }
+            let h = k.heads[0].clone()
+            for i in 0..6u64 {
+                h.dirty = true
+                let .Some(commit) = kms_frame(mut h, card, mut r, kms_test_scene(h.mode), i * 20_000_000)? else { assert false; return }
+                assert commit.fb_id == (if i % 2 == 0 { 1000u32 } else { 1001u32 })
+            }
+            // Six frames on two cached slots allocate exactly twice and retire zero live slots.
+            assert allocs.load(std.sync.Ordering.Relaxed) == 2 && retires.load(std.sync.Ordering.Relaxed) == 0
+            // Mode change invalidates the next slot and retires the replaced FB once committed.
+            h.mode.width = 1920
+            h.mode.height = 1080
+            h.modeset = true
+            h.dirty = true
+            let .Some(resized) = kms_frame(mut h, card, mut r, kms_test_scene(h.mode), 140_000_000)? else { assert false; return }
+            assert resized.fb_id == 1002 && allocs.load(std.sync.Ordering.Relaxed) == 3 && retires.load(std.sync.Ordering.Relaxed) == 1
+            kms_dispose(card.fd, h)
+            // Dispose retires the two cached slot FBs (1002 and 1001) without double-retiring front.
+            assert retires.load(std.sync.Ordering.Relaxed) == 3
+            kms_pause(mut k)?
+        }
+    }
+}
+
+test "KMS caches double-buffered scanout slots across flips and retires cleanly on dispose and resize" {
+    let allocs = std.sync.Atomic.new(0u64)
+    let retires = std.sync.Atomic.new(0u64)
+    run_kms_slot_cache_test(allocs, retires)?
+}
+
+@timeout(secs: 60)
+test "KMS GBM scanout allocation imports into Vulkan and renders 1080p, 4K and cursor cleanly" {
+    provide { std.Unsafe } { provide { std.sys.Host, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure, Display.Drm } {
+        let drm = kms_node("0000:01:00.0")?
+        let device = DrmDevice.open_readonly(drm)?
+        defer DrmDevice.close_readonly(move device)
+        let fd = device.raw().to_i32()
+        let connectors = Display.enumerate_connectors(device, drm.identity)?
+        let .Some(conn) = connectors.find({ c => c.connected && !c.scanout_modifiers.is_empty() }) else { assert false; return }
+        let handle = open_render_node(false, drm.identity.render_major, drm.identity.render_minor)?
+        defer RendererHandle.close_vulkan(move handle)
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle) } {
+            let vk_mods = [f.modifier for f in bwl.DmabufBackend.supported_formats() if f.format == bwl.DRM_FORMAT_XRGB8888]
+            let shared = Display.negotiate_modifiers(conn.scanout_modifiers, vk_mods)
+            assert !shared.is_empty()
+            let linear: Vec<u64> = [DRM_FORMAT_MOD_LINEAR]
+            let state = RendererState.new([])?
+            let cases: [(u64, u32, u32, u32, bool); 3] = [
+                (80, 1920, 1080, bwl.DRM_FORMAT_XRGB8888, false),
+                (81, 3840, 2160, bwl.DRM_FORMAT_XRGB8888, false),
+                (82, 256, 256, bwl.DRM_FORMAT_ARGB8888, true),
+            ]
+            for (slot, w, h, fourcc, cursor) in cases {
+                let (fb, modifier, stride) = if cursor {
+                    kms_gbm_target(handle.raw(), fd, slot, w, h, fourcc, linear, true)?
+                } else {
+                    kms_gbm_target(handle.raw(), fd, slot, w, h, fourcc, shared, false)?
+                }
+                defer { let _ = BleedHw.drm_rm_fb(fd, fb) }
+                assert fb != 0 && stride >= w * 4 && modifier != DRM_FORMAT_MOD_INVALID
+                let draws = OutputDrawList {
+                    header: OutputDrawHeader { output_id: slot, width: w, height: h, rect_count: 1, quad_count: 0, glyph_count: 0 },
+                    rects: [DrawRect { x: 0, y: 0, width: w, height: h, rgba8: 0x1e2326ff, z: 0 }],
+                }
+                let sub = Renderer.submit_output(mut state, draws)?
+                defer BleedVk.close_fd(sub.sync_fd)
+                if sub.sync_fd >= 0 { assert BleedVk.poll(sub.sync_fd, 2000) }
+                // Second frame exercises the FOREIGN->family acquire barrier on the imported GBM scanout target.
+                let sub2 = Renderer.submit_output(mut state, draws)?
+                defer BleedVk.close_fd(sub2.sync_fd)
+                if sub2.sync_fd >= 0 { assert BleedVk.poll(sub2.sync_fd, 2000) }
+            }
+        }
+    } }
+}

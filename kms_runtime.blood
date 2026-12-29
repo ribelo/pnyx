@@ -8,6 +8,15 @@ priv struct KmsConfig {
     priv watchdog_ms: u32 = 5000
 }
 
+@derive(Copy, std.Eq)
+priv struct KmsSlotTarget {
+    priv fb: u32 = 0
+    priv width: u32 = 0
+    priv height: u32 = 0
+    priv fourcc: u32 = 0
+    priv device_gen: u64 = 0
+}
+
 priv struct KmsHead {
     priv id: OutputId
     priv connector: ConnectorState
@@ -27,13 +36,14 @@ priv struct KmsHead {
     priv async_capable: bool = false
     priv hardware_cursor: bool = false
     priv cursor: Option<CursorCommit> = .None
+    priv targets: [KmsSlotTarget; 2] = [KmsSlotTarget {}, KmsSlotTarget {}]
     priv front: u32 = 0
     priv retiring: u32 = 0
     priv slot: u64 = 0
     priv fence: i32 = -1
     priv seq: u64 = 0
     priv direct: Option<WinId> = .None
-priv retiring_direct: Option<WinId> = .None
+    priv retiring_direct: Option<WinId> = .None
     priv presentations: Vec<(bwl.SurfaceId, u64)> = []
 }
 
@@ -119,7 +129,22 @@ priv fn kms_target(raw: u64, fd: i32, id: u64, width: u32, height: u32, fourcc: 
     fb
 }
 
-priv layer KmsIo.Live(input: InputHandle, raw: u64, timeout: u32, formats: Vec<bwl.DmabufFormat>): KmsIo needs { BleedHw, BleedVk, Display } {
+priv fn kms_gbm_target(raw: u64, fd: i32, id: u64, width: u32, height: u32, fourcc: u32, mods: [u64], cursor: bool) -> (u32, u64, u32)
+    needs { BleedVk, BleedHw } fails { DisplayError, RendererError } {
+    let modifier: u64 = DRM_FORMAT_MOD_INVALID
+    let stride: u32 = 0
+    let offset: u32 = 0
+    let bytes: u64 = 0
+    let dma: i32 = -1
+    let fb: u32 = 0
+    drm_status(BleedHw.gbm_alloc_scanout(fd, width, height, fourcc, mods, cursor, mut modifier, mut stride, mut offset, mut bytes, mut dma, mut fb))?
+    defer BleedHw.fd_close(dma)
+    errdefer { let _ = BleedHw.drm_rm_fb(fd, fb) }
+    vk_status(BleedVk.import_scanout(raw, id, width, height, fourcc, modifier, dma, stride, offset, bytes))?
+    (fb, modifier, stride)
+}
+
+priv layer KmsIo.Live(input: InputHandle, raw: u64, timeout: u32, formats: Vec<bwl.DmabufFormat>): KmsIo needs { BleedHw, BleedVk, Display, std.sys.Stdio } {
     fn arm(fd: i32, restarting: bool) fails { SessionError, InputError } {
         if restarting && BleedHw.watchdog_start(timeout, -1) != 0 { fail .OpenFailed }
         BleedHw.watchdog_set_drm_fd(fd)
@@ -134,11 +159,21 @@ priv layer KmsIo.Live(input: InputHandle, raw: u64, timeout: u32, formats: Vec<b
     fn async_capable(fd: i32) -> bool { BleedHw.drm_has_cap(fd, 0x15) == 1 }
     fn target(fd: i32, id: u64, mode: DisplayMode, connector: ConnectorState) -> u32 fails { DisplayError, RendererError } {
         let mods = [f.modifier for f in formats if f.format == connector.fourcc]
-        for modifier in Display.negotiate_modifiers(connector.scanout_modifiers, mods) {
-            return kms_target(raw, fd, id, mode.width, mode.height, connector.fourcc, modifier) catch {
+        let shared = Display.negotiate_modifiers(connector.scanout_modifiers, mods)
+        if !shared.is_empty() {
+            let gbm: Option<(u32, u64, u32)> = try kms_gbm_target(raw, fd, id, mode.width, mode.height, connector.fourcc, shared, false)
+            if gbm is .Some((fb, modifier, stride)) {
+                std.sys.Stdio.eprintln("bleed KMS: ${connector.name} slot=$id ${mode.width}x${mode.height} gbm mod=$modifier stride=$stride fb=$fb")
+                return fb
+            }
+        }
+        for modifier in shared {
+            let fb = kms_target(raw, fd, id, mode.width, mode.height, connector.fourcc, modifier) catch {
                 RendererError.UnsupportedModifier | RendererError.InvalidDescriptor | DisplayError.InvalidArgument => continue,
                 e => fail e,
             }
+            std.sys.Stdio.eprintln("bleed KMS: ${connector.name} slot=$id ${mode.width}x${mode.height} vk-fallback mod=$modifier fb=$fb")
+            return fb
         }
         fail .UnsupportedModifier
     }
@@ -175,8 +210,13 @@ priv fn kms_mode(c: ConnectorState, config: OutputConfig) -> Option<DisplayMode>
 
 priv fn kms_dispose(fd: i32, h: KmsHead) needs { KmsIo } {
     KmsIo.close(h.fence)
-    KmsIo.retire(fd, h.retiring)
-    KmsIo.retire(fd, h.front)
+    let retired: Vec<u32> = []
+    for fb in [h.targets[0].fb, h.targets[1].fb, h.retiring, h.front] {
+        if fb != 0 && !retired.contains(fb) {
+            KmsIo.retire(fd, fb)
+            retired.push(fb)
+        }
+    }
     if h.cursor is .Some(cursor) { KmsIo.retire(fd, cursor.fb_id) }
 }
 
@@ -345,13 +385,17 @@ priv struct KmsScene {
     priv cursor: Option<CursorCommit> = .None
 }
 
+priv fn kms_retire_if_uncached(h: KmsHead, fd: i32, fb: u32) needs { KmsIo } {
+    if fb != 0 && fb != h.targets[0].fb && fb != h.targets[1].fb { KmsIo.retire(fd, fb) }
+}
+
 priv fn kms_complete(mut h: KmsHead, fd: i32, now: u64) -> bool needs { KmsIo } {
     if h.fence < 0 || !KmsIo.ready(h.fence) { return false }
     KmsIo.close(h.fence)
     h.fence = -1
-    KmsIo.retire(fd, h.retiring)
+    kms_retire_if_uncached(h, fd, h.retiring)
     h.retiring = 0
-h.retiring_direct = .None
+    h.retiring_direct = .None
     let crtc = h.clock.crtc_id
     h.clock.presented(crtc, now)
     true
@@ -371,9 +415,13 @@ priv fn kms_screencast(mut h: KmsHead, active: bool) {
     h.dirty = true
 }
 
-/// The two scanout slots and the immutable cursor live in a separate target
-/// range from readbacks. Advance slots only on a successful atomic commit.
-priv fn kms_slot(h: KmsHead) -> u64 { 16 + h.id.raw * 3 }
+/// The two scanout slots, the immutable cursor, and the test-only probe slot live in a separate
+/// target range from readbacks. Advance slots only on a successful atomic commit.
+priv fn kms_slot(h: KmsHead) -> u64 { 16 + h.id.raw * 4 }
+
+priv fn kms_head_fourcc(h: KmsHead) -> u32 {
+    if h.color.bit_depth == 16 { AB4H } else if h.color.bit_depth > 8 { AB30 } else { h.connector.fourcc }
+}
 
 priv fn kms_frame(mut h: KmsHead, card: SeatDevice, mut renderer: RendererState, move scene: KmsScene, now: u64) -> Option<ScanoutCommit>
     needs { KmsIo, Display, Renderer } fails { DisplayError, RendererError } {
@@ -400,17 +448,26 @@ priv fn kms_frame(mut h: KmsHead, card: SeatDevice, mut renderer: RendererState,
     let direct = fb != 0
     let fence: i32 = -1
     defer KmsIo.close(fence)
+    let target_fourcc = kms_head_fourcc(h)
+    let gen = Renderer.counters(renderer).device_gen
+    let cached = h.targets[h.slot]
+    let reused = !direct && cached.fb != 0 && cached.width == h.mode.width && cached.height == h.mode.height &&
+        cached.fourcc == target_fourcc && cached.device_gen == gen && cached.fb != h.front && cached.fb != h.retiring
     let committed = false
-    defer { if !committed { KmsIo.retire(card.fd, fb) } }
+    defer { if !committed && !reused { KmsIo.retire(card.fd, fb) } }
     if !direct {
         let id = kms_slot(h) + h.slot
         scene.draws.header.output_id = id
-        fb = kms_color_target(h, card.fd, id) catch {
-            RendererError.UnsupportedModifier | RendererError.InvalidDescriptor | DisplayError.InvalidArgument if h.color.bit_depth > 8 => {
-                h.rejected = true
-                return .None
+        if reused {
+            fb = cached.fb
+        } else {
+            fb = kms_color_target(h, card.fd, id) catch {
+                RendererError.UnsupportedModifier | RendererError.InvalidDescriptor | DisplayError.InvalidArgument if h.color.bit_depth > 8 => {
+                    h.rejected = true
+                    return .None
+                }
+                e => fail e,
             }
-            e => fail e,
         }
         fence = Renderer.submit_output(mut renderer,scene.draws)?.sync_fd
     }
@@ -437,11 +494,16 @@ priv fn kms_frame(mut h: KmsHead, card: SeatDevice, mut renderer: RendererState,
         e => fail e
     }
     committed = true
+    if !direct && !reused {
+        let old = h.targets[h.slot].fb
+        h.targets[h.slot] = KmsSlotTarget { fb, width: h.mode.width, height: h.mode.height, fourcc: target_fourcc, device_gen: gen }
+        if old != 0 && old != fb && old != h.front && old != h.retiring { KmsIo.retire(card.fd, old) }
+    }
     h.clock.submitted()
     h.seq = result.pageflip_seq
     h.fence = result.out_fence_fd
     h.retiring = h.front
-h.retiring_direct = h.direct
+    h.retiring_direct = h.direct
     h.front = fb
     h.direct = if direct { scene.window } else { .None }
     if !direct { h.slot = 1 - h.slot }
@@ -452,9 +514,9 @@ h.retiring_direct = h.direct
     h.hardware_cursor = commit.cursor.is_some()
     if h.fence < 0 {
         h.clock.presented(commit.crtc_id, now)
-        KmsIo.retire(card.fd, h.retiring)
+        kms_retire_if_uncached(h, card.fd, h.retiring)
         h.retiring = 0
-h.retiring_direct = .None
+        h.retiring_direct = .None
     }
     .Some(commit)
 }
@@ -631,8 +693,8 @@ priv fn kms_test(h: KmsHead, card: SeatDevice, mode: DisplayMode, vrr: Option<bo
 priv fn kms_try(h: KmsHead, card: SeatDevice) needs { KmsIo, Display } fails { DisplayError, RendererError } {
     let device = DrmDevice.from_raw(card.fd.to_u64())
     defer DrmDevice.close_noop(move device)
-    // The slot that is not on the screen. The next frame sizes it anew.
-    let fb = kms_color_target(h, card.fd, kms_slot(h) + h.slot)?
+    // Use the dedicated test-only probe slot so live cached scanout targets stay untouched.
+    let fb = kms_color_target(h, card.fd, kms_slot(h) + 3)?
     defer KmsIo.retire(card.fd, fb)
     let commit = ScanoutCommit { crtc_id: h.clock.crtc_id, mode: .Some(h.mode), fb_id: fb, in_fence_fd: -1, test_only: true }
     kms_properties(h, mut commit)
@@ -939,7 +1001,8 @@ priv fn kms_cursor(mut h: KmsHead, raw: u64, fd: i32, mut renderer: RendererStat
     let height: u32 = 0
     drm_status(BleedHw.drm_cursor_caps(fd, mut w, mut height))?
     let id = kms_slot(h) + 2
-    let fb = kms_target(raw, fd, id, w, height, bwl.DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_LINEAR)?
+    let gbm: Option<(u32, u64, u32)> = try kms_gbm_target(raw, fd, id, w, height, bwl.DRM_FORMAT_ARGB8888, [DRM_FORMAT_MOD_LINEAR], true)
+    let fb = if gbm is .Some((gbm_fb, _, _)) { gbm_fb } else { kms_target(raw, fd, id, w, height, bwl.DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_LINEAR)? }
     errdefer { let _ = BleedHw.drm_rm_fb(fd, fb) }
     let draws = OutputDrawList { header: OutputDrawHeader { output_id: id, width: w, height, rect_count: 0, quad_count: 0, glyph_count: 0 } }
     draw_plane_cursor(mut draws, h.color)?
@@ -1253,9 +1316,10 @@ priv layer SeatDriver(node: DrmNode): DisplayDriver needs { Display, Session, In
 
 priv fn run_kms(cfg: KmsConfig)
     needs { CgroupFreezer, BleedHw, BleedVk, bwl.ScmSys, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Signals, std.sys.Poll,
-        std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process, std.sys.Threads, std.sys.ProcSys }
+        std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process, std.sys.Threads, std.sys.ProcSys, std.sys.Stdio }
     fails { ConfigError, RendererError, std.sys.IoError, std.Malformed, bwl.CompositorError, bwl.ClientError, LayoutError, DisplayError, SessionError, InputError } {
     let node = kms_node(cfg.pci)?
+    std.sys.Stdio.eprintln("bleed KMS: pci=${cfg.pci} card=${node.path} render=${node.identity.render_major}:${node.identity.render_minor} socket=${cfg.desktop.human_socket}")
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer { std.sys.Signals.close(move signals) ?? () }
     if BleedHw.raise_nofile() != 0 { fail .OpenFailed }
