@@ -21,6 +21,7 @@ pub struct EvalResult {
 priv struct EvalState {
     priv pending_req_id: Option<u64> = .None
     priv client: ControlSimState
+    priv release: Option<ControlInputRequest> = .None
     priv journal: Vec<EvalCall> = []
 }
 
@@ -30,7 +31,48 @@ const __run = async () => {
 priv const EVAL_END: str = r#"
 };
 const invoke = (name, args) => JSON.parse(__control(name, JSON.stringify(args)));
+const path = (point, steps, step_ms, button, world_id) => {
+    if (!Number.isInteger(steps) || steps < 0) throw new RangeError('invalid steps');
+    const move = t => {
+        const p = point(t);
+        return bleed.move_cursor(p[0], p[1], world_id);
+    };
+    const press = pressed => invoke('gesture_button', {PointerButton:{world_id, button, pressed}});
+    move(0);
+    if (button !== null) press(true);
+    try {
+        for (let i = 1; i <= steps; i++) {
+            if (step_ms > 0) bleed.sleep(step_ms);
+            move(i / steps);
+        }
+    } finally {
+        if (button !== null) press(false);
+    }
+    return true;
+};
 const bleed = Object.freeze({
+    sleep(ms) { return invoke('sleep', ms); },
+    wallpaper(patch) {
+        return patch === undefined ? invoke('wallpaper_status', {}) : bleed.action({SetWallpaper:patch});
+    },
+    cursor_trail(opts) { return bleed.action({SetCursorTrail:opts}); },
+    spectacle(preset) { return bleed.action({SetSpectaclePreset:{preset}}); },
+    pulse(opts = {}) { return bleed.action({TriggerBloodPulse:opts}); },
+    set_window_status(win_id, status) { return invoke('set_window_status', {win_id, status}); },
+    move_cursor(x, y, world_id = 1) { return bleed.input({PointerMotion:{world_id, x, y}}); },
+    click(x, y, button = 272, world_id = 1) {
+        return path(() => [x, y], 0, 0, button, world_id);
+    },
+    drag(x0, y0, x1, y1, steps = 20, step_ms = 12, button = 272, world_id = 1) {
+        return path(t => t === 1 ? [x1, y1] : [x0 + (x1 - x0)*t, y0 + (y1 - y0)*t],
+                    steps, step_ms, button, world_id);
+    },
+    circle(cx, cy, radius, steps = 48, step_ms = 12, hold_button = false, world_id = 1) {
+        return path(t => {
+            const angle = t === 1 ? 0 : t * 2 * Math.PI;
+            return [cx + radius * Math.cos(angle), cy + radius * Math.sin(angle)];
+        }, steps, step_ms, hold_button ? 272 : null, world_id);
+    },
     status() { return invoke('status', {}); },
     windows() { return invoke('windows', {}); },
     shot(target, format) { return invoke('shot', {target, format}); },
@@ -65,8 +107,37 @@ priv fn eval_wait(mut client: ControlSimState, req: ControlWaitRequest, cancelle
     }
 }
 
-priv fn eval_call(mut client: ControlSimState, method: str, raw: str, cancelled: std.sync.Atomic<bool>) -> str needs { ControlBackend } fails { ControlError } {
+/// Sleep in the host, not a VM loop. Clamp before converting to integer milliseconds.
+priv fn eval_sleep(ms: f64, cancelled: std.sync.Atomic<bool>) needs { std.sys.Clock } fails { ControlError } {
+    let left = std.num.clamp(ms, 0.0, 86_400_000.0).to_i64()
+    while left > 0 {
+        let slice = std.num.min(left, 100)
+        std.sys.Clock.sleep(std.time.millis(slice))
+        if cancelled.load(std.sync.Ordering.Acquire) { fail .BackendFailed { detail: "evaluation cancelled" } }
+        left -= slice
+    }
+}
+
+priv fn eval_call(mut client: ControlSimState, mut release: Option<ControlInputRequest>, method: str, raw: str, cancelled: std.sync.Atomic<bool>) -> str needs { ControlBackend, std.sys.Clock, std.sys.Net, std.sys.Unix } fails { ControlError } {
     match method {
+        "sleep" => { eval_sleep(decode_control_json(raw)?, cancelled)?; "true" }
+        "wallpaper_status" => {
+            let status = ControlBackend.status(client)?
+            if status.principal_world_id != 1 { fail .BackendFailed { detail: "human control required" } }
+            std.json.encode(status.wallpaper)
+        }
+        "set_window_status" => {
+            let .Some(path) = client.dvr_socket else { fail .BackendFailed { detail: "window status requires a compositor socket" } }
+            std.json.encode(ask_control_socket<StatusReply>(path, method, .Some(raw.clone()))?)
+        }
+        "gesture_button" => {
+            let req: ControlInputRequest = decode_control_json(raw)?
+            let .PointerButton { world_id, button, pressed } = req else { fail .InvalidParams { detail: "expected pointer button" } }
+            if pressed == release.is_some() { fail .InvalidParams { detail: "unbalanced gesture" } }
+            ControlBackend.send_input(mut client, req)?
+            release = if pressed { .Some(.PointerButton { world_id, button, pressed: false }) } else { .None }
+            "true"
+        }
         "status" => std.json.encode(ControlBackend.status(client)?),
         "windows" => std.json.encode(ControlBackend.list_windows(client)?),
         "shot" => {
@@ -95,14 +166,14 @@ priv fn eval_call(mut client: ControlSimState, method: str, raw: str, cancelled:
     }
 }
 
-priv layer EvalHost(held: std.sync.Shared<std.sync.Mutex<EvalState>>, cancelled: std.sync.Atomic<bool>): ps.Host needs { ControlBackend } {
+priv layer EvalHost(held: std.sync.Shared<std.sync.Mutex<EvalState>>, cancelled: std.sync.Atomic<bool>): ps.Host needs { ControlBackend, std.sys.Clock, std.sys.Net, std.sys.Unix } {
     fn call(name: str, args: Vec<ps.Value>) -> ps.Return {
         if cancelled.load(std.sync.Ordering.Acquire) { return .Fail { failure: ps.failure("Cancelled", "evaluation cancelled") } }
         if name != "__control" || args.len() != 2 { return .Fail { failure: ps.failure("InvalidInput", "bad call") } }
         let .Some(method) = args[0].text() else { return .Fail { failure: ps.failure("InvalidInput", "bad method") } }
         let .Some(raw) = args[1].text() else { return .Fail { failure: ps.failure("InvalidInput", "bad arguments") } }
         held.with_mutex(|mut s: EvalState| -> ps.Return {
-            let result = try eval_call(mut s.client, method, raw, cancelled)
+            let result = try eval_call(mut s.client, mut s.release, method, raw, cancelled)
             let ordinal = s.journal.len() + 1
             s.journal.push(EvalCall { ordinal, method, args_hash: std.enc.hex_str(std.hash.blake3(raw)), ok: result.is_ok() })
             match move result {
@@ -156,14 +227,14 @@ priv fn script_hook(name: str, payload: str) -> Option<BleedScriptHook> {
 }
 
 pub fn eval_hook(mut client: ControlSimState, hook: BleedScriptHook, source: str, fuel: u64, cancelled: std.sync.Atomic<bool>) -> EvalResult
-    needs { ControlBackend, std.sys.Clock } {
+    needs { ControlBackend, std.sys.Clock, std.sys.Net, std.sys.Unix } {
     let event = std.json.encode(std.json.encode(hook))
     eval_script(mut client, "const event = JSON.parse($event);\n$source", fuel, cancelled)
 }
 
 /// Cooperative cancellation between calls; max_steps bounds even scripts that never call out.
 pub fn eval_script(mut client: ControlSimState, source: str, fuel: u64, cancelled: std.sync.Atomic<bool>) -> EvalResult
-    needs { ControlBackend, std.sys.Clock } {
+    needs { ControlBackend, std.sys.Clock, std.sys.Net, std.sys.Unix } {
     if cancelled.load(std.sync.Ordering.Acquire) { return EvalResult { error: .Some("Cancelled") } }
     if fuel == 0 { return EvalResult { error: .Some("No fuel") } }
     let spec = ps.RunSpec {
@@ -180,6 +251,12 @@ pub fn eval_script(mut client: ControlSimState, source: str, fuel: u64, cancelle
         std.mem.replace(mut s, EvalState { client: ControlSimState { status: unreachable_control_status("done") } })
     })
     std.sync.Shared.release_mutex(move held)
+    // Cancellation and fuel exhaustion can bypass the script's finally block.
+    if state.release is .Some(up) {
+        let result = try ControlBackend.send_input(mut state.client, up)
+        let ordinal = state.journal.len() + 1
+        state.journal.push(EvalCall { ordinal, method: "input", args_hash: std.enc.hex_str(std.hash.blake3(std.json.encode(up))), ok: result.is_ok() })
+    }
     client = state.client
     let result = EvalResult { journal: state.journal, pending_req_id: state.pending_req_id }
     match outcome.result {

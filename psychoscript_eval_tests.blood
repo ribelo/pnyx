@@ -84,3 +84,144 @@ test "PsychoScript returns a structured dry-run result for a canonical action" {
         assert result.error.is_none() && result.value_json == "true" && state.actions.is_empty() && !state.status.overview_active
     }
 }
+
+priv layer GestureClock(elapsed: std.sync.Atomic<i64>, cancel: std.sync.Atomic<bool>, stop: bool): std.sys.Clock needs { std.sys.Clock } {
+    fn sleep(d: std.time.Duration) {
+        elapsed.store(elapsed.load(std.sync.Ordering.Acquire) + d.ns, std.sync.Ordering.Release)
+        if stop { cancel.store(true, std.sync.Ordering.Release) }
+    }
+    ..
+}
+
+priv fn timed_gesture(mut client: ControlSimState, source: str, elapsed: std.sync.Atomic<i64>, cancel: std.sync.Atomic<bool>, stop: bool) -> EvalResult
+    needs { std.sys.Clock, ControlBackend, std.sys.Net, std.sys.Unix } {
+    provide { GestureClock(elapsed, cancel, stop) } {
+        eval_hook(mut client, .RunScript { path: "test" }, source, 100_000, cancel)
+    }
+}
+
+priv fn gesture_fixture() -> ControlSimState {
+    let client = control_fixture()
+    client.status.worlds.push(ControlWorldInfo { world_id: 1, kind: "human", socket_path: "wayland-1", window_count: 0 })
+    client
+}
+
+test "PsychoScript dispatches wallpaper patch and readback, ribbon, spectacle and pulse" {
+    provide { std.sys.Host, ControlBackend.Sim } {
+        let client = control_fixture()
+        let result = eval_script(mut client, r#"
+            bleed.wallpaper({mode:'shader',shader:'voronoi',phase:1.75});
+            bleed.cursor_trail({enabled:true, width_px:4});
+            bleed.spectacle('Crimson');
+            bleed.pulse({win_id:17});
+            bleed.pulse();
+            return bleed.wallpaper().phase;
+        "#, 100_000, std.sync.Atomic.new(false))
+        assert result.error == .None
+        assert result.value_json == "1.75" && client.actions.len() == 5
+        assert client.actions[0] is .SetWallpaper { .. }
+        assert client.actions[1] is .SetCursorTrail { enabled: true, width_px, .. } && width_px == .Some(4.0)
+        assert client.actions[2] is .SetSpectaclePreset { preset: .Crimson }
+        assert client.actions[3] is .TriggerBloodPulse { win_id: .Some(17) }
+        assert client.actions[4] is .TriggerBloodPulse { win_id: .None }
+        client.status.principal_world_id = 8
+        assert eval_script(mut client, "bleed.wallpaper();", 100_000, std.sync.Atomic.new(false)).error.is_some()
+    }
+}
+
+test "PsychoScript click and drag interpolate coordinates in the selected world" {
+    let elapsed = std.sync.Atomic.new(0i64)
+    let cancel = std.sync.Atomic.new(false)
+    provide { std.sys.Host, ControlBackend.Sim } {
+        let client = gesture_fixture()
+        let result = timed_gesture(mut client, r#"
+            bleed.move_cursor(2, 4);
+            bleed.click(8, 6);
+            return bleed.drag(10, -5, 0, 3, 4, 12, 273, 8);
+        "#, elapsed, cancel, false)
+        assert result.error == .None
+        assert result.value_json == "true" && client.inputs.len() == 11
+        assert client.inputs[0] is .PointerMotion { world_id: 1, x, y, .. } && x == 2.0 && y == 4.0
+        assert client.inputs[1] is .PointerMotion { world_id: 1, x, y, .. } && x == 8.0 && y == 6.0
+        assert client.inputs[2] is .PointerButton { world_id: 1, button: 272, pressed: true }
+        assert client.inputs[3] is .PointerButton { world_id: 1, button: 272, pressed: false }
+        assert client.inputs[4] is .PointerMotion { world_id: 8, x, y, .. } && x == 10.0 && y == -5.0
+        assert client.inputs[5] is .PointerButton { world_id: 8, button: 273, pressed: true }
+        for i in 1..=4 {
+            assert client.inputs[5+i] is .PointerMotion { world_id: 8, x, y, .. } && x == 10.0 - 2.5*i.to_f64() && y == -5.0 + 2.0*i.to_f64()
+        }
+        assert client.inputs[10] is .PointerButton { world_id: 8, button: 273, pressed: false }
+        assert elapsed.load(std.sync.Ordering.Acquire) == 48_000_000
+    }
+}
+
+test "PsychoScript circle closes exactly with optional left button and default pacing" {
+    provide { std.sys.Host, ControlBackend.Sim } {
+        provide { std.sys.Clock.Fixed } {
+            let client = gesture_fixture()
+            let result = eval_script(mut client, "bleed.circle(10,20,5,4,0,true,8); bleed.circle(10,20,5);", 100_000, std.sync.Atomic.new(false))
+            assert result.error == .None
+            assert client.inputs.len() == 56
+            assert client.inputs[0] is .PointerMotion { world_id: 8, x, y, .. } && x == 15.0 && y == 20.0
+            assert client.inputs[1] is .PointerButton { world_id: 8, button: 272, pressed: true }
+            assert client.inputs[2] is .PointerMotion { x, y, .. } && x > 9.999 && x < 10.001 && y > 24.999
+            assert client.inputs[3] is .PointerMotion { x, y, .. } && x < 5.001 && y > 19.999 && y < 20.001
+            assert client.inputs[4] is .PointerMotion { x, y, .. } && x > 9.999 && x < 10.001 && y < 15.001
+            assert std.json.encode(client.inputs[5]) == std.json.encode(client.inputs[0])
+            assert client.inputs[6] is .PointerButton { world_id: 8, button: 272, pressed: false }
+            for i in 7..56 { assert client.inputs[i] is .PointerMotion { world_id: 1, .. } }
+            assert std.json.encode(client.inputs[7]) == std.json.encode(client.inputs[55])
+        }
+    }
+}
+
+test "PsychoScript sleep slices cancel a huge pause and release a held drag" {
+    provide { std.sys.Host, ControlBackend.Sim } {
+        for source in ["bleed.sleep(1e30);", "bleed.drag(1,2,3,4,20,1e30);"] {
+            let elapsed = std.sync.Atomic.new(0i64)
+            let cancel = std.sync.Atomic.new(false)
+            let client = gesture_fixture()
+            let result = timed_gesture(mut client, "$source bleed.pulse();", elapsed, cancel, true)
+            assert result.error == .Some("Cancelled") && client.actions.is_empty()
+            assert elapsed.load(std.sync.Ordering.Acquire) == 100_000_000
+            assert (result.journal.any { c => c.method == "sleep" && !c.ok })
+            if source.contains("drag") {
+                assert client.inputs.len() == 3 && client.inputs[2] is .PointerButton { pressed: false, .. }
+            }
+        }
+    }
+}
+
+test "PsychoScript window status round trips over the selected control socket" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bwl.ScmSys, ControlFd } {
+        let dir = std.r#test.TempDir.with_prefix("eval-status")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("ctl")?
+        let listener = std.sys.Unix.listen(path, 8)?
+        defer std.sys.Net.close_quiet(move listener)
+        provide { ControlBackend.Socket(path) } {
+            scope {
+                let worker = fork {
+                    for status in [r#""working""#, "null"] {
+                        let fd = std.sys.Unix.accept(listener)?
+                        defer std.sys.Net.close_quiet(move fd)
+                        let got = std.bytes.Bytes.new()
+                        let _ = std.sys.Net.recv(fd, mut got)?
+                        let line = got.to_str() ?? ""
+                        assert line.contains(r#""method":"set_window_status""#)
+                        assert line.contains("\"win_id\":17,\"status\":$status")
+                        let reply = std.bytes.Bytes.new()
+                        jsonrpc.encode_result_into(.Int { value: 1 }, StatusReply { changed: status != "null" }, mut reply)
+                        reply.push_byte('\n')
+                        std.sys.Net.send(fd, reply.to_str() ?? "")?
+                    }
+                }
+                let client = control_fixture()
+                client.dvr_socket = .Some(path.clone())
+                let result = eval_script(mut client, "return [bleed.set_window_status(17,'working').changed, bleed.set_window_status(17,null).changed];", 100_000, std.sync.Atomic.new(false))
+                assert result.error == .None && result.value_json == "[true,false]"
+                worker.join()?
+            }
+        }
+    }
+}
