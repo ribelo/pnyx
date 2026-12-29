@@ -3,14 +3,10 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-    blood-nix.url = "github:sakompella/blood.nix";
-    blood-nix.inputs.blood-nightly.url = "github:anomalyco/blood/dev";
+    bwl.url = "github:ribelo/bwl/adc0c26489b02338330f77c25d0a47924d110cfd";
+    bwl.inputs.nixpkgs.follows = "nixpkgs";
     blood-src = {
-      url = "github:anomalyco/blood/v0.0.24";
-      flake = false;
-    };
-    bwl-src = {
-      url = "github:ribelo/bwl";
+      url = "github:anomalyco/blood/5e39bf1df33b6f948a10ad29dc8060682bf0233d";
       flake = false;
     };
     bgpu-src = {
@@ -19,27 +15,19 @@
     };
   };
 
-  nixConfig = {
-    extra-substituters = [ "https://sakompella.cachix.org" ];
-    extra-trusted-public-keys = [
-      "sakompella.cachix.org-1:OjPugcb7pcTP4SjrmPXLV1TdP8v6XvoetfHnigyDtiA="
-    ];
-  };
-
   outputs =
     {
       self,
       nixpkgs,
-      blood-nix,
       blood-src,
-      bwl-src,
+      bwl,
       bgpu-src,
       ...
     }:
     let
       system = "x86_64-linux";
       pkgs = import nixpkgs { inherit system; };
-      blood = blood-nix.packages.${system}.blood-nightly;
+      blood = bwl.packages.${system}.blood;
       nativeDeps = [
         pkgs.vulkan-headers
         pkgs.vulkan-loader
@@ -71,6 +59,7 @@
 
         buildInputs = nativeDeps;
 
+        BLOOD_TOOLCHAIN = "local";
         BLOOD_CC = "${pkgs.clangStdenv.cc}/bin/clang";
         NIX_CFLAGS_COMPILE = "-isystem ${pkgs.libdrm.dev}/include/libdrm";
 
@@ -83,7 +72,7 @@
           # Stage bleed, bwl, and blood's first-party pkg/* under $TMPDIR/ws (outside $XDG_CACHE_HOME)
           # so nix build runs 100% offline inside the pure Nix sandbox.
           cp -r . "$TMPDIR/ws/bleed"
-          cp -r "${bwl-src}" "$TMPDIR/ws/bwl"
+          cp -r "${bwl}" "$TMPDIR/ws/bwl"
           chmod -R u+w "$TMPDIR/ws/bwl"
           cp -r "${bgpu-src}/pkg/bnaga" "$TMPDIR/ws/bnaga"
           chmod -R u+w "$TMPDIR/ws/bnaga"
@@ -92,6 +81,7 @@
 
           cat > "$TMPDIR/ws/workspace.blood" <<'WS'
 Workspace {
+    toolchain: "0.0.26"
     members: [
         "bleed"
         "bleed/vendor/bgpu-vk"
@@ -136,7 +126,7 @@ WS
               -e 's|Dep { name: "ui\.tokens", source: \.Blood|Dep { name: "ui.tokens", source: .Path { path: "'"$prefix"'pkg/ui/tokens" }|g' \
               -e 's|Dep { name: "verify", source: \.Blood|Dep { name: "verify", source: .Path { path: "'"$prefix"'pkg/verify" }|g' \
               -e 's|Dep { name: "xml", source: \.Blood|Dep { name: "xml", source: .Path { path: "'"$prefix"'pkg/xml" }|g' \
-              -e 's|source: \.Git { url: "https://github.com/ribelo/bwl", branch: "main" }|source: .Path { path: "'"$prefix"'bwl" }|g' \
+              -e 's|source: \.Git { url: "https://github.com/ribelo/bwl", rev: "adc0c26489b02338330f77c25d0a47924d110cfd" }|source: .Path { path: "'"$prefix"'bwl" }|g' \
               -e 's|source: \.Git { url: "https://github.com/Joseluk/bgpu", tag: "v0.1.3", path: "pkg/bnaga" }|source: .Path { path: "'"$prefix"'bnaga" }|g' \
               "$file"
           }
@@ -217,6 +207,7 @@ DESKTOP
         buildInputs = nativeDeps;
 
         # Expose Nix library paths to Blood's clang invocations (both C compiles and linking).
+        BLOOD_TOOLCHAIN = "local";
         BLOOD_CC = "${pkgs.clangStdenv.cc}/bin/clang";
         NIX_CFLAGS_COMPILE = "-isystem ${pkgs.libdrm.dev}/include/libdrm";
         LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath nativeDeps;

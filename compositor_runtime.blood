@@ -1494,11 +1494,11 @@ priv fn prune_trail(mut r: BleedRuntime) {
     r.clicks.prune(r.now,lifetime,if cfg.ripple { cap } else { 0 })
 }
 
-priv fn cursor_activity(mut r: BleedRuntime, motion: bool, press: bool) {
-    wake_cursor(mut r)
-    if motion { r.dirty = true }
+priv fn cursor_activity(mut r: BleedRuntime, wake: bool, motion: bool, press: bool) {
+    if wake { wake_cursor(mut r) }
+    if motion && !r.cursor_hidden { r.dirty = true }
     let cfg = r.config.cursor.trail
-    if !cfg.enabled || r.keys.locked { return }
+    if !cfg.enabled || r.keys.locked || r.cursor_hidden { return }
     if motion { r.trail.record(r.pointer,r.now,cfg) }
     if press && cfg.ripple { r.clicks.record(r.pointer,r.now,cfg); r.dirty = true }
 }
@@ -1781,7 +1781,7 @@ priv fn corner_blocked(r: BleedRuntime, output: OutputId) -> bool {
 
 priv fn human_pointer(mut r: BleedRuntime, event: bwl.ClientEvent)
     needs { bwl.SocketIo, bwl.ScmSys, std.sys.Env, std.sys.Process, BleedHw } fails { bwl.CompositorError } {
-    cursor_activity(mut r,event is .PointerMotion { .. } | .PointerEnter { .. },event is .PointerButton { pressed: true, .. })
+    cursor_activity(mut r,true,event is .PointerMotion { .. } | .PointerEnter { .. },event is .PointerButton { pressed: true, .. })
     if !(event is .PointerButton { pressed: false, .. }) { r.monitors_wake = true }
     if event is .PointerMotion { .. } || event is .PointerEnter { .. } {
         let corner = corner_at(r)
@@ -2007,7 +2007,7 @@ priv fn human_target_input(mut r: BleedRuntime, id: WinId, rect: PixelRect, req:
         }
     }
     if warp || req is .PointerMotion { .. } | .PointerButton { .. } | .PointerScroll { .. } {
-        cursor_activity(mut r,warp || req is .PointerMotion { .. },req is .PointerButton { pressed: true, .. })
+        cursor_activity(mut r,false,warp || req is .PointerMotion { .. },req is .PointerButton { pressed: true, .. })
     }
     let sx = bwl.Fixed.from_f64(std.num.clamp(r.pointer.x - left, -8_000_000.0, 8_000_000.0))
     let sy = bwl.Fixed.from_f64(std.num.clamp(r.pointer.y - top, -8_000_000.0, 8_000_000.0))
@@ -2049,7 +2049,7 @@ priv fn dispatch_input(mut r: BleedRuntime, req: ControlInputRequest) needs { Bl
             return human_target_input(mut r, id, PixelRect { x: 0, y: 0, w: 0, h: 0 }, req, false)?
         }
     }
-    cursor_activity(mut r,event is .PointerMotion { .. },event is .PointerButton { pressed: true, .. })
+    cursor_activity(mut r,false,event is .PointerMotion { .. },event is .PointerButton { pressed: true, .. })
     try { pointer_event(mut r, event)? }
     catch { _ => fail .BackendFailed { detail: "input delivery failed" } }
 }
@@ -3433,7 +3433,7 @@ priv fn start_runtime(cfg: RuntimeConfig, handle: RendererHandle, mut poller: st
     let human = socket_path(dir, cfg.human_socket)
     let outputs = desktop_outputs(layout)
     if config.stage.enabled { outputs.push(stage_descriptor(config.stage)) }
-    c.add_world(mut poller, bwl.WorldConfig { id: HUMAN, kind: .Human, socket_name: human.clone(), seat_name: "seat0",
+    c.add_world(mut poller, bwl.WorldConfig { id: HUMAN, kind: .Human, socket_name: human.clone(),
         focus_policy: .SingleActive, hidden_pacing: .HiddenHuman {}, globals: bwl.GlobalScopePolicy.human(),
         initial_outputs: move outputs })?
     let worlds: Vec<ControlWorldInfo> = [ControlWorldInfo { world_id: 1, kind: "Human", socket_path: human, window_count: 0 }]

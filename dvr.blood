@@ -165,13 +165,28 @@ priv fn dvr_evict(mut r: DvrRing) {
     }
 }
 
+// Split at the largest power-of-two chunk boundary strictly before the end.
+priv fn dvr_split(size: u64) -> u64 {
+    let split = 1024u64
+    while split*2 < size { split *= 2 }
+    split
+}
+
+priv fn dvr_cv(cache: [[u32;8]], pixels: [u8], at: u64) -> [u32;8] {
+    if pixels.len() == 65536 { return cache[at/65536] }
+    if pixels.len() <= 1024 { return std.hash.blake3_chunk_cv(pixels,at/1024) }
+    let split = dvr_split(pixels.len())
+    if pixels.len() < 65536 && pixels.len() == split*2 {
+        return std.hash.blake3_subtree_cv(pixels,at/1024)
+    }
+    std.hash.blake3_parent_cv(dvr_cv(cache,pixels[0..split],at),dvr_cv(cache,pixels[split..pixels.len()],at+split))
+}
+
 // Cache only complete 64 KiB subtrees that still compare byte-for-byte equal.
-// Keep a nonempty suffix for finish(), including on aligned frame sizes. The
-// independent decoder checks these incremental digests with one-shot BLAKE3.
 priv fn dvr_digest(mut cache: Vec<[u32;8]>, prev: [u8], pixels: [u8], reset: bool) -> [u8;32] {
     if reset { cache.clear() }
-    let h = std.hash.Blake3.new()
-    let n = (pixels.len()-1)/65536
+    if pixels.len() <= 65536 { return std.hash.blake3(pixels) }
+    let n = pixels.len()/65536
     for i in 0..n {
         let at = i*65536
         let block = pixels[at..at+65536]
@@ -180,10 +195,9 @@ priv fn dvr_digest(mut cache: Vec<[u32;8]>, prev: [u8], pixels: [u8], reset: boo
         } else if std.bytes.common_prefix_len(block,prev[at..at+65536]) != 65536 {
             cache[i] = std.hash.blake3_subtree_cv(block,64*i)
         }
-        h.push_subtree_cv(cache[i],6)
     }
-    h.update(pixels[n*65536..pixels.len()])
-    h.finish()
+    let split = dvr_split(pixels.len())
+    std.hash.blake3_parent_root(dvr_cv(cache,pixels[0..split],0),dvr_cv(cache,pixels[split..pixels.len()],split))
 }
 
 priv fn dvr_record_frame(mut r: DvrRing, s: DvrFormat, pixels: [u8], move mark: DvrBookmark) -> u64 fails { DvrError } {
