@@ -7,6 +7,10 @@ struct Push {
     uv: vec4<f32>,
     tint: vec4<f32>,
     mode: u32,
+    segment: vec4<f32>,
+    stroke: vec4<f32>,
+    joins: vec4<f32>,
+    white: f32,
 }
 var<immediate> p: Push;
 struct Vertex {
@@ -35,12 +39,39 @@ fn cursor_light(x: f32) -> f32 {
     if x <= 0.04045 { return x / 12.92; }
     return pow((x + 0.055) / 1.055, 2.4);
 }
-fn cursor_pq(x: f32) -> f32 {
-    let y = pow(x * p.tint.r, 0.1593017578125);
+fn cursor_pq(x: f32, white: f32) -> f32 {
+    let y = pow(x * white, 0.1593017578125);
     return pow((0.8359375 + 18.8515625*y)/(1.0 + 18.6875*y), 78.84375);
+}
+fn cursor_hdr(rgb: vec3<f32>, white: f32) -> vec3<f32> {
+    let light = vec3<f32>(cursor_light(rgb.r),cursor_light(rgb.g),cursor_light(rgb.b));
+    let r = dot(light,vec3<f32>(0.627404,0.329283,0.043313));
+    let g = dot(light,vec3<f32>(0.069097,0.919540,0.011363));
+    let b = dot(light,vec3<f32>(0.016391,0.088013,0.895596));
+    return vec3<f32>(cursor_pq(r,white),cursor_pq(g,white),cursor_pq(b,white));
+}
+// Signed distance in physical pixels. Adjacent capsules divide their shared
+// join along its bisector, so translucent edges never acquire a bright bead.
+fn ribbon(pos: vec2<f32>) -> vec4<f32> {
+    let rel = pos - p.segment.xy;
+    let axis = p.segment.zw - p.segment.xy;
+    let t = clamp(dot(rel,axis) / max(dot(axis,axis),0.000001),0.0,1.0);
+    let life = smoothstep(0.0,1.0,mix(p.stroke.x,p.stroke.y,t));
+    var dist = length(rel - axis*t);
+    if p.stroke.w > 0.0 {
+        dist = abs(dist - p.stroke.w);
+    } else {
+        if dot(rel,p.joins.xy) < 0.0 || dot(pos-p.segment.zw,p.joins.zw) > 0.0 { return vec4<f32>(0.0); }
+    }
+    let half_width = 0.5 * p.stroke.z * sqrt(life);
+    let alpha = life * (1.0 - smoothstep(half_width-0.65,half_width+0.65,dist));
+    var color = p.tint.rgb;
+    if p.white > 0.0 { color = cursor_hdr(color,p.white); }
+    return vec4<f32>(color,p.tint.a*alpha);
 }
 @fragment fn fragment(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
     if p.mode == 0u { return p.tint; }
+    if p.mode == 7u { return ribbon(uv); }
     let pixel = textureSample(image, filtering, uv);
     if p.mode == 2u {
         let alpha = coverage(pixel, uv);
@@ -51,11 +82,7 @@ fn cursor_pq(x: f32) -> f32 {
     var rgb = pixel.rgb;
     if p.mode == 4u || p.mode == 6u { rgb = rgb / max(pixel.a, 0.000001); }
     if p.mode >= 5u {
-        let light = vec3<f32>(cursor_light(rgb.r),cursor_light(rgb.g),cursor_light(rgb.b));
-        let r = dot(light,vec3<f32>(0.627404,0.329283,0.043313));
-        let g = dot(light,vec3<f32>(0.069097,0.919540,0.011363));
-        let b = dot(light,vec3<f32>(0.016391,0.088013,0.895596));
-        return vec4<f32>(cursor_pq(r),cursor_pq(g),cursor_pq(b),pixel.a*p.tint.a);
+        return vec4<f32>(cursor_hdr(rgb,p.tint.r),pixel.a*p.tint.a);
     }
     return p.tint * vec4<f32>(rgb,pixel.a);
 }

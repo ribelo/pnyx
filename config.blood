@@ -257,9 +257,21 @@ pub struct OverviewConfig {
     pub workspace_shadow: Option<ShadowConfig> = .None
 }
 
+/// [cursor.trail]. Physical line width, packed RRGGBBAA, lifetime shared with clicks.
+@derive(Copy, std.Eq, std.Show)
+pub struct CursorTrail {
+    pub enabled: bool = false
+    pub color: u32 = 0xe67e80ff
+    pub width_px: f32 = 3.0
+    pub fade_ms: u32 = 420
+    pub ripple: bool = true
+    pub max_points: u32 = 48
+}
+
 /// [cursor]. hide_after_inactive_ms = 0 never hides it.
 @derive(std.Eq, std.Show)
 pub struct CursorConfig {
+    pub trail: CursorTrail = CursorTrail {}
     pub xcursor_theme: Option<str> = .None
     pub xcursor_size: u32 = 24
     pub hide_when_typing: bool = false
@@ -1270,10 +1282,40 @@ priv fn config_points(value: toml.Value, path: str, exact: bool) -> i32 fails { 
     n.to_i32()
 }
 
+priv fn config_trail(value: toml.Value, path: str) -> CursorTrail fails { ConfigError } {
+    let t = CursorTrail {}
+    for e in config_table(value,path)? {
+        let key = "$path.${e.key}"
+        match e.key {
+            "enabled" => t.enabled = config_bool(e.value,key)?,
+            "color" => t.color = effect_color(e.value,key)?,
+            "width_px" => t.width_px = effect_number(e.value,key,1.0,64.0)?,
+            "fade_ms" => t.fade_ms = config_uint(e.value,key,1,60000)?,
+            "ripple" => t.ripple = config_bool(e.value,key)?,
+            "max_points" => t.max_points = config_uint(e.value,key,2,1024)?,
+            _ => fail unknown_field(key),
+        }
+    }
+    t
+}
+
 priv fn config_command(tag: str, value: toml.Value, path: str) -> BleedAction fails { ConfigError } {
     let given = tag.replace("_", "-")
     let (command, side) = action_alias(given)
     if !side.is_empty() { fail config_problem(path, "'$given' takes no argument") }
+    if command == "set-cursor-trail" {
+        if value is .Bool(enabled) { return .SetCursorTrail { enabled } }
+        if !(value is .Table(_)) {
+            let text = config_text(value,path)?
+            if text != "true" && text != "false" { fail config_problem(path,"expected true or false") }
+            return .SetCursorTrail { enabled: text == "true" }
+        }
+        let t = config_trail(value,path)?
+        if value.get("enabled").is_none() { fail config_problem(path,"expected enabled") }
+        return .SetCursorTrail { enabled: t.enabled, color: if value.get("color").is_some() { .Some(t.color) } else { .None },
+            width_px: if value.get("width_px").is_some() { .Some(t.width_px) } else { .None }, fade_ms: if value.get("fade_ms").is_some() { .Some(t.fade_ms) } else { .None },
+            ripple: if value.get("ripple").is_some() { .Some(t.ripple) } else { .None }, max_points: if value.get("max_points").is_some() { .Some(t.max_points) } else { .None } }
+    }
     if command == "trigger-blood-pulse" || command == "demo-blood-explosion" { return config_blood(command,value,path)? }
     if command == "dvr-scrub" {
         let .Some(id) = value.get("world_id") else { fail config_problem(path,"expected world_id") }
@@ -1898,6 +1940,7 @@ priv fn config_part(root: toml.Value) -> BleedConfig fails { ConfigError } {
                 for item in config_table(e.value, e.key)? {
                     let path = "cursor.${item.key}"
                     match item.key {
+                        "trail" => cfg.cursor.trail = config_trail(item.value, path)?,
                         "xcursor_theme" => cfg.cursor.xcursor_theme = .Some(config_name(item.value, path)?),
                         "xcursor_size" => cfg.cursor.xcursor_size = config_uint(item.value, path, 1, 512)?,
                         "hide_when_typing" => cfg.cursor.hide_when_typing = config_bool(item.value, path)?,

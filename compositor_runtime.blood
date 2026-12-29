@@ -265,6 +265,8 @@ pub linear struct BleedRuntime {
     /// Per-client takeover maps supersede the World keymap.
     priv unicode_keymaps: Set<u64> = Set.new()
     /// The Human's pointer is not drawn, since they type or let it rest.
+    priv trail: CursorHistory = CursorHistory {}
+    priv clicks: CursorHistory = CursorHistory {}
     priv cursor_cache: CursorThemeCache = CursorThemeCache.new()
     priv cursors: Vec<CursorTexture> = []
     priv cursor_epoch: u64 = 0
@@ -1046,9 +1048,17 @@ priv fn runtime_action(mut r: BleedRuntime, action: BleedAction, dry_run: bool, 
     let hidden = r.film_hidden
     let changed = false
     let preset = r.config.spectacle.preset
+    let trail = r.config.cursor.trail
     let bleeding = false
     for step in steps {
         match step {
+            .SetCursorTrail { enabled, color, width_px, fade_ms, ripple, max_points } => {
+                trail = CursorTrail { enabled, color: color ?? trail.color, width_px: width_px ?? trail.width_px,
+                    fade_ms: fade_ms ?? trail.fade_ms, ripple: ripple ?? trail.ripple, max_points: max_points ?? trail.max_points }
+                if !(trail.width_px >= 1.0 && trail.width_px <= 64.0) || trail.fade_ms < 1 || trail.fade_ms > 60000 || trail.max_points < 2 || trail.max_points > 1024 {
+                    fail .InvalidParams { detail: "expected width_px 1..64, fade_ms 1..60000, max_points 2..1024" }
+                }
+            }
             .SetSpectaclePreset { preset: next } => { bleeding = bleeding || next != preset; preset = next }
             .TriggerBloodPulse { win_id } => {
                 if r.keys.locked { fail .BackendFailed { detail: "session locked" } }
@@ -1146,7 +1156,7 @@ priv fn runtime_action(mut r: BleedRuntime, action: BleedAction, dry_run: bool, 
     let outcome = if desk_steps.len() == steps.len() { runtime_desk(mut r, action, dry_run, adopt) }
         else { runtime_desk(mut r, .Chain { actions: desk_steps }, dry_run, adopt) }
     if outcome.error is .Some(e) { fail .BackendFailed { detail: "$e" } }
-    result.changed = result.changed || leasing || bleeding || stage != r.stage || changed || outcome.changed || result.overview != r.overview || result.zoom != r.factor
+    result.changed = result.changed || trail != r.config.cursor.trail || leasing || bleeding || stage != r.stage || changed || outcome.changed || result.overview != r.overview || result.zoom != r.factor
     preview_tiles(mut result, outcome.desk)
     if r.windows.find({ w => outcome.desk.focus == .Some(w.id) }) is .Some(w) {
         for step in steps { if tag_pin(w, step) is .Some(pin) && w.tags.contains(pin.name) != pin.on { result.changed = true } }
@@ -1190,6 +1200,11 @@ priv fn runtime_action(mut r: BleedRuntime, action: BleedAction, dry_run: bool, 
         r.dirty = true
     }
     if result.overview != r.overview { set_overview(mut r, result.overview) }
+    if trail != r.config.cursor.trail {
+        r.config.cursor.trail = trail
+        prune_trail(mut r)
+        r.dirty = true
+    }
     for step in steps {
         match step {
             .FreezeWorld { world_id } | .ThawWorld { world_id } => { r.freeze_jobs.push((world_id,step is .FreezeWorld { .. })) }
@@ -1423,6 +1438,93 @@ priv fn output_cursor(r: BleedRuntime, output: OutputId, header: OutputDrawHeade
 priv fn append_cursor(mut draws: OutputDrawList, quad: DrawQuad) {
     draws.quads.push(quad)
     draws.header.quad_count += 1
+}
+
+@derive(Copy)
+priv struct CursorSample { priv pos: PointerPos, priv at: u64 }
+
+/// The high-water allocation is reused across sweeps. No shifts on the input path.
+priv struct CursorHistory {
+    priv samples: Vec<CursorSample> = []
+    priv first: u64 = 0
+    priv count: u64 = 0
+}
+
+priv fn CursorHistory.sample(h: CursorHistory, i: u64) -> CursorSample { h.samples[(h.first + i) % h.samples.len()] }
+
+priv fn CursorHistory.prune(mut h: CursorHistory, now: u64, lifetime: u64, cap: u64) {
+    while h.count > 0 && (h.count > cap || now.saturating_sub(h.sample(0).at) >= lifetime) {
+        h.first = (h.first + 1) % h.samples.len()
+        h.count -= 1
+    }
+}
+
+priv fn CursorHistory.record(mut h: CursorHistory, pos: PointerPos, now: u64, cfg: CursorTrail) {
+    let cap = cfg.max_points.to_u64()
+    let point = CursorSample { pos, at: now }
+    if h.samples.len() < cap {
+        let data = Vec.filled(cap,point)
+        for i in 0..h.count { data[i] = h.sample(i) }
+        h.samples = move data
+        h.first = 0
+    }
+    h.prune(now, cfg.fade_ms.to_u64() * 1_000_000, cap - 1)
+    let index = (h.first + h.count) % h.samples.len()
+    h.samples[index] = point
+    h.count += 1
+}
+
+priv fn prune_trail(mut r: BleedRuntime) {
+    if r.trail.count == 0 && r.clicks.count == 0 { return }
+    let cfg = r.config.cursor.trail
+    let cap = if cfg.enabled && !r.keys.locked && !r.cursor_hidden { cfg.max_points.to_u64() } else { 0u64 }
+    let lifetime = cfg.fade_ms.to_u64() * 1_000_000
+    r.trail.prune(r.now,lifetime,cap)
+    r.clicks.prune(r.now,lifetime,if cfg.ripple { cap } else { 0 })
+}
+
+priv fn cursor_activity(mut r: BleedRuntime, motion: bool, press: bool) {
+    wake_cursor(mut r)
+    if motion { r.dirty = true }
+    let cfg = r.config.cursor.trail
+    if !cfg.enabled || r.keys.locked { return }
+    if motion { r.trail.record(r.pointer,r.now,cfg) }
+    if press && cfg.ripple { r.clicks.record(r.pointer,r.now,cfg); r.dirty = true }
+}
+
+priv fn cursor_ink(r: BleedRuntime, output: OutputId, mut draws: OutputDrawList) {
+    let cfg = r.config.cursor.trail
+    if !cfg.enabled || r.keys.locked || r.cursor_hidden || (r.trail.count < 2 && r.clicks.count == 0) { return }
+    let space = output_space(r.layout,output)
+    let lifetime = cfg.fade_ms.to_f32() * 1_000_000.0
+    let previous = PointerPos {}
+    let last = 0.0f32
+    for i in 0..r.trail.count {
+        let p = r.trail.sample(i)
+        let pos = local_point(space,p.pos)
+        // A densely sampled path can fill the ring well before fade_ms. Feather its cut end too.
+        let edge = i.to_f32() / std.num.clamp(r.trail.count - 1,1u64,8u64).to_f32()
+        let life = std.num.clamp(1.0 - r.now.saturating_sub(p.at).to_f32() / lifetime,0.0,std.num.min(edge,1.0))
+        if i > 0 && life > 0.0 && (previous.x != pos.x || previous.y != pos.y) {
+            draws.strokes.push(CursorStroke { x: previous.x.to_f32(), y: previous.y.to_f32(), end_x: pos.x.to_f32(), end_y: pos.y.to_f32(),
+                life: last, end_life: life, width: cfg.width_px, color: cfg.color })
+        }
+        previous = pos
+        last = life
+    }
+    for i in 0..r.clicks.count {
+        let p = r.clicks.sample(i)
+        let pos = local_point(space,p.pos)
+        let life = std.num.clamp(1.0 - r.now.saturating_sub(p.at).to_f32() / lifetime,0.0,1.0)
+        if life <= 0.0 { continue }
+        draws.strokes.push(CursorStroke { x: pos.x.to_f32(), y: pos.y.to_f32(), end_x: pos.x.to_f32(), end_y: pos.y.to_f32(),
+            life, end_life: life, width: cfg.width_px * 0.65, radius: 5.0 + 29.0 * (1.0 - life * life), color: cfg.color })
+    }
+}
+
+priv fn software_pointer(r: BleedRuntime, output: OutputId, mut draws: OutputDrawList) {
+    cursor_ink(r,output,mut draws)
+    if output_cursor(r,output,draws.header) is .Some(quad) { append_cursor(mut draws,quad) }
 }
 
 priv fn contains_point(rect: PixelRect, pos: PointerPos) -> bool {
@@ -1668,7 +1770,7 @@ priv fn corner_blocked(r: BleedRuntime, output: OutputId) -> bool {
 
 priv fn human_pointer(mut r: BleedRuntime, event: bwl.ClientEvent)
     needs { bwl.SocketIo, bwl.ScmSys, std.sys.Env, std.sys.Process, BleedHw } fails { bwl.CompositorError } {
-    wake_cursor(mut r)
+    cursor_activity(mut r,event is .PointerMotion { .. } | .PointerEnter { .. },event is .PointerButton { pressed: true, .. })
     if !(event is .PointerButton { pressed: false, .. }) { r.monitors_wake = true }
     if event is .PointerMotion { .. } || event is .PointerEnter { .. } {
         let corner = corner_at(r)
@@ -1892,6 +1994,9 @@ priv fn human_target_input(mut r: BleedRuntime, id: WinId, rect: PixelRect, req:
             warp = true
         }
     }
+    if warp || req is .PointerMotion { .. } | .PointerButton { .. } | .PointerScroll { .. } {
+        cursor_activity(mut r,warp || req is .PointerMotion { .. },req is .PointerButton { pressed: true, .. })
+    }
     let sx = bwl.Fixed.from_f64(std.num.clamp(r.pointer.x - left, -8_000_000.0, 8_000_000.0))
     let sy = bwl.Fixed.from_f64(std.num.clamp(r.pointer.y - top, -8_000_000.0, 8_000_000.0))
     try {
@@ -1932,6 +2037,7 @@ priv fn dispatch_input(mut r: BleedRuntime, req: ControlInputRequest) needs { Bl
             return human_target_input(mut r, id, PixelRect { x: 0, y: 0, w: 0, h: 0 }, req, false)?
         }
     }
+    cursor_activity(mut r,event is .PointerMotion { .. },event is .PointerButton { pressed: true, .. })
     try { pointer_event(mut r, event)? }
     catch { _ => fail .BackendFailed { detail: "input delivery failed" } }
 }
@@ -2541,7 +2647,10 @@ priv fn frame_scene(mut r: BleedRuntime, output: OutputId) -> BuiltScene fails {
         }
     }
     hud_overlay(mut r, mut scene, output)
-    if !r.kms_mode && output_cursor(r, output, scene.draws.header) is .Some(quad) { append_cursor(mut scene.draws, quad); scene.hud = true }
+    let before = scene.draws.header.quad_count
+    if r.kms_mode { cursor_ink(r,output,mut scene.draws) }
+    else { software_pointer(r,output,mut scene.draws) }
+    if before != scene.draws.header.quad_count || !scene.draws.strokes.is_empty() { scene.hud = true }
     move scene
 }
 
@@ -2559,6 +2668,7 @@ priv fn frame_rendered(mut r: BleedRuntime, output: OutputId, seq: u64) needs { 
 }
 
 priv fn animating(r: BleedRuntime) -> bool {
+    if r.trail.count > 0 || r.clicks.count > 0 { return true }
     for id in r.tile_springs.keys_view() {
         if r.tile_springs.get_view(id) is .Some(t) && t.1.is_active(r.now) { return true }
     }
@@ -2777,6 +2887,9 @@ priv fn runtime_shot(mut r: BleedRuntime, target: ControlShotTarget, format: str
     needs { Renderer, BleedVk } fails { ControlError } {
     if format != "png" && format != "rgba8" { fail .InvalidParams { detail: "expected png or rgba8" } }
     let draws = capture_draws(r, target)?
+    if target is .Output { output_id, .. } && !r.keys.locked && r.agents.caller == 1 && r.layout.outputs.any({ o => o.connected && o.id.raw == output_id }) {
+        software_pointer(r,OutputId { raw: output_id },mut draws)
+    }
     let width = draws.header.width
     let height = draws.header.height
     let cap = canonical_capture(mut r,draws)?

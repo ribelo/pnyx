@@ -5648,3 +5648,70 @@ test "Live bleed msg JSON and event-stream track workspace focus and window life
         let _ = std.sys.Process.run(cmd)?
     } }
 }
+
+@timeout(secs: 60)
+test "Human cursor trail and click ring reach Presented, shot and opt-in screencopy then go idle" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+            let dir = service_dir()?
+            defer { std.sys.Fs.remove_tree(dir) ?? () }
+            let rig = open_rig(handle,dir,"[spectacle]\npreset='off'\n",false)?
+            defer close_rig(move rig)
+            let enable: BleedAction = .SetCursorTrail { enabled: true, fade_ms: .Some(400) }
+            assert rig.act(enable,true)?.changed && !rig.r.config.cursor.trail.enabled
+            assert rig.act(enable,false)?.changed && rig.r.config.cursor.trail.enabled
+            assert (try runtime_action(mut rig.r,.SetCursorTrail { enabled: true,max_points: .Some(1) },false,false)).is_err()
+            let t0 = rig.r.now
+            dispatch_input(mut rig.r,.PointerMotion { world_id: 1,x: 400.0,y: 400.0 })?
+            dispatch_input(mut rig.r,.PointerMotion { world_id: 1,x: 640.0,y: 400.0 })?
+            sync_cursors(mut rig.r)?
+            assert output_cursor(rig.r,DESKTOP,OutputDrawHeader { output_id: 1,width: 1280,height: 800,rect_count: 0,quad_count: 0,glyph_count: 0 }).is_some()
+            let frame = rig.present_at(t0)?
+            let bare = screencast(mut rig.r)?
+            let cast = cast_pixels(mut rig.r,bwl.ScreencopyRequest { overlay_cursor: true,r#region: bwl.Rect { x: 0,y: 0,width: 1280,height: 800 }, ..cast_request(1,1,1,false) })?
+            let shot = runtime_shot(mut rig.r,.Output { output_id: 1 },"rgba8")?
+            let rgba = std.enc.base64_decode_vec(shot.bytes_base64 ?? "",.Standard)?
+            let at = (400u64*1280+600)*4
+            assert frame[at] > bare[at] && cast[at] == frame[at] && rgba[at] == frame[at]
+            assert frame[at-600] < frame[at] && frame[at+1280*4] < frame[at] && frame[at+1280*4] > bare[at]
+            let cursor = 0u64
+            for y in 398u64..430 { for x in 644u64..670 {
+                let i = (y*1280+x)*4
+                if frame[i] != bare[i] && cast[i] == frame[i] && rgba[i] == frame[i] { cursor += 1 }
+            } }
+            assert cursor > 10 && animating(rig.r)
+            let half = rig.present_at(t0+200_000_000)?
+            let late = rig.present_at(t0+300_000_000)?
+            assert frame[at] > half[at] && half[at] > late[at] && late[at] > bare[at]
+            rig.r.now = t0+400_000_000
+            tick_cursor(mut rig.r)
+            let still = rig.present_at(t0+400_000_000)?
+            assert still[at] == bare[at] && rig.r.trail.count == 0 && !animating(rig.r)
+            for pressed in [true,false] { dispatch_input(mut rig.r,.PointerButton { world_id: 1,button: 272,pressed })? }
+            assert rig.r.clicks.count == 1
+            let start = rig.present_at(t0+400_000_000)?
+            let ring = rig.present_at(t0+600_000_000)?
+            let near = at + (40-5)*4
+            let far = at + (40-27)*4
+            assert start[near] > still[near] && start[far] == still[far] && ring[near] == still[near] && ring[far] > still[far]
+            rig.r.now = t0+800_000_000
+            tick_cursor(mut rig.r)
+            assert rig.present_at(t0+800_000_000)? == still && rig.r.clicks.count == 0 && !animating(rig.r)
+            for i in 0..56u64 {
+                rig.r.now = t0+900_000_000+i*6_000_000
+                let a = i.to_f64()*0.105 - 5.85
+                dispatch_input(mut rig.r,.PointerMotion { world_id: 1,x: 640.0+153.0*a.cos(),y: 400.0+153.0*a.sin() })?
+                if i == 43 { dispatch_input(mut rig.r,.PointerButton { world_id: 1,button: 272,pressed: true })? }
+            }
+            assert rig.r.trail.count == 48 && rig.r.clicks.count == 1
+            let sweep = rig.present_at(t0+1_230_000_000)?
+            if std.sys.Env.var("BLEED_TRAIL_PROOF") is .Some(path) {
+                std.sys.Fs.write(path,image.png_encode(image.Image { w: 1280,h: 800,pixels: sweep })?)?
+            }
+            assert rig.act(.SetCursorTrail { enabled: false },false)?.changed
+            assert rig.r.trail.count == 0 && rig.r.clicks.count == 0 && !animating(rig.r)
+        }
+    } }
+}

@@ -859,7 +859,7 @@ priv fn vk_record(v: VkDevice, cmd: bgpu_vk.CommandBuffer, out: VkOutput, items:
             push[7] = rect.height.to_f32() / vp.height
         }
         if item.uv_override is .Some(uv) { for i in 0..4u64 { push[4+i] = uv[i] } }
-        let bytes: u32 = if item.pipeline.is_null() { 52 } else { 128 }
+        let bytes: u32 = if item.pipeline.is_null() && item.mode != 7 { 52 } else { 128 }
         if bytes == 52 {
             let mode = if item.dma_cursor.is_some() { 4u32 } else { item.mode }
             if item.pq_white > 0.0 {
@@ -891,14 +891,73 @@ priv fn vk_frame(v: VkDevice, mut batch: VkBatch, out: VkOutput, items: [VkDraw]
     for image in foreign { vk_transition(v.d, cmd, image, sampled, general, v.family, bgpu_vk.QUEUE_FAMILY_FOREIGN_EXT) }
     vk_queue(v, mut batch, true)?
 }
-priv fn vk_submit(mut r: VkGpu, h: OutputDrawHeader, rects: [DrawRect], quads: [DrawQuad], glyphs: [HudGlyphQuad], mut fd: i32)
+priv fn stroke_direction(s: CursorStroke) -> (f32,f32) {
+    let x = s.end_x - s.x
+    let y = s.end_y - s.y
+    let length = std.num.max(0.0001f32,(x*x+y*y).sqrt())
+    (x/length,y/length)
+}
+
+/// Bind the standard quad pipeline over each capsule's clipped bounding box.
+/// Push constants 16..28 match segment, stroke, join planes and HDR paper white.
+priv fn vk_strokes(v: VkDevice, draws: OutputDrawList, mut items: Vec<VkDraw>, white: f32 = 0.0) {
+    let h = draws.header
+    for i in 0..draws.strokes.len() {
+        let s = draws.strokes[i]
+        let pad = 1.0 + s.width*0.5 + s.radius
+        let left = std.num.max(0.0f32,(std.num.min(s.x,s.end_x)-pad).floor())
+        let top = std.num.max(0.0f32,(std.num.min(s.y,s.end_y)-pad).floor())
+        let right = std.num.min(h.width.to_f32(),(std.num.max(s.x,s.end_x)+pad).ceil())
+        let bottom = std.num.min(h.height.to_f32(),(std.num.max(s.y,s.end_y)+pad).ceil())
+        if !(left < right && top < bottom) { continue }
+        let rect = DrawRect { x: left.to_i32(), y: top.to_i32(), width: (right-left).to_u32(), height: (bottom-top).to_u32(), rgba8: s.color, z: std.u32.MAX }
+        let item = VkDraw { rect, set: v.atlas.set, order: items.len(), mode: 7, uv_override: .Some([left,top,right-left,bottom-top]) }
+        item.params[0] = std.f32.from_bits(7)
+        item.params[4] = s.x
+        item.params[5] = s.y
+        item.params[6] = s.end_x
+        item.params[7] = s.end_y
+        item.params[8] = s.life
+        item.params[9] = s.end_life
+        item.params[10] = s.width
+        item.params[11] = s.radius
+        if s.radius == 0.0 {
+            let (dx,dy) = stroke_direction(s)
+            if i > 0 {
+                let (x,y) = stroke_direction(draws.strokes[i-1])
+                item.params[12] = x+dx
+                item.params[13] = y+dy
+            }
+            if i+1 < draws.strokes.len() && draws.strokes[i+1].radius == 0.0 {
+                let (x,y) = stroke_direction(draws.strokes[i+1])
+                item.params[14] = x+dx
+                item.params[15] = y+dy
+            }
+        }
+        item.params[16] = white/10000.0
+        items.push(move item)
+    }
+}
+
+priv fn vk_submit(mut r: VkGpu, draws: OutputDrawList, mut fd: i32)
     needs { bgpu_vk.Driver, BleedHw } fails { bgpu_vk.Error, VkFault } {
     if r.lost { fail VkFault { code: 1 } }
-    if !r.extent(h.width, h.height) || h.rect_count.to_u64() != rects.len() || h.quad_count.to_u64() != quads.len() || h.glyph_count.to_u64() != glyphs.len() { fail VkFault { code: 4 } }
+    let h = draws.header
+    if !r.extent(h.width, h.height) || h.rect_count.to_u64() != draws.rects.len() || h.quad_count.to_u64() != draws.quads.len() || h.glyph_count.to_u64() != draws.glyphs.len() { fail VkFault { code: 4 } }
     let foreign: Vec<bgpu_vk.Image> = []
     r.resources.age += 1
     vk_trim(mut r,r.resources.budget)?
-    let items = vk_draws(r,rects,quads,glyphs,mut foreign)?
+    let items = vk_draws(r,draws.rects,draws.quads,draws.glyphs,mut foreign)?
+    if !draws.strokes.is_empty() {
+        let cursor = items.pop() ?? fail VkFault { code: 4 }
+        if cursor.rect.z == std.u32.MAX && cursor.mode == 1 {
+            vk_strokes(r.device,draws,mut items)
+            items.push(move cursor)
+        } else {
+            items.push(move cursor)
+            vk_strokes(r.device,draws,mut items)
+        }
+    }
     let i = vk_target(mut r, h.output_id, VkSpec { w: h.width, h: h.height })?
     let slot = r.frame
     fd = vk_frame(r.device, mut r.frames[slot], r.outputs[i], items, foreign)?
@@ -1803,7 +1862,7 @@ priv fn vk_execute(mut r: VkGpu, graph: FrameGraph, draws: OutputDrawList, mut r
     if graph.user && r.device.user.is_null() { fail VkFault { code: 4 } }
     if graph.tap == .Canonical && (!graph.desaturate_z.is_empty() || !graph.spectacle_items.is_empty() || graph.blur.enabled || !graph.views.is_empty() || !graph.decor_items.is_empty() || graph.view.is_some() || graph.user || graph.decor.is_some()) { fail VkFault { code: 4 } }
     if graph.redact.is_empty() && graph.tap == .Presented && graph.layer.is_none() && graph.tier is .Tier0DirectScanout | .Tier1Flat {
-        vk_submit(mut r,h,draws.rects,draws.quads,draws.glyphs,mut result.sync_fd)?
+        vk_submit(mut r,draws,mut result.sync_fd)?
         return
     }
     if graph.layer is .Some(k) && (k.width != h.width || k.height != h.height) { fail VkFault { code: 4 } }
@@ -1815,11 +1874,13 @@ priv fn vk_execute(mut r: VkGpu, graph: FrameGraph, draws: OutputDrawList, mut r
     // Cursor rectangles are pre-encoded. Textures are sRGB, converted after tone mapping.
     let cursor: Vec<VkDraw> = []
     let cursor_images: Vec<bgpu_vk.Image> = []
-    if graph.sink.transfer == .Pq && graph.tap == .Presented && graph.layer.is_none() {
+    let pq = graph.sink.transfer == .Pq && graph.tap == .Presented
+    if (pq || !draws.strokes.is_empty()) && graph.layer.is_none() {
+        vk_strokes(r.device,draws,mut cursor,if pq { vk_paper_white(graph.sink) } else { 0.0 })
         for item in items {
             if item.rect.z != std.u32.MAX || item.mode > 1 { continue }
             let overlay = item.clone()
-            if item.mode == 1 { overlay.pq_white = vk_paper_white(graph.sink) }
+            if pq && item.mode == 1 { overlay.pq_white = vk_paper_white(graph.sink) }
             if item.dma_cursor is .Some(image) && !cursor_images.contains(image) { cursor_images.push(image) }
             cursor.push(move overlay)
         }
@@ -1860,6 +1921,7 @@ priv fn vk_execute(mut r: VkGpu, graph: FrameGraph, draws: OutputDrawList, mut r
         r.device.d.cmd_reset_query_pool(cmd,r.device.queries,0,2)
         r.device.d.cmd_write_timestamp2(cmd,bgpu_vk.PipelineStageFlags2.ALL_COMMANDS,r.device.queries,0)
     }
+    if !linear && graph.tap == .Canonical { for item in cursor { items.push(item.clone()) } }
     vk_pass(r.device,cmd,current,items)
     if glass_count > 0 { for t in mut r.resources.targets { if t.kind == .Blur { t.scratch = true } } }
     for slot in 0..glass_count {
@@ -1896,7 +1958,9 @@ priv fn vk_execute(mut r: VkGpu, graph: FrameGraph, draws: OutputDrawList, mut r
         let neutral = graph.tap == .Canonical || graph.sink.bit_depth > 8
         let sink = if neutral { ColorDesc {} } else { graph.sink }
         let draw = vk_encode_draw(r.device,current,sink,peak,preview.spec.format,neutral,vk_paper_white(graph.sink))?
-        vk_pass(r.device,cmd,preview,[draw])
+        let preview_items: Vec<VkDraw> = [draw]
+        if graph.tap == .Canonical { for item in cursor { preview_items.push(item.clone()) } }
+        vk_pass(r.device,cmd,preview,preview_items)
         current = move preview
     }
     result.levels.push(ResId { device_gen: r.generation, serial: current.id })
