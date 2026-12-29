@@ -1675,12 +1675,16 @@ int bleed_hw_syncobj_signal_from_syncfd(int fd, int timeline, uint64_t point, in
         drmSyncobjDestroy(fd,src);
     }
     if (rc && sync_fd>=0) {
-        // Never release a buffer before the submit fence has completed.
-        fprintf(stderr,"bleed KMS: syncobj transfer failed, waiting for release fence\n");
+        // A failed sync_file is terminal too. Only an unfinished fence needs
+        // another tick; never wait here behind the GPU on the input thread.
         struct pollfd fence={.fd=sync_fd,.events=POLLIN};
-        int ready;
-        do { ready=poll(&fence,1,1000); } while (ready<0 && errno==EINTR);
-        if (ready==1 && (fence.revents&POLLIN)) rc=drmSyncobjTimelineSignal(fd,&dst,&point,1);
+        int ready=poll(&fence,1,0);
+        if (!ready || (ready<0 && errno==EINTR)) {
+            drmSyncobjDestroy(fd,dst);
+            return -3;
+        }
+        if (ready==1 && (fence.revents&(POLLIN|POLLERR|POLLHUP)))
+            rc=drmSyncobjTimelineSignal(fd,&dst,&point,1);
     }
     drmSyncobjDestroy(fd,dst);
     return rc ? -1 : 0;

@@ -30,6 +30,11 @@ priv fn kms_test_monitor(dp: bool) -> ConnectorState {
         connected: true, modes: [mode], fourcc: bwl.DRM_FORMAT_XRGB8888, scanout_modifiers: [0x0300000000606014] }
 }
 
+priv layer Display.ProbeDenied: Display needs { Display } {
+    fn enumerate_connectors(device: DrmDevice, gpu_id: GpuIdentity) -> Vec<ConnectorState> fails { DisplayError } { fail .PermissionDenied }
+    ..
+}
+
 priv layer Display.Revoked: Display needs { Display } {
     fn commit_crtc(device: DrmDevice, commit: ScanoutCommit) -> CommitOutcome fails { DisplayError } { fail .PermissionDenied }
     ..
@@ -750,6 +755,16 @@ test "M12 dual KMS TEST_ONLY, AB30 and AB4H, PQ cursor and validated XR24 recove
                     let profile = icc_device_profile(calibrated_icc())?
                     rig.r.output_profiles.insert("DP-4",profile)
                     refresh_colors(mut rig.r)
+                    provide { Display.Revoked } {
+                        let denied = false
+                        kms_redraw_heads(mut rig.k, mut rig.r, rig.raw) catch {
+                            DisplayError.PermissionDenied => denied = true,
+                            e => fail e
+                        }
+                        assert denied
+                    }
+                    assert rig.k.heads[0].color.bit_depth == 10 && rig.k.heads[0].vrr
+                    assert !rig.k.heads[0].fallback && !rig.k.heads[0].rejected && rig.r.color_error.is_none()
                     kms_redraw_heads(mut rig.k, mut rig.r, rig.raw)?
                     assert rig.k.heads[1].front == bwl.DRM_FORMAT_XRGB8888 && rig.k.heads[1].gamma_kelvin == 4000
                     assert rig.k.heads[1].color.night_light_kelvin == 6500
@@ -1045,7 +1060,15 @@ test "M13 KMS kill -9 explodes at the refresh of its head alone, survives Device
                     }
                 }
                 assert rig.k.paused && rig.k.last_error == "DisplayError.PermissionDenied"
-                assert !(rig.k.heads.any { h => !h.dirty || !h.modeset || h.clock.pending })
+                assert rig.k.heads[1].clock.pending
+                provide { Display.ProbeDenied, Input.Scripted } {
+                    rig.k.paused = false
+                    rig.k.next_probe_ms = 0
+                    provide { SeatDriver(kms_test_node()) } { let _ = DisplayDriver.prepare(mut rig.k, mut rig.r)? }
+                    assert rig.k.paused && rig.k.heads[1].clock.pending
+                    kms_session_event(.Enable, mut rig.k, kms_test_node(), mut rig.r.layout, mut rig.r.floats, rig.r.config.outputs, mut rig.r.renderer, 0)?
+                    assert rig.k.paused
+                }
                 for ev in [SessionEvent.Disable, SessionEvent.Enable] {
                     kms_session_event(ev, mut rig.k, kms_test_node(), mut rig.r.layout, mut rig.r.floats, rig.r.config.outputs, mut rig.r.renderer, rig.r.now / 1_000_000)?
                 }

@@ -233,6 +233,7 @@ pub linear struct BleedRuntime {
     priv seat_group: u32 = 0
     priv mods: ModMask = ModMask {}
     priv events: ControlRing = ControlRing {}
+    priv retry_releases: Vec<(u32, i32, u64, i32)> = []
     priv releases: Vec<(bwl.SurfaceId, u32, i32, u64)> = []
     priv hud: Vec<DesktopHudHit> = []
     /// Physical rectangles local to the tagged output, in paint order.
@@ -1760,7 +1761,7 @@ priv fn corner_at(r: BleedRuntime) -> Option<(OutputId, bool, bool)> {
 }
 
 priv fn corner_blocked(r: BleedRuntime, output: OutputId) -> bool {
-    if r.keys.locked || r.drag.is_some() || !r.buttons.is_empty() { return true }
+    if r.hud_state.is_open() || r.keys.locked || r.drag.is_some() || !r.buttons.is_empty() { return true }
     let .Ok(i) = try output_index(r.layout, output) else { return true }
     let o: view OutputState = r.layout.outputs[i]
     if !r.overview && scene_fullscreen(o.workspaces[o.active_workspace], r.config.fullscreen_float_policy).is_some() { return true }
@@ -2415,7 +2416,7 @@ priv fn desktop_host_event(mut r: BleedRuntime, output_id: OutputId, event: bwl.
     }
 }
 
-priv fn BleedRuntime.desktop_event(mut r: BleedRuntime, event: bwl.DesktopEvent, mut poller: std.sys.Poller, raw: u64)
+priv fn desktop_event(mut r: BleedRuntime, event: bwl.DesktopEvent, mut poller: std.sys.Poller, raw: u64)
     needs { bwl.SocketIo, BleedVk, std.sys.Poll } {
     if shell_event(mut r, event) { reflow(mut r) ?? () }
     if r.keys.locked { end_all_leases(mut r) }
@@ -2528,7 +2529,7 @@ priv fn pump_events(mut r: BleedRuntime, mut k: KmsRuntime, mut poller: std.sys.
         reflow(mut r)?
         tick_spectacle(mut r)
     }
-    for event in r.c.take_desktop_events() { r.desktop_event(event, mut poller, raw) }
+    for event in r.c.take_desktop_events() { desktop_event(mut r, event, mut poller, raw) }
     tick_resize(mut r)
     let released: Vec<bwl.CompositorEvent> = []
     r.c.drain_ready_commits(mut poller, mut released)
@@ -2706,6 +2707,32 @@ priv fn nested_pixels(mut r: BleedRuntime,output: OutputId,h: OutputDrawHeader) 
     cap.read_rgba8()?
 }
 
+// Keep the original queue fence. Submitting a new barrier every tick can
+// starve the release forever when sync_file transfer is unavailable.
+priv fn release_point(mut r: BleedRuntime, mut poller: std.sys.Poller, raw: u64, timeline: u32, fd: i32, point: u64, fence: i32)
+    needs { BleedVk, bwl.SocketIo, std.sys.Poll } {
+    let status = BleedVk.syncobj_signal_from_syncfd(raw, fd, point, fence)
+    if status == -3 {
+        let saved = BleedVk.duplicate_fd(fd)
+        let wait = BleedVk.duplicate_fd(fence)
+        if saved >= 0 && wait >= 0 { r.retry_releases.push((timeline, saved, point, wait)); return }
+        if saved >= 0 { BleedVk.close_fd(saved) }
+        if wait >= 0 { BleedVk.close_fd(wait) }
+    }
+    if status == -2 { r.c.reject_timeline(mut poller, timeline) }
+}
+
+priv fn retry_points(mut r: BleedRuntime, mut poller: std.sys.Poller, raw: u64)
+    needs { BleedVk, bwl.SocketIo, std.sys.Poll } {
+    for (timeline, fd, point, fence) in std.mem.take(mut r.retry_releases) {
+        let status = BleedVk.syncobj_signal_from_syncfd(raw, fd, point, fence)
+        if status == -3 { r.retry_releases.push((timeline, fd, point, fence)); continue }
+        if status == -2 { r.c.reject_timeline(mut poller, timeline) }
+        BleedVk.close_fd(fd)
+        BleedVk.close_fd(fence)
+    }
+}
+
 priv fn desktop_render(mut r: BleedRuntime, mut poller: std.sys.Poller, raw: u64, nested: bool) -> Vec<(OutputId, bwl.PixelCanvas)>
     needs { Renderer, BleedVk, bwl.SocketIo, std.sys.Poll } fails { LayoutError, RendererError } {
     let frames: Vec<(OutputId, bwl.PixelCanvas)> = []
@@ -2744,16 +2771,16 @@ priv fn desktop_render(mut r: BleedRuntime, mut poller: std.sys.Poller, raw: u64
             r.blocked_hosts.push(output)
         }
     }
+    retry_points(mut r, mut poller, raw)
     // These fds belong to bwl until its next step. A queue barrier must also
     // cover the case where every nested host is withholding frame callbacks.
     if !r.releases.is_empty() {
         let barrier = OutputDrawList { header: OutputDrawHeader { output_id: 5, width: 1, height: 1, rect_count: 0, quad_count: 0, glyph_count: 0 } }
         let sub = submit_frame(mut r.renderer, barrier)?
         defer BleedVk.close_fd(sub.sync_fd)
-        for (_, timeline, fd, point) in r.releases {
-            if BleedVk.syncobj_signal_from_syncfd(raw, fd, point, sub.sync_fd) == -2 { r.c.reject_timeline(mut poller, timeline) }
+        for (_, timeline, fd, point) in std.mem.take(mut r.releases) {
+            release_point(mut r, mut poller, raw, timeline, fd, point, sub.sync_fd)
         }
-        r.releases.clear()
     }
     if presented.is_empty() { return frames }
     r.seq += 1
@@ -3246,6 +3273,7 @@ priv fn control_listener(path: str) -> std.os.Fd needs { std.sys.Fs, std.sys.Net
 
 priv fn close_runtime(move r: BleedRuntime, mut poller: std.sys.Poller)
     needs { DesktopServices, Renderer, BleedVk, std.sys.Poll, std.sys.Fs, std.sys.Net, std.sys.Process, bwl.SocketIo, bwl.DmabufBackend } {
+    for (_, fd, _, fence) in r.retry_releases { BleedVk.close_fd(fd); BleedVk.close_fd(fence) }
     retire_closing(mut r, true)
     close_hud(mut r)
     for w in r.windows {
@@ -3484,6 +3512,7 @@ priv fn drive_desktop(cfg: RuntimeConfig, handle: RendererHandle, signals: std.s
         if std.sys.Signals.try_recv(signals)?.is_some() { break }
         r.now = std.sys.Clock.now()
         let wait_ns = DisplayDriver.prepare_polled(mut k, mut r, mut poller)?
+        if !r.retry_releases.is_empty() { wait_ns = std.num.min(wait_ns, 5_000_000) }
         if !r.kms_mode { edge_frame(mut r) }
         begin_frame_graveyard(handle)?
         errdefer { flush_graveyard(handle) ?? () }

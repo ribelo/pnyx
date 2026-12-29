@@ -344,7 +344,10 @@ priv fn kms_session_event(ev: SessionEvent, mut k: KmsRuntime, node: DrmNode, mu
                 KmsIo.arm(card.fd, restarting)?
             }
             if k.lost { Renderer.reset_device(mut renderer)?; k.lost = false }
-            let _ = kms_probe(mut k, mut layout, mut floats, configs, node.identity, now_ms)?
+            let _ = kms_probe(mut k, mut layout, mut floats, configs, node.identity, now_ms) catch {
+                DisplayError.PermissionDenied => { k.paused = true; return }
+                e => fail e
+            }
             for h in mut k.heads { h.dirty = true; h.modeset = true }
             k.paused = false
         }
@@ -497,6 +500,7 @@ priv fn kms_frame(mut h: KmsHead, card: SeatDevice, mut renderer: RendererState,
             commit.test_only = true
             let _ = Display.commit_crtc(device, commit) catch {
                 DisplayError.Busy => return .None,
+                DisplayError.PermissionDenied => fail DisplayError.PermissionDenied,
                 e => {
                     if commit.cursor.is_some() { h.cursor_disabled = true; return .None }
                     if h.fallback || (h.color.bit_depth == 8 && !h.vrr) { fail e }
@@ -1128,6 +1132,7 @@ priv fn kms_close_release(move release: KmsRelease) needs { std.sys.Fs } {
 /// previous buffer has actually left scanout; queue reads also precede release.
 priv fn kms_releases(mut pending: Vec<KmsRelease>, heads: Vec<KmsHead>, mut r: BleedRuntime, raw: u64, mut poller: std.sys.Poller)
     needs { Renderer, BleedVk, std.sys.Fs, bwl.SocketIo, std.sys.Poll } fails { RendererError } {
+    retry_points(mut r, mut poller, raw)
     if pending.is_empty() { return }
     let barrier = OutputDrawList { header: OutputDrawHeader { output_id: 5, width: 1, height: 1, rect_count: 0, quad_count: 0, glyph_count: 0 } }
     let fence = Renderer.submit_output(mut r.renderer, barrier)?.sync_fd
@@ -1138,9 +1143,7 @@ priv fn kms_releases(mut pending: Vec<KmsRelease>, heads: Vec<KmsHead>, mut r: B
             pending.push_linear(move rel)
             continue
         }
-        if BleedVk.syncobj_signal_from_syncfd(raw, rel.fd.borrow().raw_fd(), rel.point, fence) == -2 {
-            r.c.reject_timeline(mut poller, rel.timeline)
-        }
+        release_point(mut r, mut poller, raw, rel.timeline, rel.fd.borrow().raw_fd(), rel.point, fence)
         kms_close_release(move rel)
     }
 }
@@ -1369,7 +1372,10 @@ priv layer SeatDriver(node: DrmNode): DisplayDriver needs { Display, Session, In
             }
         }
         if !k.paused && now >= k.next_probe_ms {
-            if kms_probe(mut k, mut r.layout, mut r.floats, r.config.outputs, node.identity, now)? { changed = true }
+            if kms_probe(mut k, mut r.layout, mut r.floats, r.config.outputs, node.identity, now) catch {
+                DisplayError.PermissionDenied => { k.paused = true; false }
+                e => fail e
+            } { changed = true }
         }
         if !k.paused && kms_hotplug(mut r.layout, mut r.floats, now) { changed = true }
         if changed && !k.paused { kms_keep_off(mut k, mut r) }
@@ -1423,7 +1429,12 @@ priv layer SeatDriver(node: DrmNode): DisplayDriver needs { Display, Session, In
         }
         r.releases.clear()
         k.repeat.focus_changed(r.focus)
-        kms_draw_checked(mut k, mut r, raw) catch {
+        try {
+            kms_draw_checked(mut k, mut r, raw) catch {
+                RendererError.SubmitFailed if r.shader_gen.is_some() => { shader_failed(mut r); kms_draw_checked(mut k, mut r, raw)? }
+                e => fail e
+            }
+        } catch {
             RendererError.DeviceLost => {
                 release_resize(mut r)
                 k.lost = true
@@ -1431,14 +1442,13 @@ priv layer SeatDriver(node: DrmNode): DisplayDriver needs { Display, Session, In
                 k.lost = false
                 for h in mut k.heads { h.dirty = true; h.modeset = true }
             }
-            RendererError.SubmitFailed if r.shader_gen.is_some() => { shader_failed(mut r); kms_draw_checked(mut k,mut r,raw)? }
             // It passed the test and failed all the same.
-            DisplayError.ModesetFailed | DisplayError.InvalidArgument | DisplayError.PermissionDenied | RendererError.UnsupportedModifier |
+            DisplayError.ModesetFailed | DisplayError.InvalidArgument | RendererError.UnsupportedModifier |
                 RendererError.InvalidDescriptor | RendererError.OutOfMemory if k.undo.is_some() => kms_settle(mut k, mut r, node.identity, false),
             // The kernel can revoke master before libseat delivers Disable.
             DisplayError.PermissionDenied => {
                 k.paused = true
-                for h in mut k.heads { h.dirty = true; h.modeset = true; h.clock.pending = false }
+                // Disable owns teardown. An earlier head may still have a live flip.
                 return
             }
             DisplayError.DeviceLost | DisplayError.ModesetFailed => { release_resize(mut r); k.next_probe_ms = 0 },

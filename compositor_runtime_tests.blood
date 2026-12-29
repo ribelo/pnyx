@@ -910,6 +910,12 @@ test "Live DRM SyncAcquireWanted gates a DMA-BUF commit and SyncReleaseDue signa
             wire_stage(mut r, mut poller, raw, "$dir/initial")?
             let surface = surface_of(r.windows[0].id)
             let initial = r.c.surface_commit(surface)
+            // A valid timeline but an already retired commit forces the failed watch path.
+            let probe = BleedVk.syncobj_arm_eventfd(raw, timeline, 7)
+            assert probe >= 0
+            BleedVk.close_fd(probe)
+            desktop_event(mut r, .SyncAcquireWanted { surface, commit_seq: 0, timeline: 33, fd: timeline, point: 7 }, mut poller, raw)
+            assert Renderer.counters(r.renderer).live_syncobjs == 1
             std.sys.write_text("$dir/initial.ok", "")?
             wire_stage(mut r, mut poller, raw, "$dir/waiting")?
             assert r.c.surface_commit(surface) == initial && r.c.surface_buffer(surface) is .Some(.Shm { .. })
@@ -933,6 +939,19 @@ test "Live DRM SyncAcquireWanted gates a DMA-BUF commit and SyncReleaseDue signa
             assert Renderer.counters(r.renderer).live_syncobjs == 0
             std.sys.write_text("$dir/replace.ok", "")?
             wire_stage(mut r, mut poller, raw, "$dir/survived")?
+            // An eventfd cannot import as a sync_file. Exercise the busy fallback
+            // twice, then complete it after the borrowed descriptor is gone.
+            let wait = BleedVk.syncobj_arm_eventfd(raw, timeline, 11)
+            let done = BleedVk.syncobj_arm_eventfd(raw, timeline, 12)
+            assert wait >= 0 && done >= 0
+            release_point(mut r, mut poller, raw, 33, timeline, 12, wait)
+            BleedVk.close_fd(wait)
+            retry_points(mut r, mut poller, raw)
+            assert r.retry_releases.len() == 1 && !BleedVk.poll(done, 0)
+            assert BleedVk.syncobj_signal_from_syncfd(raw, timeline, 11, -1) == 0
+            retry_points(mut r, mut poller, raw)
+            assert r.retry_releases.is_empty() && BleedVk.poll(done, 1000)
+            BleedVk.close_fd(done)
             assert Renderer.counters(r.renderer).live_syncobjs == 0
             std.sys.write_text("$dir/survived.ok", "")?
             wire_stage(mut r, mut poller, raw, "$dir/rejected")?
@@ -1167,6 +1186,12 @@ test "Live nested BLEED-2 to BLEED-1 and back keeps pointer focus across delayed
             desktop_host_event(mut r, east, away)
             desktop_host_event(mut r, east, corner)
             assert !r.overview
+            desktop_host_event(mut r, east, away)
+            r.hud_state.mode = .HotkeyOverlay { scroll: 0 }
+            desktop_host_event(mut r, east, corner)
+            assert !r.overview && r.hud_state.is_open()
+            r.hud_state.close()
+            desktop_host_event(mut r, east, away)
             r.layout = move saved
             let peer = wire_peer(dir, """
                 shell_globals()
@@ -1226,6 +1251,14 @@ test "Live nested BLEED-2 to BLEED-1 and back keeps pointer focus across delayed
             assert r.pointer_host == .Some(second)
             std.sys.write_text("$dir/blocked.ok", "")?
             wire_stage(mut r, mut poller, raw, "$dir/crossed")?
+            assert runtime_desk(mut r, .ToggleFullscreen, false).changed
+            desktop_host_event(mut r, second, corner)
+            assert !r.overview
+            assert runtime_desk(mut r, .ToggleFullscreen, false).changed
+            desktop_host_event(mut r, second, .PointerMotion { time_ms: 2, sx, sy })
+            assert r.pointer_client.is_some()
+            desktop_host_event(mut r, second, corner)
+            assert r.overview && r.pointer_client.is_none()
             desktop_host_event(mut r, second, .PointerLeave)
             assert r.pointer_host.is_none()
             std.sys.write_text("$dir/crossed.ok", "")?
@@ -4099,6 +4132,8 @@ test "M13 live kill -9 bursts the dead window over its neighbour, frees it at on
                 assert after.live_fds == before.live_fds && after.live_syncobjs == 0
                 assert after.live_images-after.pool_targets == before.live_images-before.pool_targets-1
                 assert rig.r.spectacle.ghosts.len() == 1 && rig.r.spectacle.ghosts[0].rect == place
+                // Fix impact direction independently of the kill clock.
+                rig.r.spectacle.ghosts[0].seed = 42
                 let t0 = rig.r.spectacle.ghosts[0].t0_ns
                 let name = if software { "lavapipe" } else { "rtx" }
                 let burst = rig.present_at(t0+80_000_000)?
