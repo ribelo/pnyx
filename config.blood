@@ -234,6 +234,34 @@ pub struct StageConfig {
     pub name: str = "BLEED-STAGE"
 }
 
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum WallpaperMode { @std.Json(rename_all: "snake_case") None, Solid, Gradient, Image, Shader }
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum WallpaperFit { @std.Json(rename_all: "snake_case") Fill, Contain, Center }
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum WallpaperShader { @std.Json(rename_all: "snake_case") Plasma, CrimsonFlow, Voronoi, Grid }
+
+/// [wallpaper] replaces the desktop clear. Empty output selects all Human outputs.
+/// The angle runs clockwise from left-to-right. Colors are packed RRGGBBAA.
+/// u0 = zoom in stops, u1 = warp, u2/u3 = pan in screen heights.
+@derive(std.Eq, std.Show, std.Json)
+pub struct WallpaperConfig {
+    pub mode: WallpaperMode = .None
+    pub color_a: u32 = 0x100b21ff
+    pub color_b: u32 = 0xd62552ff
+    pub angle_deg: f32 = 0.0
+    pub path: str = ""
+    pub fit: WallpaperFit = .Fill
+    pub shader: WallpaperShader = .Plasma
+    pub speed: f32 = 1.0
+    pub phase: f32 = 0.0
+    pub u0: f32 = 0.0
+    pub u1: f32 = 0.0
+    pub u2: f32 = 0.0
+    pub u3: f32 = 0.0
+    pub output: str = ""
+}
+
 /// [spectacle] spills blood on the Human's screens: preset = 'off' | 'subtle' | 'crimson' | 'visceral'.
 /// Crimson is the default. Nothing costs a frame until something happens, and Off never does. Each event has a switch of its own. Captures for Agents never show any.
 @derive(Copy, std.Eq, std.Show)
@@ -362,6 +390,7 @@ pub struct BleedConfig {
     pub overview: OverviewConfig = OverviewConfig {}
     pub cursor: CursorConfig = CursorConfig {}
     pub hotkey_overlay: HotkeyOverlayConfig = HotkeyOverlayConfig {}
+    pub wallpaper: WallpaperConfig = WallpaperConfig {}
     pub spectacle: SpectacleConfig = SpectacleConfig {}
     pub stage: StageConfig = StageConfig {}
     pub dvr: DvrConfig = DvrConfig {}
@@ -560,6 +589,32 @@ priv fn parse_shader(value: toml.Value, mut shader: ShaderConfig) fails { Config
 
 priv fn config_preset(value: toml.Value, path: str) -> BloodPreset fails { ConfigError } {
     blood_preset_named(config_name(value,path)?) ?? fail config_problem(path,"expected off, subtle, crimson or visceral")
+}
+
+priv fn parse_wallpaper(value: toml.Value, key: str) -> WallpaperConfig fails { ConfigError } {
+    let w = WallpaperConfig {}
+    for e in config_table(value,key)? {
+        let path = "$key.${e.key}"
+        match e.key {
+            "mode" => w.mode = std.json.decode<WallpaperMode>(std.json.encode(config_text(e.value,path)?)) ?? fail config_problem(path,"expected none, solid, gradient, image or shader"),
+            "fit" => w.fit = std.json.decode<WallpaperFit>(std.json.encode(config_text(e.value,path)?)) ?? fail config_problem(path,"expected fill, contain or center"),
+            "shader" => w.shader = std.json.decode<WallpaperShader>(std.json.encode(config_text(e.value,path)?)) ?? fail config_problem(path,"expected plasma, crimson_flow, voronoi or grid"),
+            "color_a" => w.color_a = effect_color(e.value,path)?,
+            "color_b" => w.color_b = effect_color(e.value,path)?,
+            "path" => w.path = config_text(e.value,path)?,
+            "output" => w.output = config_text(e.value,path)?,
+            "angle_deg" => w.angle_deg = effect_number(e.value,path,-1e6,1e6)?,
+            "speed" => w.speed = effect_number(e.value,path,-1e6,1e6)?,
+            "phase" => w.phase = effect_number(e.value,path,-1e6,1e6)?,
+            "u0" => w.u0 = effect_number(e.value,path,-1e6,1e6)?,
+            "u1" => w.u1 = effect_number(e.value,path,-1e6,1e6)?,
+            "u2" => w.u2 = effect_number(e.value,path,-1e6,1e6)?,
+            "u3" => w.u3 = effect_number(e.value,path,-1e6,1e6)?,
+            _ => fail unknown_field(path),
+        }
+    }
+    if w.mode == .Image && w.path.is_empty() { fail config_problem("$key.path","image requires a path") }
+    move w
 }
 
 priv fn parse_spectacle(value: toml.Value, mut s: SpectacleConfig) fails { ConfigError } {
@@ -1303,6 +1358,25 @@ priv fn config_command(tag: str, value: toml.Value, path: str) -> BleedAction fa
     let given = tag.replace("_", "-")
     let (command, side) = action_alias(given)
     if !side.is_empty() { fail config_problem(path, "'$given' takes no argument") }
+    if command == "set-wallpaper" {
+        let w = parse_wallpaper(value,path)?
+        return .SetWallpaper {
+            mode: if value.get("mode").is_some() { .Some(w.mode) } else { .None },
+            color_a: if value.get("color_a").is_some() { .Some(w.color_a) } else { .None },
+            color_b: if value.get("color_b").is_some() { .Some(w.color_b) } else { .None },
+            angle_deg: if value.get("angle_deg").is_some() { .Some(w.angle_deg) } else { .None },
+            path: if value.get("path").is_some() { .Some(w.path.clone()) } else { .None },
+            fit: if value.get("fit").is_some() { .Some(w.fit) } else { .None },
+            shader: if value.get("shader").is_some() { .Some(w.shader) } else { .None },
+            speed: if value.get("speed").is_some() { .Some(w.speed) } else { .None },
+            phase: if value.get("phase").is_some() { .Some(w.phase) } else { .None },
+            u0: if value.get("u0").is_some() { .Some(w.u0) } else { .None },
+            u1: if value.get("u1").is_some() { .Some(w.u1) } else { .None },
+            u2: if value.get("u2").is_some() { .Some(w.u2) } else { .None },
+            u3: if value.get("u3").is_some() { .Some(w.u3) } else { .None },
+            output: if value.get("output").is_some() { .Some(w.output.clone()) } else { .None },
+        }
+    }
     if command == "set-cursor-trail" {
         if value is .Bool(enabled) { return .SetCursorTrail { enabled } }
         if !(value is .Table(_)) {
@@ -1961,6 +2035,7 @@ priv fn config_part(root: toml.Value) -> BleedConfig fails { ConfigError } {
             }
             "decoration" => parse_decoration(e.value,mut cfg.decoration)?,
             "shader" => parse_shader(e.value,mut cfg.shader)?,
+            "wallpaper" => cfg.wallpaper = parse_wallpaper(e.value,"wallpaper")?,
             "spectacle" => parse_spectacle(e.value,mut cfg.spectacle)?,
             "hooks" => {
                 for hook in config_table(e.value, "hooks")? {

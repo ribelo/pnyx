@@ -5685,7 +5685,7 @@ test "Live bleed msg JSON and event-stream track workspace focus and window life
 }
 
 @timeout(secs: 60)
-test "Human cursor trail and click ring reach Presented, shot and opt-in screencopy then go idle" {
+test "Human wallpaper, cursor trail and click ring reach Presented, shot and opt-in screencopy then go idle" {
     provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
         let handle = RendererHandle.open_vulkan(false)?
         defer RendererHandle.close_vulkan(move handle)
@@ -5694,6 +5694,47 @@ test "Human cursor trail and click ring reach Presented, shot and opt-in screenc
             defer { std.sys.Fs.remove_tree(dir) ?? () }
             let rig = open_rig(handle,dir,"[spectacle]\npreset='off'\n",false)?
             defer close_rig(move rig)
+            // Real MCP and PsychoScript calls share the Human control socket.
+            let baseline = rig.present_at(rig.r.now)?
+            let dry: BleedAction = .SetWallpaper { mode: .Some(.Shader) }
+            assert rig.act(dry,true)?.changed && rig.r.config.wallpaper.mode == .None
+            for operation in ["configure","patch"] {
+                let done = std.sync.Atomic.new(false)
+                let success = scope {
+                    let worker = fork {
+                        defer done.store(true,std.sync.Ordering.Release)
+                        let state = control_fixture()
+                        provide { ControlFd,ControlBackend.Socket("$dir/ctl") } {
+                            if operation == "configure" {
+                                let args = r#"{"mode":"shader","shader":"voronoi","speed":1.0}"#
+                                !handle_bleed_mcp_call("bleed_wallpaper_set",args,mut state).is_error()
+                            } else {
+                                let result = eval_script(mut state,"bleed.action({SetWallpaper:{u0:0.6,speed:0,phase:1.75}}); return bleed.status().wallpaper.shader;",100_000,std.sync.Atomic.new(false))
+                                let current = handle_bleed_mcp_call("bleed_wallpaper_status","{}",mut state)
+                                result.error.is_none() && result.value_json.contains("voronoi") && current.structured is .Some(data) && data.as_str().contains("1.75")
+                            }
+                        }
+                    }
+                    while !done.load(std.sync.Ordering.Acquire) { let _: Option<()> = try rig.turn() }
+                    worker.join_ok()
+                }
+                assert success
+                let a = rig.present_at(rig.r.now)?
+                assert a != baseline
+                if operation == "configure" {
+                    assert moving_backdrop(rig.r,DESKTOP) && rig.r.spectacle_due.is_some()
+                    assert a != rig.present_at(rig.r.now + 500000000)?
+                } else {
+                    assert !moving_backdrop(rig.r,DESKTOP) && rig.r.spectacle_due.is_none()
+                    assert a == rig.present_at(rig.r.now + 500000000)?
+                    let _ = rig.act(.SetWallpaper { u0: .Some(-0.2) },false)?
+                    assert rig.present_at(rig.r.now)? != a
+                }
+            }
+            let _ = rig.act(.SetWallpaper { output: .Some("unplugged") },false)?
+            assert rig.present_at(rig.r.now)? == baseline
+            let _ = rig.act(.SetWallpaper { mode: .Some(.None),output: .Some("") },false)?
+            assert rig.present_at(rig.r.now)? == baseline
             let enable: BleedAction = .SetCursorTrail { enabled: true, fade_ms: .Some(400) }
             assert rig.act(enable,true)?.changed && !rig.r.config.cursor.trail.enabled
             assert rig.act(enable,false)?.changed && rig.r.config.cursor.trail.enabled

@@ -84,6 +84,7 @@ pub struct ControlWindowInfo {
 
 @derive(std.Json, std.Show)
 pub struct ControlStatus {
+    pub wallpaper: WallpaperConfig = WallpaperConfig {}
     pub worlds: Vec<ControlWorldInfo>
     pub outputs: Vec<ControlOutputInfo>
     pub overview_active: bool
@@ -657,21 +658,49 @@ priv fn wait_timeout(req: ControlWaitRequest) -> u64 {
     }
 }
 
+priv fn wallpaper_step(mut w: WallpaperConfig, action: BleedAction) fails { ControlError } {
+    let .SetWallpaper { mode, color_a, color_b, angle_deg, path, fit, shader, speed, phase, u0, u1, u2, u3, output } = action else { return }
+    w.mode = mode ?? w.mode
+    w.color_a = color_a ?? w.color_a
+    w.color_b = color_b ?? w.color_b
+    w.angle_deg = angle_deg ?? w.angle_deg
+    if path is .Some(file) { w.path = file.clone() }
+    if output is .Some(name) { w.output = name.clone() }
+    w.fit = fit ?? w.fit
+    w.shader = shader ?? w.shader
+    w.speed = speed ?? w.speed
+    w.phase = phase ?? w.phase
+    w.u0 = u0 ?? w.u0
+    w.u1 = u1 ?? w.u1
+    w.u2 = u2 ?? w.u2
+    w.u3 = u3 ?? w.u3
+    if w.mode == .Image && w.path.is_empty() { fail .InvalidParams { detail: "image wallpaper requires a path" } }
+    for x in [w.angle_deg,w.speed,w.phase,w.u0,w.u1,w.u2,w.u3] {
+        if !(x >= -1e6 && x <= 1e6) { fail .InvalidParams { detail: "expected a wallpaper parameter between -1e6 and 1e6" } }
+    }
+}
+
 priv fn sim_action(mut state: ControlSimState, action: BleedAction, dry_run: bool) -> ControlActionResult fails { ControlError } {
     if state.failure is .Some(err) { fail err.clone() }
     let steps: Vec<BleedAction> = []
     flatten_bind(action, mut steps)
     let result = ControlActionResult { dry_run, overview: state.status.overview_active, zoom: state.status.zoom_factor }
+    let wallpaper = state.status.wallpaper.clone()
     for step in steps {
+        if step is .SetWallpaper { .. } {
+            check_action_principal(state.status.principal_world_id, steps)?
+            wallpaper_step(mut wallpaper,step)?
+        }
         view_step(mut result, step)?
         if step is .Spawn { world_id, .. } { require_control_world(state, world_id)? }
     }
-    result.changed = state.status.overview_active != result.overview || state.status.zoom_factor != result.zoom
+    result.changed = wallpaper != state.status.wallpaper || state.status.overview_active != result.overview || state.status.zoom_factor != result.zoom
     if !dry_run {
         if state.status.overview_active != result.overview {
             flush_events(mut state)
             publish(mut state.ring, .OverviewToggled { active: result.overview })
         }
+        state.status.wallpaper = move wallpaper
         state.status.overview_active = result.overview
         state.status.zoom_factor = result.zoom
         state.actions.push(action.clone())

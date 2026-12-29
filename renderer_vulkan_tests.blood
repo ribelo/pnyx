@@ -352,8 +352,9 @@ priv fn graph_fx(software: bool) needs { BleedVk,std.sys.Stdio } fails { Rendere
         assert reset.live_images == base.live_images && reset.live_bytes == base.live_bytes && reset.pool_targets == 0 && reset.live_fds == 0
     }
 }
-test "M11 SDF, redacted Kawase and live LayerTex on hardware and Lavapipe" {
+test "M11 SDF, redacted Kawase, wallpaper and live LayerTex on hardware and Lavapipe" {
     provide { std.Unsafe } { provide { std.sys.Host,bgpu_vk.Driver,BleedHw,std.sys.Threads.Live,BleedVk.Cached } {
+        wallpaper_readback()?
         graph_fx(false)?
         graph_fx(true)?
     } }
@@ -1392,4 +1393,72 @@ test "Vulkan DMA cursor blends coverage once and imported scanouts retire by fra
             assert !BleedVk.release_fb(handle.raw(),101)
         }
     } }
+}
+
+priv fn wallpaper_readback() needs { BleedVk,std.sys.Host } fails { RendererError,std.sys.IoError,image.Error } {
+    let handle = RendererHandle.open_vulkan(false)?
+    defer RendererHandle.close_vulkan(move handle)
+    let dir = std.r#test.TempDir.with_prefix("wallpaper")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let path = std.path.join(dir.path(),"sample.png")
+    let file = image.png_encode(image.Image { w: 2,h: 1,pixels: [255,0,0,255,0,0,255,255] })?
+    std.sys.Fs.write(path,file)?
+    let w: u32 = 640
+    let h: u32 = 360
+    let scene = graph_solid(w,h,0x11232aff)
+    let input = FramePlanInput { layer: .Some(LayerTexKey { source: .Output(7),width: w,height: h }) }
+    let plain = graph_present(handle,input,scene)?
+    scene.wallpaper = .Some((WallpaperConfig { mode: .Solid,color_a: 0x123456ff },0.0))
+    let solid = graph_present(handle,input,scene)?
+    assert solid[0] == 18 && solid[1] == 52 && solid[2] == 86 && solid != plain
+    let cfg = WallpaperConfig { mode: .Gradient,color_a: 0xff0000ff,color_b: 0x0000ffff }
+    scene.wallpaper = .Some((cfg.clone(),0.0))
+    let ramp = graph_present(handle,input,scene)?
+    assert ramp[0] > 250 && ramp[1280] > 120 && ramp[1280] < 135 && ramp[2558] > 250
+    cfg.angle_deg = 90.0
+    scene.wallpaper = .Some((cfg.clone(),0.0))
+    let vertical = graph_present(handle,input,scene)?
+    assert vertical[2556] > 250 && vertical[vertical.len()-2] > 250
+    cfg.mode = .Image
+    cfg.path = path.clone()
+    cfg.color_a = 0x00ff00ff
+    scene.wallpaper = .Some((cfg.clone(),0.0))
+    let pic = graph_present(handle,input,scene)?
+    assert pic[0] > 250 && pic[2558] > 250 && pic != ramp
+    // Removing the source proves the next two fits reuse the GPU texture.
+    std.sys.Fs.write(path,[])?
+    cfg.fit = .Contain
+    scene.wallpaper = .Some((cfg.clone(),0.0))
+    let contain = graph_present(handle,input,scene)?
+    assert contain[1] == 255 && contain[256000] > 250 && contain != pic
+    cfg.fit = .Center
+    scene.wallpaper = .Some((cfg.clone(),0.0))
+    let center = graph_present(handle,input,scene)?
+    assert center[256001] == 255 && center != contain
+    cfg = WallpaperConfig { mode: .Shader }
+    let frames: Vec<Vec<u8>> = []
+    for preset in [WallpaperShader.Plasma,.CrimsonFlow,.Voronoi,.Grid] {
+        cfg.shader = preset
+        scene.wallpaper = .Some((cfg.clone(),1.25))
+        let first = graph_present(handle,input,scene)?
+        for previous in frames { assert impact_energy(first,previous) > 1000000 }
+        scene.wallpaper = .Some((cfg.clone(),1.75))
+        let later = graph_present(handle,input,scene)?
+        assert impact_energy(first,later) > 10000
+        scene.wallpaper = .Some((WallpaperConfig { u0: 0.75,u1: 0.5,u2: 0.13,u3: -0.07,..cfg.clone() },1.25))
+        assert impact_energy(first,graph_present(handle,input,scene)?) > 100000
+        frames.push(move first)
+    }
+    scene.wallpaper = .None
+    assert graph_present(handle,input,scene)? == plain
+    if std.sys.Env.var("BLEED_WALLPAPER_PROOF") is .Some(folder) {
+        let sheet = std.bytes.Bytes.new()
+        let stride = w.to_u64()*4
+        for pair in [0u64,2] {
+            for row in 0..h.to_u64() {
+                for i in pair..pair+2 { sheet.push_bytes(frames[i].view_of()[row*stride..(row+1)*stride]) }
+            }
+        }
+        std.sys.Fs.write("$folder/presets.png", image.png_encode(image.Image { w: 2*w,h: 2*h,pixels: std.bytes.Bytes.into_vec(move sheet) })?)?
+    }
 }

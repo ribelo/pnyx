@@ -1049,10 +1049,12 @@ priv fn runtime_action(mut r: BleedRuntime, action: BleedAction, dry_run: bool, 
     let hidden = r.film_hidden
     let changed = false
     let preset = r.config.spectacle.preset
+    let wallpaper = r.config.wallpaper.clone()
     let trail = r.config.cursor.trail
     let bleeding = false
     for step in steps {
         match step {
+            .SetWallpaper { .. } => wallpaper_step(mut wallpaper,step)?,
             .SetCursorTrail { enabled, color, width_px, fade_ms, ripple, max_points } => {
                 trail = CursorTrail { enabled, color: color ?? trail.color, width_px: width_px ?? trail.width_px,
                     fade_ms: fade_ms ?? trail.fade_ms, ripple: ripple ?? trail.ripple, max_points: max_points ?? trail.max_points }
@@ -1157,7 +1159,7 @@ priv fn runtime_action(mut r: BleedRuntime, action: BleedAction, dry_run: bool, 
     let outcome = if desk_steps.len() == steps.len() { runtime_desk(mut r, action, dry_run, adopt) }
         else { runtime_desk(mut r, .Chain { actions: desk_steps }, dry_run, adopt) }
     if outcome.error is .Some(e) { fail .BackendFailed { detail: "$e" } }
-    result.changed = result.changed || trail != r.config.cursor.trail || leasing || bleeding || stage != r.stage || changed || outcome.changed || result.overview != r.overview || result.zoom != r.factor
+    result.changed = result.changed || wallpaper != r.config.wallpaper || trail != r.config.cursor.trail || leasing || bleeding || stage != r.stage || changed || outcome.changed || result.overview != r.overview || result.zoom != r.factor
     preview_tiles(mut result, outcome.desk)
     if r.windows.find({ w => outcome.desk.focus == .Some(w.id) }) is .Some(w) {
         for step in steps { if tag_pin(w, step) is .Some(pin) && w.tags.contains(pin.name) != pin.on { result.changed = true } }
@@ -1201,6 +1203,10 @@ priv fn runtime_action(mut r: BleedRuntime, action: BleedAction, dry_run: bool, 
         r.dirty = true
     }
     if result.overview != r.overview { set_overview(mut r, result.overview) }
+    if wallpaper != r.config.wallpaper {
+        r.config.wallpaper = move wallpaper
+        r.dirty = true
+    }
     if trail != r.config.cursor.trail {
         r.config.cursor.trail = trail
         prune_trail(mut r)
@@ -2593,11 +2599,37 @@ priv fn virtual_scene(r: BleedRuntime, output_id: OutputId, redaction: Option<Bl
         r.insertion == .Some(d.id) && pointer_output(r.layout, r.pointer) == .Some(output_id) && r.config.layout.insert_hint_color is .Some(color) {
         .Some((d.id, color))
     } else { .None }
-    agent_scene(r, SceneBuildInput { shift, insert_hint,
+    let scene = agent_scene(r, SceneBuildInput { shift, insert_hint,
         output_id, windows, hud_banners, human, tap: if human { .Presented } else { .Canonical }, decoration: r.config.decoration.clone(), tile_rects: sample_tile_rects(r, output_id, camera)?, sdf: has_sdf(r.config.decoration), camera_main_px: camera,
         zoom_factor: r.zoom.sample(r.now), overview_active: r.overview, fullscreen_policy: r.config.fullscreen_float_policy, redaction,
         bg_rgba8: r.config.layout.background_color ?? DESK_RGBA, backdrop_rgba8: r.config.overview.backdrop_color | 255, card_shadow: r.config.overview.workspace_shadow,
     })?
+    if wallpaper_on(r,output_id) {
+        let w: view WallpaperConfig = r.config.wallpaper
+        let t = if w.mode == .Shader { (r.now.to_f64() / 1e9 * w.speed.to_f64() + w.phase.to_f64()).to_f32() } else { 0.0f32 }
+        scene.draws.wallpaper = .Some((r.config.wallpaper.clone(),t))
+        // Explicit backdrop planes yield to the native wallpaper. Keep all other
+        // layer-shell content, including widgets on the lower planes, above it.
+        for layer in r.c.layer_surfaces(HUMAN) {
+            if layer.output.to_u64() != output_id.raw || !(layer.state.level is .Background | .Bottom) { continue }
+            if !layer_policy(r.config.layer_rules,layer.name).place_within_backdrop { continue }
+            let skipped = [z for (z,surface,_) in scene.shells if surface == layer.state.surface]
+            scene.draws.quads.retain { q => !skipped.contains(q.z) }
+            scene.shells.retain { q => !skipped.contains(q.0) }
+            scene.shell_blur.retain { q => !skipped.contains(q.0) }
+        }
+        scene.draws.header.quad_count = scene.draws.quads.len().to_u32()
+    }
+    move scene
+}
+
+priv fn wallpaper_on(r: BleedRuntime, id: OutputId) -> bool {
+    let w: view WallpaperConfig = r.config.wallpaper
+    !r.keys.locked && w.mode != .None && (w.output.is_empty() || r.layout.outputs.any({ o => o.id == id && o.name == w.output }))
+}
+
+priv fn moving_backdrop(r: BleedRuntime, id: OutputId) -> bool {
+    spectacle_on(r.spectacle,id) || (r.config.wallpaper.mode == .Shader && r.config.wallpaper.speed != 0.0 && wallpaper_on(r,id))
 }
 
 priv fn pointer_output(layout: LayoutState, pos: PointerPos) -> Option<OutputId> {
@@ -2803,7 +2835,7 @@ let visible = r.hits.any({ h => h.0 == w.id && h.2 == output }) || (!r.keys.lock
     if nested { step_spectacle(mut r,outputs) }
     else {
         let period = std.u64.MAX
-        for id in outputs { if spectacle_on(r.spectacle,id) { period = std.num.min(period,output_period(r,id)) } }
+        for id in outputs { if moving_backdrop(r,id) { period = std.num.min(period,output_period(r,id)) } }
         r.spectacle_due = if period == std.u64.MAX { .None } else { .Some(r.now+period) }
     }
     move frames
@@ -2812,7 +2844,7 @@ let visible = r.hits.any({ h => h.0 == w.id && h.2 == output }) || (!r.keys.lock
 /// Ask for one more frame of the outputs where something moves, and of no other.
 priv fn step_spectacle(mut r: BleedRuntime, outputs: [OutputId]) {
     r.spectacle_due = .None
-    for id in outputs { if spectacle_on(r.spectacle,id) && !r.pending_hosts.contains(id) { r.pending_hosts.push(id) } }
+    for id in outputs { if moving_backdrop(r,id) && !r.pending_hosts.contains(id) { r.pending_hosts.push(id) } }
 }
 
 /// The refresh period that the clients of this output are told.
@@ -2833,6 +2865,7 @@ priv fn BleedRuntime.status(r: BleedRuntime) -> ControlStatus needs { Renderer }
     }
     for v in r.agents.visuals { if caller != 1 && v.world != caller { continue }; outputs.push(ControlOutputInfo { output_id: desktop_agent_output(r, v.world), name: "AGENT-${v.world - 1}", width: 1280, height: 800, scale_x120: 120, active_workspace: 0 }) }
     ControlStatus { principal_world_id: r.agents.caller, worlds, outputs, overview_active: r.overview, zoom_factor: r.factor, device_name: r.device_name.clone(),
+        wallpaper: if caller == 1 { r.config.wallpaper.clone() } else { WallpaperConfig {} },
         device_gen: Renderer.counters(r.renderer).device_gen }
 }
 

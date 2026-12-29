@@ -98,6 +98,12 @@ priv struct VkDevice {
     priv splats: Vec<VkImage> = []
     priv atlas: VkImage = VkImage {}
 }
+priv struct VkWallpaper {
+    priv path: str
+    priv gpu: VkImage
+    priv width: u32
+    priv height: u32
+}
 priv struct VkGpu {
     priv entry: bgpu_vk.Entry
     priv instance: bgpu_vk.Instance
@@ -114,6 +120,7 @@ priv struct VkGpu {
     priv lost: bool = true
     priv generation: u64 = 0
     priv last_shm_upload: u64 = 0
+    priv wallpaper: Option<VkWallpaper> = .None
     priv clients: Vec<VkClient> = []
     priv outputs: Vec<VkOutput> = []
     // Only composed, readable outputs need a recipe for a capture retry.
@@ -859,7 +866,7 @@ priv fn vk_record(v: VkDevice, cmd: bgpu_vk.CommandBuffer, out: VkOutput, items:
             push[7] = rect.height.to_f32() / vp.height
         }
         if item.uv_override is .Some(uv) { for i in 0..4u64 { push[4+i] = uv[i] } }
-        let bytes: u32 = if item.pipeline.is_null() && item.mode != 7 { 52 } else { 128 }
+        let bytes: u32 = if item.pipeline.is_null() && item.mode < 7 { 52 } else { 128 }
         if bytes == 52 {
             let mode = if item.dma_cursor.is_some() { 4u32 } else { item.mode }
             if item.pq_white > 0.0 {
@@ -939,8 +946,60 @@ priv fn vk_strokes(v: VkDevice, draws: OutputDrawList, mut items: Vec<VkDraw>, w
     }
 }
 
+// Upload only on a path change. A successful upload waits for its own queue
+// fence, so the preceding frames can no longer reference the old descriptor.
+priv fn vk_wall_texture(mut r: VkGpu, path: str) -> Option<VkWallpaper>
+    needs { bgpu_vk.Driver, BleedHw, VkDisk } fails { bgpu_vk.Error, VkFault } {
+    if r.wallpaper is .Some(pic) && pic.path == path { return .Some(pic.clone()) }
+    let .Some(src) = VkDisk.wallpaper(path) else { return .None }
+    if !r.extent(src.w,src.h) { return .None }
+    let gpu = vk_image(r.device,VkSpec { w: src.w,h: src.h },r.device.bilinear)?
+    errdefer vk_drop_image(r.device,gpu)
+    vk_upload(r.device,gpu,src.w,src.h,src.pixels)?
+    if r.wallpaper is .Some(old) { vk_drop_image(r.device,old.gpu) }
+    r.wallpaper = .Some(VkWallpaper { path: path.clone(),gpu,width: src.w,height: src.h })
+    r.wallpaper.clone()
+}
+
+/// The desktop clear owns z=0. Keep it as a single opaque primitive in the
+/// flat, blur, color-managed and capture paths. No extra pass or client ID.
+priv fn vk_wallpaper(mut r: VkGpu, draws: OutputDrawList, mut items: Vec<VkDraw>)
+    needs { bgpu_vk.Driver, BleedHw, VkDisk } fails { bgpu_vk.Error, VkFault } {
+    let .Some((w,t)) = draws.wallpaper else { return }
+    if w.mode == .None || items.is_empty() || items[0].rect.z != 0 || items[0].mode != 0 { return }
+    let x = draws.header.width.to_f32()
+    let y = draws.header.height.to_f32()
+    let item = items[0].clone()
+    item.rect.rgba8 = w.color_a | 255
+    if w.mode == .Image {
+        let .Some(pic) = vk_wall_texture(mut r,w.path)? else { return }
+        let sx = x/pic.width.to_f32()
+        let sy = y/pic.height.to_f32()
+        let scale = match w.fit { .Fill => sx.max(sy), .Contain => sx.min(sy), .Center => 1.0f32 }
+        item.set = pic.gpu.set
+        item.mode = 9
+        item.params[8] = sx/scale
+        item.params[9] = sy/scale
+    } else if w.mode != .Solid {
+        item.mode = 8
+        for k in 0..3u32 { item.params[4+k.to_u64()] = ((w.color_b >> (24-k*8)) & 255).to_f32()/255.0 }
+        item.params[8] = x/y
+        item.params[9] = t
+        item.params[10] = w.angle_deg*0.01745329252
+        item.params[11] = if w.mode == .Gradient { 0.0 } else {
+            match w.shader { .Plasma => 1.0, .CrimsonFlow => 2.0, .Voronoi => 3.0, .Grid => 4.0 }
+        }
+        item.params[12] = w.u0
+        item.params[13] = w.u1
+        item.params[14] = w.u2
+        item.params[15] = w.u3
+    }
+    item.params[0] = std.f32.from_bits(item.mode)
+    items[0] = move item
+}
+
 priv fn vk_submit(mut r: VkGpu, draws: OutputDrawList, mut fd: i32)
-    needs { bgpu_vk.Driver, BleedHw } fails { bgpu_vk.Error, VkFault } {
+    needs { bgpu_vk.Driver, BleedHw, VkDisk } fails { bgpu_vk.Error, VkFault } {
     if r.lost { fail VkFault { code: 1 } }
     let h = draws.header
     if !r.extent(h.width, h.height) || h.rect_count.to_u64() != draws.rects.len() || h.quad_count.to_u64() != draws.quads.len() || h.glyph_count.to_u64() != draws.glyphs.len() { fail VkFault { code: 4 } }
@@ -948,6 +1007,7 @@ priv fn vk_submit(mut r: VkGpu, draws: OutputDrawList, mut fd: i32)
     r.resources.age += 1
     vk_trim(mut r,r.resources.budget)?
     let items = vk_draws(r,draws.rects,draws.quads,draws.glyphs,mut foreign)?
+    vk_wallpaper(mut r,draws,mut items)?
     if !draws.strokes.is_empty() {
         let cursor = items.pop() ?? fail VkFault { code: 4 }
         if cursor.rect.z == std.u32.MAX && cursor.mode == 1 {
@@ -1173,6 +1233,8 @@ priv fn vk_shutdown(mut s: VkSession) needs { bgpu_vk.Driver } {
         vk_drop_image(v, client.gpu)
         client.gpu = VkImage {}
     }
+    if s.r.wallpaper is .Some(pic) { vk_drop_image(v,pic.gpu) }
+    s.r.wallpaper = .None
     for plate in v.splats { vk_drop_image(v,plate) }
     vk_drop_image(v, v.atlas)
     if !v.queries.is_null() { v.d.destroy_query_pool(v.queries) }
@@ -1484,8 +1546,9 @@ priv fn layer_crop(rect: PixelRect, w: u32, h: u32) -> Option<[f32; 4]> {
 }
 
 priv fn vk_graph_scene(mut r: VkGpu, graph: FrameGraph, draws: OutputDrawList, mut foreign: Vec<bgpu_vk.Image>) -> Vec<VkDraw>
-    fails { VkFault } {
+    needs { bgpu_vk.Driver, BleedHw, VkDisk } fails { bgpu_vk.Error, VkFault } {
     let input = vk_draws(r,draws.rects,draws.quads,draws.glyphs,mut foreign)?
+    vk_wallpaper(mut r,draws,mut input)?
     // A surging window is seen through its frozen image alone. Its live quad stays in the draw list, for a
     // Canonical recomposition and for the frame after the image went with its device.
     let surging = [fx.z for fx in graph.spectacle_items if fx.kind == .MapSurge && fx.image is .Some(id) && id.device_gen == r.generation]
@@ -1709,6 +1772,7 @@ priv fn vk_decode_scene(mut r: VkGpu, graph: FrameGraph, mut items: Vec<VkDraw>)
     let white = vk_paper_white(graph.sink)
     let peak: f32 = 0.0
     for item in mut items {
+        if item.mode >= 8 { item.params[16] = 1.0; peak = peak.max(white); continue }
         if item.pipeline == r.device.blood_fp { peak = peak.max(white); continue }
         let c = vk_surface(graph,item.rect.z)
         if item.pipeline == r.device.sdf {
