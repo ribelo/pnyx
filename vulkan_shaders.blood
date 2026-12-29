@@ -31,6 +31,14 @@ fn unresponsive(pixel: vec4<f32>) -> vec4<f32> {
     let desat = mix(pixel.rgb, vec3<f32>(luma * 0.76), 0.90);
     return vec4<f32>(desat * p.tint.rgb, pixel.a * p.tint.a);
 }
+fn cursor_light(x: f32) -> f32 {
+    if x <= 0.04045 { return x / 12.92; }
+    return pow((x + 0.055) / 1.055, 2.4);
+}
+fn cursor_pq(x: f32) -> f32 {
+    let y = pow(x * p.tint.r, 0.1593017578125);
+    return pow((0.8359375 + 18.8515625*y)/(1.0 + 18.6875*y), 78.84375);
+}
 @fragment fn fragment(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
     if p.mode == 0u { return p.tint; }
     let pixel = textureSample(image, filtering, uv);
@@ -39,7 +47,17 @@ fn unresponsive(pixel: vec4<f32>) -> vec4<f32> {
         return vec4<f32>(p.tint.rgb, p.tint.a * alpha);
     }
     if p.mode == 3u { return unresponsive(pixel); }
-    return p.tint * pixel;
+    // The blend unit multiplies by source alpha. DMA-BUF already carries coverage.
+    var rgb = pixel.rgb;
+    if p.mode == 4u || p.mode == 6u { rgb = rgb / max(pixel.a, 0.000001); }
+    if p.mode >= 5u {
+        let light = vec3<f32>(cursor_light(rgb.r),cursor_light(rgb.g),cursor_light(rgb.b));
+        let r = dot(light,vec3<f32>(0.627404,0.329283,0.043313));
+        let g = dot(light,vec3<f32>(0.069097,0.919540,0.011363));
+        let b = dot(light,vec3<f32>(0.016391,0.088013,0.895596));
+        return vec4<f32>(cursor_pq(r),cursor_pq(g),cursor_pq(b),pixel.a*p.tint.a);
+    }
+    return p.tint * vec4<f32>(rgb,pixel.a);
 }
 """
 
@@ -234,6 +252,7 @@ fn unresponsive(pixel: vec4<f32>) -> vec4<f32> {
     if p.curve.w == 1.0 { source = pixel*p.tint; }
     if p.curve.w == 2.0 { source = vec4<f32>(p.tint.rgb,p.tint.a*coverage(pixel, uv)); }
     if p.curve.w == 3.0 { source = unresponsive(pixel); }
+    if p.curve.w == 4.0 { source = vec4<f32>(pixel.rgb/max(pixel.a,0.000001),pixel.a)*p.tint; }
     let light = vec3<f32>(decode(source.r),decode(source.g),decode(source.b));
     return vec4<f32>(convert(light)*p.curve.z,source.a);
 }

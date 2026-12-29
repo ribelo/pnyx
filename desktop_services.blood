@@ -120,6 +120,18 @@ priv fn cast_draws(r: BleedRuntime, q: bwl.ScreencopyRequest) -> OutputDrawList 
     }
     // A lock screen shows no human pointer, so a capture must not reveal it.
     if !q.overlay_cursor || (human && (r.keys.locked || r.cursor_hidden)) { return draws }
+    if !human {
+        let screen = PixelRect { x: 0, y: 0, w: draws.header.width, h: draws.header.height }
+        for v in r.agents.visuals {
+            if v.world != world || !v.visible || !contains_point(screen, v.pos) { continue }
+            let x = v.pos.x.to_i32()
+            let y = v.pos.y.to_i32()
+            draws.rects.push(DrawRect { x, y, width: 12, height: 4, rgba8: 0xffffffff, z: 0xffffffff })
+            draws.rects.push(DrawRect { x, y, width: 4, height: 12, rgba8: 0xffffffff, z: 0xffffffff })
+            draws.header.rect_count = draws.rects.len().to_u32()
+            break
+        }
+    }
     if human && output_cursor(r, OutputId { raw: id }, draws.header) is .Some(quad) { append_cursor(mut draws, quad) }
     draws
 }
@@ -945,9 +957,16 @@ priv fn sync_layer_keyboard(mut r: BleedRuntime) needs { bwl.SocketIo } {
     if desktop_keyboard(r) != r.last_kb_target { focus_keyboard(mut r) }
 }
 
+priv fn reset_pointer_owner(mut r: BleedRuntime) needs { bwl.SocketIo } {
+    r.pointer_client = .None
+    r.c.leave_pointer(HUMAN) ?? ()
+    r.dirty = true
+}
+
 priv fn shell_event(mut r: BleedRuntime, event: bwl.DesktopEvent) -> bool needs { bwl.SocketIo, BleedVk } {
     match event {
         .SessionLockRequested { world, .. } if world == HUMAN => {
+            reset_pointer_owner(mut r)
             r.keys.set_locked(true)
             hud_lock(mut r, true)
             flush_router(mut r)
@@ -959,6 +978,7 @@ priv fn shell_event(mut r: BleedRuntime, event: bwl.DesktopEvent) -> bool needs 
             end_drag(mut r)
         }
         .SessionUnlocked { world } if world == HUMAN => {
+            reset_pointer_owner(mut r)
             r.keys.set_locked(false)
             hud_lock(mut r, false)
             r.lock_pending = false
@@ -966,6 +986,7 @@ priv fn shell_event(mut r: BleedRuntime, event: bwl.DesktopEvent) -> bool needs 
             focus_keyboard(mut r)
         }
         .SessionLockOrphaned { world } if world == HUMAN => {
+            reset_pointer_owner(mut r)
             r.keys.set_locked(true)
             hud_lock(mut r, true)
             flush_router(mut r)

@@ -359,6 +359,11 @@ priv fn check_live_cast(mut r: BleedRuntime, mut poller: std.sys.Poller, handle:
 
     let whole = bwl.Rect { x: 0, y: 0, width: 1280, height: 800 }
     let own = bwl.ScreencopyRequest { r#region: whole, ..cast_request(robot, 2, 2, false) }
+    let overlay = bwl.ScreencopyRequest { overlay_cursor: true, ..own }
+    for v in mut r.agents.visuals { if v.world == 2 { v.visible = true; v.pos = PointerPos { x: 40.0, y: 30.0 } } }
+    assert cast_draws(r, overlay)?.header.rect_count == cast_draws(r, own)?.header.rect_count + 2
+    for v in mut r.agents.visuals { v.visible = false }
+    assert cast_draws(r, overlay)?.rects == cast_draws(r, own)?.rects
     assert count_rgb(cast_pixels(mut r, own)?, 19, 38, 207) == 1280 * 800
     assert (try cast_draws(r, cast_request(robot, 2, 1, false))).is_err()
     for w in mut r.windows { if w.world == 2 { w.blocked = [.Agent] } }
@@ -422,14 +427,20 @@ test "Live desktop poller reloads TOML, owns two X11 endpoints and blanks on loc
             assert DesktopServices.tick(mut r, [], mut poller)
             assert r.config.binds.len() == 2
             r.keys.active_submap = .Some("resize")
+            r.pointer_client = .Some(bwl.ClientId { raw: 19 })
+            r.dirty = false
             let _ = shell_event(mut r, .SessionLockRequested { world: HUMAN, client: bwl.ClientId { raw: 20 } })
+            assert r.pointer_client.is_none() && r.dirty
             assert r.lock_pending && r.keys.locked && r.keys.active_submap.is_none()
             assert r.keys.on_key(r.config, ModMask {}, "M", .Press) is .Consumed { .. }
             assert r.keys.on_key(r.config, ModMask {}, "F", .Press) is .PassToClient
             let _ = shell_event(mut r, .SessionLockOrphaned { world: HUMAN })
             let scene = desktop_scene(r, SceneBuildInput { output_id: DESKTOP })?
             assert scene.draws.quads.is_empty() && scene.draws.rects[0].rgba8 == 0x000000ff
+            r.pointer_client = .Some(bwl.ClientId { raw: 20 })
+            r.dirty = false
             let _ = shell_event(mut r, .SessionUnlocked { world: HUMAN })
+            assert r.pointer_client.is_none() && r.dirty
             assert !r.keys.locked
         }
     } }
@@ -875,5 +886,34 @@ test "World 1 session and child use the runtime basename, preserve outside paths
         assert !session_available("WAYLAND_DISPLAY=/run/user/7/outer", env)
         assert session_available("WAYLAND_DISPLAY=/run/user/7/bleed-0", env)
         assert session_available("WAYLAND_DISPLAY=gone", env)
+    }
+}
+
+priv layer ActivationProbe: std.sys.Process needs { std.sys.Process, std.sys.Fs } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        if cmd.args != ["--user", "show-environment"] {
+            assert cmd.env == .Some(["WAYLAND_DISPLAY=bleed-0"])
+            std.sys.write_text(std.path.join("/run", cmd.program), std.text.join(cmd.args, " "))?
+        }
+        std.sys.Output { status: .Code { code: 0 }, stdout: "WAYLAND_DISPLAY=niri", stderr: "" }
+    }
+    ..
+}
+
+test "SessionActivation protects live niri unless owned by bleed or explicitly forced" {
+    for mode in ["guard", "desktop", "service", "force"] {
+        let vars = std.sys.EnvMap.from_in(.Exact, [("XDG_RUNTIME_DIR", "/run"), ("XDG_SESSION_DESKTOP", if mode == "desktop" { "bleed" } else { "niri" })])?
+        if mode == "force" { vars = std.sys.EnvMap.from_in(.Exact, [("XDG_RUNTIME_DIR", "/run"), ("BLEED_FORCE_SESSION_EXPORT", "1")])? }
+        provide { std.Unsafe } { provide { std.sys.Host, BleedHw, DesktopServices.Embedded } { provide { std.sys.Env.Fixed(move vars), std.sys.MemFs } { provide { ActivationProbe, SessionActivation } {
+            std.sys.Fs.make_dir_all("/run")?
+            std.sys.Fs.make_dir_all("/proc/self")?
+            std.sys.write_text("/run/niri", "")?
+            if mode == "service" { std.sys.write_text("/proc/self/cgroup", "0::/user.slice/bleed.service\n")? }
+            let env: Vec<str> = ["WAYLAND_DISPLAY=bleed-0"]
+            assert may_export_session(env) == (mode != "guard")
+            DesktopServices.export_session_env(["WAYLAND_DISPLAY"], env)
+            assert std.sys.Fs.exists("/run/systemctl")? == (mode != "guard")
+            assert std.sys.Fs.exists("/run/dbus-update-activation-environment")? == (mode != "guard")
+        } } } }
     }
 }

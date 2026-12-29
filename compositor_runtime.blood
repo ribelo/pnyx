@@ -1933,6 +1933,7 @@ priv struct HeadKey {
 /// An output as it is to be, with nothing left open.
 @derive(Copy, std.Eq)
 priv struct OutputPlan {
+    priv position: Option<(i32, i32)> = .None
     priv id: OutputId
     priv enabled: bool
     /// Width and height in pixels, and the refresh rate in mHz: 0 is any.
@@ -1944,13 +1945,10 @@ priv struct OutputPlan {
     priv vrr: Option<bool> = .None
 }
 
-/// What `asked` makes of `heads`, from the left to the right. None if bleed cannot have it so: its outputs stand side
-/// by side at the top, without gaps and unturned. A position that is the one a head has already is no request, since
-/// clients repeat those of heads they do not mean to move.
+/// Order heads by logical x, preserving signed origins.
 priv fn plan_outputs(heads: Vec<bwl.OutputHead>, asked: Vec<bwl.OutputHeadConfig>) -> Option<Vec<OutputPlan>> {
     if asked.len() != heads.len() { return .None }
     let rows: Vec<(i32, OutputPlan)> = []
-    let places: Map<u64, (i32, i32)> = Map.new()
     for head in heads {
         let .Some(a) = asked.find({ a => a.id == head.id }) else { return .None }
         let id = OutputId { raw: head.id.to_u64() }
@@ -1961,12 +1959,8 @@ priv fn plan_outputs(heads: Vec<bwl.OutputHead>, asked: Vec<bwl.OutputHeadConfig
         let scale_x120 = a.scale_x120 ?? head.scale_x120
         if a.enabled && ((a.transform ?? head.transform) != 0 || mode.0 == 0 || mode.1 == 0 || mode.0 > MAX_OUTPUT_PX || mode.1 > MAX_OUTPUT_PX || scale_x120 == 0 || scale_x120 > MAX_OUTPUT_SCALE) { return .None }
         let vrr: Option<bool> = if a.adaptive_sync != .Some(head.adaptive_sync) { a.adaptive_sync } else { .None }
-        let x = if head.enabled { head.logical_x } else { std.i32.MAX }
-        if a.enabled && a.position is .Some(at) && !(head.enabled && at == (head.logical_x, head.logical_y)) {
-            places.insert(id.raw, at)
-            x = at.0
-        }
-        rows.push((if a.enabled { x } else { std.i32.MAX }, OutputPlan { id, enabled: a.enabled, mode, switches: (mode.0, mode.1) != (now.0, now.1) || (mode.2 != 0 && mode.2 != now.2), scale_x120, vrr }))
+        let x = if a.position is .Some(at) { at.0 } else if head.enabled { head.logical_x } else { std.i32.MAX }
+        rows.push((if a.enabled { x } else { std.i32.MAX }, OutputPlan { id, position: a.position, enabled: a.enabled, mode, switches: (mode.0, mode.1) != (now.0, now.1) || (mode.2 != 0 && mode.2 != now.2), scale_x120, vrr }))
     }
     // Stable, so that heads which claim one place stay in order.
     let plans: Vec<OutputPlan> = []
@@ -1974,12 +1968,6 @@ priv fn plan_outputs(heads: Vec<bwl.OutputHead>, asked: Vec<bwl.OutputHeadConfig
         let first: u64 = 0
         for i in 1..rows.len() { if rows[i].0 < rows[first].0 { first = i } }
         if rows.try_remove(first) is .Some((_, plan)) { plans.push(plan) }
-    }
-    let x: i32 = 0
-    for p in plans {
-        if !p.enabled { continue }
-        if places.lookup(p.id.raw) is .Some(at) && at != (x, 0) { return .None }
-        x = x.saturating_add(logical_px(p.mode.0, p.scale_x120))
     }
     .Some(move plans)
 }
@@ -2000,6 +1988,10 @@ priv fn apply_plans(mut layout: LayoutState, mut floats: FloatingLayerState, pla
             layout.outputs[i].height = p.mode.1
             set_output_scale(mut layout.outputs[i], mut floats, p.scale_x120)
             refresh_output(mut layout.outputs[i])
+        }
+        if p.position is .Some((x, y)) {
+            layout.outputs[i].logical_x = .Some(x)
+            layout.outputs[i].logical_y = y
         }
     }
     for p in plans { if !p.enabled && layout.outputs[output_index(layout, p.id)?].connected { layout.disconnect_output(p.id)? } }
@@ -2816,6 +2808,7 @@ priv fn msg_snapshot(mut r: BleedRuntime, caller: u64, outputs: bool) -> MsgStat
             if selected.is_none() && ws.focused_column is .Some(col) && ws.columns.get_view(col) is .Some(c) && c.windows.get_view(c.focused_slot) is .Some(win) && !win.tile.minimized {
                 selected = .Some(win.win_id.raw)
             }
+            if selected.is_none() && floating_focus_on(r.floats, o.id, ws.id) is .Some(win) { selected = .Some(win.raw) }
             state.workspaces.push(MsgWorkspace { id, idx: i + 1, name: ws.name.clone(), output: .Some(o.name.clone()), is_active, is_focused: focused && is_active,
                 is_urgent: alerts.contains(id), active_window_id: selected })
         }
@@ -2824,7 +2817,7 @@ priv fn msg_snapshot(mut r: BleedRuntime, caller: u64, outputs: bool) -> MsgStat
 }
 
 priv fn apply_msg_action(mut r: BleedRuntime, action: MsgAction) needs { bwl.SocketIo } fails { ControlError } {
-    if r.agents.caller != 1 || r.keys.locked { fail .BackendFailed { detail: "unlocked human control required" } }
+    if r.agents.caller != 1 || (r.keys.locked && !(action is .PowerOnMonitors)) { fail .BackendFailed { detail: "human control required; only power available while locked" } }
     match action {
         .FocusMonitor { connector } => {
             let .Some(i) = r.layout.outputs.find_index({ o => o.connected && o.name == connector }) else { fail .InvalidParams { detail: "unknown connector" } }

@@ -141,6 +141,7 @@ priv fn kms_target(raw: u64, fd: i32, id: u64, width: u32, height: u32, fourcc: 
     defer BleedVk.close_fd(dma)
     let fb: u32 = 0
     drm_status(BleedHw.drm_add_fb2(fd, width, height, fourcc, modifier, dma, stride, offset, mut fb))?
+    BleedVk.bind_fb(raw, id, fb)
     fb
 }
 
@@ -156,6 +157,7 @@ priv fn kms_gbm_target(raw: u64, fd: i32, id: u64, width: u32, height: u32, four
     defer BleedHw.fd_close(dma)
     errdefer { let _ = BleedHw.drm_rm_fb(fd, fb) }
     vk_status(BleedVk.import_scanout(raw, id, width, height, fourcc, modifier, dma, stride, offset, bytes))?
+    BleedVk.bind_fb(raw, id, fb)
     (fb, modifier, stride)
 }
 
@@ -205,7 +207,7 @@ priv layer KmsIo.Live(input: InputHandle, raw: u64, timeout: u32, formats: Vec<b
     }
     fn ready(fd: i32) -> bool { fd < 0 || BleedVk.poll(fd, 0) }
     fn close(fd: i32) { if fd >= 0 { BleedVk.close_fd(fd) } }
-    fn retire(fd: i32, fb: u32) { if fb != 0 { let _ = BleedHw.drm_rm_fb(fd, fb) } }
+    fn retire(fd: i32, fb: u32) { if fb != 0 { let _ = BleedVk.release_fb(raw, fb); let _ = BleedHw.drm_rm_fb(fd, fb) } }
 }
 
 /// The mode that the configuration asks for. A size without a rate gets the highest one, and nothing at all the mode
@@ -351,7 +353,8 @@ priv fn kms_session_event(ev: SessionEvent, mut k: KmsRuntime, node: DrmNode, mu
 }
 
 priv fn kms_next_input(mut k: KmsRuntime, config: DeviceInputConfig, focus: Option<WinId>, now_ms: u64) -> Option<InputEvent>
-    needs { Session, Input } fails { SessionError } {
+    needs { Input } fails { SessionError } {
+    if k.card.is_some() && !k.paused && !k.seat.enabled { fail .Closed }
     if k.paused { return .None }
     while true {
         let .Some(event) = Input.next_event(mut k.input) else { return .None }
@@ -369,13 +372,9 @@ priv fn kms_next_input(mut k: KmsRuntime, config: DeviceInputConfig, focus: Opti
             }
             .Key { device, keycode, pressed, .. } => {
                 let _ = k.non_keyboards.remove(device)
-                let bit: u8 = match remapped(k.remaps, keycode) { 29 | 97 => MOD_CTRL, 56 | 100 => MOD_ALT, 42 | 54 => MOD_SHIFT, 125 | 126 => MOD_SUPER, _ => 0 }
+                let bit: u8 = match remapped(k.remaps, keycode) { 29 | 97 => MOD_CTRL, 56 => MOD_ALT, 42 | 54 => MOD_SHIFT, 125 | 126 => MOD_SUPER, _ => 0 }
                 if pressed { k.mods.bits = k.mods.bits | bit } else { k.mods.bits = k.mods.bits & (255u8 ^ bit); k.repeat.release(keycode) }
-                if pressed && (k.mods.bits & (MOD_CTRL | MOD_ALT)) == (MOD_CTRL | MOD_ALT) {
-                    let vt = if keycode >= 59 && keycode <= 68 { keycode - 58 } else if keycode == 87 || keycode == 88 { keycode - 76 } else { 0u32 }
-                    if vt != 0 { Session.switch_vt(mut k.seat, vt)?; return .None }
-                }
-                if pressed && bit == 0 && focus is .Some(id) {
+                if pressed && bit == 0 && remapped(k.remaps, keycode) != 100 && focus is .Some(id) {
                     k.repeat.press(id, keycode, now_ms, config.repeat_delay_ms ?? 600, config.repeat_rate_hz ?? 25)
                 }
                 return .Some(event)
@@ -902,8 +901,15 @@ priv fn kms_begin_gesture(mut k: KmsRuntime, mut r: BleedRuntime, g: PadGesture,
     k.scale = 1.0
 }
 
+priv fn kms_pending_vt(mut k: KmsRuntime, mut r: BleedRuntime) needs { Session } {
+    if !k.paused && r.pending_vt is .Some(vt) {
+        r.pending_vt = .None
+        if (try Session.switch_vt(mut k.seat, vt)).is_err() { r.config_error = .Some(config_banner("Cannot switch to VT $vt")); r.dirty = true }
+    }
+}
+
 priv fn kms_input_batch(mut k: KmsRuntime, mut r: BleedRuntime)
-    needs { Session, Input, BleedHw, bwl.SocketIo, bwl.ScmSys, std.sys.Env, std.sys.Process } fails { SessionError } {
+    needs { Input, BleedHw, bwl.SocketIo, bwl.ScmSys, std.sys.Env, std.sys.Process } fails { SessionError } {
     let now = r.now / 1_000_000
     let time = runtime_ms(r)
     while kms_next_input(mut k, r.config.input, r.focus, now)? is .Some(event) {
@@ -1373,10 +1379,7 @@ priv layer SeatDriver(node: DrmNode): DisplayDriver needs { Display, Session, In
             kms_adopt(mut r, k.heads)?
         }
         if !k.paused { kms_input_batch(mut k, mut r)?; edge_frame(mut r) } else { reset_edge(mut r) }
-        if !k.paused && r.pending_vt is .Some(vt) {
-            r.pending_vt = .None
-            if (try Session.switch_vt(mut k.seat, vt)).is_err() { r.config_error = .Some(config_banner("Cannot switch to VT $vt")); r.dirty = true }
-        }
+        kms_pending_vt(mut k, mut r)
         kms_wait(k, r)
     }
     fn reload(mut k: KmsRuntime, mut r: BleedRuntime) fails { LayoutError, bwl.CompositorError } {

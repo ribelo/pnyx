@@ -1,7 +1,7 @@
 /// Public desktop queries, commands and push events over the control socket.
 namespace bleed
 
-priv const MSG_USAGE: str = "bleed msg [-j|--json] workspaces|windows|outputs|focused-window|focused-output|event-stream|action VERB [ARGS...]"
+priv const MSG_USAGE: str = "bleed msg [--socket PATH] [-j|--json] workspaces|windows|outputs|focused-window|focused-output|event-stream|action VERB [ARGS...]"
 
 priv fn msg_request(method: str, params: Option<str> = .None) -> jsonrpc.Request {
     jsonrpc.Request { id: .Int { value: CONTROL_REQUEST_ID }, method: method.clone(), params: params.clone() }
@@ -19,6 +19,9 @@ priv fn msg_standard(move action: BleedAction) -> jsonrpc.Request {
 /// optional fields. A JSON argument object can also specify options by name.
 priv fn catalog_action(verb: str, args: Vec<str>) -> BleedAction fails { ControlError } {
     let (bind, side) = action_alias(verb)
+    if args.len() == 1 && (bind is "adjust-column-width" | "adjust-window-width" | "adjust-window-height") && !args[0].starts_with("{") {
+        return config_command(bind, .Str(args[0].clone()), verb) ?? fail .InvalidParams { detail: "$verb expects -100..100 percentage points" }
+    }
     let values = args.clone()
     if !side.is_empty() {
         if !values.is_empty() { fail .InvalidParams { detail: "$verb takes no arguments" } }
@@ -102,7 +105,15 @@ priv fn parse_msg_action(verb: str, args: Vec<str>) -> jsonrpc.Request fails { C
 }
 
 priv fn parse_msg(args: Vec<str>) -> jsonrpc.Request fails { ControlError } {
-    let at: u64 = if args.len() > 1 && args[1] is "-j" | "--json" { 2 } else { 1 }
+    let at: u64 = 1
+    if args.len() > 1 && args[1] == "--socket" {
+        if args.len() < 3 || args[2].is_empty() { fail .InvalidParams { detail: MSG_USAGE } }
+        at = 3
+    } else if args.len() > 1 && args[1].starts_with("--socket=") {
+        if args[1] == "--socket=" { fail .InvalidParams { detail: MSG_USAGE } }
+        at = 2
+    }
+    if args.len() > at && args[at] is "-j" | "--json" { at += 1 }
     if args.len() > at + 1 && args[at] == "action" { return parse_msg_action(args[at + 1], args.slice(at + 2, args.len()))? }
     if args.len() != at + 1 { fail .InvalidParams { detail: MSG_USAGE } }
     match args[at] {

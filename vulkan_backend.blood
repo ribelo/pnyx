@@ -43,6 +43,7 @@ priv struct VkClient {
     priv gpu: VkImage = VkImage {}
 }
 priv struct VkOutput {
+    priv fb: u32 = 0
     priv id: u64
     priv spec: VkSpec
     priv gpu: VkImage
@@ -755,6 +756,18 @@ priv fn vk_scanout(mut r: VkGpu, id: u64, w: u32, h: u32, fourcc: u32, modifier:
     offset = layout.offset.to_u32()
     fd = r.device.external.get_memory_fd(bgpu_vk.MemoryGetFdInfoKHR { memory: im.memory, handle_type: bgpu_vk.ExternalMemoryHandleTypeFlags.DMA_BUF_EXT })?
 }
+// A slot may already have been replaced when its old framebuffer retires.
+priv fn vk_release_fb(mut r: VkGpu, fb: u32) -> bool needs { bgpu_vk.Driver } {
+    if fb == 0 { return false }
+    let .Some(i) = r.outputs.find_index({ out => out.fb == fb }) else { return false }
+    r.device.d.queue_wait_idle(r.device.queue) ?? return false
+    let out = r.outputs[i]
+    let _ = r.outputs.try_remove(i)
+    let _ = r.recipes.remove(out.id)
+    vk_drop_image(r.device, out.gpu)
+    true
+}
+
 priv fn vk_import_scanout(mut r: VkGpu, id: u64, w: u32, h: u32, fourcc: u32, modifier: u64, fd: i32, stride: u32, offset: u32, bytes: u64)
     needs { bgpu_vk.Driver, BleedHw } fails { bgpu_vk.Error, VkFault } {
     if r.lost { fail VkFault { code: 1 } }
@@ -779,6 +792,8 @@ priv struct VkDraw {
     priv set: bgpu_vk.DescriptorSet
     priv order: u64
     priv mode: u32 = 0
+    priv dma_cursor: Option<bgpu_vk.Image> = .None
+    priv pq_white: f32 = 0.0
     priv glyph: u32 = 0
     priv pipeline: bgpu_vk.Pipeline = bgpu_vk.Pipeline {}
     priv params: [f32; 20] = [0.0; 20]
@@ -845,7 +860,14 @@ priv fn vk_record(v: VkDevice, cmd: bgpu_vk.CommandBuffer, out: VkOutput, items:
         }
         if item.uv_override is .Some(uv) { for i in 0..4u64 { push[4+i] = uv[i] } }
         let bytes: u32 = if item.pipeline.is_null() { 52 } else { 128 }
-        if bytes == 52 { push[12] = std.f32.from_bits(item.mode) }
+        if bytes == 52 {
+            let mode = if item.dma_cursor.is_some() { 4u32 } else { item.mode }
+            if item.pq_white > 0.0 {
+                push[8] = item.pq_white / 10000.0
+                mode = if item.dma_cursor.is_some() { 6 } else { 5 }
+            }
+            push[12] = std.f32.from_bits(mode)
+        }
         else { for j in 0..20u64 { push[12+j] = item.params[j] } }
         v.d.cmd_push_constants(cmd, layout, vk_stages(), 0, bytes, bgpu_vk.At.f32_slice(push).any())
         v.d.cmd_draw(cmd, 4, 1, 0, 0)
@@ -1241,7 +1263,8 @@ priv fn vk_draws(r: VkGpu, rects: [DrawRect], quads: [DrawQuad], glyphs: [HudGly
         let im = r.clients[i].gpu
         if r.clients[i].spec.fd >= 0 && !foreign.contains(im.image) { foreign.push(im.image) }
         let rect = DrawRect { x: q.x, y: q.y, width: q.width, height: q.height, rgba8: 0xffffff00 | q.opacity, z: q.z }
-        items.push(VkDraw { rect, set: im.set, order: items.len(), mode: 1 })
+        let dma_cursor: Option<bgpu_vk.Image> = if q.z == std.u32.MAX && r.clients[i].spec.fd >= 0 { .Some(im.image) } else { .None }
+        items.push(VkDraw { rect, set: im.set, order: items.len(), mode: 1, dma_cursor })
     }
     for g in glyphs {
         let rect = DrawRect { x: g.x, y: g.y, width: g.width, height: g.height, rgba8: g.rgba8, z: g.z }
@@ -1652,7 +1675,7 @@ priv fn vk_decode_scene(mut r: VkGpu, graph: FrameGraph, mut items: Vec<VkDraw>)
         peak = peak.max(c.max_nits)
         item.pipeline = r.device.decode
         vk_curve(mut item,c,matrix,scale/white)?
-        item.params[15] = item.mode.to_f32()
+        item.params[15] = if item.dma_cursor.is_some() { 4.0 } else { item.mode.to_f32() }
     }
     peak
 }
@@ -1786,12 +1809,18 @@ priv fn vk_execute(mut r: VkGpu, graph: FrameGraph, draws: OutputDrawList, mut r
     // Resolve every sampled view and pin earlier captures before trimming.
     for id in graph.pins { let _ = vk_resolve(mut r,id)? }
     let items = vk_graph_scene(mut r,graph,draws,mut foreign)?
-    // KMS reserves the top band for pre-encoded software cursor rectangles.
-    // Composite after tone mapping, ICC and dithering, just like a DRM plane.
+    // Cursor rectangles are pre-encoded. Textures are sRGB, converted after tone mapping.
     let cursor: Vec<VkDraw> = []
+    let cursor_images: Vec<bgpu_vk.Image> = []
     if graph.sink.transfer == .Pq && graph.tap == .Presented && graph.layer.is_none() {
-        for item in items { if item.rect.z == std.u32.MAX && item.mode == 0 { cursor.push(item.clone()) } }
-        items.retain { item => item.rect.z != std.u32.MAX || item.mode != 0 }
+        for item in items {
+            if item.rect.z != std.u32.MAX || item.mode > 1 { continue }
+            let overlay = item.clone()
+            if item.mode == 1 { overlay.pq_white = vk_paper_white(graph.sink) }
+            if item.dma_cursor is .Some(image) && !cursor_images.contains(image) { cursor_images.push(image) }
+            cursor.push(move overlay)
+        }
+        items.retain { item => item.rect.z != std.u32.MAX || item.mode > 1 }
     }
     vk_trim(mut r,r.resources.budget)?
     errdefer vk_abandon(r.device,mut r.graph_batch)
@@ -1894,7 +1923,7 @@ priv fn vk_execute(mut r: VkGpu, graph: FrameGraph, draws: OutputDrawList, mut r
             else { vk_texture(base,vk_full(h.width,h.height),0) }
         let scanout: Vec<VkDraw> = [draw]
         for item in move cursor { scanout.push(move item) }
-        result.sync_fd = vk_frame(r.device,mut r.frames[r.frame],r.outputs[index],scanout,[])?
+        result.sync_fd = vk_frame(r.device,mut r.frames[r.frame],r.outputs[index],scanout,cursor_images)?
         r.frame = (r.frame+1)%3
         r.outputs[index].ready = true
         if linear || !r.outputs[index].spec.scanout { r.recipes.insert(h.output_id,(graph.clone(),draws.clone())) }

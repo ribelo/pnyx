@@ -141,7 +141,9 @@ test "KMS Ctrl Alt F1 disables before next dispatch and restores both outputs wi
         k.input.events = [kms_test_input(30, true), kms_test_input(29, true), kms_test_input(56, true), kms_test_input(59, true)]
         for _ in 0..3 { assert kms_next_input(mut k, cfg, .Some(w), 0)?.is_some() }
         assert kms_repeat(mut k, .Some(w), 200) == .Some(30)
-        assert kms_next_input(mut k, cfg, .Some(w), 200)?.is_none()
+        assert kms_next_input(mut k, cfg, .Some(w), 200)? is .Some(.Key { keycode: 59, .. })
+        assert k.seat.events.is_empty()
+        Session.switch_vt(mut k.seat, emergency_vt(k.mods, evdev_name(59)) ?? fail std.NotFound {})?
         assert k.seat.events == [.Disable, .Enable]
         assert kms_dispatch(mut k, node, mut l, mut f, [], mut r, 200)?
         assert k.paused && k.suspended && k.heads.is_empty() && k.card.is_none() && k.seat.devices.is_empty()
@@ -1569,6 +1571,68 @@ test "Real GBM cursor switches 64 images without rewriting front, leaking fbs or
             for i in 0..2u64 {
                 assert h.cursor_slots[i].fence == -1
                 assert BleedHw.drm_rm_fb(fd, h.cursor_slots[i].fb) == 0
+            }
+        }
+    } }
+}
+
+test "KMS VT dispatch respects AltGr, extra modifiers, remaps, binds and seat errors" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Input.Scripted, Display.KmsTest(true), KmsIo.Scripted } {
+            let dir = service_dir()?
+            defer { std.sys.Fs.remove_tree(dir) ?? () }
+            let rig = open_rig(handle,dir,"[binds]\n'Ctrl+Alt+F2'='focus-next'\n",true)?
+            defer close_rig(move rig)
+            rig.k.remaps = [(30,88)]
+            rig.r.remaps = rig.k.remaps.clone()
+            let chords: Vec<Vec<u32>> = [[29,100,59],[29,56,42,59],[29,56,125,59],[29,56,60],[29,56,30]]
+            for codes in chords {
+                for code in codes { rig.k.input.events.push(kms_test_input(code,true)) }
+                for code in codes { rig.k.input.events.push(kms_test_input(code,false)) }
+                kms_input_batch(mut rig.k,mut rig.r)?
+                assert rig.k.seat.events.is_empty()
+                if codes[2] == 30 { assert rig.r.pending_vt == .Some(12) } else { assert rig.r.pending_vt.is_none() }
+            }
+            rig.k.seat.enabled = false
+            rig.r.dirty = false
+            kms_pending_vt(mut rig.k,mut rig.r)
+assert rig.r.pending_vt.is_none() && rig.r.dirty && rig.r.config_error is .Some(banner) && banner.text == "Cannot switch to VT 12"
+            rig.k.seat.enabled = true
+            rig.k.input.events = [kms_test_input(29,true),kms_test_input(56,true),kms_test_input(59,true)]
+            kms_input_batch(mut rig.k,mut rig.r)?
+            kms_pending_vt(mut rig.k,mut rig.r)
+            assert rig.k.seat.events == [.Disable,.Enable]
+        }
+    } }
+}
+
+test "KMS textured cursor scanout measures configured PQ paper white after tone mapping" {
+    provide { std.Unsafe } { provide { std.sys.Host,bgpu_vk.Driver,BleedHw,std.sys.Threads.Live,BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle) } {
+            let state = RendererState.new([])?
+            import_canvas(mut state, CURSOR_TEX_BASE, bwl.PixelCanvas { width: 1, height: 1, rgba: [255,255,255,255] })?
+            let .Some(f) = bwl.DmabufBackend.supported_formats().find({ f => f.format == AB30 }) else { assert false; return }
+            let stride: u32 = 0
+            let offset: u32 = 0
+            let fd: i32 = -1
+            vk_status(BleedVk.scanout_format(handle.raw(),7,64,64,f.modifier,mut stride,mut offset,mut fd,f.format))?
+            defer BleedVk.close_fd(fd)
+            let scene = graph_solid(64,64,0x000000ff)
+            append_cursor(mut scene, DrawQuad { x: 0,y: 0,width: 32,height: 32,z: std.u32.MAX,buffer_id: CURSOR_TEX_BASE,opacity: 255 })
+            let sink = ColorDesc { transfer: .Pq,primaries: .Bt2020,bit_depth: 10,max_nits: 1000.0,sdr_white_nits: 203.0,night_light_kelvin: 2500 }
+            let sent = handle.execute_graph(plan_frame(FramePlanInput { sink_color: sink }),scene)?
+            if sent.sync_fd >= 0 { assert BleedVk.poll(sent.sync_fd,5000); BleedVk.close_fd(sent.sync_fd) }
+            let id = bwl.DmabufBackend.import_buffer(bwl.DmabufSpec { width: 64,height: 64,format: f.format,flags: 0,
+                planes: [bwl.DmabufPlane { plane_idx: 0,fd,stride,offset,modifier: f.modifier }] })?
+            defer bwl.DmabufBackend.release_buffer(id)
+            let out = bwl.DmabufBackend.readback_rgba(id,64,64)?
+            for i in 0..3u64 {
+                let nits = eotf(.Pq,out[i].to_f64()/255.0)*10000.0
+                assert nits >= 198.0 && nits <= 208.0
             }
         }
     } }
