@@ -75,3 +75,41 @@ test "bleed demo ends with a reason when it has nowhere to write" {
         assert e.what.starts_with("/proc/nowhere: ")
     } }
 }
+
+test "Demo fps zero means stills, otherwise 1 through 120 and even dimensions" {
+    assert demo_args(["demo"]) is .Some(cfg) && cfg.fps == 0
+    for n in [0u32, 1, 10, 60, 120] { assert demo_args(["demo", "--fps", "$n"]) is .Some(cfg) && cfg.fps == n }
+    for value in ["-1", "121", "4294967296", "18446744073709551616", "60.5", "", "oops"] { assert demo_args(["demo", "--fps", value.clone()]).is_none() }
+    assert demo_args(["demo", "--fps"]).is_none()
+    assert demo_args(["demo", "--fps", "10", "--width", "801"]).is_none()
+    assert demo_args(["demo", "--height", "481", "--fps", "10"]).is_none()
+    assert demo_args(["demo", "--width", "801"]).is_some()
+}
+
+@timeout(secs: 60)
+test "Demo streams a short CFR movie and reports exactly what ffprobe decodes" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let base = std.sys.Env.var("MR_ROBOT_SCRATCH") ?? std.sys.Env.var("TMPDIR") ?? "/tmp"
+        let dir = "$base/bleed-m29-launch-pack/test-${std.os.current_pid()}"
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let .Some(cfg) = demo_args(["demo", "--out", dir.clone(), "--width", "800", "--height", "480", "--fps", "10"]) else { assert false; return }
+        std.sys.Fs.make_dir_all(dir)?
+        let runtime = service_dir()?
+        defer { std.sys.Fs.remove_tree(runtime) ?? () }
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Display.Headless } {
+            let s = open_demo(cfg, handle, runtime, dir)?
+            defer strike(move s, handle)
+            demo_movie_probe(mut s)?
+            assert s.summary.fps == 10 && s.summary.clips.len() == 1 && s.summary.clips[0].frames == 8
+            let cmd = std.sys.argv_command(["ffprobe", "-v", "error", "-count_frames", "-select_streams", "v:0", "-show_entries",
+                "stream=codec_name,width,height,pix_fmt,r_frame_rate,avg_frame_rate,nb_read_frames", "-of", "default=nw=1", s.summary.clips[0].path.clone()])
+            cmd.stdout = .Capture
+            let fields = std.sys.Process.run(cmd)?.stdout.lines()
+            for want in ["codec_name=h264", "width=800", "height=480", "pix_fmt=yuv420p", "r_frame_rate=10/1", "avg_frame_rate=10/1", "nb_read_frames=8"] {
+                assert fields.contains(want)
+            }
+        }
+    } }
+}

@@ -7,6 +7,8 @@ pub struct DemoConfig {
     pub preset: BloodPreset = .Visceral
     pub width: u32 = 1280
     pub height: u32 = 800
+    /// Zero keeps only stills. Otherwise stream one H.264 movie per act.
+    pub fps: u32 = 0
     pub prefer_software: bool = false
 }
 
@@ -32,7 +34,12 @@ pub struct DemoDvr {
 pub struct DemoBlood { pub presented_px: u64 = 0, pub survivor_px: u64 = 0, pub canonical_px: u64 = 0 }
 
 @derive(std.Json, std.Show)
+pub struct DemoClip { pub path: str, pub frames: u64 = 0 }
+
+@derive(std.Json, std.Show)
 pub struct DemoSummary {
+    pub fps: u32 = 0
+    pub clips: Vec<DemoClip> = []
     pub gpu: str
     pub backend: str = "Vulkan 1.3"
     pub preset: str
@@ -153,6 +160,7 @@ priv struct DemoPanel {
     priv lines: Vec<str> = []
     /// Half steps the Agent has done, of 16. No one else has any.
     priv progress: Option<u64> = .None
+    priv phase: u64 = 0
     priv prompt: bool = false
     priv typed: str = ""
     priv preedit: str = ""
@@ -162,7 +170,7 @@ priv fn paint_panel(p: DemoPanel, faces: [DemoFace], width: u32, height: u32) ->
     let c = bwl.PixelCanvas.new_solid(width, height, (INK_BG >> 16).to_u8(), (INK_BG >> 8).to_u8(), INK_BG.to_u8(), 255)
     let (w, h) = (width.to_u64(), height.to_u64())
     if p.progress is .Some(done) { paint_agent(p, faces, mut c, done); return c }
-    let size: u64 = if h >= 1400 { 2 } else { 1 }
+    let size: u64 = if h >= 1400 || (w >= 940 && h >= 980 && p.prompt) { 2 } else { 1 }
     let f: view DemoFace = faces[size]
     let unit = f.scale
     fill(mut c, 0, 0, w, 20 * unit, INK_BAR)
@@ -177,7 +185,14 @@ priv fn paint_panel(p: DemoPanel, faces: [DemoFace], width: u32, height: u32) ->
         let _ = write_text(mut c, f, if p.prompt { 8 * unit } else { 26 * unit }, y, p.lines[i], INK_TEXT)
         y += 11 * unit
     }
-    if !p.prompt { return c }
+    if !p.prompt {
+        if p.phase > 0 {
+            let top = std.num.min(h, y + 24 * unit)
+            let _ = write_text(mut c, f, 8 * unit, top, "~g> ~tbuilding workspace", INK_TEXT)
+            fill(mut c, 8 * unit, top + 14 * unit, w * p.phase / 1100, 3 * unit, p.accent)
+        }
+        return c
+    }
     y += 4 * unit
     fill(mut c, 0, y - 5 * unit, w, 17 * unit, INK_BAR)
     let end = write_text(mut c, f, 8 * unit, y, "~g> ~t${p.typed}", INK_TEXT)
@@ -198,7 +213,7 @@ priv fn paint_agent(p: DemoPanel, faces: [DemoFace], mut c: bwl.PixelCanvas, don
     let _ = write_text(mut c, faces[3], 40, 38, p.title, p.accent)
     let _ = write_text(mut c, faces[3], w - 432, 38, "STEP ${(done + 1) / 2}/8", INK_TEXT)
     fill(mut c, 40, 160, w - 80, 48, INK_BAR)
-    fill(mut c, 40, 160, (w - 80) * done / 16, 48, p.accent)
+    fill(mut c, 40, 160, (w - 80) * (done * 1000 + p.phase) / 16000, 48, p.accent)
     for i in 0..p.lines.len() {
         let y = 252 + i * 64
         let ended = done >= 2 * (i + 1)
@@ -398,13 +413,74 @@ priv linear struct DemoStage {
     priv height: u32
     priv out: str
     priv summary: DemoSummary
+    priv encoder: Vec<std.sys.IoChild> = Vec.new_linear<std.sys.IoChild>()
+    priv step_ns: u64 = 0
+}
+
+/// The renderer and input loop see the same instant even if the encoder stalls.
+/// Socket timeouts still use the host clock.
+priv layer DemoClock(ns: u64): std.sys.Clock needs { std.sys.Clock } {
+    fn now() -> u64 { ns }
+    ..
+}
+
+priv fn DemoStage.roll(mut s: DemoStage, name: str) needs { std.sys.Process } fails { DemoError } {
+    if s.summary.fps == 0 { return }
+    let fps = "${s.summary.fps}"
+    let path = std.path.join(s.out, "$name.mp4")
+    let cmd = std.sys.argv_command(["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", "${s.width}x${s.height}", "-r", fps.clone(), "-i", "-",
+        "-c:v", "libx264", "-crf", "16", "-preset", "medium", "-pix_fmt", "yuv420p", "-r", fps, "-fps_mode", "cfr", "-movflags", "+faststart", path.clone()])
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Capture, own_group: true, reset_sigpipe: true }) catch { e => fail io_failure("ffmpeg", e) }
+    s.encoder.push_linear(move child)
+    s.summary.clips.push(DemoClip { path })
+}
+
+priv fn DemoStage.cut(mut s: DemoStage) needs { std.sys.Process } fails { DemoError } {
+    if s.summary.fps == 0 { return }
+    let child = s.encoder.pop_linear() catch { _ => fail DemoError { what: "no active movie" } }
+    let out = std.sys.IoChild.close(move child) catch { e => fail io_failure("ffmpeg", e) }
+    demo_check(out.status is .Code { code: 0 }, "ffmpeg failed: ${out.stderr}")?
+}
+
+priv fn DemoStage.frames(s: DemoStage, ms: u64) -> u64 { (s.summary.fps.to_u64() * ms + 500) / 1000 }
+
+/// The timing line and captions belong to the edit, never to the GPU proof images.
+priv fn DemoStage.record(mut s: DemoStage, move pixels: Vec<u8>, caption: str, still: str = "") needs { std.sys.Fs } fails { DemoError } {
+    demo_check(pixels.len() == s.width.to_u64() * s.height.to_u64() * 4, "bad movie frame size")?
+    if !still.is_empty() { s.keep(still, s.width, s.height, pixels)? }
+    let c = bwl.PixelCanvas { width: s.width, height: s.height, rgba: pixels }
+    let i = s.summary.clips.len() - 1
+    let n = s.summary.clips[i].frames
+    if !caption.is_empty() {
+        let w = s.width.to_u64()
+        let f: view DemoFace = s.faces[if w >= 1600 { 2u64 } else if w >= 800 { 1u64 } else { 0u64 }]
+        let u = f.scale
+        fill(mut c, 0, 0, w, u * 15, 0x0b0f16)
+        let _ = write_text(mut c, f, u * 6, u * 4, "~ebleed ~d/ ~t$caption", INK_TEXT)
+        fill(mut c, 0, u * 15 - 2, w * (n + 1) / s.frames(5000), 2, INK_TEAL)
+    }
+    s.encoder[0].write_all(c.rgba) catch { e => fail io_failure("ffmpeg stdin", e) }
+    s.summary.clips[i].frames += 1
+    s.r.now += s.step_ns
+}
+
+priv fn DemoStage.sequence(mut s: DemoStage, ms: u64, caption: str, still: str = "")
+    needs { Renderer, BleedVk, bwl.SocketIo, std.sys.Poll, std.sys.Fs } fails { DemoError } {
+    let frames = s.frames(ms)
+    for i in 0..frames {
+        let pixels = s.present(s.r.now)?
+        s.record(move pixels, caption, if i == frames - 1 { still } else { "" })?
+    }
 }
 
 priv fn DemoStage.turn(mut s: DemoStage)
     needs { CgroupFreezer, DesktopServices, Display, Renderer, BleedVk, BleedHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend,
         std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Env, std.sys.Process } fails { DemoError } {
     let gpu = s.r.gpu_raw
-    let pumped: Option<bool> = try pump_events(mut s.r, mut s.k, mut s.poller, gpu, 1_000_000)
+    let now = s.r.now
+    let pumped: Option<bool> = if s.step_ns == 0 { try pump_events(mut s.r, mut s.k, mut s.poller, gpu, 1_000_000) } else {
+        provide { DemoClock(now) } { try pump_events(mut s.r, mut s.k, mut s.poller, gpu, 0) }
+    }
     demo_check(pumped.is_some(), "the desktop loop failed")?
     let handle = RendererHandle.from_raw(gpu)
     defer RendererHandle.close_noop(move handle)
@@ -428,7 +504,7 @@ priv fn DemoStage.settled(s: DemoStage) -> bool {
         if a.stale || a.conn.has_pending_tx() || w.buffer == 0 || (w.width, w.height) != a.size { return false }
         if a.world == 1 && (w.rect.w, w.rect.h) != a.size { return false }
     }
-    !(s.r.dvrs.any { d => !d.capture.pending.is_empty() || !d.deferred.is_empty() || !d.events.is_empty() || d.damage.is_some() })
+    !(s.r.dvrs.any { d => !d.capture.pending.is_empty() || !d.deferred.is_empty() || !d.events.is_empty() || (s.step_ns == 0 && d.damage.is_some()) })
 }
 
 priv fn DemoStage.settle(mut s: DemoStage)
@@ -482,7 +558,7 @@ priv fn DemoStage.act(mut s: DemoStage, action: BleedAction) -> ControlActionRes
 priv fn DemoStage.enter(mut s: DemoStage, world: u64, app: str, move panel: DemoPanel)
     needs { CgroupFreezer, DesktopServices, Display, Renderer, BleedVk, BleedHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend,
         std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process } fails { DemoError } {
-    s.actors.push_linear(open_actor(if world == 1 { "${s.dir}/human" } else { "${s.dir}/forge" }, app, world, move panel)?)
+    s.actors.push_linear(open_actor(if world == 1 { "${s.dir}/human" } else if world == 2 { "${s.dir}/forge" } else { "${s.dir}/lab" }, app, world, move panel)?)
     s.settle()?
     let handle = s.handle_of(app)
     for i in 0..s.actors.len() {
@@ -515,6 +591,7 @@ priv fn DemoStage.look(mut s: DemoStage) -> Vec<u8>
     let until = std.sys.Clock.now() + DEMO_WAIT_NS
     while animating(s.r) {
         demo_check(std.sys.Clock.now() < until, "the windows did not come to rest")?
+        if s.step_ns > 0 { s.r.now += s.step_ns }
         s.turn()?
     }
     s.present(s.r.now)?
@@ -627,7 +704,7 @@ priv fn terminal_panel() -> DemoPanel {
         "  speak. The words land here while",
         "  the keyboard stays where it was.",
         "",
-        "~d----------------------------------------",
+        "~d-----------------------------------",
         "",
     ] }
 }
@@ -679,8 +756,62 @@ priv fn DemoStage.act_worlds(mut s: DemoStage)
     demo_check(differing(pinned, later, s.width, slot) > 100, "the portal stands still")?
     s.kept_focus(focus, leaves, "the portal took the focus")?
     s.keep("act1-pip", s.width, s.height, later)?
+    if s.step_ns != 0 { s.parallel_worlds(focus, leaves)? }
     let _ = s.act(.UnpinPortal { world_id: 2 })?
-    s.passed("Worlds for Agents and a live portal", ["World 2 mapped a window and the Human's focus did not move", "the portal followed the Agent's next frame on the GPU"])
+    let proof: Vec<str> = ["World 2 mapped a window and the Human's focus did not move", "the portal followed the Agent's next frame on the GPU"]
+    if s.step_ns > 0 { proof.push("Two in-process Agents, Stage and world_freeze/world_thaw with a file-backed cgroup fixture") }
+    s.passed("Worlds for Agents and a live portal", move proof)
+}
+
+/// The second Agent and the editor continue presenting through the first Agent's freeze.
+priv fn DemoStage.parallel_worlds(mut s: DemoStage, focus: Option<WinId>, leaves: u64)
+    needs { CgroupFreezer, DesktopServices, Display, Renderer, BleedVk, BleedHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend,
+        std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process } fails { DemoError } {
+    s.enter(3, "probe", DemoPanel { title: "PROBE", accent: INK_AMBER, progress: .Some(1), lines: ["open fixture", "start client", "map surface", "send input", "read pixels", "compare frames", "stop client", "report"] })?
+    let _ = s.act(.PinPortal { world_id: 3, max_fps: 60 })?
+    let _ = s.ask<StageStatus>(1, "stage_set", r#"{"mode":"windows","handles":["amber"]}"#)?
+    let frames = s.frames(5000)
+    let ticks: u64 = 0
+    let stopped: u64 = 0
+    for i in 0..frames {
+        let freeze = i == s.frames(2000)
+        let thaw = i == s.frames(3200)
+        if freeze || thaw {
+            let state = s.ask<FreezeOutcome>(1, if freeze { "world_freeze" } else { "world_thaw" }, r#"{"world_id":2}"#)?
+            demo_check(state.frozen == freeze && !state.partial, "World freeze did not reach the Agent")?
+            if freeze { stopped = ticks }
+        }
+        let frozen = s.r.c.world_suspended(bwl.WorldId { raw: 2 })
+        if !frozen { ticks += 1 }
+        if i % std.num.max(1, s.frames(800)) == 0 {
+            let status = if i % std.num.max(1, s.frames(1600)) == 0 { r#""working""# } else { "null" }
+            let _ = s.ask<StatusReply>(1, "set_window_status", "{\"handle\":\"birch\",\"status\":$status}")?
+        }
+        for j in 0..s.actors.len() {
+            if s.actors[j].world == 2 && frozen { continue }
+            if s.actors[j].world > 1 {
+                let progress = if s.actors[j].world == 2 { 5000 + ticks * 10000 / frames } else { 1000 + i * 15000 / frames }
+                s.actors[j].panel.progress = .Some(progress / 1000)
+                s.actors[j].panel.phase = progress % 1000
+            } else if s.actors[j].app == "editor" { s.actors[j].panel.phase = (i + 1) * 1000 / frames } else { continue }
+            s.actors[j].stale = true
+        }
+        s.settle()?
+        s.kept_focus(focus, leaves, "an Agent took the keyboard")?
+        let pixels = s.present(s.r.now)?
+        let caption = if frozen { "world freeze 2  ~d/ ~tWorld 3 keeps running" } else if i >= s.frames(3200) { "world thaw 2  ~d/ ~tlive GPU portals" } else { "Two Agent Worlds  ~d/ ~tkeyboard: editor" }
+        if i >= s.frames(4000) {
+            let shot: Option<Vec<u8>> = try stage_pixels(mut s.r, bwl.Rect { x: 0, y: 0, width: s.width.to_i32(), height: s.height.to_i32() })
+            let .Some(cast) = shot else { fail DemoError { what: "no Stage output" } }
+            s.record(move cast, "Stage  ~d/ ~tcast only the editor", if i + 1 == frames { "act1-stage" } else { "" })?
+        } else {
+            s.record(move pixels, caption, if freeze { "act1-freeze" } else if thaw { "act1-thaw" } else { "" })?
+        }
+    }
+    demo_check(stopped > 0 && ticks < frames && ticks > stopped, "World 2 never paused or resumed")?
+    let _ = s.ask<StatusReply>(1, "set_window_status", r#"{"handle":"birch","status":null}"#)?
+    let _ = s.ask<StageStatus>(1, "stage_clear", "{}")?
+    let _ = s.act(.UnpinPortal { world_id: 3 })?
 }
 
 /// Fails when the Human's keyboard is not where it was, and has the summary say so.
@@ -699,8 +830,9 @@ priv fn DemoStage.leaves(s: DemoStage, app: str) -> u64 {
 priv fn DemoStage.agent_progress(mut s: DemoStage, done: u64)
     needs { CgroupFreezer, DesktopServices, Display, Renderer, BleedVk, BleedHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend,
         std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Env, std.sys.Process } fails { DemoError } {
+    if s.step_ns != 0 { s.r.now += s.step_ns * (50_000_000 / s.step_ns + 1) }
     for i in 0..s.actors.len() {
-        if s.actors[i].app == "scout" { s.actors[i].panel.progress = .Some(done); s.actors[i].stale = true }
+        if s.actors[i].app == "scout" { s.actors[i].panel.phase = 0; s.actors[i].panel.progress = .Some(done); s.actors[i].stale = true }
     }
     s.settle()?
 }
@@ -730,6 +862,21 @@ priv fn DemoStage.act_undo(mut s: DemoStage)
     needs { CgroupFreezer, DesktopServices, Display, Renderer, BleedVk, BleedHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend,
         std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process } fails { DemoError } {
     s.enter(1, "keys", metrics_panel())?
+    if s.step_ns > 0 {
+        let _ = s.act(.FocusColumnLast)?
+        s.sequence(600, "Scrolling  ~d/ ~tlast column", "act4-scroll")?
+        let _ = s.act(.FocusColumnFirst)?
+        s.sequence(500, "Scrolling  ~d/ ~tfirst column")?
+        let _ = s.act(.ConsumeIntoColumn)?
+        let _ = s.act(.ToggleColumnTabbed)?
+        s.sequence(700, "Tabbed column  ~d/ ~t4px indicator", "act4-tabs")?
+        let _ = s.act(.ToggleColumnTabbed)?
+        let _ = s.act(.ExpelFromColumn)?
+        let _ = s.act(.ToggleOverview)?
+        s.sequence(600, "Mod+Tab  ~d/ ~tOverview", "act4-overview")?
+        let _ = s.act(.ToggleOverview)?
+        s.sequence(500, "Mod+Tab  ~d/ ~treturn")?
+    }
     let first = s.places()?
     let frames: Vec<(str, Vec<u8>)> = [("1  Scrolling", s.look()?)]
     let batch = r#"{"ops":[{"action":{"SetWorkspaceLayout":{"layout":"Dwindle"}}},{"action":"ToggleSplit"}]"#
@@ -739,15 +886,18 @@ priv fn DemoStage.act_undo(mut s: DemoStage)
     s.settle()?
     let second = s.places()?
     demo_check(second != first && [(w.win_id, w.target_rect) for w in planned.windows].all({ p => second.contains(p) }), "the batch did not do what its preview said")?
+    s.sequence(500, "Layout  ~d/ ~tDwindle")?
     frames.push(("2  Dwindle, by one atomic batch", s.look()?))
     let _ = s.act(.SetWorkspaceLayout { layout: .Master })?
     demo_check(s.places()? != second, "Master looks like Dwindle")?
+    s.sequence(500, "Layout  ~d/ ~tMaster", "act4-master")?
     frames.push(("3  Master", s.look()?))
     for expected in [second, first] {
         s.r.mods = ModMask { bits: MOD_SUPER }
         for phase in [KeyPhase.Press, .Release] { dispatch_key(mut s.r, 44, phase) }
         s.r.mods = ModMask {}
         s.settle()?
+        s.sequence(500, "Mod+Z  ~d/ ~tundo layout")?
         demo_check(s.places()? == expected, "Mod+Z did not bring the windows back")?
     }
     frames.push(("4  Scrolling again, after Mod+Z twice", s.look()?))
@@ -822,8 +972,61 @@ priv fn DemoStage.act_recorder(mut s: DemoStage)
     demo_check(seqs[3] == seqs[1] && seqs[4] == seqs[2], "a step forward does not undo a step back")?
     demo_check(film != before && s.canonical()? == before, "the filmstrip is missing, or in a capture")?
     s.keep("act3-dvr-filmstrip", s.width, s.height, film)?
+    if s.step_ns != 0 { s.scrub(stats)? }
     let _ = s.act(.DvrClose)?
     s.passed("The Agent's recorder and its filmstrip", ["${stats.entries} frames in ${stats.bytes / 1024} KiB, ${ratio.to_u64()} times smaller than raw", "the filmstrip stepped through frames ${std.text.join([std.text.show(n) for n in seqs], ", ")}, on the Human's screen alone"])
+}
+
+/// Review the hot strip in both directions. Decode the matching cold frame
+/// once on each change of selection and show it above the GPU thumbnails.
+priv fn DemoStage.scrub(mut s: DemoStage, stats: DvrReport)
+    needs { CgroupFreezer, DesktopServices, Display, Renderer, BleedVk, BleedHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend,
+        std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process } fails { DemoError } {
+    let .Some(index) = s.r.dvrs.find_index({ d => d.capture.ring.world_id == 2 }) else { fail DemoError { what: "no World 2 tape" } }
+    let frames = s.frames(4000)
+    let half = frames / 2
+    demo_check(stats.hot_thumbnails > 1, "not enough hot frames to review")?
+    let distance = std.num.min(stats.hot_thumbnails - 1, half)
+    let pos = distance
+    let preview: Vec<u8> = []
+    let width = std.num.min(AGENT_WIDTH, std.num.min(s.width, s.height * 11 / 10))
+    let height = width * 5 / 8
+    let w = s.width.to_u64()
+    let offset = (w - width.to_u64()) / 2
+    let top = s.height.to_u64() / 15
+    let last: u64 = 0
+    for i in 0..frames {
+        let next = if i < half { distance - i * distance / half } else { (i - half) * distance / (frames - half - 1) }
+        if i == 0 || pos != next {
+            let delta = if i == 0 { 3i32 } else { next.to_i32() - pos.to_i32() }
+            let _ = s.act(.DvrScrub { world_id: 2, delta })?
+            let .Some((2, seq)) = s.r.film else { fail DemoError { what: "lost the filmstrip" } }
+            demo_check(i == 0 || (if next < pos { seq < last } else { seq > last }), "DVR scrub stalled")?
+            pos = next
+            last = seq
+            let decoded: Vec<u8> = []
+            let fmt = dvr_decode_frame(mut s.r.dvrs[index].capture.ring, seq, mut decoded) catch { _ => fail DemoError { what: "cannot decode frame $seq" } }
+            let src = image.Image { w: fmt.width, h: fmt.height, pixels: decoded }
+            let thumb = image.resize(src, width, height) catch { _ => fail DemoError { what: "DVR preview did not fit" } }
+            preview = thumb.pixels
+        }
+        let pixels = s.present(s.r.now)?
+        // Keep the text behind the review frame out of the side margins.
+        let strip = s.height.to_u64() - 36 - (std.num.min(648, std.num.min(w / 6, (s.height.to_u64() - 36) / 3 * 8 / 5)) - 8) * 5 / 8
+        for j in 0..strip * w {
+            pixels[j * 4] = 12
+            pixels[j * 4 + 1] = 15
+            pixels[j * 4 + 2] = 20
+        }
+        let row = width.to_u64() * 4
+        for y in 0..height.to_u64() {
+            let at = ((top + y) * w + offset) * 4
+            for j in 0..row { pixels[at + j] = preview[y * row + j] }
+        }
+        let direction = if i < half { "rewind" } else { "forward" }
+        let caption = "DVR  ~e$direction  ~t#$last ~d/ ~t${stats.hot_thumbnails} GPU ~d/ ~t${stats.entries} saved ~d/ ~t${stats.bytes / 1024} KiB"
+        s.record(move pixels, caption, if i == half { "act2-rewind" } else if i + 1 == frames { "act2-forward" } else { "" })?
+    }
 }
 
 /// Act 4: speech lands in a window by its name, while the keyboard stays where it is.
@@ -836,17 +1039,36 @@ priv fn DemoStage.act_voice(mut s: DemoStage)
     demo_check(!s.has_focus("notes") && s.has_focus("editor"), "the notes have the focus already")?
     let lease = s.ask<LeaseAcquireReply>(1, "lease_acquire", std.json.encode(LeaseAcquireParams { handle: .Some(handle.clone()) }))?
     s.settle()?
+    if s.step_ns > 0 {
+        s.dictate(lease.lease_id, 0, 12, "editor")?
+        s.kept_focus(focus, leaves, "preedit took the focus")?
+    }
     let _ = s.ask<Option<bool>>(1, "lease_update", std.json.encode(LeaseUpdateParams { lease_id: lease.lease_id, partial: DEMO_SPEECH[0..13] }))?
     s.settle()?
     demo_check(s.heard().1 == DEMO_SPEECH[0..13], "the partial words are not in the window")?
     let speaking = s.look()?
     s.keep("act4-utterance", s.width, s.height, speaking)?
+    if s.step_ns > 0 {
+        s.sequence(200, "UtteranceLease  ~d/ ~tvoice: notes  ~d/ ~tkeys: editor")?
+        s.enter(1, "keys", metrics_panel())?
+        let _ = s.act(.MoveColumnToLast)?
+        let _ = s.act(.FocusColumnLast)?
+        demo_check(s.has_focus("keys") && s.leaves("editor") == leaves + 1, "the keyboard did not switch")?
+        s.dictate(lease.lease_id, 13, DEMO_SPEECH.len(), "keys")?
+        demo_check(s.has_focus("keys"), "the lease stole the keyboard")?
+        s.kill("keys")?
+        s.settle()?
+        let _ = s.act(.FocusColumnFirst)?
+        demo_check(s.has_focus("editor"), "the editor did not recover focus")?
+        leaves += 1
+    }
     let done = s.ask<LeaseCommitReply>(1, "lease_commit", std.json.encode(LeaseCommitParams { lease_id: lease.lease_id, text: DEMO_SPEECH }))?
     s.settle()?
     let (typed, preedit) = s.heard()
     demo_check(done.delivered && done.sink == "text_input" && typed == DEMO_SPEECH && preedit.is_empty(), "the words did not arrive")?
     s.kept_focus(focus, leaves, "the words took the focus")?
     s.summary.utterance_received = typed.clone()
+    s.sequence(1000, "UtteranceLease  ~d/ ~gcommitted to notes", "act3-committed")?
 
     let status = s.ask<StageStatus>(1, "stage_set", "{\"mode\":\"windows\",\"handles\":[${std.json.encode(handle)}]}")?
     demo_check(status.mode == "windows" && status.win_ids.len() == 1, "Stage does not hold the one window")?
@@ -856,7 +1078,24 @@ priv fn DemoStage.act_voice(mut s: DemoStage)
     demo_check(ink_px(pixels, w, vk_full(w, h), INK_TEAL) > 0 && ink_px(pixels, w, vk_full(w, h), INK_BLUE) == 0, "Stage shows more than the notes")?
     s.keep("act4-stage-cast", w, h, pixels)?
     let _ = s.ask<StageStatus>(1, "stage_clear", "{}")?
-    s.passed("A leased utterance and a cast of one window", ["\"$typed\" arrived in $handle by text-input-v3 and the editor kept the keyboard", "Stage showed $handle and nothing else"])
+    s.passed("A leased utterance and a cast of one window", ["\"$typed\" arrived in $handle by text-input-v3 without taking the keyboard", "Stage showed $handle and nothing else"])
+}
+
+priv fn DemoStage.dictate(mut s: DemoStage, id: u64, start: u64, end: u64, keyboard: str)
+    needs { CgroupFreezer, DesktopServices, Display, Renderer, BleedVk, BleedHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend,
+        std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process } fails { DemoError } {
+    let frames = s.frames(1500)
+    for i in 0..frames {
+        let n = start + (i + 1) * (end - start) / frames
+        let partial = DEMO_SPEECH[0..n]
+        if !partial.is_empty() && s.heard().1 != partial {
+            let _ = s.ask<Option<bool>>(1, "lease_update", std.json.encode(LeaseUpdateParams { lease_id: id, partial: partial.clone() }))?
+            s.settle()?
+            demo_check(s.heard().1 == partial && s.has_focus(keyboard), "the live preedit was misrouted")?
+        }
+        let pixels = s.present(s.r.now)?
+        s.record(move pixels, "UtteranceLease  ~d/ ~avoice: notes  ~d/ ~tkeys: $keyboard", if start > 0 && i == frames / 2 { "act3-switched" } else { "" })?
+    }
 }
 
 /// What the compositor typed into the notes, and what it only previews there.
@@ -871,14 +1110,30 @@ priv fn DemoStage.act_blood(mut s: DemoStage, preset: BloodPreset)
     needs { CgroupFreezer, DesktopServices, Display, Renderer, BleedVk, BleedHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend,
         std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process } fails { DemoError } {
     let screen = vk_full(s.width, s.height)
+    if s.step_ns > 0 {
+        s.kill("notes")?
+        s.settle()?
+        let _ = s.look()?
+    }
     let _ = s.ask<SpectacleStatus>(1, "spectacle_set", "{\"preset\":\"${blood_preset_name(preset)}\"}")?
     let calm = s.look()?
     demo_check(bloody_px(calm, s.width, screen) == 0, "there is blood before anyone died")?
+    if s.step_ns > 0 {
+        let panel = terminal_panel()
+        panel.typed = DEMO_SPEECH
+        s.enter(1, "notes", move panel)?
+        s.sequence(600, "Vulkan 1.3  ~d/ ~t${blood_preset_name(preset)}", "act5-arrival")?
+        if preset == .Visceral { demo_check(!s.r.surges.is_empty(), "MapSurge did not start")? }
+        s.sequence(1100, "")?
+    }
     s.kill("notes")?
     s.settle()?
     demo_check(s.r.spectacle.ghosts.len() == 1, "the window left no ghost")?
     let (born, life) = (s.r.spectacle.ghosts[0].t0_ns, blood_duration_ns(preset))
-    let burst = s.present(born + life * 3 / 10)?
+    let burst = if s.step_ns == 0 { s.present(born + life * 3 / 10)? } else {
+        s.sequence(life * 3 / 10_000_000, "")?
+        s.present(s.r.now)?
+    }
     let canonical = s.canonical()?
     let ghost = std.mem.replace(mut s.r.spectacle, BloodSpectacleState {})
     let without = s.canonical()?
@@ -891,7 +1146,15 @@ priv fn DemoStage.act_blood(mut s: DemoStage, preset: BloodPreset)
     demo_check(blood.canonical_px == 0 && canonical == without, "blood got into the canonical picture")?
     s.keep("act5-blood-explosion", s.width, s.height, burst)?
     s.keep("act5-canonical-clean", s.width, s.height, canonical)?
-    let rest = s.present(born + life)?
+    if s.step_ns > 0 {
+        let total = s.frames(3300)
+        for i in s.frames(life * 3 / 10_000_000)..total {
+            let pixels = s.present(s.r.now)?
+            s.record(move pixels, "", if i == s.frames(1500) { "act5-drip" } else { "" })?
+        }
+    }
+    let rest = s.present(if s.step_ns == 0 { born + life } else { s.r.now })?
+    if s.step_ns > 0 { s.keep("act5-rest", s.width, s.height, rest)? }
     s.summary.canonical_byte_equal = rest == s.canonical()?
     s.summary.ghosts_at_rest = s.r.spectacle.ghosts.len()
     let tier: Option<RenderTier> = try {
@@ -914,13 +1177,29 @@ priv fn demo_dir(name: str) -> str needs { std.sys.Env, std.sys.Fs } fails { Dem
     fail DemoError { what: "no place for $name" }
 }
 
+priv fn demo_freezer_path() -> str needs { std.sys.Env } {
+    std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "bleed-demo-slice-${std.os.current_pid()}")
+}
+
 /// Plays all five acts and writes the pictures and demo-summary.json.
 pub fn run_demo(cfg: DemoConfig) -> DemoSummary
     needs { CgroupFreezer, BleedHw, BleedVk, bwl.ScmSys, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process } fails { DemoError } {
+    demo_check(cfg.fps <= 120 && (cfg.fps == 0 || (cfg.width % 2 == 0 && cfg.height % 2 == 0)), "video needs even dimensions and 1..120 fps")?
     let out = if cfg.out.is_empty() { demo_dir("bleed-demo")? } else { cfg.out }
     std.sys.Fs.make_dir_all(out) catch { e => fail io_failure(out, e) }
     let dir = demo_dir("bleed-stage-${std.os.current_pid()}-${std.sys.Clock.now() / 1000}")?
     defer { std.sys.Fs.remove_tree(dir) ?? () }
+    // Actors share the compositor PID: exercise the World RPC and suspension
+    // against a private slice fixture, never the compositor's own cgroup.
+    defer { if cfg.fps > 0 { std.sys.Fs.remove_tree(demo_freezer_path()) ?? () } }
+    if cfg.fps > 0 {
+        let slice = slice_path(demo_freezer_path(), std.os.current_pid(), 2)
+        try {
+            std.sys.Fs.make_dir_all(slice)?
+            std.sys.write_text("$slice/cgroup.freeze", "0")?
+            std.sys.write_text("$slice/cgroup.procs", "${std.os.current_pid()}")?
+        } catch { e => fail io_failure("demo slice", e) }
+    }
     provide { bwl.SocketIo.Live } {
         let handle = RendererHandle.open_vulkan(cfg.prefer_software) catch { e => fail DemoError { what: "no Vulkan 1.3 device: $e" } }
         defer RendererHandle.close_vulkan(move handle)
@@ -933,7 +1212,10 @@ priv fn open_demo(cfg: DemoConfig, handle: RendererHandle, dir: str, out: str) -
     needs { DesktopServices, Renderer, BleedVk, BleedHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend, std.sys.Random,
         std.sys.Fs, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process } fails { DemoError } {
     let config = "$dir/config.toml"
-    std.sys.write_text(config, "[agents]\nenabled = true\nworlds = ['forge']\n[dvr]\nheartbeat_ms = 0\nmin_damage_interval_ms = 50\n[spectacle]\npreset = 'off'\nmap_surge = false\n") catch { e => fail io_failure(config, e) }
+    let top = if cfg.width >= 1600 { 60u32 } else if cfg.width >= 800 { 30 } else { 15 }
+    let stage = if cfg.fps == 0 { "" } else { "[layout.struts]\ntop = $top\n[stage]\nwidth = ${cfg.width}\nheight = ${cfg.height}\n" }
+    let worlds = if cfg.fps == 0 { "'forge'" } else { "'forge', 'lab'" }
+    std.sys.write_text(config, "[agents]\nenabled = true\nworlds = [$worlds]\n[dvr]\nheartbeat_ms = 0\nmin_damage_interval_ms = 50\n[spectacle]\npreset = 'off'\nmap_surge = ${cfg.fps > 0}\n[layout.tab_indicator]\nwidth = 4\ncorner_radius = 2.0\ngaps_between_tabs = 6\nplace_within_column = true\n$stage") catch { e => fail io_failure(config, e) }
     let desktop = RuntimeConfig { nested: false, width: cfg.width, height: cfg.height, human_socket: "human", config_path: .Some(config) }
     let poller = std.sys.Poll.open() catch { e => fail io_failure("poller", e) }
     errdefer { std.sys.Poll.close(mut poller) ?? () }
@@ -945,24 +1227,38 @@ priv fn open_demo(cfg: DemoConfig, handle: RendererHandle, dir: str, out: str) -
     let sockets = Vec.new_linear<AgentListener>()
     errdefer Vec.drain_with(move sockets) { move socket => close_agent_listener(move socket) }
     agent_listeners(r, mut sockets) catch { e => fail io_failure("Agent socket", e) }
-    let summary = DemoSummary { gpu: handle.device_name() ?? "unknown", preset: blood_preset_name(cfg.preset), width: cfg.width, height: cfg.height }
+    let summary = DemoSummary { fps: cfg.fps, gpu: handle.device_name() ?? "unknown", preset: blood_preset_name(cfg.preset), width: cfg.width, height: cfg.height }
     DemoStage { r, poller, dir: dir.clone(), listener, sockets, peers: Vec.new_linear<ControlPeer>(), actors: Vec.new_linear<DemoActor>(),
-        faces: demo_faces(), width: cfg.width, height: cfg.height, out: out.clone(), summary }
+        step_ns: if cfg.fps == 0 { 0 } else { 1_000_000_000 / cfg.fps.to_u64() }, faces: demo_faces(), width: cfg.width, height: cfg.height, out: out.clone(), summary }
 }
 
 priv fn play(cfg: DemoConfig, handle: RendererHandle, dir: str, out: str) -> DemoSummary
     needs { CgroupFreezer, DesktopServices, Display, Renderer, BleedVk, BleedHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend, std.sys.Random,
         std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process } fails { DemoError } {
     let s = open_demo(cfg, handle, dir, out)?
+if cfg.fps > 0 { s.r.freezer_available = CgroupFreezer.probe_available() }
+    defer strike(move s, handle)
     let played = try {
+        s.roll("act1-multi-world")?
         s.act_worlds()?
-        s.act_undo()?
+        s.cut()?
+        if cfg.fps == 0 { s.act_undo()? }
+        s.roll("act2-dvr-filmstrip")?
         s.act_recorder()?
+        s.cut()?
+        s.roll("act3-utterance-lease")?
         s.act_voice()?
+        s.cut()?
+        if cfg.fps > 0 {
+            s.roll("act4-ergonomics")?
+            s.act_undo()?
+            s.cut()?
+        }
+        s.roll("act5-blood-spectacle")?
         s.act_blood(cfg.preset)?
+        s.cut()?
     }
     let summary = s.summary.clone()
-    strike(move s, handle)
     if played is .Err(e) { fail DemoError { what: "act ${summary.acts_passed + 1}: ${e.what}" } }
     let path = std.path.join(out, "demo-summary.json")
     let json = std.json.encode(summary)
@@ -975,7 +1271,8 @@ priv fn strike(move s: DemoStage, handle: RendererHandle)
     needs { DesktopServices, Renderer, BleedVk, std.sys.Poll, std.sys.Fs, std.sys.Net, std.sys.Process, bwl.SocketIo, bwl.DmabufBackend } {
     close_spectacle(mut s.r)
     close_dvr(mut s.r, handle)
-    let DemoStage { r, poller, listener, sockets, peers, actors, .. } = move s
+    let DemoStage { r, poller, listener, sockets, peers, actors, encoder, .. } = move s
+    Vec.drain_with(move encoder) { move child => std.sys.IoChild.abort(move child) }
     Vec.drain_with(move actors) { move a => close_actor(move a) }
     Vec.drain_with(move peers) { move peer => close_peer(move peer, mut r) }
     Vec.drain_with(move sockets) { move socket => close_agent_listener(move socket) }
@@ -991,6 +1288,7 @@ pub fn demo_text(s: DemoSummary) -> str {
         for line in a.proof { out.push("     $line\n") }
     }
     out.push("\n${s.acts_passed} of 5 acts passed\n")
+    for clip in s.clips { out.push("${clip.path}: ${clip.frames} frames at ${s.fps} fps\n") }
     for path in s.images { out.push("$path\n") }
     out
 }
@@ -1007,6 +1305,11 @@ priv fn demo_args(args: Vec<str>) -> Option<DemoConfig> {
                 cfg.preset = blood_preset_named(value)?
                 if cfg.preset == .Off { return .None }
             }
+            "--fps" => {
+                let rate = std.num.parse_u64(value) ?? return .None
+                if rate > 120 { return .None }
+                cfg.fps = rate.to_u32()
+            }
             "--width" | "--height" => {
                 let size = std.num.parse_u64(value) ?? 0
                 if size < 480 || size > 7680 { return .None }
@@ -1016,6 +1319,7 @@ priv fn demo_args(args: Vec<str>) -> Option<DemoConfig> {
         }
         i += 2
     }
+    if cfg.fps > 0 && (cfg.width % 2 != 0 || cfg.height % 2 != 0) { return .None }
     .Some(cfg)
 }
 
@@ -1023,10 +1327,20 @@ priv fn demo_cli(args: Vec<str>) -> u8
     needs { CgroupFreezer, BleedHw, BleedVk, bwl.ScmSys, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process, std.sys.Stdio }
     fails { std.sys.IoError } {
     let .Some(cfg) = demo_args(args) else {
-        std.sys.Stdio.eprintln("usage: bleed demo [--out DIR] [--preset subtle|crimson|visceral] [--width PX] [--height PX]")
+        std.sys.Stdio.eprintln("usage: bleed demo [--out DIR] [--preset subtle|crimson|visceral] [--width PX] [--height PX] [--fps 0..120]")
         return 2
     }
     let summary = run_demo(cfg) catch { e => { std.sys.Stdio.eprintln("bleed demo: ${e.what}"); return 1 } }
     std.sys.Stdio.write_out(demo_text(summary))?
     0
+}
+
+/// One opening for the encoder regression, without recording several seconds of DVR history.
+priv fn demo_movie_probe(mut s: DemoStage)
+    needs { CgroupFreezer, DesktopServices, Display, Renderer, BleedVk, BleedHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend,
+        std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process } fails { DemoError } {
+    s.roll("short")?
+    s.enter(1, "editor", editor_panel())?
+    s.sequence(800, "editor")?
+    s.cut()?
 }
