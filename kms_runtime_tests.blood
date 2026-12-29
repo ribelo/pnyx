@@ -1016,6 +1016,30 @@ test "M13 KMS kill -9 explodes at the refresh of its head alone, survives Device
                 for ms in 0..1000u64 { rig.r.now += 1_000_000; kms_redraw_heads(mut rig.k,mut rig.r,rig.raw)? }
                 assert [h.clock.next_ns for h in rig.k.heads] == still
 
+                // A wallpaper drives only the selected CRTC, even with no
+                // damage, input, cursor movement or spectacle.
+                let names = [o.name.clone() for o in rig.r.layout.outputs if o.id == rig.k.heads[0].id]
+                let _ = runtime_action(mut rig.r,.SetWallpaper { mode: .Some(.Shader),output: .Some(names[0].clone()) },false,false)?
+                rig.r.now += 1_000_000_000
+                kms_redraw_heads(mut rig.k,mut rig.r,rig.raw)?
+                let inactive = rig.k.heads[1].clock.next_ns
+                let start_ns = rig.r.now
+                rig.k.next_probe_ms = start_ns/1_000_000+2000
+                for _ in 0..60u64 {
+                    let next = rig.k.heads[0].clock.next_ns
+                    assert rig.k.heads[0].dirty && !rig.k.heads[1].dirty && rig.r.spectacle_due == .Some(next)
+                    let wait = kms_wait(rig.k,rig.r)
+                    assert wait > 0 && wait == next-rig.r.now
+                    rig.r.now += wait
+                    kms_redraw_heads(mut rig.k,mut rig.r,rig.raw)?
+                }
+                assert rig.r.now-start_ns >= 999_000_000 && rig.r.now-start_ns <= 1_001_000_000
+                assert rig.k.heads[1].clock.next_ns == inactive
+                let _ = runtime_action(mut rig.r,.SetWallpaper { mode: .Some(.None) },false,false)?
+                rig.r.now += WALL_FADE_NS
+                kms_redraw_heads(mut rig.k,mut rig.r,rig.raw)?
+                assert rig.r.spectacle_due.is_none() && !rig.k.heads[0].dirty
+
                 // Over a fullscreen window: composed while it burns, direct again right after.
                 assert runtime_desk(mut rig.r,.ToggleFullscreen,false).changed
                 rig.r.now += 1_000_000_000

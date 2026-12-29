@@ -108,21 +108,34 @@ priv fn RendererCounters.add_image(mut c: RendererCounters, im: VkImage) {
 }
 
 priv service VkDisk {
-    fn wallpaper(path: str) -> Option<image.Image>
+    fn wall_stat(path: str) -> Option<std.sys.Stat>
+    fn wall_read(path: str, stamp: std.sys.Stat, cap: u64) -> Option<Vec<u8>>
     fn load(uuid: str) -> Vec<u8>
     fn store(uuid: str, data: Vec<u8>)
     fn quarantine(path: str)
 }
 priv layer VkDisk.Volatile: VkDisk {
-    fn wallpaper(path: str) -> Option<image.Image> { .None }
+    fn wall_stat(path: str) -> Option<std.sys.Stat> { .None }
+    fn wall_read(path: str, stamp: std.sys.Stat, cap: u64) -> Option<Vec<u8>> { .None }
     fn load(uuid: str) -> Vec<u8> { [] }
     fn store(uuid: str, data: Vec<u8>) {}
     fn quarantine(path: str) {}
 }
 priv layer VkDisk.Live: VkDisk needs { std.sys.Fs, std.sys.Env } {
-    fn wallpaper(path: str) -> Option<image.Image> {
-        let bytes = std.sys.Fs.read(path) ?? return .None
-        .Some(image.decode(bytes,image.Caps { max_pixels: 67108864 }) ?? return .None)
+    fn wall_stat(path: str) -> Option<std.sys.Stat> {
+        .Some(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? return .None)
+    }
+    fn wall_read(path: str, stamp: std.sys.Stat, cap: u64) -> Option<Vec<u8>> {
+        if stamp.kind != .File || stamp.len == 0 || stamp.len > cap { return .None }
+        let fd = std.sys.Fs.open(path,.ReadNonBlock) ?? return .None
+        defer { std.sys.Fs.close(move fd) ?? () }
+        if (std.sys.Fs.stat_fd(fd) ?? return .None) != stamp { return .None }
+        let buf = std.bytes.Bytes.with_capacity(stamp.len)
+        while buf.len() < stamp.len {
+            let n = std.sys.Fs.read_at(fd,buf.len(),stamp.len-buf.len(),mut buf) ?? return .None
+            if n == 0 { return .None }
+        }
+        .Some(std.bytes.Bytes.into_vec(move buf))
     }
     fn load(uuid: str) -> Vec<u8> { checked_blob(std.path.join(bleed_cache(), "$uuid.vkcache")) ?? Vec.new<u8>() }
     fn store(uuid: str, data: Vec<u8>) {
@@ -517,7 +530,7 @@ priv layer BleedVk.Driver: BleedVk needs { VkDisk, bgpu_vk.Driver, BleedHw, std.
             c.live_fds = s.pending * 2
             c.live_syncobjs = s.pending
             count_exports(mut c, s.exports)
-            if s.r.wallpaper is .Some(pic) { c.add_image(pic.gpu) }
+            for pic in s.r.wallpaper { c.add_image(pic.gpu) }
             c.add_image(s.r.device.atlas)
             for plate in s.r.device.splats { c.add_image(plate) }
             c.pool_targets = s.r.resources.targets.len()

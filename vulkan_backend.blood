@@ -98,11 +98,19 @@ priv struct VkDevice {
     priv splats: Vec<VkImage> = []
     priv atlas: VkImage = VkImage {}
 }
+// A null image/pipeline is a cached failure for this exact file revision.
 priv struct VkWallpaper {
     priv path: str
-    priv gpu: VkImage
-    priv width: u32
-    priv height: u32
+    priv shader: bool
+    priv stamp: Option<std.sys.Stat>
+    priv gpu: VkImage = VkImage {}
+    priv width: u32 = 0
+    priv height: u32 = 0
+    priv rgba: bgpu_vk.Pipeline = bgpu_vk.Pipeline {}
+    priv fp: bgpu_vk.Pipeline = bgpu_vk.Pipeline {}
+    priv bgra: bgpu_vk.Pipeline = bgpu_vk.Pipeline {}
+    priv ten: bgpu_vk.Pipeline = bgpu_vk.Pipeline {}
+    priv used: bool = true
 }
 priv struct VkGpu {
     priv entry: bgpu_vk.Entry
@@ -120,7 +128,8 @@ priv struct VkGpu {
     priv lost: bool = true
     priv generation: u64 = 0
     priv last_shm_upload: u64 = 0
-    priv wallpaper: Option<VkWallpaper> = .None
+    priv wallpaper: Vec<VkWallpaper> = []
+    priv wall_owner: u64 = 0
     priv clients: Vec<VkClient> = []
     priv outputs: Vec<VkOutput> = []
     // Only composed, readable outputs need a recipe for a capture retry.
@@ -946,33 +955,71 @@ priv fn vk_strokes(v: VkDevice, draws: OutputDrawList, mut items: Vec<VkDraw>, w
     }
 }
 
-// Upload only on a path change. A successful upload waits for its own queue
-// fence, so the preceding frames can no longer reference the old descriptor.
-priv fn vk_wall_texture(mut r: VkGpu, path: str) -> Option<VkWallpaper>
+priv fn vk_wall_drop(v: VkDevice, pic: VkWallpaper) needs { bgpu_vk.Driver } {
+    if !pic.gpu.image.is_null() { vk_drop_image(v,pic.gpu) }
+    if !pic.rgba.is_null() { v.d.destroy_pipeline(pic.rgba) }
+    if !pic.fp.is_null() { v.d.destroy_pipeline(pic.fp) }
+    if !pic.bgra.is_null() { v.d.destroy_pipeline(pic.bgra) }
+    if !pic.ten.is_null() { v.d.destroy_pipeline(pic.ten) }
+}
+
+priv fn vk_wall_load(r: VkGpu, mut pic: VkWallpaper)
     needs { bgpu_vk.Driver, BleedHw, VkDisk } fails { bgpu_vk.Error, VkFault } {
-    if r.wallpaper is .Some(pic) && pic.path == path { return .Some(pic.clone()) }
-    let .Some(src) = VkDisk.wallpaper(path) else { return .None }
-    if !r.extent(src.w,src.h) { return .None }
+    let .Some(stamp) = pic.stamp else { return }
+    let .Some(bytes) = VkDisk.wall_read(pic.path,stamp,if pic.shader { 65536 } else { 67108864 }) else { return }
+    if pic.shader {
+        let words = vk_wall_words(std.text.from_utf8(bytes) ?? return) ?? return
+        let vert = vk_module(r.device,VK_QUAD_SPV)?
+        defer r.device.d.destroy_shader_module(vert)
+        let rgba = vk_fragment(r.device,vert,words)?
+        errdefer r.device.d.destroy_pipeline(rgba)
+        let fp = vk_fragment(r.device,vert,words,bgpu_vk.Format.R16G16B16A16_SFLOAT)?
+        errdefer r.device.d.destroy_pipeline(fp)
+        if r.device.dma {
+            let bgra = vk_fragment(r.device,vert,words,bgpu_vk.Format.B8G8R8A8_UNORM)?
+            errdefer r.device.d.destroy_pipeline(bgra)
+            pic.ten = vk_fragment(r.device,vert,words,bgpu_vk.Format.A2B10G10R10_UNORM_PACK32)?
+            pic.bgra = bgra
+        }
+        pic.fp = fp
+        pic.rgba = rgba
+        return
+    }
+    let src = image.decode(bytes,image.Caps { max_pixels: 67108864 }) ?? return
+    if !r.extent(src.w,src.h) { return }
     let gpu = vk_image(r.device,VkSpec { w: src.w,h: src.h },r.device.bilinear)?
     errdefer vk_drop_image(r.device,gpu)
     vk_upload(r.device,gpu,src.w,src.h,src.pixels)?
-    if r.wallpaper is .Some(old) { vk_drop_image(r.device,old.gpu) }
-    r.wallpaper = .Some(VkWallpaper { path: path.clone(),gpu,width: src.w,height: src.h })
-    r.wallpaper.clone()
+    pic.gpu = gpu
+    pic.width = src.w
+    pic.height = src.h
 }
 
-/// The desktop clear owns z=0. Keep it as a single opaque primitive in the
-/// flat, blur, color-managed and capture paths. No extra pass or client ID.
-priv fn vk_wallpaper(mut r: VkGpu, draws: OutputDrawList, mut items: Vec<VkDraw>)
-    needs { bgpu_vk.Driver, BleedHw, VkDisk } fails { bgpu_vk.Error, VkFault } {
-    let .Some((w,t)) = draws.wallpaper else { return }
-    if w.mode == .None || items.is_empty() || items[0].rect.z != 0 || items[0].mode != 0 { return }
-    let x = draws.header.width.to_f32()
-    let y = draws.header.height.to_f32()
-    let item = items[0].clone()
-    item.rect.rgba8 = w.color_a | 255
+priv fn vk_wall_asset(mut r: VkGpu, path: str, shader: bool) -> VkWallpaper
+    needs { bgpu_vk.Driver, BleedHw, VkDisk } {
+    let stamp = VkDisk.wall_stat(path)
+    for pic in mut r.wallpaper {
+        if pic.path == path && pic.shader == shader && pic.stamp == stamp {
+            pic.used = true
+            return pic.clone()
+        }
+    }
+    let pic = VkWallpaper { path: path.clone(),shader,stamp }
+    // A bad file or an allocation failure affects this background only.
+    vk_wall_load(r,mut pic) ?? ()
+    r.wallpaper.push(pic.clone())
+    move pic
+}
+
+priv fn vk_wall_draw(mut r: VkGpu, move item: VkDraw, w: WallpaperConfig, t: f32, format: bgpu_vk.Format, opacity: f32) -> VkDraw
+    needs { bgpu_vk.Driver, BleedHw, VkDisk } {
+    let x = item.rect.width.to_f32()
+    let y = item.rect.height.to_f32()
+    let a = w.palette.get_cloned(0) ?? w.color_a
+    item.rect.rgba8 = (a & 0xffffff00) | (opacity*255.0+0.5).to_u32()
     if w.mode == .Image {
-        let .Some(pic) = vk_wall_texture(mut r,w.path)? else { return }
+        let pic = vk_wall_asset(mut r,w.path,false)
+        if pic.gpu.image.is_null() { return move item }
         let sx = x/pic.width.to_f32()
         let sy = y/pic.height.to_f32()
         let scale = match w.fit { .Fill => sx.max(sy), .Contain => sx.min(sy), .Center => 1.0f32 }
@@ -982,7 +1029,15 @@ priv fn vk_wallpaper(mut r: VkGpu, draws: OutputDrawList, mut items: Vec<VkDraw>
         item.params[9] = sy/scale
     } else if w.mode != .Solid {
         item.mode = 8
-        for k in 0..3u32 { item.params[4+k.to_u64()] = ((w.color_b >> (24-k*8)) & 255).to_f32()/255.0 }
+        if w.mode == .Shader && !w.shader_path.is_empty() {
+            let custom = vk_wall_asset(mut r,w.shader_path,true)
+            item.pipeline = if format == bgpu_vk.Format.R16G16B16A16_SFLOAT { custom.fp }
+                else if format == bgpu_vk.Format.B8G8R8A8_UNORM { custom.bgra }
+                else if format == bgpu_vk.Format.A2B10G10R10_UNORM_PACK32 { custom.ten }
+                else { custom.rgba }
+        }
+        let colors = [a,w.palette.get_cloned(1) ?? w.color_b,w.palette.get_cloned(2) ?? 0xffd9b3ff,w.palette.get_cloned(3) ?? a]
+        for k in 0..4u64 { item.params[4+k] = std.f32.from_bits(colors[k]) }
         item.params[8] = x/y
         item.params[9] = t
         item.params[10] = w.angle_deg*0.01745329252
@@ -993,9 +1048,44 @@ priv fn vk_wallpaper(mut r: VkGpu, draws: OutputDrawList, mut items: Vec<VkDraw>
         item.params[13] = w.u1
         item.params[14] = w.u2
         item.params[15] = w.u3
+        if w.mode == .Shader {
+            item.uv_override = .Some([w.u4,w.u5,w.u6,w.u7])
+            if w.palette.len() == 4 { item.params[17] = 0.2 }
+        } else { item.uv_override = .Some([0.0;4]) }
     }
     item.params[0] = std.f32.from_bits(item.mode)
-    items[0] = move item
+    move item
+}
+
+/// The two endpoints share a cache. Only retire unused resources once earlier
+/// submissions can no longer reference them. Non-desktop draws do not evict.
+priv fn vk_wallpaper(mut r: VkGpu, draws: OutputDrawList, mut items: Vec<VkDraw>, format: bgpu_vk.Format)
+    needs { bgpu_vk.Driver, BleedHw, VkDisk } fails { bgpu_vk.Error, VkFault } {
+    if draws.wallpaper.is_none() && draws.wall_from.is_none() && draws.header.output_id != r.wall_owner { return }
+    if items.is_empty() || items[0].rect.z != 0 || items[0].mode != 0 { return }
+    for pic in mut r.wallpaper { pic.used = false }
+    let base = items[0].clone()
+    if draws.wall_target is .Some(box) {
+        base.rect = DrawRect { x: box.x,y: box.y,width: box.w,height: box.h,..base.rect }
+    } else { r.wall_owner = draws.header.output_id }
+    let mix = draws.wall_mix.max(0.0).min(1.0)
+    if draws.wall_from is .Some((old,time)) && mix < 1.0 {
+        if draws.wallpaper.is_some() { items[0] = vk_wall_draw(mut r,base.clone(),old,time,format,1.0) }
+        else {
+            let outgoing = vk_wall_draw(mut r,base.clone(),old,time,format,1.0-mix)
+            items.insert(1,move outgoing) ?? fail VkFault { code: 4 }
+        }
+    }
+    if draws.wallpaper is .Some((w,t)) && w.mode != .None {
+        let item = vk_wall_draw(mut r,move base,w,t,format,mix)
+        if mix == 1.0 { items[0] = move item }
+        else { item.order = 1; items.insert(1,move item) ?? fail VkFault { code: 4 } }
+    }
+    if r.wallpaper.any({ pic => !pic.used }) {
+        r.device.d.queue_wait_idle(r.device.queue)?
+        for pic in r.wallpaper { if !pic.used { vk_wall_drop(r.device,pic) } }
+        r.wallpaper.retain { pic => pic.used }
+    }
 }
 
 priv fn vk_submit(mut r: VkGpu, draws: OutputDrawList, mut fd: i32)
@@ -1007,7 +1097,9 @@ priv fn vk_submit(mut r: VkGpu, draws: OutputDrawList, mut fd: i32)
     r.resources.age += 1
     vk_trim(mut r,r.resources.budget)?
     let items = vk_draws(r,draws.rects,draws.quads,draws.glyphs,mut foreign)?
-    vk_wallpaper(mut r,draws,mut items)?
+    let i = vk_target(mut r, h.output_id, VkSpec { w: h.width, h: h.height })?
+    let format = r.outputs[i].spec.format
+    vk_wallpaper(mut r,draws,mut items,format)?
     if !draws.strokes.is_empty() {
         let cursor = items.pop() ?? fail VkFault { code: 4 }
         if cursor.rect.z == std.u32.MAX && cursor.mode == 1 {
@@ -1018,7 +1110,6 @@ priv fn vk_submit(mut r: VkGpu, draws: OutputDrawList, mut fd: i32)
             vk_strokes(r.device,draws,mut items)
         }
     }
-    let i = vk_target(mut r, h.output_id, VkSpec { w: h.width, h: h.height })?
     let slot = r.frame
     fd = vk_frame(r.device, mut r.frames[slot], r.outputs[i], items, foreign)?
     r.frame = (slot + 1) % 3
@@ -1233,8 +1324,8 @@ priv fn vk_shutdown(mut s: VkSession) needs { bgpu_vk.Driver } {
         vk_drop_image(v, client.gpu)
         client.gpu = VkImage {}
     }
-    if s.r.wallpaper is .Some(pic) { vk_drop_image(v,pic.gpu) }
-    s.r.wallpaper = .None
+    for pic in s.r.wallpaper { vk_wall_drop(v,pic) }
+    s.r.wallpaper.clear()
     for plate in v.splats { vk_drop_image(v,plate) }
     vk_drop_image(v, v.atlas)
     if !v.queries.is_null() { v.d.destroy_query_pool(v.queries) }
@@ -1548,7 +1639,7 @@ priv fn layer_crop(rect: PixelRect, w: u32, h: u32) -> Option<[f32; 4]> {
 priv fn vk_graph_scene(mut r: VkGpu, graph: FrameGraph, draws: OutputDrawList, mut foreign: Vec<bgpu_vk.Image>) -> Vec<VkDraw>
     needs { bgpu_vk.Driver, BleedHw, VkDisk } fails { bgpu_vk.Error, VkFault } {
     let input = vk_draws(r,draws.rects,draws.quads,draws.glyphs,mut foreign)?
-    vk_wallpaper(mut r,draws,mut input)?
+    vk_wallpaper(mut r,draws,mut input,vk_work_format(graph))?
     // A surging window is seen through its frozen image alone. Its live quad stays in the draw list, for a
     // Canonical recomposition and for the frame after the image went with its device.
     let surging = [fx.z for fx in graph.spectacle_items if fx.kind == .MapSurge && fx.image is .Some(id) && id.device_gen == r.generation]

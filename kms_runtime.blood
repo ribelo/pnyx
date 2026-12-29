@@ -1218,6 +1218,7 @@ priv fn kms_redraw(mut k: KmsRuntime, mut r: BleedRuntime, raw: u64)
 priv fn kms_redraw_heads(mut k: KmsRuntime, mut r: BleedRuntime, raw: u64)
     needs { Renderer, Display, KmsIo, BleedVk, KmsColorIo, bwl.SocketIo } fails { RendererError, DisplayError, LayoutError } {
     let .Some(card) = k.card else { return }
+    tick_wallpaper(mut r)
     tick_spectacle(mut r)
     if r.config.agents.enabled {
         let display = r.agents.output ?? home_output(r.layout)
@@ -1283,7 +1284,14 @@ priv fn kms_redraw_heads(mut k: KmsRuntime, mut r: BleedRuntime, raw: u64)
     if !(k.heads.any { h => !h.sleeping && (h.dirty || h.clock.pending) }) { confirm_blank(mut r) }
     if r.dirty { for h in mut k.heads { h.dirty = true } }
     // The clock of each head paces its own steps.
-    for h in mut k.heads { if spectacle_on(r.spectacle,h.id) { h.dirty = true } }
+    r.spectacle_due = .None
+    for h in mut k.heads {
+        if h.sleeping || !moving_backdrop(r,h.id) { continue }
+        h.dirty = true
+        // A pending flip wakes the poller itself. Do not spin on an elapsed
+        // deadline while waiting for the corresponding DRM event.
+        if !h.clock.pending { r.spectacle_due = .Some(std.num.min(r.spectacle_due ?? std.u64.MAX,h.clock.next_ns)) }
+    }
     r.dirty = r.dirty || animating(r)
 }
 
@@ -1294,6 +1302,7 @@ priv fn kms_unwatch(k: KmsRuntime, mut poller: std.sys.Poller) needs { std.sys.P
 priv fn kms_wait(k: KmsRuntime, r: BleedRuntime) -> u64 {
     if k.paused { return 100_000_000 }
     let deadline = std.num.min(cursor_deadline(r), edge_deadline(r))
+    deadline = std.num.min(deadline,r.spectacle_due ?? std.u64.MAX)
     deadline = std.num.min(deadline, r.hud_state.deadline_ns(r.now) ?? std.u64.MAX)
     let next_ms = if k.repeat.key.is_some() { std.num.min(k.next_probe_ms, k.repeat.next_ms) } else { k.next_probe_ms }
     deadline = std.num.min(deadline, next_ms.checked_mul(1_000_000) ?? std.u64.MAX)

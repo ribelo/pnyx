@@ -130,6 +130,9 @@ pub linear struct BleedRuntime {
     priv spectacle_reset: bool = false
     /// When an output without a host to pace it steps the animation next.
     priv spectacle_due: Option<u64> = .None
+    priv wall_epoch: Option<u64> = .None
+    priv wall_last: WallpaperConfig = WallpaperConfig {}
+    priv wall_fade: Option<(WallpaperConfig,u64)> = .None
     /// The permission request that the last pulse was for.
     priv asks_seen: u64 = 1
     priv stage: StageTarget = .Empty
@@ -1205,6 +1208,7 @@ priv fn runtime_action(mut r: BleedRuntime, action: BleedAction, dry_run: bool, 
     if result.overview != r.overview { set_overview(mut r, result.overview) }
     if wallpaper != r.config.wallpaper {
         r.config.wallpaper = move wallpaper
+        tick_wallpaper(mut r)
         r.dirty = true
     }
     if trail != r.config.cursor.trail {
@@ -2534,6 +2538,7 @@ priv fn pump_events(mut r: BleedRuntime, mut k: KmsRuntime, mut poller: std.sys.
         reload_pads(mut r)
         refresh_motion(mut r)
         reflow(mut r)?
+        tick_wallpaper(mut r)
         tick_spectacle(mut r)
     }
     for event in r.c.take_desktop_events() { desktop_event(mut r, event, mut poller, raw) }
@@ -2605,15 +2610,21 @@ priv fn virtual_scene(r: BleedRuntime, output_id: OutputId, redaction: Option<Bl
         zoom_factor: r.zoom.sample(r.now), overview_active: r.overview, fullscreen_policy: r.config.fullscreen_float_policy, redaction,
         bg_rgba8: r.config.layout.background_color ?? DESK_RGBA, backdrop_rgba8: r.config.overview.backdrop_color | 255, card_shadow: r.config.overview.workspace_shadow,
     })?
+    if !r.keys.locked && r.wall_fade is .Some((old,start)) && wallpaper_matches(r,r.config.wallpaper,output_id) {
+        let progress = std.num.min(r.now.saturating_sub(start),WALL_FADE_NS).to_f32()/WALL_FADE_NS.to_f32()
+        scene.draws.wall_mix = progress*progress*(3.0-2.0*progress)
+        if old.mode != .None && wallpaper_matches(r,old,output_id) {
+            scene.draws.wall_from = .Some((old.clone(),wall_time(old,r.wall_epoch ?? r.now,r.now)))
+        }
+    }
     if wallpaper_on(r,output_id) {
         let w: view WallpaperConfig = r.config.wallpaper
-        let t = if w.mode == .Shader { (r.now.to_f64() / 1e9 * w.speed.to_f64() + w.phase.to_f64()).to_f32() } else { 0.0f32 }
-        scene.draws.wallpaper = .Some((r.config.wallpaper.clone(),t))
-        // Explicit backdrop planes yield to the native wallpaper. Keep all other
-        // layer-shell content, including widgets on the lower planes, above it.
+        scene.draws.wallpaper = .Some((r.config.wallpaper.clone(),wall_time(w,r.wall_epoch ?? r.now,r.now)))
+        // Background is the layer-shell wallpaper plane. Bottom widgets stay
+        // above the native wallpaper unless explicitly assigned to the backdrop.
         for layer in r.c.layer_surfaces(HUMAN) {
             if layer.output.to_u64() != output_id.raw || !(layer.state.level is .Background | .Bottom) { continue }
-            if !layer_policy(r.config.layer_rules,layer.name).place_within_backdrop { continue }
+            if layer.state.level == .Bottom && !layer_policy(r.config.layer_rules,layer.name).place_within_backdrop { continue }
             let skipped = [z for (z,surface,_) in scene.shells if surface == layer.state.surface]
             scene.draws.quads.retain { q => !skipped.contains(q.z) }
             scene.shells.retain { q => !skipped.contains(q.0) }
@@ -2624,13 +2635,46 @@ priv fn virtual_scene(r: BleedRuntime, output_id: OutputId, redaction: Option<Bl
     move scene
 }
 
-priv fn wallpaper_on(r: BleedRuntime, id: OutputId) -> bool {
+priv const WALL_FADE_NS: u64 = 300_000_000
+
+// Subtract epoch in integer nanoseconds. Even a session running for weeks
+// retains sub-frame resolution when narrowing the bounded seconds to f32.
+priv fn wall_time(w: WallpaperConfig, start: u64, now: u64) -> f32 {
+    if w.mode != .Shader { return 0.0 }
+    let t = now.saturating_sub(start).to_f64()/1e9*w.speed.to_f64()+w.phase.to_f64()
+    (t-(t/3600.0).to_i64().to_f64()*3600.0).to_f32()
+}
+
+// Observe both control patches and config reloads. Parameter streams never
+// restart an ongoing fade or the procedural clock.
+priv fn tick_wallpaper(mut r: BleedRuntime) {
+    if r.wall_epoch.is_none() { r.wall_epoch = .Some(r.now) }
+    if r.wall_fade is .Some((_,start)) && r.now.saturating_sub(start) >= WALL_FADE_NS {
+        r.wall_fade = .None
+        r.dirty = true
+    }
     let w: view WallpaperConfig = r.config.wallpaper
-    !r.keys.locked && w.mode != .None && (w.output.is_empty() || r.layout.outputs.any({ o => o.id == id && o.name == w.output }))
+    let old: view WallpaperConfig = r.wall_last
+    if old == w { return }
+    if old.mode != w.mode || (w.mode == .Image && old.path != w.path) ||
+        (w.mode == .Shader && (old.shader != w.shader || old.shader_path != w.shader_path)) {
+        r.wall_fade = .Some((r.wall_last.clone(),r.now))
+    }
+    r.wall_last = r.config.wallpaper.clone()
+}
+
+priv fn wallpaper_matches(r: BleedRuntime, w: WallpaperConfig, id: OutputId) -> bool {
+    w.output.is_empty() || r.layout.outputs.any({ o => o.id == id && o.name == w.output })
+}
+
+priv fn wallpaper_on(r: BleedRuntime, id: OutputId) -> bool {
+    !r.keys.locked && r.config.wallpaper.mode != .None && wallpaper_matches(r,r.config.wallpaper,id)
 }
 
 priv fn moving_backdrop(r: BleedRuntime, id: OutputId) -> bool {
-    spectacle_on(r.spectacle,id) || (r.config.wallpaper.mode == .Shader && r.config.wallpaper.speed != 0.0 && wallpaper_on(r,id))
+    if spectacle_on(r.spectacle,id) { return true }
+    let w: view WallpaperConfig = r.config.wallpaper
+    !r.keys.locked && wallpaper_matches(r,w,id) && (r.wall_fade.is_some() || (w.mode == .Shader && w.speed != 0.0))
 }
 
 priv fn pointer_output(layout: LayoutState, pos: PointerPos) -> Option<OutputId> {
@@ -2770,6 +2814,7 @@ priv fn desktop_render(mut r: BleedRuntime, mut poller: std.sys.Poller, raw: u64
     needs { Renderer, BleedVk, bwl.SocketIo, std.sys.Poll } fails { LayoutError, RendererError } {
     let frames: Vec<(OutputId, bwl.PixelCanvas)> = []
     let outputs = [o.id for o in r.layout.outputs if o.connected]
+    tick_wallpaper(mut r)
     tick_spectacle(mut r)
     retire_closing(mut r, false)
     if r.spectacle_due is .Some(due) && r.now >= due { step_spectacle(mut r,outputs) }
@@ -3404,6 +3449,7 @@ priv fn start_runtime(cfg: RuntimeConfig, handle: RendererHandle, mut poller: st
     let r = BleedRuntime { guard: Vec.new_linear<std.sys.IoChild>(),gpu_raw: handle.raw(), c, watchers, agents, agent_base: cfg.outputs.to_u64() + 1, satellites, children: Vec.new_linear<std.sys.IoChild>(), worlds, config, renderer, layout, device_name,
         hud_state, text_shaper: TextShaperClient.new(), screenshot_worker: Vec.new_linear<ScreenshotWorker>(), screenshot_dir: cfg.screenshot_dir.clone(),
         zoom: CameraZoomTrack.at_rest(spring, 1.0), home: std.sys.Env.var("HOME") ?? "" }
+    r.wall_last = r.config.wallpaper.clone()
     r.keys.nested = cfg.nested
     // A title comes in some 35 ms, fonts included. The desktop stands still for a helper that hangs, but no longer than this.
     r.text_shaper.timeout_ns = 300_000_000

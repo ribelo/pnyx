@@ -1425,8 +1425,7 @@ priv fn wallpaper_readback() needs { BleedVk,std.sys.Host } fails { RendererErro
     scene.wallpaper = .Some((cfg.clone(),0.0))
     let pic = graph_present(handle,input,scene)?
     assert pic[0] > 250 && pic[2558] > 250 && pic != ramp
-    // Removing the source proves the next two fits reuse the GPU texture.
-    std.sys.Fs.write(path,[])?
+    let single = vk_counts(handle).live_images
     cfg.fit = .Contain
     scene.wallpaper = .Some((cfg.clone(),0.0))
     let contain = graph_present(handle,input,scene)?
@@ -1435,6 +1434,43 @@ priv fn wallpaper_readback() needs { BleedVk,std.sys.Host } fails { RendererErro
     scene.wallpaper = .Some((cfg.clone(),0.0))
     let center = graph_present(handle,input,scene)?
     assert center[256001] == 255 && center != contain
+    let at = (180u64*640+320)*4
+    assert center[at+2] > 245 && center[at-4] > 245 && center[at+5] == 255
+    let old = cfg.clone()
+    let jpg = std.path.join(dir.path(),"sample.jpg")
+    let jpeg = image.jpeg_encode(image.Image { w: 1,h: 1,pixels: [240,20,40,255] },95)?
+    std.sys.Fs.write(jpg,jpeg)?
+    cfg.path = jpg.clone()
+    cfg.fit = .Fill
+    scene.wallpaper = .Some((cfg.clone(),0.0))
+    scene.wall_from = .Some((old,0.0))
+    scene.wall_mix = 0.5
+    let halfway = graph_present(handle,input,scene)?
+    assert halfway[0] > 110 && halfway[0] < 130 && halfway[1] > 130 && halfway[1] < 145
+    assert vk_counts(handle).live_images == single+1
+    scene.wall_from = .None
+    scene.wall_mix = 1.0
+    let photo = graph_present(handle,input,scene)?
+    assert photo[at] > 230 && photo[at+1] < 30 && photo[at+2] < 50 && vk_counts(handle).live_images == single
+    std.sys.Fs.write(jpg,[1,2,3])?
+    let broken = graph_present(handle,input,scene)?
+    assert broken[1] == 255 && graph_present(handle,input,scene)? == broken && vk_counts(handle).live_images+1 == single
+    std.sys.Fs.write(jpg,jpeg)?
+    assert graph_present(handle,input,scene)? == photo
+    scene.wallpaper = .None
+    assert graph_present(handle,input,scene)? == plain && vk_counts(handle).live_images+1 == single
+    let shader = std.path.join(dir.path(),"wall.wgsl")
+    cfg = WallpaperConfig { mode: .Shader,shader_path: shader.clone(),palette: [0,0,0,0x100020ff],u4: 0.25,u5: 0.25,u6: 0.125,u7: 0.125 }
+    scene.wallpaper = .Some((cfg.clone(),0.25))
+    let fallback = graph_present(handle,input,scene)?
+    std.sys.write_text(shader,"invalid WGSL")?
+    for _ in 0..2u64 { assert graph_present(handle,input,scene)? == fallback }
+    std.sys.write_text(shader,WALL_EXAMPLE)?
+    let custom = graph_present(handle,input,scene)?
+    // 0.5 maps to 127.5 in UNORM8. Either adjacent byte is valid.
+    assert custom[0] == 80 && (custom[1] == 127 || custom[1] == 128) && custom[2] == 96
+    std.sys.write_text(shader,"invalid WGSL again")?
+    assert graph_present(handle,input,scene)? == fallback
     cfg = WallpaperConfig { mode: .Shader }
     let frames: Vec<Vec<u8>> = []
     for preset in [WallpaperShader.Plasma,.CrimsonFlow,.Voronoi,.Grid] {

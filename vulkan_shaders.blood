@@ -11,6 +11,7 @@ struct Push {
     stroke: vec4<f32>,
     joins: vec4<f32>,
     white: f32,
+    shadow: f32,
 }
 var<immediate> p: Push;
 struct Vertex {
@@ -20,7 +21,7 @@ struct Vertex {
 @vertex fn vertex(@builtin(vertex_index) index: u32) -> Vertex {
     let corner = vec2<f32>(f32(index & 1u), f32(index >> 1u));
     return Vertex(vec4<f32>(p.bounds.xy + corner * p.bounds.zw, 0.0, 1.0),
-                  p.uv.xy + corner * p.uv.zw);
+                  select(p.uv.xy + corner * p.uv.zw, corner, p.mode == 8u));
 }
 @group(0) @binding(0) var image: texture_2d<f32>;
 @group(0) @binding(1) var filtering: sampler;
@@ -69,8 +70,12 @@ fn ribbon(pos: vec2<f32>) -> vec4<f32> {
     if p.white > 0.0 { color = cursor_hdr(color,p.white); }
     return vec4<f32>(color,p.tint.a*alpha);
 }
-// Mode 8 reuses the full ribbon push block: segment = second color,
-// stroke = aspect/time/angle/preset, joins = zoom/warp/pan X/pan Y.
+// Modes 8/9 reuse the ribbon block. Mode 8 has fixed UVs so p.uv can
+// hold u4..7. The four packed palette entries occupy one vec4.
+fn wall_rgba(value: f32) -> vec4<f32> {
+    let c = bitcast<u32>(value);
+    return vec4<f32>(f32(c >> 24u), f32((c >> 16u) & 255u), f32((c >> 8u) & 255u), f32(c & 255u))/255.0;
+}
 fn wall_hash(q: vec2<f32>) -> vec2<f32> {
     let v = fract(vec3<f32>(q.x, q.y, q.x) * vec3<f32>(0.1031,0.1030,0.0973));
     let h = v + vec3<f32>(dot(v, v.yzx + vec3<f32>(33.33)));
@@ -84,8 +89,8 @@ fn wall_noise(pt: vec2<f32>) -> f32 {
     return mix(a,b,f.y);
 }
 fn wall_art(uv: vec2<f32>) -> vec3<f32> {
-    let a = p.tint.rgb;
-    let b = p.segment.rgb;
+    let a = wall_rgba(p.segment.x).rgb;
+    let b = wall_rgba(p.segment.y).rgb;
     let aspect = vec2<f32>(p.stroke.x,1.0);
     let t = p.stroke.y;
     let style = p.stroke.w;
@@ -95,7 +100,7 @@ fn wall_art(uv: vec2<f32>) -> vec3<f32> {
     }
     let q = (uv - vec2<f32>(0.5)) * aspect * exp2(clamp(p.joins.x,-4.0,4.0)) + p.joins.zw;
     let warp = 1.0 + p.joins.y;
-    let glow = mix(b,vec3<f32>(1.0,0.85,0.7),0.66);
+    let glow = mix(b,wall_rgba(p.segment.z).rgb,0.66);
     if style < 1.5 {
         // Interference of a moving wavefront with nested folds.
         let c = 0.32*vec2<f32>(sin(0.63*t),cos(0.46*t));
@@ -149,7 +154,12 @@ fn wall_art(uv: vec2<f32>) -> vec3<f32> {
     return sky+b*(0.32*shine+0.62*exp(-14.0*d))+glow*exp(-58.0*d)*smoothstep(0.0,0.16,y);
 }
 fn wall_color(uv: vec2<f32>) -> vec4<f32> {
-    var rgb = wall_art(uv);
+    var rgb = p.tint.rgb;
+    if p.mode == 8u {
+        let base = wall_art(uv);
+        let shade = wall_rgba(p.segment.w).rgb;
+        rgb = mix(base,shade,p.shadow) + p.uv.rgb + vec3<f32>(p.uv.w);
+    }
     if p.mode == 9u {
         let coord = (uv-vec2<f32>(0.5))*p.stroke.xy+vec2<f32>(0.5);
         let src = textureSampleLevel(image,filtering,coord,0.0);
@@ -161,7 +171,7 @@ fn wall_color(uv: vec2<f32>) -> vec4<f32> {
         let v = vec3<f32>(cursor_light(rgb.r),cursor_light(rgb.g),cursor_light(rgb.b));
         rgb = vec3<f32>(dot(v,vec3<f32>(0.627404,0.329283,0.043313)),dot(v,vec3<f32>(0.069097,0.919540,0.011363)),dot(v,vec3<f32>(0.016391,0.088013,0.895596)));
     }
-    return vec4<f32>(rgb,1.0);
+    return vec4<f32>(rgb,p.tint.a);
 }
 @fragment fn fragment(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
     if p.mode == 0u { return p.tint; }
@@ -183,12 +193,36 @@ fn wall_color(uv: vec2<f32>) -> vec4<f32> {
 }
 """
 
-priv fn vk_shader_words(source: str = VK_QUAD_WGSL) -> Vec<u32> fails { RendererError } {
+// Keep the vertex, push constants, descriptors, HDR conversion and fade in
+// compositor code. The file supplies only the color function, not a pipeline.
+priv fn vk_wall_words(src: str) -> Vec<u32> fails { RendererError } {
+    if src.is_empty() || src.len() > 65536 || !shader_loops(src) || src.contains("@") { fail .InvalidDescriptor }
+    let start = VK_QUAD_WGSL.find("fn wall_hash") ?? fail .InvalidDescriptor
+    let end = VK_QUAD_WGSL.find("fn wall_color") ?? fail .InvalidDescriptor
+    let source = VK_QUAD_WGSL[0..start].clone()
+    source.push(src)
+    source.push("""
+
+fn wall_art(uv: vec2<f32>) -> vec3<f32> {
+    let colors = array<vec4<f32>,4>(wall_rgba(p.segment.x),wall_rgba(p.segment.y),wall_rgba(p.segment.z),wall_rgba(p.segment.w));
+    return wallpaper(uv,p.stroke.y,p.stroke.x,p.joins,p.uv,colors);
+}
+""")
+    source.push(VK_QUAD_WGSL[end..].clone().replace("mix(base,shade,p.shadow) + p.uv.rgb + vec3<f32>(p.uv.w)","base"))
+    vk_shader_words(source,true)?
+}
+
+priv fn vk_shader_words(source: str = VK_QUAD_WGSL, custom: bool = false) -> Vec<u32> fails { RendererError } {
     let caps = bnaga.spv.SUPPORTED_CAPABILITIES
     let ast = bnaga.wgsl.parse(source, bnaga.wgsl.Options { capabilities: caps }) ?? fail .SubmitFailed
     let module = bnaga.lower(ast) ?? fail .SubmitFailed
     let info = bnaga.validate(module, bnaga.ValidationOptions { capabilities: caps }) ?? fail .SubmitFailed
+    if custom && (module.entry_points.len() != 2 || module.globals.len() != 3 || !module.overrides.is_empty()) { fail .InvalidDescriptor }
     let flags = bnaga.spv.DEFAULT_FLAGS & ~bnaga.spv.ADJUST_COORDINATE_SPACE
+    if custom {
+        let bounds = bnaga.back.BoundsChecks { index: .Restrict, buffer: .ReadZeroSkipWrite, image_load: .ReadZeroSkipWrite, binding_array: .Restrict }
+        return bnaga.spv.write(module, info, bnaga.spv.Options { minor: 3, flags, bounds }, .None) ?? fail .InvalidDescriptor
+    }
     bnaga.spv.write(module, info, bnaga.spv.Options { minor: 3, flags }, .None) ?? fail .SubmitFailed
 }
 

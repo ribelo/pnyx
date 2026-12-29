@@ -5708,7 +5708,8 @@ test "Human wallpaper, cursor trail and click ring reach Presented, shot and opt
             let baseline = rig.present_at(rig.r.now)?
             let dry: BleedAction = .SetWallpaper { mode: .Some(.Shader) }
             assert rig.act(dry,true)?.changed && rig.r.config.wallpaper.mode == .None
-            for operation in ["configure","patch"] {
+            let patched: Vec<u8> = []
+            for operation in ["configure","patch","uniform"] {
                 let done = std.sync.Atomic.new(false)
                 let success = scope {
                     let worker = fork {
@@ -5718,8 +5719,10 @@ test "Human wallpaper, cursor trail and click ring reach Presented, shot and opt
                             if operation == "configure" {
                                 let args = r#"{"mode":"shader","shader":"voronoi","speed":1.0}"#
                                 !handle_bleed_mcp_call("bleed_wallpaper_set",args,mut state).is_error()
+                            } else if operation == "uniform" {
+                                !handle_bleed_mcp_call("bleed_wallpaper_set",r#"{"u4":0.3,"u5":0.2,"phase":2.25}"#,mut state).is_error()
                             } else {
-                                let result = eval_script(mut state,"bleed.action({SetWallpaper:{u0:0.6,speed:0,phase:1.75}}); return bleed.status().wallpaper.shader;",100_000,std.sync.Atomic.new(false))
+                                let result = eval_script(mut state,"bleed.wallpaper({u0:0.6,speed:0,phase:1.75,u6:0.1,u7:0.1}); return bleed.wallpaper().shader;",100_000,std.sync.Atomic.new(false))
                                 let current = handle_bleed_mcp_call("bleed_wallpaper_status","{}",mut state)
                                 result.error.is_none() && result.value_json.contains("voronoi") && current.structured is .Some(data) && data.as_str().contains("1.75")
                             }
@@ -5729,22 +5732,40 @@ test "Human wallpaper, cursor trail and click ring reach Presented, shot and opt
                     worker.join_ok()
                 }
                 assert success
-                let a = rig.present_at(rig.r.now)?
+                let a = rig.present_at(rig.r.now + WALL_FADE_NS)?
                 assert a != baseline
                 if operation == "configure" {
                     assert moving_backdrop(rig.r,DESKTOP) && rig.r.spectacle_due.is_some()
-                    assert a != rig.present_at(rig.r.now + 500000000)?
+                    let epoch: u64 = 1_798_000_000_000_000_000
+                    rig.r.wall_epoch = .Some(epoch)
+                    let t = epoch + 4*86400*1_000_000_000 + 1_250_000_000
+                    let next = t + 16_666_667
+                    let first = rig.present_at(t)?
+                    let second = rig.present_at(next)?
+                    let dt = wall_time(rig.r.config.wallpaper,epoch,next)-wall_time(rig.r.config.wallpaper,epoch,t)
+                    assert dt > 0.016 && dt < 0.017
+                    assert impact_energy(first,second) > 10000 && impact_energy(first,second) < impact_energy(first,rig.present_at(t+500_000_000)?)
+                    // Freeze the previous preset at the exact sample time for the script comparison.
+                    let _ = rig.act(.SetWallpaper { speed: .Some(0.0) },false)?
+                    patched = rig.present_at(rig.r.now)?
                 } else {
                     assert !moving_backdrop(rig.r,DESKTOP) && rig.r.spectacle_due.is_none()
                     assert a == rig.present_at(rig.r.now + 500000000)?
-                    let _ = rig.act(.SetWallpaper { u0: .Some(-0.2) },false)?
-                    assert rig.present_at(rig.r.now)? != a
+                    assert impact_energy(patched,a) > 100000
+                    patched = a.clone()
+                    let shot = runtime_shot(mut rig.r,.Output { output_id: 1 },"rgba8")?
+                    let pixels = std.enc.base64_decode_vec(shot.bytes_base64 ?? "",.Standard)?
+                    let cast = screencast(mut rig.r)?
+                    for x in [125i32,355,600,1150] {
+                        assert rgb_at(a,x,350) == rgb_at(pixels,x,350) && rgb_at(cast,x,350) == rgb_at(a,x,350)
+                    }
+                    assert impact_energy(cast,baseline) > 100000
                 }
             }
             let _ = rig.act(.SetWallpaper { output: .Some("unplugged") },false)?
             assert rig.present_at(rig.r.now)? == baseline
             let _ = rig.act(.SetWallpaper { mode: .Some(.None),output: .Some("") },false)?
-            assert rig.present_at(rig.r.now)? == baseline
+            assert rig.present_at(rig.r.now+WALL_FADE_NS)? == baseline
             let enable: BleedAction = .SetCursorTrail { enabled: true, fade_ms: .Some(400) }
             assert rig.act(enable,true)?.changed && !rig.r.config.cursor.trail.enabled
             assert rig.act(enable,false)?.changed && rig.r.config.cursor.trail.enabled
@@ -5805,6 +5826,29 @@ test "Human wallpaper, cursor trail and click ring reach Presented, shot and opt
             }
             assert rig.act(.SetCursorTrail { enabled: false },false)?.changed
             assert rig.r.trail.count == 0 && rig.r.clicks.count == 0 && !animating(rig.r)
+            // Live, unruled layer-shell Background, as used by swaybg.
+            let paper = wire_peer(dir, """
+                shell_globals()
+                send(4,0,40)
+                send(38,0,41,40,35,0,text('swaybg'))
+                send(41,1,15)
+                send(41,2,0xffffffff)
+                send(40,6)
+                send(41,6,expect(41,0)[:4])
+                shm(22,23,0xff60a040,1280,800)
+                attach(40,23,0,0,1280,800)
+                stage('paper',60)
+                """)?
+            defer std.sys.IoChild.abort(move paper)
+            rig.show_until("$dir/paper")?
+            let background = rgb_at(rig.present_at(rig.r.now)?,1200,400)
+            assert background == (0x60u8,0xa0u8,0x40u8)
+            let _ = rig.act(.SetWallpaper { mode: .Some(.Solid),color_a: .Some(0xff0000ff) },false)?
+            let middle = rig.present_at(rig.r.now+WALL_FADE_NS/2)?
+            let native = rig.present_at(rig.r.now+WALL_FADE_NS/2)?
+            assert middle != native && rgb_at(native,1200,400) == (255u8,0u8,0u8)
+            let _ = rig.act(.SetWallpaper { mode: .Some(.None) },false)?
+            assert rgb_at(rig.present_at(rig.r.now+WALL_FADE_NS)?,1200,400) == background
         }
     } }
 }
