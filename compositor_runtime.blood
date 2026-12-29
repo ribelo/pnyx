@@ -212,6 +212,7 @@ pub linear struct BleedRuntime {
     /// Scrolled by a bound wheel and short of a notch.
     priv wheel: PointerPos = PointerPos {}
     /// Buttons whose press went on to a client or a prompt. So does their release.
+    priv hot_corner: Option<(OutputId, bool, bool)> = .None
     priv buttons: Vec<u32> = []
     priv pending_pads: Vec<(ScratchpadConfig, str, u64)> = []
     priv opening: Map<WinId, SpringTrack> = Map.new()
@@ -1636,10 +1637,53 @@ priv fn pointer_wheel(mut r: BleedRuntime, delta: f64, vertical: bool) -> bool
 
 /// An event of the Human's own pointer, with the binds and grabs that a request
 /// over the control socket does not go through.
+priv fn corner_at(r: BleedRuntime) -> Option<(OutputId, bool, bool)> {
+    let right: i32 = 0
+    for o in r.layout.outputs {
+        if !o.connected { continue }
+        let b = next_space(o, mut right).bounds
+        if !contains_point(b, r.pointer) { continue }
+        let x = r.pointer.x - b.x.to_f64()
+        let y = r.pointer.y - b.y.to_f64()
+        let east = x >= b.w.to_f64() - 1.0
+        let south = y >= b.h.to_f64() - 1.0
+        if (!east && x >= 1.0) || (!south && y >= 1.0) { return .None }
+        let cfg = settings_of(r, o.name).hot_corners ?? r.config.edge_gestures.hot_corners
+        let active = if south { if east { cfg.bottom_right } else { cfg.bottom_left } }
+            else { if east { cfg.top_right } else { cfg.top_left } }
+        if cfg.enabled && active { return .Some((o.id, east, south)) }
+        return .None
+    }
+    .None
+}
+
+priv fn corner_blocked(r: BleedRuntime, output: OutputId) -> bool {
+    if r.keys.locked || r.drag.is_some() || !r.buttons.is_empty() { return true }
+    let .Ok(i) = try output_index(r.layout, output) else { return true }
+    let o: view OutputState = r.layout.outputs[i]
+    if !r.overview && scene_fullscreen(o.workspaces[o.active_workspace], r.config.fullscreen_float_policy).is_some() { return true }
+    let .Some(target) = shell_target(r, true) else { return false }
+    r.c.layer_surfaces(HUMAN).any { l => l.state.surface == target.surface && l.state.level == .Overlay }
+}
+
 priv fn human_pointer(mut r: BleedRuntime, event: bwl.ClientEvent)
     needs { bwl.SocketIo, bwl.ScmSys, std.sys.Env, std.sys.Process, BleedHw } fails { bwl.CompositorError } {
     wake_cursor(mut r)
     if !(event is .PointerButton { pressed: false, .. }) { r.monitors_wake = true }
+    if event is .PointerMotion { .. } || event is .PointerEnter { .. } {
+        let corner = corner_at(r)
+        let entered = r.hot_corner != corner
+        r.hot_corner = corner
+        if corner is .Some((output, _, _)) && !corner_blocked(r, output) {
+            r.pointer_last = r.pointer
+            if entered {
+                r.pointer_client = .None
+                r.c.leave_pointer(HUMAN)?
+                if (try runtime_action(mut r, .ToggleOverview, false, false)).is_err() { BleedHw.kms_log("hot corner: overview action failed") }
+            }
+            return
+        }
+    }
     if hud_pointer(mut r, event) { return }
     match event {
         .PointerButton { button, pressed, .. } => if !pointer_button(mut r, button, pressed) { return },
@@ -2258,6 +2302,7 @@ priv fn desktop_host_event(mut r: BleedRuntime, output_id: OutputId, event: bwl.
         .PointerButton { .. } | .PointerScroll { .. } => human_pointer(mut r, event) ?? (),
         .PointerLeave => if r.pointer_host == .Some(output_id) {
             r.pointer_host = .None
+            r.hot_corner = .None
             r.pointer_client = .None
             r.c.leave_pointer(HUMAN) ?? ()
         }
@@ -2272,11 +2317,12 @@ priv fn BleedRuntime.desktop_event(mut r: BleedRuntime, event: bwl.DesktopEvent,
         .CursorChanged { client, .. } => { if r.pointer_client == .Some(client) { r.dirty = true } }
         .SyncAcquireWanted { surface, commit_seq, timeline, fd, point } => {
             let efd = BleedVk.syncobj_arm_eventfd(raw, fd, point)
-            if efd < 0 { r.c.reject_timeline(mut poller, timeline); return }
+            if efd == -2 { r.c.reject_timeline(mut poller, timeline) }
+            if efd < 0 { return }
             let watched: Option<()> = try r.c.watch_sync_eventfd(mut poller, surface, commit_seq, efd)
             if watched.is_some() { BleedVk.transfer_fd(efd) } else {
+                // The commit may already have disappeared in this same dispatch.
                 BleedVk.close_fd(efd)
-                r.c.reject_timeline(mut poller, timeline)
             }
         }
         .ScreencopyCopyRequested { request } => cast_queue(mut r.casts, request, r.now),
@@ -2595,7 +2641,7 @@ priv fn desktop_render(mut r: BleedRuntime, mut poller: std.sys.Poller, raw: u64
         let sub = submit_frame(mut r.renderer, barrier)?
         defer BleedVk.close_fd(sub.sync_fd)
         for (_, timeline, fd, point) in r.releases {
-            if BleedVk.syncobj_signal_from_syncfd(raw, fd, point, sub.sync_fd) != 0 { r.c.reject_timeline(mut poller, timeline) }
+            if BleedVk.syncobj_signal_from_syncfd(raw, fd, point, sub.sync_fd) == -2 { r.c.reject_timeline(mut poller, timeline) }
         }
         r.releases.clear()
     }

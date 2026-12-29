@@ -1138,7 +1138,7 @@ priv fn kms_releases(mut pending: Vec<KmsRelease>, heads: Vec<KmsHead>, mut r: B
             pending.push_linear(move rel)
             continue
         }
-        if BleedVk.syncobj_signal_from_syncfd(raw, rel.fd.borrow().raw_fd(), rel.point, fence) != 0 {
+        if BleedVk.syncobj_signal_from_syncfd(raw, rel.fd.borrow().raw_fd(), rel.point, fence) == -2 {
             r.c.reject_timeline(mut poller, rel.timeline)
         }
         kms_close_release(move rel)
@@ -1411,7 +1411,7 @@ priv layer SeatDriver(node: DrmNode): DisplayDriver needs { Display, Session, In
     fn present(mut k: KmsRuntime, mut r: BleedRuntime, raw: u64, mut poller: std.sys.Poller, mut releases: Vec<KmsRelease>, mut hosts: Vec<NestedHost>) fails { RendererError, LayoutError, DisplayError, bwl.ClientError } {
         retire_closing(mut r, false)
         for (surface, timeline, fd, point) in r.releases {
-            let dup = bwl.scm_dup_cloexec(fd) catch { std.os.Errno { .. } => { r.c.reject_timeline(mut poller, timeline); continue } }
+            let dup = bwl.scm_dup_cloexec(fd) catch { std.os.Errno { .. } => { BleedHw.kms_log("cannot duplicate release timeline"); continue } }
             // A new buffer on the same fullscreen surface must not keep
             // every older release point alive until the window closes.
             let after: Option<(OutputId, u64)> = .None
@@ -1435,6 +1435,12 @@ priv layer SeatDriver(node: DrmNode): DisplayDriver needs { Display, Session, In
             // It passed the test and failed all the same.
             DisplayError.ModesetFailed | DisplayError.InvalidArgument | DisplayError.PermissionDenied | RendererError.UnsupportedModifier |
                 RendererError.InvalidDescriptor | RendererError.OutOfMemory if k.undo.is_some() => kms_settle(mut k, mut r, node.identity, false),
+            // The kernel can revoke master before libseat delivers Disable.
+            DisplayError.PermissionDenied => {
+                k.paused = true
+                for h in mut k.heads { h.dirty = true; h.modeset = true; h.clock.pending = false }
+                return
+            }
             DisplayError.DeviceLost | DisplayError.ModesetFailed => { release_resize(mut r); k.next_probe_ms = 0 },
             e => fail e,
         }

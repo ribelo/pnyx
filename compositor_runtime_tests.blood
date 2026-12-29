@@ -874,6 +874,24 @@ test "Live DRM SyncAcquireWanted gates a DMA-BUF commit and SyncReleaseDue signa
                 send(32,0)
                 attach(10,21)
                 stage('replace')
+                # Queue a wait and destroy its surface in the very same write.
+                send(4,0,40)
+                send(31,1,41,40)
+                send(41,1,33,0,7)
+                send(41,2,33,0,8)
+                send(40,1,35,0,0)
+                sock.sendall(words(40,(8<<16)|6,40,8<<16))
+                stage('survived')
+                send(31,1,42,10)
+                send(31,2,43,fd=os.memfd_create('bad-timeline'))
+                send(42,1,43,0,9)
+                send(42,2,43,0,10)
+                attach(10,35)
+                try:
+                    expect(1,0)
+                except RuntimeError as err:
+                    assert struct.unpack_from('<II',err.args[0])==(31,1),err
+                    (root/'rejected').touch()
                 """)?
             defer std.sys.IoChild.abort(move child)
             wire_stage(mut r, mut poller, raw, "$dir/connected")?
@@ -913,6 +931,11 @@ test "Live DRM SyncAcquireWanted gates a DMA-BUF commit and SyncReleaseDue signa
             assert BleedVk.poll(release, 3000)
             BleedVk.close_fd(release)
             assert Renderer.counters(r.renderer).live_syncobjs == 0
+            std.sys.write_text("$dir/replace.ok", "")?
+            wire_stage(mut r, mut poller, raw, "$dir/survived")?
+            assert Renderer.counters(r.renderer).live_syncobjs == 0
+            std.sys.write_text("$dir/survived.ok", "")?
+            wire_stage(mut r, mut poller, raw, "$dir/rejected")?
             std.sys.Stdio.eprintln("DRM $dev: acquire 5 held, release 6 observed after Vulkan submission")
         }
     } }
@@ -1109,6 +1132,42 @@ test "Live nested BLEED-2 to BLEED-1 and back keeps pointer focus across delayed
             std.sys.write_text("$dir/config", "")?
             let r = start_runtime(cfg, handle, mut poller, dir)?
             defer close_runtime(move r, mut poller)
+            // Enter each output's own logical corner, including a negative origin.
+            let saved = r.layout.clone()
+            r.layout.outputs[0].logical_x = .Some(-1920)
+            r.layout.outputs[1].logical_x = .Some(0)
+            let east = r.layout.outputs[1].id
+            let corner = bwl.ClientEvent.PointerMotion { time_ms: 0, sx: bwl.Fixed.from_f64(0.5), sy: bwl.Fixed.from_int(0) }
+            let away = bwl.ClientEvent.PointerMotion { time_ms: 1, sx: bwl.Fixed.from_int(1), sy: bwl.Fixed.from_int(0) }
+            desktop_host_event(mut r, DESKTOP, corner)
+            assert r.pointer.x == -1919.5 && r.overview
+            desktop_host_event(mut r, DESKTOP, corner)
+            assert r.overview
+            desktop_host_event(mut r, DESKTOP, away)
+            desktop_host_event(mut r, DESKTOP, corner)
+            assert !r.overview
+            desktop_host_event(mut r, east, corner)
+            assert r.pointer.x == 0.5 && r.overview
+            desktop_host_event(mut r, east, away)
+            r.keys.set_locked(true)
+            desktop_host_event(mut r, east, corner)
+            r.keys.set_locked(false)
+            desktop_host_event(mut r, east, corner)
+            assert r.overview
+            desktop_host_event(mut r, east, away)
+            r.buttons.push(272)
+            desktop_host_event(mut r, east, corner)
+            r.buttons.clear()
+            assert r.overview
+            desktop_host_event(mut r, east, away)
+            r.drag = .Some(Drag { id: WinId { raw: 99 }, output: east, initial: output_bounds(r.layout.outputs[1]), pos: r.pointer, edges: 0 })
+            desktop_host_event(mut r, east, corner)
+            r.drag = .None
+            assert r.overview
+            desktop_host_event(mut r, east, away)
+            desktop_host_event(mut r, east, corner)
+            assert !r.overview
+            r.layout = move saved
             let peer = wire_peer(dir, """
                 shell_globals()
                 window()

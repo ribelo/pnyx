@@ -30,6 +30,11 @@ priv fn kms_test_monitor(dp: bool) -> ConnectorState {
         connected: true, modes: [mode], fourcc: bwl.DRM_FORMAT_XRGB8888, scanout_modifiers: [0x0300000000606014] }
 }
 
+priv layer Display.Revoked: Display needs { Display } {
+    fn commit_crtc(device: DrmDevice, commit: ScanoutCommit) -> CommitOutcome fails { DisplayError } { fail .PermissionDenied }
+    ..
+}
+
 pub layer Display.KmsTest(dual: bool): Display {
     fn enumerate_connectors(device: DrmDevice, gpu_id: GpuIdentity) -> Vec<ConnectorState> {
         let rows: Vec<ConnectorState> = [kms_test_monitor(true)]
@@ -1030,6 +1035,25 @@ test "M13 KMS kill -9 explodes at the refresh of its head alone, survives Device
                 kms_redraw_heads(mut rig.k,mut rig.r,rig.raw)?
                 assert rig.r.spectacle.ghosts.is_empty() && !spectacle_active(rig.r.spectacle)
                 assert kms_build(mut rig.r,rig.k.heads[1])?.graph.tier == .Tier0DirectScanout
+                // Master can disappear one frame before the Disable notification.
+                rig.r.now += 100_000_000
+                rig.k.heads[0].dirty = true
+                rig.k.heads[1].clock.pending = true
+                provide { Input.Scripted, Display.Revoked } {
+                    provide { SeatDriver(kms_test_node()) } {
+                        DisplayDriver.present(mut rig.k, mut rig.r, rig.raw, mut rig.poller, mut releases, mut hosts)?
+                    }
+                }
+                assert rig.k.paused && rig.k.last_error == "DisplayError.PermissionDenied"
+                assert !(rig.k.heads.any { h => !h.dirty || !h.modeset || h.clock.pending })
+                for ev in [SessionEvent.Disable, SessionEvent.Enable] {
+                    kms_session_event(ev, mut rig.k, kms_test_node(), mut rig.r.layout, mut rig.r.floats, rig.r.config.outputs, mut rig.r.renderer, rig.r.now / 1_000_000)?
+                }
+                rig.r.now += 100_000_000
+                provide { Input.Scripted, SeatDriver(kms_test_node()) } {
+                    DisplayDriver.present(mut rig.k, mut rig.r, rig.raw, mut rig.poller, mut releases, mut hosts)?
+                }
+                assert !rig.k.paused && rig.k.heads.len() == 2 && !(rig.k.heads.any { h => h.modeset })
                 let end = vk_counts(handle)
                 assert end.live_fds == base.live_fds && end.live_syncobjs == base.live_syncobjs && end.live_staging == base.live_staging
                 rig.r.now += 1_000_000_000

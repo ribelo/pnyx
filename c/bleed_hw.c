@@ -1656,7 +1656,8 @@ int bleed_hw_fd_read_exact(int fd, uint8_t *bytes, size_t len) {
 // The kernel keeps the point alive past handle destruction. Input fds are borrowed.
 int bleed_hw_syncobj_arm_eventfd(int fd, int timeline, uint64_t point) {
     uint32_t obj;
-    if (fd<0 || drmSyncobjFDToHandle(fd,timeline,&obj)) return -1;
+    if (fd<0) return -1;
+    if (drmSyncobjFDToHandle(fd,timeline,&obj)) return -2;
     int ev=eventfd(0,EFD_NONBLOCK|EFD_CLOEXEC);
     if (ev>=0 && drmSyncobjEventfd(fd,obj,point,ev,0)) { close(ev); ev=-1; }
     drmSyncobjDestroy(fd,obj);
@@ -1666,11 +1667,20 @@ int bleed_hw_syncobj_arm_eventfd(int fd, int timeline, uint64_t point) {
 int bleed_hw_syncobj_signal_from_syncfd(int fd, int timeline, uint64_t point, int sync_fd) {
     int rc=-1;
     uint32_t dst, src;
-    if (fd<0 || drmSyncobjFDToHandle(fd,timeline,&dst)) return -1;
+    if (fd<0) return -1;
+    if (drmSyncobjFDToHandle(fd,timeline,&dst)) return -2;
     if (sync_fd<0) rc=drmSyncobjTimelineSignal(fd,&dst,&point,1);
     else if (!drmSyncobjCreate(fd,0,&src)) {
         if (!drmSyncobjImportSyncFile(fd,src,sync_fd)) rc=drmSyncobjTransfer(fd,dst,point,src,0,0);
         drmSyncobjDestroy(fd,src);
+    }
+    if (rc && sync_fd>=0) {
+        // Never release a buffer before the submit fence has completed.
+        fprintf(stderr,"bleed KMS: syncobj transfer failed, waiting for release fence\n");
+        struct pollfd fence={.fd=sync_fd,.events=POLLIN};
+        int ready;
+        do { ready=poll(&fence,1,1000); } while (ready<0 && errno==EINTR);
+        if (ready==1 && (fence.revents&POLLIN)) rc=drmSyncobjTimelineSignal(fd,&dst,&point,1);
     }
     drmSyncobjDestroy(fd,dst);
     return rc ? -1 : 0;

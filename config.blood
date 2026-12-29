@@ -15,6 +15,7 @@ pub struct AgentsConfig {
 pub enum VrrMode { Off, On, Demand }
 
 pub struct OutputConfig {
+    pub hot_corners: Option<HotCorners> = .None
     pub hdr: bool = false
     pub bit_depth: u8 = 8
     pub blend_space: BlendSpace = .Legacy
@@ -320,7 +321,17 @@ pub struct DndEdgeConfig {
 }
 
 @derive(Copy, std.Eq, std.Show)
+pub struct HotCorners {
+    pub enabled: bool = true
+    pub top_left: bool = true
+    pub top_right: bool = false
+    pub bottom_left: bool = false
+    pub bottom_right: bool = false
+}
+
+@derive(Copy, std.Eq, std.Show)
 pub struct GesturesConfig {
+    pub hot_corners: HotCorners = HotCorners {}
     pub dnd_edge_view_scroll: DndEdgeConfig = DndEdgeConfig {}
     pub dnd_edge_workspace_switch: DndEdgeConfig = DndEdgeConfig { trigger_px: 30 }
 }
@@ -686,11 +697,31 @@ priv fn output_key(cfg: OutputConfig) -> str {
     std.text.ascii_lower_str("${cfg.description ?? ""}\n${cfg.make ?? ""}\n${cfg.model ?? ""}\n${cfg.serial ?? ""}")
 }
 
+priv fn parse_hot_corners(value: toml.Value, path: str) -> HotCorners fails { ConfigError } {
+    let corners = HotCorners { top_left: false }
+    let saw_top_left = false
+    for e in config_table(value, path)? {
+        let p = "$path.${e.key}"
+        match e.key.replace("-", "_") {
+            "enabled" => corners.enabled = config_bool(e.value, p)?,
+            "off" => corners.enabled = !config_bool(e.value, p)?,
+            "top_left" => { corners.top_left = config_bool(e.value, p)?; saw_top_left = true },
+            "top_right" => corners.top_right = config_bool(e.value, p)?,
+            "bottom_left" => corners.bottom_left = config_bool(e.value, p)?,
+            "bottom_right" => corners.bottom_right = config_bool(e.value, p)?,
+            _ => fail unknown_field(p),
+        }
+    }
+    if !saw_top_left && !(corners.top_right || corners.bottom_left || corners.bottom_right) { corners.top_left = true }
+    corners
+}
+
 priv fn config_output(value: toml.Value, path: str, name: Option<str>, mut outputs: Vec<OutputConfig>) fails { ConfigError } {
     let out = OutputConfig { name: name.clone() ?? "" }
     for e in config_table(value, path)? {
         let p = "$path.${e.key}"
         match e.key {
+            "hot_corners" | "hot-corners" => out.hot_corners = .Some(parse_hot_corners(e.value, p)?),
             "name" if name.is_none() => out.name = config_name(e.value, p)?,
             "description" => out.description = .Some(config_name(e.value, p)?),
             "make" => out.make = .Some(config_name(e.value, p)?),
@@ -1828,6 +1859,7 @@ priv fn config_part(root: toml.Value) -> BleedConfig fails { ConfigError } {
                 for g in config_table(e.value, e.key)? {
                     let path = "gestures.${g.key}"
                     match g.key.replace("-", "_") {
+                        "hot_corners" => cfg.edge_gestures.hot_corners = parse_hot_corners(g.value, path)?,
                         "dnd_edge_view_scroll" => parse_edge(g.value, path, mut cfg.edge_gestures.dnd_edge_view_scroll)?,
                         "dnd_edge_workspace_switch" => parse_edge(g.value, path, mut cfg.edge_gestures.dnd_edge_workspace_switch)?,
                         _ => fail unknown_field(path),
