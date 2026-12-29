@@ -58,6 +58,7 @@ priv const VEIL_LIFT_NS: u64 = 300_000_000
 
 pub struct BloodSpectacleState {
     priv ghosts: Vec<BloodGhost> = []
+    priv impact_rng: u32 = 0
     priv veil: BloodVeil = .Clear
     priv pulse: Option<BloodPulse> = .None
     priv preset: BloodPreset = .Crimson
@@ -171,6 +172,27 @@ priv fn blood_draws(s: BloodSpectacleState, now: u64, output: OutputId = OutputI
     move items
 }
 
+// A stream per desktop, not per frame: even two demos queued on one tick
+// take different samples. The nonzero xorshift state survives ghost expiry.
+priv fn next_impact(mut s: BloodSpectacleState, now: u64) -> u32 {
+    if s.impact_rng == 0 { s.impact_rng = std.num.max(1,((now ^ (now >> 32)) & 0xffff_ffff).to_u32()) }
+    let _ = spray(mut s.impact_rng)
+    s.impact_rng
+}
+
+// Mix the rect into the kill's stream, including negative origins.
+// This also gives adjacent seeds very different first samples.
+priv fn impact_seed(seed: u32, rect: PixelRect) -> u32 {
+    let x = (rect.x.to_i64()+2147483648).to_u32()
+    let y = (rect.y.to_i64()+2147483648).to_u32()
+    let key = seed
+    for n in [x,y,rect.w,rect.h] {
+        key = (((key ^ n).to_u64()*0x9e3779b1) & 0xffff_ffff).to_u32()
+        key ^= key >> 16
+    }
+    std.num.max(key,1)
+}
+
 // Push words 12..31 follow the existing quad bounds, UV and tint.
 priv fn blood_params(item: SpectacleDraw, linear: bool) -> [f32;20] {
     let params: [f32;20] = [0.0;20]
@@ -183,6 +205,16 @@ priv fn blood_params(item: SpectacleDraw, linear: bool) -> [f32;20] {
     params[5] = item.rect.h.to_f32()
     params[6] = if linear { 1.0 } else { 0.0 }
     params[7] = blood_duration_ns(item.preset).to_f32()/1_000_000_000.0
+    if item.kind == .CloseDissolve {
+        // Both the torn snapshot and the glass use this local impact point.
+        let rng = impact_seed(item.seed,item.rect)
+        params[3] = spray(mut rng)*256.0
+        params[8] = (0.32+0.36*spray(mut rng))*params[4]
+        params[9] = (0.27+0.34*spray(mut rng))*params[5]
+        let angle = 6.283185f32*spray(mut rng)
+        params[16] = angle.cos()
+        params[17] = angle.sin()
+    }
     params
 }
 
@@ -262,9 +294,10 @@ priv fn pin_window(mut r: BleedRuntime, w: LiveWindow, kind: BloodEffectKind, pr
     let handle = RendererHandle.from_raw(r.gpu_raw)
     defer RendererHandle.close_noop(move handle)
     let block_out = ghost_policy(r,w)
-    let seed = ((r.now/1_000_000) & 0xffff_ffff).to_u32() ^ (w.id.raw & 0xffff_ffff).to_u32()
     let taken: Option<ResId> = try window_snapshot(r,w,rect,views)
     let .Some(image) = taken else { return .None }
+    let seed = if kind == .CloseDissolve { next_impact(mut r.spectacle,r.now) }
+        else { ((r.now/1_000_000) & 0xffff_ffff).to_u32() ^ (w.id.raw & 0xffff_ffff).to_u32() }
     let ghost = BloodGhost { image,output,rect,z,block_out,kind,preset,t0_ns: r.now,duration_ns: blood_duration_ns(preset),seed }
     let pinned: Option<()> = try blood_pin(handle,mut r.spectacle,move ghost)
     if pinned.is_none() { return .None }

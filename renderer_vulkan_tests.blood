@@ -924,6 +924,79 @@ priv fn check_blood_pixels(pixels: [u8], w: u32, h: u32, bottom: u32) needs { st
     assert dark > 1000 && bright > 150 && glint > 25 && drops > 25
 }
 
+// L1 distance over the actual RGBA readback, not a proxy from shader inputs.
+priv fn impact_energy(a: [u8], b: [u8]) -> u64 {
+    assert a.len() == b.len()
+    let total: u64 = 0
+    for i in 0..a.len() {
+        let d = a[i].to_i32()-b[i].to_i32()
+        total += std.num.max(d,-d).to_u64()
+    }
+    total
+}
+
+priv fn impact_frame(handle: RendererHandle, scene: OutputDrawList, item: SpectacleDraw, name: str, phase: u32) -> Vec<u8>
+    needs { BleedVk,std.sys.Host } fails { RendererError,image.Error,std.sys.IoError } {
+    let w = scene.header.width
+    let h = scene.header.height
+    let layer = LayerTexKey { source: .Output(7),width: w,height: h }
+    let draw = item.clone()
+    draw.t = phase.to_f32()/100.0
+    let pixels = graph_present(handle,FramePlanInput { layer: .Some(layer),spectacle_items: [draw] },scene)?
+    if std.sys.Env.var("BLEED_KILL_PROOF") is .Some(folder) {
+        let preset = blood_preset_name(item.preset)
+        std.sys.Fs.write("$folder/$preset-$name-$phase.png",image.png_encode(image.Image { w,h,pixels: pixels.clone() })?)?
+    }
+    move pixels
+}
+
+priv fn proof_impacts(handle: RendererHandle, scene: OutputDrawList, flat: [u8], ghost: BloodGhost)
+    needs { BleedVk,std.sys.Host } fails { RendererError,image.Error,std.sys.IoError } {
+    let state = BloodSpectacleState {}
+    let a = next_impact(mut state,1)
+    let b = next_impact(mut state,1)
+    // Same plate, same reflection. Neither can account for the difference.
+    assert (a & 3) == (b & 3)
+    for preset in [BloodPreset.Subtle,.Crimson,.Visceral] {
+        let item = SpectacleDraw { image: .Some(ghost.image),rect: ghost.rect,z: 1,kind: .CloseDissolve,preset,t: 0.0,seed: a }
+        let first = impact_frame(handle,scene,item,"a",52)?
+        let peak = impact_energy(first,flat)
+        item.seed = b
+        let second = impact_frame(handle,scene,item,"b",52)?
+        let delta = impact_energy(first,second)
+        assert peak > 100000 && delta > peak/3
+        item.seed = a
+        let previous = peak
+        for phase in [68u32,76,82,88,92,94,99,100] {
+            let energy = impact_energy(impact_frame(handle,scene,item,"a",phase)?,flat)
+            std.sys.Stdio.eprintln("$preset delta=$delta peak=$peak t=$phase energy=$energy")
+            if phase < 94 { assert energy > 0 && energy < previous }
+            else { assert energy == 0 }
+            if phase == 92 { assert energy < peak/100 }
+            previous = energy
+        }
+        if std.sys.Env.var("BLEED_KILL_PROOF").is_some() {
+            for phase in [2u32,13,35] { let _ = impact_frame(handle,scene,item,"a",phase)? }
+        }
+        if preset == .Visceral {
+            item.rect = PixelRect { x: 64,y: 90,w: 440,h: 300 }
+            let small = impact_frame(handle,scene,item,"left",52)?
+            assert impact_energy(small,flat) < peak/3
+            item.rect.x = 960
+            item.rect.y = 510
+            let moved = impact_frame(handle,scene,item,"right",52)?
+            // Compare corresponding pixels in local coordinates after translation.
+            let change: u64 = 0
+            for row in 0..300u64 {
+                let left = 4*((90+row)*scene.header.width.to_u64()+64)
+                let right = 4*((510+row)*scene.header.width.to_u64()+960)
+                change += impact_energy(small[left..left+1760],moved[right..right+1760])
+            }
+            assert change > 100000
+        }
+    }
+}
+
 priv fn proof_dissolve(software: bool) needs { BleedVk,std.sys.Host } fails { RendererError,std.Malformed,image.Error,std.sys.IoError } {
     let handle = RendererHandle.open_vulkan(software)?
     defer RendererHandle.close_vulkan(move handle)
@@ -1012,6 +1085,7 @@ priv fn proof_dissolve(software: bool) needs { BleedVk,std.sys.Host } fails { Re
             assert surge == graph_present(handle,plan,scene)?
         }
     }
+    if !software { proof_impacts(handle,scene,flat,ghost)? }
     for kind in [BloodEffectKind.CrimsonPulse,.OverviewVeil] {
         plan.spectacle_items = [SpectacleDraw { rect: vk_full(w,h),z: 4,kind,preset: .Visceral,seed: 4,t: 0.4 }]
         assert graph_present(handle,plan,scene)? != flat
