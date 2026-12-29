@@ -5684,6 +5684,16 @@ test "Live bleed msg JSON and event-stream track workspace focus and window life
     } }
 }
 
+priv fn check_memfd_overlay(mut r: BleedRuntime, expected: Vec<u8>, prefer_memfd: bool) needs { Renderer, BleedVk } fails { ControlError } {
+    let params = ControlShotParams { target: .Output { output_id: 1 }, prefer_memfd, format: if prefer_memfd { "rgba8" } else { "memfd_rgba8" } }
+    let job = start_job(mut r,dvr_request("shot",std.json.encode(params)))?
+    let .Some(.Capture { cap, shot, .. }) = job else { assert false; return }
+    defer cap.close_fds()
+    assert shot.memfd_attached && BleedVk.poll(cap.fence_fd,5000)
+    let pixels = cap.read_rgba8() catch { e => fail .CaptureFailed { detail: "read: $e" } }
+    assert pixels == expected
+}
+
 @timeout(secs: 60)
 test "Human wallpaper, cursor trail and click ring reach Presented, shot and opt-in screencopy then go idle" {
     provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
@@ -5741,12 +5751,14 @@ test "Human wallpaper, cursor trail and click ring reach Presented, shot and opt
             assert (try runtime_action(mut rig.r,.SetCursorTrail { enabled: true,max_points: .Some(1) },false,false)).is_err()
             let t0 = rig.r.now
             dispatch_input(mut rig.r,.PointerMotion { world_id: 1,x: 400.0,y: 400.0 })?
+            assert rig.r.trail.count == 1 && !animating(rig.r)
             dispatch_input(mut rig.r,.PointerMotion { world_id: 1,x: 640.0,y: 400.0 })?
             sync_cursors(mut rig.r)?
             assert output_cursor(rig.r,DESKTOP,OutputDrawHeader { output_id: 1,width: 1280,height: 800,rect_count: 0,quad_count: 0,glyph_count: 0 }).is_some()
             let frame = rig.present_at(t0)?
             let bare = screencast(mut rig.r)?
-            let cast = cast_pixels(mut rig.r,bwl.ScreencopyRequest { overlay_cursor: true,r#region: bwl.Rect { x: 0,y: 0,width: 1280,height: 800 }, ..cast_request(1,1,1,false) })?
+            let overlay = bwl.ScreencopyRequest { overlay_cursor: true,r#region: bwl.Rect { x: 0,y: 0,width: 1280,height: 800 }, ..cast_request(1,1,1,false) }
+            let cast = cast_pixels(mut rig.r,overlay)?
             let shot = runtime_shot(mut rig.r,.Output { output_id: 1 },"rgba8")?
             let rgba = std.enc.base64_decode_vec(shot.bytes_base64 ?? "",.Standard)?
             let at = (400u64*1280+600)*4
@@ -5758,6 +5770,7 @@ test "Human wallpaper, cursor trail and click ring reach Presented, shot and opt
                 if frame[i] != bare[i] && cast[i] == frame[i] && rgba[i] == frame[i] { cursor += 1 }
             } }
             assert cursor > 10 && animating(rig.r)
+            check_memfd_overlay(mut rig.r,rgba,true)?
             let half = rig.present_at(t0+200_000_000)?
             let late = rig.present_at(t0+300_000_000)?
             assert frame[at] > half[at] && half[at] > late[at] && late[at] > bare[at]
@@ -5772,6 +5785,10 @@ test "Human wallpaper, cursor trail and click ring reach Presented, shot and opt
             let near = at + (40-5)*4
             let far = at + (40-27)*4
             assert start[near] > still[near] && start[far] == still[far] && ring[near] == still[near] && ring[far] > still[far]
+            let ring_shot = runtime_shot(mut rig.r,.Output { output_id: 1 },"rgba8")?
+            let ring_pixels = std.enc.base64_decode_vec(ring_shot.bytes_base64 ?? "",.Standard)?
+            assert ring_pixels[far] == ring[far] && cast_pixels(mut rig.r,overlay)?[far] == ring[far]
+            check_memfd_overlay(mut rig.r,ring_pixels,false)?
             rig.r.now = t0+800_000_000
             tick_cursor(mut rig.r)
             assert rig.present_at(t0+800_000_000)? == still && rig.r.clicks.count == 0 && !animating(rig.r)

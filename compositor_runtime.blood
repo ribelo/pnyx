@@ -1819,6 +1819,7 @@ priv fn warp_pointer(mut r: BleedRuntime) needs { bwl.SocketIo } {
     let rect = w.rect
     if rect.w == 0 || rect.h == 0 || r.config.input.warp_mouse_mode is .CenterXY && contains_point(space.bounds, r.pointer) && contains_point(rect, local_point(space, r.pointer)) { return }
     let center = PointerPos { x: rect.x.to_f64() + rect.w.to_f64() / 2.0, y: rect.y.to_f64() + rect.h.to_f64() / 2.0 }
+    r.trail.count = 0
     r.pointer = clamp_pointer(r.layout, desktop_point(space, center))
     r.pointer_last = r.pointer
     r.dirty = true
@@ -2701,7 +2702,7 @@ priv fn frame_rendered(mut r: BleedRuntime, output: OutputId, seq: u64) needs { 
 }
 
 priv fn animating(r: BleedRuntime) -> bool {
-    if r.trail.count > 0 || r.clicks.count > 0 { return true }
+    if r.trail.count >= 2 || r.clicks.count > 0 { return true }
     for id in r.tile_springs.keys_view() {
         if r.tile_springs.get_view(id) is .Some(t) && t.1.is_active(r.now) { return true }
     }
@@ -2943,13 +2944,18 @@ priv fn capture_draws(r: BleedRuntime, target: ControlShotTarget) -> OutputDrawL
     }
 }
 
-priv fn runtime_shot(mut r: BleedRuntime, target: ControlShotTarget, format: str) -> ControlShotOutput
-    needs { Renderer, BleedVk } fails { ControlError } {
-    if format != "png" && format != "rgba8" { fail .InvalidParams { detail: "expected png or rgba8" } }
+priv fn shot_draws(r: BleedRuntime, target: ControlShotTarget) -> OutputDrawList fails { ControlError } {
     let draws = capture_draws(r, target)?
     if target is .Output { output_id, .. } && !r.keys.locked && r.agents.caller == 1 && r.layout.outputs.any({ o => o.connected && o.id.raw == output_id }) {
         software_pointer(r,OutputId { raw: output_id },mut draws)
     }
+    draws
+}
+
+priv fn runtime_shot(mut r: BleedRuntime, target: ControlShotTarget, format: str) -> ControlShotOutput
+    needs { Renderer, BleedVk } fails { ControlError } {
+    if format != "png" && format != "rgba8" { fail .InvalidParams { detail: "expected png or rgba8" } }
+    let draws = shot_draws(r, target)?
     let width = draws.header.width
     let height = draws.header.height
     let cap = canonical_capture(mut r,draws)?
@@ -3823,7 +3829,7 @@ priv fn start_job(mut r: BleedRuntime, req: jsonrpc.Request) -> Option<PeerJob>
             let p: ControlShotParams = control_params(req)?
             if p.format != "memfd_rgba8" && !p.prefer_memfd { return .None }
             let target = agent_capture(mut r, p.target)?
-            let draws = capture_draws(r, target)?
+            let draws = shot_draws(r, target)?
             let h = draws.header
             let cap = canonical_capture(mut r,draws)?
             let (damage_seq, damage_rects) = shot_damage(r, target)
