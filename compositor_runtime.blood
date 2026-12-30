@@ -90,6 +90,17 @@ priv struct LiveWindow {
     priv warm_title: str = ""
     /// The output its client and the taskbars were last told it is on.
     priv told_output: Option<OutputId> = .None
+    /// Last visibility transition delivered to bwl. Rehoming resets the seat.
+    priv told_visible: Option<bool> = .None
+}
+
+// set_window_visible settles the whole seat and visits every surface in the
+// window tree. Only transitions need that work. Commits and vblank below
+// still pace new callbacks on frames where visibility has not changed.
+priv fn publish_visibility(mut c: bwl.Compositor, mut w: LiveWindow, visible: bool) needs { bwl.SocketIo } {
+    if w.told_visible == .Some(visible) { return }
+    c.set_window_visible(surface_of(w.id), visible) ?? return
+    w.told_visible = .Some(visible)
 }
 
 @derive(Copy)
@@ -2647,7 +2658,7 @@ priv fn urgent_window(w: LiveWindow) -> bool {
 priv fn virtual_scene(r: BleedRuntime, output_id: OutputId, redaction: Option<BlockOut>, presented: bool = false) -> BuiltScene fails { LayoutError } {
     let human = presented && redaction.is_none() && !r.keys.locked
     let targets: Vec<WinId> = if human && r.config.layout.tab_indicator.enabled { cast_windows(r, r.stage) } else { [] }
-    let windows: Vec<WindowRenderMeta> = []
+    let windows: Vec<WindowRenderMeta> = Vec.with_capacity(r.windows.len())
     for w in r.windows {
         if w.world != 1 || w.buffer == 0 { continue }
         let progress = if human && r.opening.get_view(w.id) is .Some(t) && t.is_active(r.now) { std.num.clamp(t.value(r.now), 0.0, 1.0) } else { 1.0f32 }
@@ -2938,13 +2949,14 @@ priv fn desktop_render(mut r: BleedRuntime, mut poller: std.sys.Poller, raw: u64
     }
     if presented.is_empty() { return frames }
     r.seq += 1
-    for w in r.windows {
+    for i in 0..r.windows.len() {
+        let w: view LiveWindow = r.windows[i]
         let surface = surface_of(w.id)
         let owner: Option<OutputId> = if w.world == 1 { human_output(r, w.id) } else { .Some(r.agents.output ?? home_output(r.layout)) }
         let .Some(output) = owner else { continue }
         if !presented.contains(output) { continue }
-let visible = r.hits.any({ h => h.0 == w.id && h.2 == output }) || (!r.keys.locked && portal_visible(r,w))
-        r.c.set_window_visible(surface, visible) ?? ()
+        let visible = r.hits.any({ h => h.0 == w.id && h.2 == output }) || (!r.keys.locked && portal_visible(r,w))
+        publish_visibility(mut r.c, mut r.windows[i], visible)
         if r.c.surface_commit(surface) is .Some(commit) {
             if visible {
                 r.c.present_commit(surface, commit, .Presented { tv_sec: r.now / 1_000_000_000, tv_nsec: (r.now % 1_000_000_000).to_u32(), refresh_ns: output_period(r,output).to_u32(), seq: r.seq, flags: 0 })

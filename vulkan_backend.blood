@@ -143,6 +143,7 @@ priv struct VkGpu {
     priv deferring: bool = false
     priv graph_batch: VkBatch = VkBatch {}
     priv cast_batch: VkBatch = VkBatch {}
+    priv upload: VkUpload = VkUpload {}
     priv shader_slot: EffectSlot = .Post
     priv shader_path: str = ""
     priv shader_budget_ns: u64 = 0
@@ -668,41 +669,67 @@ priv fn vk_retain(mut r: VkGpu, id: u64, desc: VkSpec, pixels: [u8]) needs { bgp
         r.graveyard.retain { old => old != id }
     }
     if b.fd < 0 { r.last_shm_upload = pixels.len() }
-    r.clients.push(VkClient { id, spec: b, gpu: im, pixels: [x for x in pixels] })
+    r.clients.push(VkClient { id, spec: b, gpu: im, pixels: vk_shadow(pixels) })
 }
+// One coherent transfer buffer per queue, not per update or client. Capacity is
+// the VkBuffer size, not the (possibly larger) memory allocation. The fence
+// protects the mapping until reuse. Release outsized scratch after its submit.
+priv struct VkUpload {
+    priv staging: VkStaging = VkStaging {}
+    priv capacity: u64 = 0
+    priv batch: VkBatch = VkBatch {}
+}
+
+priv fn vk_shadow(pixels: [u8]) -> Vec<u8> {
+    let copy: Vec<u8> = Vec.with_capacity(pixels.len())
+    copy.push_bytes(pixels)
+    move copy
+}
+
 // Pack just the clipped rows. The image remains allocated; never discard its
 // previous layout or overwrite the reset shadow outside the submitted regions.
-priv fn vk_patch(v: VkDevice, mut client: VkClient, pixels: [u8], damage: [PixelRect]) -> u64
+priv fn vk_patch(v: VkDevice, mut upload: VkUpload, mut client: VkClient, pixels: [u8], damage: [PixelRect]) -> u64
     needs { bgpu_vk.Driver } fails { bgpu_vk.Error, VkFault } {
     let w = client.spec.w
     let regions = shm_regions(w, client.spec.h, damage)
     let bytes = 0u64
     for rect in regions { bytes += rect.w.to_u64() * rect.h.to_u64() * 4 }
     if bytes == 0 { return 0 }
-    let s = vk_staging(v, bytes, false)?
-    defer vk_drop_staging(v.d, s)
-    let b = VkBatch {}
-    defer vk_drop_batch(v.d, b)
-    vk_begin(v, mut b)?
+    errdefer vk_abandon(v, mut upload.batch)
+    vk_begin(v, mut upload.batch)?
+    if upload.capacity < bytes {
+        let next = vk_staging(v, bytes, false)?
+        vk_drop_staging(v.d, upload.staging)
+        upload.staging = next
+        upload.capacity = bytes
+    }
+    let s = upload.staging
+    let cmd = upload.batch.cmd
     let image = client.gpu.image
     let sampled = bgpu_vk.ImageLayout.SHADER_READ_ONLY_OPTIMAL
     let dst = bgpu_vk.ImageLayout.TRANSFER_DST_OPTIMAL
-    vk_transition(v.d, b.cmd, image, sampled, dst)
+    vk_transition(v.d, cmd, image, sampled, dst)
     let offset = 0u64
     for rect in regions {
         // Consecutive rectangles may overlap. Order transfer writes in that case.
-        if offset != 0 { vk_transition(v.d, b.cmd, image, dst, dst) }
+        if offset != 0 { vk_transition(v.d, cmd, image, dst, dst) }
         let copy = vk_copy(rect.x.to_u32(), rect.y.to_u32(), rect.w, rect.h)
         copy.buffer_offset = offset
         shm_rows(w, rect) { at, len =>
             s.mapped.add(offset).upload_u8(pixels[at..at + len])
             offset += len
         }
-        v.d.cmd_copy_buffer_to_image(b.cmd, s.buffer, image, dst, [copy])
+        v.d.cmd_copy_buffer_to_image(cmd, s.buffer, image, dst, [copy])
     }
-    vk_transition(v.d, b.cmd, image, dst, sampled)
-    let _ = vk_queue(v, mut b, false)?
-    vk_wait(v.d, mut b)?
+    vk_transition(v.d, cmd, image, dst, sampled)
+    // Sampling uses this same queue and the transfer -> sampled barrier above.
+    let _ = vk_queue(v, mut upload.batch, false)?
+    if upload.capacity > 32 * 1024 * 1024 {
+        vk_wait(v.d, mut upload.batch)?
+        vk_drop_staging(v.d, upload.staging)
+        upload.staging = VkStaging {}
+        upload.capacity = 0
+    }
     for rect in regions {
         shm_rows(w, rect) { at, len => client.pixels.copy_from_slice(at, pixels, at, len) }
     }
@@ -717,12 +744,12 @@ priv fn vk_update_shm(mut r: VkGpu, id: u64, w: u32, h: u32, pixels: [u8], damag
     let old = r.clients[i].spec
     if old.fd >= 0 || !r.extent(w, h) || pixels.len() != w.to_u64() * h.to_u64() * 4 { fail VkFault { code: 4 } }
     if old.w == w && old.h == h {
-        r.last_shm_upload = vk_patch(r.device, mut r.clients[i], pixels, damage)?
+        r.last_shm_upload = vk_patch(r.device, mut r.upload, mut r.clients[i], pixels, damage)?
     } else {
         // The synchronous upload also fences earlier draws on this queue.
         let gpu = vk_rebuild(r, spec, pixels)?
         vk_drop_image(r.device, r.clients[i].gpu)
-        r.clients[i] = VkClient { id, spec, gpu, pixels: [x for x in pixels] }
+        r.clients[i] = VkClient { id, spec, gpu, pixels: vk_shadow(pixels) }
         r.last_shm_upload = pixels.len()
     }
 }
@@ -739,6 +766,8 @@ priv fn vk_retire(mut r: VkGpu, id: u64) needs { bgpu_vk.Driver, BleedHw } fails
             }
         }
     }
+    // A just-patched client may retire before the first frame that samples it.
+    vk_wait(r.device.d, mut r.upload.batch)?
     for b in mut r.frames { vk_wait(r.device.d, mut b)? }
     let client = r.clients.swap_remove(i) ?? fail VkFault { code: 4 }
     if !r.device.d.handle.is_null() { vk_drop_image(r.device, client.gpu) }
@@ -1311,6 +1340,9 @@ priv fn vk_shutdown(mut s: VkSession) needs { bgpu_vk.Driver } {
     if !was_lost { v.d.device_wait_idle() catch { e => bgpu_vk.print_error("wait idle: ${e.result.name()}\n") } }
     for dvr in s.r.dvrs { vk_drop_dvr(v,dvr) }
     s.r.dvrs.clear()
+    vk_drop_batch(v.d, s.r.upload.batch)
+    vk_drop_staging(v.d, s.r.upload.staging)
+    s.r.upload = VkUpload {}
     vk_drop_batch(v.d, s.r.cast_batch)
     s.r.cast_batch = VkBatch {}
     vk_drop_batch(v.d, s.r.graph_batch)
