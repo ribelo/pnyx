@@ -1,7 +1,7 @@
 /// Linux desktop services share bwl's poller. No worker owns compositor state.
-namespace bleed
+namespace pnyx
 
-pub fn bleed_portals_conf() -> str {
+pub fn pnyx_portals_conf() -> str {
     "[preferred]\ndefault=gtk\norg.freedesktop.impl.portal.ScreenCast=wlr\norg.freedesktop.impl.portal.Screenshot=wlr\n"
 }
 
@@ -99,7 +99,7 @@ priv fn crop_rgba(move pixels: Vec<u8>, width: u32, height: u32, area: bwl.Rect)
 /// Client pixels always come from a second scene without protected windows. A
 /// World sees only its own outputs. A window hidden from agents stays hidden
 /// when a client inside an Agent World captures that World.
-priv fn cast_draws(r: BleedRuntime, q: bwl.ScreencopyRequest) -> OutputDrawList fails { ControlError } {
+priv fn cast_draws(r: PnyxRuntime, q: bwl.ScreencopyRequest) -> OutputDrawList fails { ControlError } {
     let id = q.output.to_u64()
     let world = q.world.raw
     let human = q.world == HUMAN
@@ -136,8 +136,8 @@ priv fn cast_draws(r: BleedRuntime, q: bwl.ScreencopyRequest) -> OutputDrawList 
     draws
 }
 
-priv fn render_cast(mut r: BleedRuntime, q: bwl.ScreencopyRequest) -> OutputDrawList
-    needs { Renderer, BleedVk } fails { ControlError, RendererError } {
+priv fn render_cast(mut r: PnyxRuntime, q: bwl.ScreencopyRequest) -> OutputDrawList
+    needs { Renderer, PnyxVk } fails { ControlError, RendererError } {
     let draws = cast_draws(r, q)?
     let scene = if q.world == HUMAN {
         virtual_scene(r,OutputId { raw: q.output.to_u64() },.Some(.Screencast)) ?? fail .InvalidDescriptor
@@ -146,12 +146,12 @@ priv fn render_cast(mut r: BleedRuntime, q: bwl.ScreencopyRequest) -> OutputDraw
     // A recording shows the blood too, except of windows it may not show.
     if q.world == HUMAN { place_spectacle(r,mut scene,OutputId { raw: q.output.to_u64() }) }
     let sub = execute_frame_graph(mut r,scene,.Some(.Screencast))?
-    BleedVk.close_fd(sub.sync_fd)
+    PnyxVk.close_fd(sub.sync_fd)
     move draws
 }
 
-priv fn cast_dmabuf(mut r: BleedRuntime, q: bwl.ScreencopyRequest, id: bwl.DmabufId)
-    needs { Renderer, BleedVk } fails { ControlError, RendererError } {
+priv fn cast_dmabuf(mut r: PnyxRuntime, q: bwl.ScreencopyRequest, id: bwl.DmabufId)
+    needs { Renderer, PnyxVk } fails { ControlError, RendererError } {
     if q.world == HUMAN && q.output == STAGE_OUTPUT && r.config.stage.enabled {
         // Match Stage's canonical color and redaction policy, retaining the
         // layer on the GPU rather than requesting a sealed capture memfd.
@@ -168,15 +168,15 @@ priv fn cast_dmabuf(mut r: BleedRuntime, q: bwl.ScreencopyRequest, id: bwl.Dmabu
             e => fail e,
         }
         let .Some(layer) = result.levels.get_cloned(0) else { fail .InvalidDescriptor }
-        vk_status(BleedVk.dmabuf_copy_from_target(r.gpu_raw,h.output_id,.Some(layer),id.raw,q.r#region))?
+        vk_status(PnyxVk.dmabuf_copy_from_target(r.gpu_raw,h.output_id,.Some(layer),id.raw,q.r#region))?
     } else {
         let draws = render_cast(mut r,q)?
-        vk_status(BleedVk.dmabuf_copy_from_target(r.gpu_raw,draws.header.output_id,.None,id.raw,q.r#region))?
+        vk_status(PnyxVk.dmabuf_copy_from_target(r.gpu_raw,draws.header.output_id,.None,id.raw,q.r#region))?
     }
 }
 
-priv fn cast_pixels(mut r: BleedRuntime, q: bwl.ScreencopyRequest) -> Vec<u8>
-    needs { Renderer, BleedVk } fails { ControlError, RendererError } {
+priv fn cast_pixels(mut r: PnyxRuntime, q: bwl.ScreencopyRequest) -> Vec<u8>
+    needs { Renderer, PnyxVk } fails { ControlError, RendererError } {
     if q.world == HUMAN && q.output == STAGE_OUTPUT && r.config.stage.enabled { return stage_pixels(mut r,q.r#region)? }
     let draws = render_cast(mut r,q)?
     let pixels = read_frame(mut r.renderer, draws)?
@@ -188,7 +188,7 @@ priv fn cast_pixels(mut r: BleedRuntime, q: bwl.ScreencopyRequest) -> Vec<u8>
 
 /// Answer every due capture after the tick's redraw. A failed one costs its
 /// client that frame, never the session.
-priv fn flush_screencopy(mut r: BleedRuntime) needs { Renderer, BleedVk, bwl.SocketIo, bwl.ScmSys } {
+priv fn flush_screencopy(mut r: PnyxRuntime) needs { Renderer, PnyxVk, bwl.SocketIo, bwl.ScmSys } {
     sync_stage_stamp(mut r)
     let waiting = std.mem.take(mut r.casts.pending)
     for p in move waiting {
@@ -234,14 +234,14 @@ priv linear struct ConfigReloader {
     priv due_ms: Option<u64> = .None
 }
 
-priv fn watch_dir(dir: str, mut poller: std.sys.Poller) -> DirWatch needs { BleedHw, std.sys.Poll } fails { std.sys.IoError } {
+priv fn watch_dir(dir: str, mut poller: std.sys.Poller) -> DirWatch needs { PnyxHw, std.sys.Poll } fails { std.sys.IoError } {
     let fd = InotifyFd.watch_parent_dir(std.path.join(dir, "config"))?
     errdefer InotifyFd.close_live(move fd)
     std.sys.Poll.register(mut poller, fd.raw(), INOTIFY_TOKEN, std.sys.Interest.of(.Readable))?
     DirWatch { dir: dir.clone(), fd }
 }
 
-priv fn unwatch_dir(move watch: DirWatch, mut poller: std.sys.Poller) needs { BleedHw, std.sys.Poll } {
+priv fn unwatch_dir(move watch: DirWatch, mut poller: std.sys.Poller) needs { PnyxHw, std.sys.Poll } {
     let DirWatch { fd, .. } = move watch
     std.sys.Poll.deregister(mut poller, fd.raw()) ?? ()
     InotifyFd.close_live(move fd)
@@ -249,7 +249,7 @@ priv fn unwatch_dir(move watch: DirWatch, mut poller: std.sys.Poller) needs { Bl
 
 /// Without `dirs` the configuration is not there yet, and its own directory will tell.
 priv fn watch_config(path: str, dirs: Vec<str>, mut poller: std.sys.Poller) -> ConfigReloader
-    needs { BleedHw, std.sys.Poll } fails { std.sys.IoError } {
+    needs { PnyxHw, std.sys.Poll } fails { std.sys.IoError } {
     let wanted = dirs.clone()
     if wanted.is_empty() { wanted.push(std.path.parent(path) ?? ".") }
     let watches = Vec.new_linear<DirWatch>()
@@ -258,7 +258,7 @@ priv fn watch_config(path: str, dirs: Vec<str>, mut poller: std.sys.Poller) -> C
     ConfigReloader { watches, path: path.clone(), dirs: wanted.clone(), accepted: wanted }
 }
 
-priv fn unwatch_config(move reloader: ConfigReloader, mut poller: std.sys.Poller) needs { BleedHw, std.sys.Poll } {
+priv fn unwatch_config(move reloader: ConfigReloader, mut poller: std.sys.Poller) needs { PnyxHw, std.sys.Poll } {
     let ConfigReloader { watches, .. } = move reloader
     Vec.drain_with(move watches) { move w => unwatch_dir(move w, mut poller) }
 }
@@ -267,7 +267,7 @@ priv fn unwatch_config(move reloader: ConfigReloader, mut poller: std.sys.Poller
 /// directory that was replaced keeps its name but not its watch. A change that
 /// neither the load nor a watch can have seen asks for one more load, and so does
 /// a watch that broke off. Whether every directory is watched now.
-priv fn rewatch_config(mut cfg: ConfigReloader, now_ms: u64, mut poller: std.sys.Poller) -> bool needs { BleedHw, std.sys.Poll } {
+priv fn rewatch_config(mut cfg: ConfigReloader, now_ms: u64, mut poller: std.sys.Poller) -> bool needs { PnyxHw, std.sys.Poll } {
     let old = std.mem.replace(mut cfg.watches, Vec.new_linear<DirWatch>())
     let known: Vec<str> = []
     for w in old { known.push(w.dir.clone()) }
@@ -304,8 +304,8 @@ priv fn unsupported_mode(connectors: Vec<ConnectorState>, configs: Vec<OutputCon
 /// Reopen by name only after the last event. Never cache the symlink target.
 /// The files are read and merged, then checked as a whole, then swapped in: an
 /// error in any of them leaves the configuration in use as it is. A mode the KMS connectors lack, or a reserved agent socket, rejects the file as a syntax error does.
-priv fn reload_tick(mut cfg: ConfigReloader, now_ms: u64, readable: bool, connectors: Vec<ConnectorState>, mut active: BleedConfig,
-    mut banner: Option<HudBannerSpec>) -> Reload needs { BleedHw, std.sys.Fs } {
+priv fn reload_tick(mut cfg: ConfigReloader, now_ms: u64, readable: bool, connectors: Vec<ConnectorState>, mut active: PnyxConfig,
+    mut banner: Option<HudBannerSpec>) -> Reload needs { PnyxHw, std.sys.Fs } {
     if readable {
         let count: i32 = 0
         for w in cfg.watches {
@@ -394,15 +394,15 @@ priv fn listen_x11(dir: str, world: ControlWorldInfo, mut poller: std.sys.Poller
 }
 
 priv fn desktop_key(key: str) -> bool {
-    key == "WAYLAND_DISPLAY" || key == "WAYLAND_SOCKET" || key == "DISPLAY" || key == "XDG_CURRENT_DESKTOP" || key == "XDG_SESSION_TYPE" || key == "BLEED_SOCKET"
+    key == "WAYLAND_DISPLAY" || key == "WAYLAND_SOCKET" || key == "DISPLAY" || key == "XDG_CURRENT_DESKTOP" || key == "XDG_SESSION_TYPE" || key == "PNYX_SOCKET"
 }
 
 priv fn desktop_env(path: str, display: str, control_path: str = "") -> Vec<str> needs { std.sys.Env } {
     let wayland = if std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") is .Some(dir) && (std.path.parent(path) ?? "") == dir {
         std.path.file_name(path) ?? path.clone()
     } else { path.clone() }
-    let env: Vec<str> = ["WAYLAND_DISPLAY=$wayland", "XDG_CURRENT_DESKTOP=bleed", "XDG_SESSION_TYPE=wayland"]
-    if !control_path.is_empty() { env.push("BLEED_SOCKET=$control_path") }
+    let env: Vec<str> = ["WAYLAND_DISPLAY=$wayland", "XDG_CURRENT_DESKTOP=pnyx", "XDG_SESSION_TYPE=wayland"]
+    if !control_path.is_empty() { env.push("PNYX_SOCKET=$control_path") }
     if !display.is_empty() { env.push("DISPLAY=$display") }
     for (key, value) in std.sys.Env.vars() {
         if !desktop_key(key) {
@@ -414,7 +414,7 @@ priv fn desktop_env(path: str, display: str, control_path: str = "") -> Vec<str>
 
 /// Puts the variables of [environment], and the cursor of [cursor], over those of the session. The ones that tie a
 /// program to its World are not for a configuration to change.
-priv fn configured_values(config: BleedConfig) -> Vec<(str, str)> {
+priv fn configured_values(config: PnyxConfig) -> Vec<(str, str)> {
     let own: Vec<(str, str)> = []
     if config.cursor.xcursor_theme is .Some(theme) { own.push(("XCURSOR_THEME", theme.clone())) }
     if config.cursor.xcursor_theme.is_some() || config.cursor.xcursor_size != (CursorConfig {}).xcursor_size { own.push(("XCURSOR_SIZE", "${config.cursor.xcursor_size}")) }
@@ -426,7 +426,7 @@ priv fn configured_values(config: BleedConfig) -> Vec<(str, str)> {
     own
 }
 
-priv fn configure_env(mut env: Vec<str>, config: BleedConfig) {
+priv fn configure_env(mut env: Vec<str>, config: PnyxConfig) {
     for (key, value) in configured_values(config) {
         env.retain { v => !v.starts_with("$key=") }
         env.push("$key=$value")
@@ -434,11 +434,11 @@ priv fn configure_env(mut env: Vec<str>, config: BleedConfig) {
 }
 
 /// Only named session variables are published. The tools themselves inherit the bus address and PATH as usual.
-priv fn session_env_exports(config: BleedConfig, wayland: str, xdisplay: str, control_path: str = "") -> (Vec<str>, Vec<str>) needs { std.sys.Env } {
+priv fn session_env_exports(config: PnyxConfig, wayland: str, xdisplay: str, control_path: str = "") -> (Vec<str>, Vec<str>) needs { std.sys.Env } {
     let env = desktop_env(wayland, xdisplay, control_path)
     configure_env(mut env, config)
     let names: Vec<str> = ["WAYLAND_DISPLAY", "XDG_CURRENT_DESKTOP", "XDG_SESSION_TYPE"]
-    if !control_path.is_empty() { names.push("BLEED_SOCKET") }
+    if !control_path.is_empty() { names.push("PNYX_SOCKET") }
     if !xdisplay.is_empty() { names.push("DISPLAY") }
     for (key, _) in configured_values(config) { if !names.contains(key) { names.push(key.clone()) } }
     (names, env)
@@ -464,8 +464,8 @@ priv fn session_available(manager: str, env: Vec<str>) -> bool needs { std.sys.E
 }
 
 priv fn may_export_session(env: Vec<str>) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    if std.sys.Env.var("XDG_SESSION_DESKTOP") == .Some("bleed") || std.sys.Env.var("BLEED_FORCE_SESSION_EXPORT").is_some() { return true }
-    if (std.sys.Fs.read_text("/proc/self/cgroup") ?? "").lines().any({ line => line.ends_with("/bleed.service") }) { return true }
+    if std.sys.Env.var("XDG_SESSION_DESKTOP") == .Some("pnyx") || std.sys.Env.var("PNYX_FORCE_SESSION_EXPORT").is_some() { return true }
+    if (std.sys.Fs.read_text("/proc/self/cgroup") ?? "").lines().any({ line => line.ends_with("/pnyx.service") }) { return true }
     let cmd = std.sys.argv_command(["systemctl", "--user", "show-environment"])
     cmd.stdout = .Capture
     cmd.stderr = .Null
@@ -493,23 +493,23 @@ priv layer SessionActivation: DesktopServices needs { DesktopServices, std.sys.P
 
 // The pointer on the screen.
 
-priv fn hide_cursor(mut r: BleedRuntime) { if !r.cursor_hidden { r.cursor_hidden = true; r.dirty = true } }
+priv fn hide_cursor(mut r: PnyxRuntime) { if !r.cursor_hidden { r.cursor_hidden = true; r.dirty = true } }
 
 /// The Human moved the mouse or pressed something on it.
-priv fn wake_cursor(mut r: BleedRuntime) {
+priv fn wake_cursor(mut r: PnyxRuntime) {
     r.pointer_at = r.now
     if r.cursor_hidden { r.cursor_hidden = false; r.dirty = true }
 }
 
 /// When the pointer has rested for as long as hide_after_inactive_ms allows. Never, while that is 0 or it is hidden.
-priv fn cursor_deadline(r: BleedRuntime) -> u64 { std.num.min(r.cursor_due, hide_deadline(r)) }
+priv fn cursor_deadline(r: PnyxRuntime) -> u64 { std.num.min(r.cursor_due, hide_deadline(r)) }
 
-priv fn hide_deadline(r: BleedRuntime) -> u64 {
+priv fn hide_deadline(r: PnyxRuntime) -> u64 {
     let ms = r.config.cursor.hide_after_inactive_ms.to_u64()
     if ms == 0 || r.cursor_hidden { std.u64.MAX } else { r.pointer_at.saturating_add(ms * 1_000_000) }
 }
 
-priv fn tick_cursor(mut r: BleedRuntime) {
+priv fn tick_cursor(mut r: PnyxRuntime) {
     if r.pointer_at == 0 { r.pointer_at = r.now }
     if r.now >= hide_deadline(r) { hide_cursor(mut r) }
     if r.now >= r.cursor_due { r.dirty = true }
@@ -524,17 +524,17 @@ priv fn satellite_command(world: u64, socket: str, display: str, fd: i32, scoped
 }
 
 priv fn start_satellite(x: XwaylandSupervisor, scoped: bool) -> std.sys.IoChild
-    needs { BleedHw, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
-    let fd = BleedHw.listener_dup(x.listener.borrow().raw_fd())
+    needs { PnyxHw, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let fd = PnyxHw.listener_dup(x.listener.borrow().raw_fd())
     if fd < 0 { fail std.sys.io_of(std.os.EIO, x.socket) }
-    defer BleedHw.listener_close(fd)
+    defer PnyxHw.listener_close(fd)
     let command = satellite_command(x.world, x.socket, x.display, fd, scoped)
     command.env = .Some(desktop_env(x.wayland, ""))
     std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Inherit, own_group: true, reset_sigpipe: true })?
 }
 
 priv fn satellite_tick(mut x: XwaylandSupervisor, now_ms: u64, demand: bool, mut poller: std.sys.Poller,scoped: bool = false)
-    needs { BleedHw, std.sys.Process, std.sys.Env, std.sys.Poll } {
+    needs { PnyxHw, std.sys.Process, std.sys.Env, std.sys.Poll } {
     if (try x.child.pop_linear()) is .Ok(child) {
         if (child.try_wait() ?? .None).is_none() { x.child.push_linear(move child); return }
         std.sys.IoChild.abort(move child)
@@ -568,12 +568,12 @@ priv fn close_x11(move x: XwaylandSupervisor, mut poller: std.sys.Poller)
 priv fn config_file(cfg: RuntimeConfig) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     if cfg.config_path.is_some() { return cfg.config_path.clone() }
     let root = std.sys.Env.var("XDG_CONFIG_HOME") ?? std.path.join(std.sys.Env.var("HOME") ?? "", ".config")
-    let dir = std.path.join(root, "bleed")
+    let dir = std.path.join(root, "pnyx")
     if std.sys.Fs.exists(dir) ?? false { .Some(std.path.join(dir, "config.toml")) } else { .None }
 }
 
-priv fn service_tick(mut r: BleedRuntime, events: Vec<bwl.CompositorEvent>, mut poller: std.sys.Poller) -> bool
-    needs { BleedHw, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Poll, bwl.SocketIo } {
+priv fn service_tick(mut r: PnyxRuntime, events: Vec<bwl.CompositorEvent>, mut poller: std.sys.Poller) -> bool
+    needs { PnyxHw, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Poll, bwl.SocketIo } {
     let now = r.now / 1_000_000
     let applied = false
     let sockets = std.mem.replace(mut r.satellites, Vec.new_linear<XwaylandSupervisor>())
@@ -635,7 +635,7 @@ priv service DesktopServices {
     fn export_session_env(names: Vec<str>, env: Vec<str>);
     fn watch(path: str, dirs: Vec<str>, mut watchers: Vec<ConfigReloader>, mut poller: std.sys.Poller) fails { std.sys.IoError };
     fn listen(worlds: Vec<ControlWorldInfo>, mut satellites: Vec<XwaylandSupervisor>, mut poller: std.sys.Poller) fails { std.sys.IoError };
-    fn tick(mut r: BleedRuntime, events: Vec<bwl.CompositorEvent>, mut poller: std.sys.Poller) -> bool;
+    fn tick(mut r: PnyxRuntime, events: Vec<bwl.CompositorEvent>, mut poller: std.sys.Poller) -> bool;
     fn close(move watchers: Vec<ConfigReloader>, mut poller: std.sys.Poller);
     fn icon(mut icons: IconLoader, app_id: str, px: u32) -> IconBitmap;
     /// Hands a screenshot to the thread that encodes them. Whether it took it.
@@ -644,7 +644,7 @@ priv service DesktopServices {
     fn close_encoder(move workers: Vec<ScreenshotWorker>, mut poller: std.sys.Poller);
 }
 
-priv layer LiveDesktop: DesktopServices needs { BleedHw, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Poll, bwl.SocketIo } {
+priv layer LiveDesktop: DesktopServices needs { PnyxHw, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Poll, bwl.SocketIo } {
     fn export_session_env(names: Vec<str>, env: Vec<str>) { let _ = names; let _ = env }
     fn watch(path: str, dirs: Vec<str>, mut watchers: Vec<ConfigReloader>, mut poller: std.sys.Poller) fails { std.sys.IoError } { watchers.push_linear(watch_config(path, dirs, mut poller)?) }
     fn listen(worlds: Vec<ControlWorldInfo>, mut satellites: Vec<XwaylandSupervisor>, mut poller: std.sys.Poller) fails { std.sys.IoError } {
@@ -653,7 +653,7 @@ priv layer LiveDesktop: DesktopServices needs { BleedHw, std.sys.Fs, std.sys.Uni
             satellites.push_linear(listen_x11(parent, world, mut poller)?)
         }
     }
-    fn tick(mut r: BleedRuntime, events: Vec<bwl.CompositorEvent>, mut poller: std.sys.Poller) -> bool { service_tick(mut r, events, mut poller) }
+    fn tick(mut r: PnyxRuntime, events: Vec<bwl.CompositorEvent>, mut poller: std.sys.Poller) -> bool { service_tick(mut r, events, mut poller) }
     fn close(move watchers: Vec<ConfigReloader>, mut poller: std.sys.Poller) { Vec.drain_with(move watchers) { move w => unwatch_config(move w, mut poller) } }
     fn icon(mut icons: IconLoader, app_id: str, px: u32) -> IconBitmap { icons.load_icon(app_id, px) }
     fn encode(mut workers: Vec<ScreenshotWorker>, move job: ScreenshotEncodeJob, mut poller: std.sys.Poller) -> bool { encode_shot(mut workers, move job, mut poller) }
@@ -853,7 +853,7 @@ priv fn import_canvas(mut renderer: RendererState, id: u64, move canvas: bwl.Pix
 }
 
 /// The quad of a shell surface at `base`, which covers `full` on the output.
-priv fn shell_quad(r: BleedRuntime, surface: bwl.SurfaceId, level: bwl.LayerLevel, base: bwl.Rect, full: PixelRect, scale: u32) -> Option<ShellQuad> {
+priv fn shell_quad(r: PnyxRuntime, surface: bwl.SurfaceId, level: bwl.LayerLevel, base: bwl.Rect, full: PixelRect, scale: u32) -> Option<ShellQuad> {
     for t in r.shell_textures {
         if t.surface != surface { continue }
         let rect = full
@@ -868,7 +868,7 @@ priv fn shell_quad(r: BleedRuntime, surface: bwl.SurfaceId, level: bwl.LayerLeve
 
 // Only the compositor owns these textures. The DMA-BUF backend retains GPU
 // handles, which are drawn as they are unless a popup or sub-surface joins them.
-priv fn sync_shell_textures(mut r: BleedRuntime) needs { Renderer, bwl.ScmSys, bwl.DmabufBackend } fails { RendererError } {
+priv fn sync_shell_textures(mut r: PnyxRuntime) needs { Renderer, bwl.ScmSys, bwl.DmabufBackend } fails { RendererError } {
     let current: Vec<bwl.SurfaceId> = []
     for layer in r.c.layer_surfaces(HUMAN) { current.push(layer.state.surface) }
     for lock in lock_surfaces(r.c) { current.push(lock.surface) }
@@ -891,7 +891,7 @@ priv fn sync_shell_textures(mut r: BleedRuntime) needs { Renderer, bwl.ScmSys, b
     }
 }
 
-priv fn desktop_scene(r: BleedRuntime, move input: SceneBuildInput) -> BuiltScene fails { LayoutError } {
+priv fn desktop_scene(r: PnyxRuntime, move input: SceneBuildInput) -> BuiltScene fails { LayoutError } {
     let o: view OutputState = r.layout.outputs[holding_output(r.layout, input.output_id)?]
     if r.keys.locked {
         if input.redaction.is_none() {
@@ -919,7 +919,7 @@ priv fn desktop_scene(r: BleedRuntime, move input: SceneBuildInput) -> BuiltScen
     merge_desktop(r.layout, r.floats, move input, usable(r.c, o), shell)?
 }
 
-priv fn desktop_keyboard(r: BleedRuntime) -> Option<WinId> {
+priv fn desktop_keyboard(r: PnyxRuntime) -> Option<WinId> {
     if r.keys.locked {
         for lock in lock_surfaces(r.c) {
             if !r.c.surface_layers(lock.surface).is_empty() { return .Some(WinId { raw: lock.surface.raw }) }
@@ -937,7 +937,7 @@ priv fn desktop_keyboard(r: BleedRuntime) -> Option<WinId> {
 }
 
 /// Tell the Human seat who has the keyboard now, before the next key.
-priv fn focus_keyboard(mut r: BleedRuntime) needs { bwl.SocketIo } {
+priv fn focus_keyboard(mut r: PnyxRuntime) needs { bwl.SocketIo } {
     let target = desktop_keyboard(r)
     r.last_kb_target = target
     let .Some(id) = target else { return r.c.leave_keyboard_seat(HUMAN, bwl.PRIMARY_SEAT) ?? () }
@@ -951,7 +951,7 @@ priv fn focus_keyboard(mut r: BleedRuntime) needs { bwl.SocketIo } {
 
 /// Observe dynamic `set_keyboard_interactivity` commits even without buffer damage:
 /// drop stale `on_demand_layer` when a layer leaves OnDemand, and sync Human focus.
-priv fn sync_layer_keyboard(mut r: BleedRuntime) needs { bwl.SocketIo } {
+priv fn sync_layer_keyboard(mut r: PnyxRuntime) needs { bwl.SocketIo } {
     if r.on_demand_layer is .Some(surface) {
         let still_on_demand = r.c.layer_surfaces(HUMAN).any { l => l.state.surface == surface && l.state.keyboard == .OnDemand }
         if !still_on_demand { r.on_demand_layer = .None }
@@ -959,13 +959,13 @@ priv fn sync_layer_keyboard(mut r: BleedRuntime) needs { bwl.SocketIo } {
     if desktop_keyboard(r) != r.last_kb_target { focus_keyboard(mut r) }
 }
 
-priv fn reset_pointer_owner(mut r: BleedRuntime) needs { bwl.SocketIo } {
+priv fn reset_pointer_owner(mut r: PnyxRuntime) needs { bwl.SocketIo } {
     r.pointer_client = .None
     r.c.leave_pointer_seat(HUMAN, bwl.PRIMARY_SEAT) ?? ()
     r.dirty = true
 }
 
-priv fn shell_event(mut r: BleedRuntime, event: bwl.DesktopEvent) -> bool needs { bwl.SocketIo, BleedVk } {
+priv fn shell_event(mut r: PnyxRuntime, event: bwl.DesktopEvent) -> bool needs { bwl.SocketIo, PnyxVk } {
     match event {
         .SessionLockRequested { world, .. } if world == HUMAN => {
             reset_pointer_owner(mut r)
@@ -1012,7 +1012,7 @@ priv fn shell_event(mut r: BleedRuntime, event: bwl.DesktopEvent) -> bool needs 
 
 /// What pagers, taskbars, display settings and dialogs ask of the Human's desk. A locked session takes none of it, but
 /// the dialogs wait for its end.
-priv fn desk_event(mut r: BleedRuntime, event: bwl.DesktopEvent) needs { bwl.SocketIo } {
+priv fn desk_event(mut r: PnyxRuntime, event: bwl.DesktopEvent) needs { bwl.SocketIo } {
     let locked = r.keys.locked
     match event {
         .WorkspacesRequested { world, actions, client } if world == HUMAN && !locked && !leased_client(r,client) => ask_workspaces(mut r, actions),
@@ -1060,7 +1060,7 @@ priv fn desk_workspaces(l: LayoutState) -> DeskPager {
 }
 
 /// Tells pagers what changed about the workspaces, once for all that a pass of the loop did.
-priv fn sync_workspaces(mut r: BleedRuntime) {
+priv fn sync_workspaces(mut r: PnyxRuntime) {
     if !r.desk_moved { return }
     r.desk_moved = false
     let now = desk_workspaces(r.layout)
@@ -1070,7 +1070,7 @@ priv fn sync_workspaces(mut r: BleedRuntime) {
 }
 
 /// All that one commit of a pager asks for, as one step of undo. What names a workspace that is gone is left out.
-priv fn ask_workspaces(mut r: BleedRuntime, actions: Vec<bwl.WorkspaceAction>) needs { bwl.SocketIo } {
+priv fn ask_workspaces(mut r: PnyxRuntime, actions: Vec<bwl.WorkspaceAction>) needs { bwl.SocketIo } {
     let start = DeskSnapshot { layout: r.layout.clone(), floats: r.floats.clone(), focus: r.focus }
     let desk = start.clone()
     for action in actions { ask_workspace(mut desk, action) ?? () }
@@ -1097,7 +1097,7 @@ priv fn ask_workspace(mut d: DeskSnapshot, action: bwl.WorkspaceAction) fails { 
 }
 
 /// Takes over a desk that was changed on the side, if it was, and lets one undo bring it back.
-priv fn finish_desk(mut r: BleedRuntime, start: DeskSnapshot, move desk: DeskSnapshot) needs { bwl.SocketIo } {
+priv fn finish_desk(mut r: PnyxRuntime, start: DeskSnapshot, move desk: DeskSnapshot) needs { bwl.SocketIo } {
     desk.floats.sync_with_layout(desk.layout)
     desk.focus = desk_focus(desk)
     note_visit(mut desk.layout, desk_visit(start.layout, start.focus), desk.focus)
@@ -1109,7 +1109,7 @@ priv fn finish_desk(mut r: BleedRuntime, start: DeskSnapshot, move desk: DeskSna
 // Taskbars.
 
 /// Tells clients and taskbars which output each window of the Human is on, before the size that goes with it.
-priv fn sync_window_outputs(mut r: BleedRuntime) needs { bwl.SocketIo } {
+priv fn sync_window_outputs(mut r: PnyxRuntime) needs { bwl.SocketIo } {
     for i in 0..r.windows.len() {
         if r.windows[i].world != 1 { r.windows[i].told_output = .None; continue }
         let id = r.windows[i].id
@@ -1129,7 +1129,7 @@ priv fn is_minimized(l: LayoutState, f: FloatingLayerState, id: WinId) -> bool {
     f.scratchpads.any { pad => pad.win_id == id && !pad.visible }
 }
 
-priv fn taskbar_action(mut r: BleedRuntime, id: WinId, action: bwl.ToplevelAction) needs { bwl.SocketIo } {
+priv fn taskbar_action(mut r: PnyxRuntime, id: WinId, action: bwl.ToplevelAction) needs { bwl.SocketIo } {
     match action {
         .Activate => {
             shape_window(mut r, id, .Minimize { enabled: false })
@@ -1146,7 +1146,7 @@ priv fn taskbar_action(mut r: BleedRuntime, id: WinId, action: bwl.ToplevelActio
 
 /// Minimizes, maximizes or fills the screen with a window, or ends that, wherever it is. The Human stays where they
 /// are, unless it was their own window that went.
-priv fn shape_window(mut r: BleedRuntime, id: WinId, action: bwl.ToplevelAction) needs { bwl.SocketIo } {
+priv fn shape_window(mut r: PnyxRuntime, id: WinId, action: bwl.ToplevelAction) needs { bwl.SocketIo } {
     if !(r.windows.any { w => w.id == id && w.world == 1 }) { return }
     let start = DeskSnapshot { layout: r.layout.clone(), floats: r.floats.clone(), focus: r.focus }
     let desk = start.clone()
@@ -1210,7 +1210,7 @@ priv struct DialogPlace {
 }
 
 /// The place of a window whose parent, in this or another client, is on the Human's desk.
-priv fn dialog_place(r: BleedRuntime, id: WinId) -> Option<DialogPlace> {
+priv fn dialog_place(r: PnyxRuntime, id: WinId) -> Option<DialogPlace> {
     let .Some(snap) = r.c.window_snapshot(surface_of(id)) else { return .None }
     let .Some(above) = snap.parent else { return .None }
     let parent = WinId { raw: above.raw }
@@ -1241,7 +1241,7 @@ priv fn pixels_on(l: LayoutState, output: OutputId, size: WindowSize) -> WindowS
 
 /// Follows a window that became a dialog, or got another parent, while it was open. One that is a dialog no more
 /// stays where it is, as a window of its own.
-priv fn place_dialog(mut r: BleedRuntime, id: WinId) needs { bwl.SocketIo } {
+priv fn place_dialog(mut r: PnyxRuntime, id: WinId) needs { bwl.SocketIo } {
     let .Some(w) = r.windows.find({ w => w.id == id && w.world == 1 }) else { return }
     let .Some(snap) = r.c.window_snapshot(surface_of(id)) else { return }
     let size = WindowSize { w: std.num.max(1, w.natural.w), h: std.num.max(1, w.natural.h) }
@@ -1277,7 +1277,7 @@ priv fn place_dialog(mut r: BleedRuntime, id: WinId) needs { bwl.SocketIo } {
 }
 
 /// The modal dialog that has to be done with before `id` is used again, or `id` itself.
-priv fn modal_before(r: BleedRuntime, id: WinId) -> WinId {
+priv fn modal_before(r: PnyxRuntime, id: WinId) -> WinId {
     let top = id
     // Each dialog is looked at once, so parents in a circle come to an end.
     for f in r.floats.windows {
@@ -1291,9 +1291,9 @@ priv fn modal_before(r: BleedRuntime, id: WinId) -> WinId {
 
 // Touchpad gestures.
 
-/// Offers a gesture to the client under the pointer. Whether the client has it, and bleed's own binds do not. Who
+/// Offers a gesture to the client under the pointer. Whether the client has it, and pnyx's own binds do not. Who
 /// takes the beginning gets the rest too, wherever the pointer goes.
-priv fn client_gesture(mut r: BleedRuntime, gesture: bwl.PointerGesture) -> bool needs { bwl.SocketIo } {
+priv fn client_gesture(mut r: PnyxRuntime, gesture: bwl.PointerGesture) -> bool needs { bwl.SocketIo } {
     let time = runtime_ms(r)
     match gesture {
         .SwipeBegin { .. } | .PinchBegin { .. } | .HoldBegin { .. } => {
@@ -1311,8 +1311,8 @@ priv fn client_gesture(mut r: BleedRuntime, gesture: bwl.PointerGesture) -> bool
     }
 }
 
-/// The window or shell surface that has the pointer. In the overview or an overlay, and while something is dragged, bleed has it.
-priv fn gesture_target(r: BleedRuntime) -> Option<bwl.SurfaceId> {
+/// The window or shell surface that has the pointer. In the overview or an overlay, and while something is dragged, pnyx has it.
+priv fn gesture_target(r: PnyxRuntime) -> Option<bwl.SurfaceId> {
     if r.hud_state.is_open() || r.drag.is_some() || (r.overview && !r.keys.locked) || hud_at(r, r.pointer).is_some() { return .None }
     let which = window_at(r, r.pointer)
     if shell_target(r, which.is_some()) is .Some(shell) { return .Some(shell.surface) }
@@ -1356,7 +1356,7 @@ priv struct HudCapture { priv cap: CaptureResult, priv width: u32, priv height: 
 @derive(Copy)
 priv struct HudSample { priv output: OutputId, priv x: i32, priv y: i32, priv copy: bool = false }
 
-priv fn hud_view(r: BleedRuntime, id: OutputId) -> Option<HudViewport> {
+priv fn hud_view(r: PnyxRuntime, id: OutputId) -> Option<HudViewport> {
     for o in r.layout.outputs {
         if o.id != id || !o.connected { continue }
         return .Some(HudViewport { output: id, width: o.width, height: o.height, scale_x120: o.scale_x120, focused: id == home_output(r.layout), now_ns: r.now })
@@ -1365,7 +1365,7 @@ priv fn hud_view(r: BleedRuntime, id: OutputId) -> Option<HudViewport> {
 }
 
 /// The output that the keys of the open overlay are about.
-priv fn hud_output(r: BleedRuntime) -> OutputId {
+priv fn hud_output(r: PnyxRuntime) -> OutputId {
     match r.hud_state.mode {
         .Screenshot { output_id, .. } | .ColorPicker { output_id, .. } => output_id,
         _ => home_output(r.layout),
@@ -1373,26 +1373,26 @@ priv fn hud_output(r: BleedRuntime) -> OutputId {
 }
 
 /// The pointer in pixels of the output.
-priv fn hud_point(r: BleedRuntime, output: OutputId) -> (i32, i32) {
+priv fn hud_point(r: PnyxRuntime, output: OutputId) -> (i32, i32) {
     let p = local_point(output_space(r.layout, output), r.pointer)
     (layout_px(p.x.floor().to_i64()), layout_px(p.y.floor().to_i64()))
 }
 
-priv fn hud_toast(mut r: BleedRuntime, move text: str, accent_rgba8: u32 = HUD_ACCENT) {
+priv fn hud_toast(mut r: PnyxRuntime, move text: str, accent_rgba8: u32 = HUD_ACCENT) {
     r.hud_state.push_toast(HudToast { text, accent_rgba8, expires_ns: r.now.saturating_add(TOAST_NS) })
     r.dirty = true
 }
 
 /// Shows or takes away the HUD with the lock of the session. What it was asked to look at is not looked at any more,
 /// and a screenshot on its way reaches neither the clipboard nor the disk.
-priv fn hud_lock(mut r: BleedRuntime, locked: bool) needs { BleedVk } {
+priv fn hud_lock(mut r: PnyxRuntime, locked: bool) needs { PnyxVk } {
     r.hud_state.set_locked(locked)
     if !locked { return }
     r.hud_hits.clear()
     drop_shots(mut r)
 }
 
-priv fn drop_shots(mut r: BleedRuntime) needs { BleedVk } {
+priv fn drop_shots(mut r: PnyxRuntime) needs { PnyxVk } {
     r.hud_shots.clear()
     r.hud_sample = .None
     for c in std.mem.take(mut r.hud_captures) { c.cap.close_fds() }
@@ -1400,7 +1400,7 @@ priv fn drop_shots(mut r: BleedRuntime) needs { BleedVk } {
 }
 
 /// A key goes here before the keymap and the clients. Whether an overlay took it: its release is then nobody's.
-priv fn hud_key(mut r: BleedRuntime, key: str, phase: KeyPhase) -> bool needs { bwl.SocketIo, std.sys.Process } {
+priv fn hud_key(mut r: PnyxRuntime, key: str, phase: KeyPhase) -> bool needs { bwl.SocketIo, std.sys.Process } {
     if !r.hud_state.is_open() && !r.hud_state.hint.visible { return false }
     let .Some(at) = hud_view(r, hud_output(r)) else { r.hud_state.close(); return false }
     let reply = hud_key_action(mut r.hud_state, r.config, at, r.mods, key, phase, r.keys.active_submap)
@@ -1416,29 +1416,29 @@ priv fn hud_key(mut r: BleedRuntime, key: str, phase: KeyPhase) -> bool needs { 
 }
 
 /// Every change of the modifiers comes here: Alt-Tab ends when Alt goes up.
-priv fn hud_mods(mut r: BleedRuntime) needs { bwl.SocketIo, std.sys.Process } {
+priv fn hud_mods(mut r: PnyxRuntime) needs { bwl.SocketIo, std.sys.Process } {
     let before = r.focus
     hud_reply(mut r, hud_modifiers(mut r.hud_state, r.mods))
     if r.focus != before { warp_pointer(mut r) }
 }
 
 /// The keyboard went elsewhere, so the end of Alt-Tab will never come.
-priv fn hud_keyboard_lost(mut r: BleedRuntime) {
+priv fn hud_keyboard_lost(mut r: PnyxRuntime) {
     if r.hud_state.mode is .AltTab { .. } { r.hud_state.close(); r.dirty = true }
 }
 
 /// The devices are gone, all of them or one: no release of a button that an overlay took may ever come.
-priv fn hud_buttons_lost(mut r: BleedRuntime) { if r.hud_state.release_buttons() { r.dirty = true } }
+priv fn hud_buttons_lost(mut r: PnyxRuntime) { if r.hud_state.release_buttons() { r.dirty = true } }
 
 /// Another VT has the seat. No overlay waits for the way back, and the lock is what the session says it is.
-priv fn hud_seat_lost(mut r: BleedRuntime) needs { BleedVk } {
+priv fn hud_seat_lost(mut r: PnyxRuntime) needs { PnyxVk } {
     if r.hud_state.is_open() { r.dirty = true }
     r.hud_state.close()
     hud_lock(mut r, r.keys.locked)
 }
 
 /// The Human's pointer goes here before any window. Whether the HUD took the event.
-priv fn hud_pointer(mut r: BleedRuntime, event: bwl.ClientEvent) -> bool needs { bwl.SocketIo, std.sys.Process } {
+priv fn hud_pointer(mut r: PnyxRuntime, event: bwl.ClientEvent) -> bool needs { bwl.SocketIo, std.sys.Process } {
     let open = r.hud_state.is_open()
     let output = pointer_output(r.layout, r.pointer) ?? hud_output(r)
     let .Some(at) = hud_view(r, output) else { return open }
@@ -1464,7 +1464,7 @@ priv fn hud_pointer(mut r: BleedRuntime, event: bwl.ClientEvent) -> bool needs {
     taken
 }
 
-priv fn hud_reply(mut r: BleedRuntime, reply: HudReply) needs { bwl.SocketIo, std.sys.Process } {
+priv fn hud_reply(mut r: PnyxRuntime, reply: HudReply) needs { bwl.SocketIo, std.sys.Process } {
     if reply.redraw { r.dirty = true }
     let .Some(effect) = reply.effect else { return }
     match effect {
@@ -1478,7 +1478,7 @@ priv fn hud_reply(mut r: BleedRuntime, reply: HudReply) needs { bwl.SocketIo, st
     }
 }
 
-priv fn copy_color(mut r: BleedRuntime, rgba8: u32) needs { bwl.SocketIo } {
+priv fn copy_color(mut r: PnyxRuntime, rgba8: u32) needs { bwl.SocketIo } {
     let hex = color_hex(rgba8)
     r.c.set_world_clipboard(HUMAN, "text/plain;charset=utf-8", std.bytes.of_str(hex))
     hud_toast(mut r, "$hex copied")
@@ -1487,7 +1487,7 @@ priv fn copy_color(mut r: BleedRuntime, rgba8: u32) needs { bwl.SocketIo } {
 /// Whether the process does more than this one client: this compositor, the X server of a World, the guard that thaws
 /// Worlds or the helper for titles. What the Human or an Agent started is in r.children and is none of these, or a hung
 /// program could be ended only if somebody else had started it.
-priv fn is_shared_process(r: BleedRuntime, pid: u32) -> bool {
+priv fn is_shared_process(r: PnyxRuntime, pid: u32) -> bool {
     if pid == std.os.current_pid() { return true }
     for x in r.satellites {
         if x.state.pid == .Some(pid) { return true }
@@ -1499,7 +1499,7 @@ priv fn is_shared_process(r: BleedRuntime, pid: u32) -> bool {
 }
 
 /// Asks the window to close and ends its process. A process that others need too is only asked.
-priv fn kill_client(mut r: BleedRuntime, id: WinId) needs { bwl.SocketIo, std.sys.Process } {
+priv fn kill_client(mut r: PnyxRuntime, id: WinId) needs { bwl.SocketIo, std.sys.Process } {
     let .Some(snap) = r.c.window_snapshot(surface_of(id)) else { return }
     r.c.close_window(surface_of(id)) ?? ()
     if snap.pid <= 0 { return }
@@ -1513,7 +1513,7 @@ priv fn kill_client(mut r: BleedRuntime, id: WinId) needs { bwl.SocketIo, std.sy
 /// The window that kill-unresponsive would end now: the one named, the one in use in the World of the caller, or else the
 /// first there that hangs. An Agent reaches a window of the Human only by its name. Fails behind the lock and for a
 /// frozen World. The consent of the Human is about this very window, so ask for the window here first.
-priv fn hung_window(r: BleedRuntime, win_id: Option<u64>) -> WinId fails { ControlError } {
+priv fn hung_window(r: PnyxRuntime, win_id: Option<u64>) -> WinId fails { ControlError } {
     let caller = r.agents.caller
     if r.keys.locked { fail .BackendFailed { detail: "session locked" } }
     require_awake(r, caller)?
@@ -1530,7 +1530,7 @@ priv fn hung_window(r: BleedRuntime, win_id: Option<u64>) -> WinId fails { Contr
 }
 
 /// Whether the action is one of the HUD that would do something. Fails when it cannot run now.
-priv fn check_hud(r: BleedRuntime, action: BleedAction) -> bool fails { ControlError } {
+priv fn check_hud(r: PnyxRuntime, action: PnyxAction) -> bool fails { ControlError } {
     match action {
         .ScreenshotUi | .ScreenshotOutput | .ScreenshotWindow | .AltTabNext | .AltTabPrev | .ToggleHotkeyOverlay | .OpenColorPicker | .RequestExit => (),
         .KillUnresponsive { win_id } => { let _ = hung_window(r, win_id)?; return true }
@@ -1542,7 +1542,7 @@ priv fn check_hud(r: BleedRuntime, action: BleedAction) -> bool fails { ControlE
 }
 
 /// Opens an overlay, or does at once what needs none. After check_hud.
-priv fn hud_action(mut r: BleedRuntime, action: BleedAction) needs { bwl.SocketIo, std.sys.Process } fails { ControlError } {
+priv fn hud_action(mut r: PnyxRuntime, action: PnyxAction) needs { bwl.SocketIo, std.sys.Process } fails { ControlError } {
     let output = pointer_output(r.layout, r.pointer) ?? home_output(r.layout)
     match action {
         .ScreenshotUi => r.hud_state.open_screenshot(output),
@@ -1552,7 +1552,7 @@ priv fn hud_action(mut r: BleedRuntime, action: BleedAction) needs { bwl.SocketI
             let backward = action is .AltTabPrev
             if r.hud_state.mode is .AltTab { .. } {
                 let .Some(at) = hud_view(r, home_output(r.layout)) else { return }
-                hud_reply(mut r, hud_key_action(mut r.hud_state, BleedConfig {}, at, ModMask {}, if backward { "ISO_Left_Tab" } else { "Tab" }, .Press))
+                hud_reply(mut r, hud_key_action(mut r.hud_state, PnyxConfig {}, at, ModMask {}, if backward { "ISO_Left_Tab" } else { "Tab" }, .Press))
             } else { r.hud_state.open_alt_tab(alt_tab_entries(r), r.focus, backward) }
         }
         .ToggleHotkeyOverlay => r.hud_state.toggle_hotkeys(),
@@ -1571,7 +1571,7 @@ priv fn hud_action(mut r: BleedRuntime, action: BleedAction) needs { bwl.SocketI
 }
 
 /// Ctrl+Alt+Shift+Escape ends whatever has the desktop in its grip.
-priv fn hud_escape(mut r: BleedRuntime) {
+priv fn hud_escape(mut r: PnyxRuntime) {
     if !r.keys.emergency_escape { return }
     r.keys.emergency_escape = false
     r.keys.active_submap = .None
@@ -1582,7 +1582,7 @@ priv fn hud_escape(mut r: BleedRuntime) {
 }
 
 /// Compares the clients with their deadlines, tells of each change once and gives those that hang in view a pill.
-priv fn tick_anr(mut r: BleedRuntime) {
+priv fn tick_anr(mut r: PnyxRuntime) {
     let late = [r.c.client_unresponsive(w.client, r.now, r.anr_timeout_ns) for w in r.windows]
     if !late.contains(true) && r.hud_state.anr.marks.is_empty() { return }
     let seen: Vec<AnrWindow> = []
@@ -1608,7 +1608,7 @@ priv fn tick_anr(mut r: BleedRuntime) {
 // Alt-Tab.
 
 /// The Human's windows in the order they were last used. One that its child swallowed is no window now.
-priv fn alt_tab_entries(r: BleedRuntime) -> Vec<AltTabEntry> {
+priv fn alt_tab_entries(r: PnyxRuntime) -> Vec<AltTabEntry> {
     let ids = [w.id for w in r.windows if w.world == 1 && (human_output(r, w.id).is_some() || is_minimized(r.layout, r.floats, w.id))]
     let entries: Vec<AltTabEntry> = []
     for id in r.hud_state.mru.order(ids) {
@@ -1628,7 +1628,7 @@ priv fn title_size(at: HudViewport) -> (u32, u32) {
 }
 
 /// Brings the open Alt-Tab up to date with the desktop. Otherwise it only sees to it that the next one opens at once.
-priv fn hud_refresh(mut r: BleedRuntime) needs { DesktopServices, Renderer, BleedVk, std.sys.Process, std.sys.Clock } {
+priv fn hud_refresh(mut r: PnyxRuntime) needs { DesktopServices, Renderer, PnyxVk, std.sys.Process, std.sys.Clock } {
     let .Some(at) = hud_view(r, home_output(r.layout)) else { return }
     if !(r.hud_state.mode is .AltTab { .. }) {
         drop_thumbs(mut r, [])
@@ -1649,15 +1649,15 @@ priv fn hud_refresh(mut r: BleedRuntime) needs { DesktopServices, Renderer, Blee
     r.hud_pass += 1
     // A device that is lost halfway takes the pictures made before along.
     for _ in 0..2 {
-        let generation = BleedVk.generation(r.gpu_raw)
+        let generation = PnyxVk.generation(r.gpu_raw)
         for e in mut next { if !e.redacted { dress_entry(mut r, at, mut e) } }
-        if BleedVk.generation(r.gpu_raw) == generation { break }
+        if PnyxVk.generation(r.gpu_raw) == generation { break }
     }
     r.hud_state.mode = .AltTab { entries: next, selected, original_focus }
     hud_forget_layers(mut r)
 }
 
-priv fn dress_entry(mut r: BleedRuntime, at: HudViewport, mut e: AltTabEntry) needs { DesktopServices, Renderer, BleedVk, std.sys.Process, std.sys.Clock } {
+priv fn dress_entry(mut r: PnyxRuntime, at: HudViewport, mut e: AltTabEntry) needs { DesktopServices, Renderer, PnyxVk, std.sys.Process, std.sys.Clock } {
     let (px, room) = title_size(at)
     let icon: HudTexKey = .Icon { app_id: e.app_id.clone(), px: 3 * px }
     let kept = find_texture(mut r, icon)
@@ -1678,7 +1678,7 @@ priv fn dress_entry(mut r: BleedRuntime, at: HudViewport, mut e: AltTabEntry) ne
 }
 
 /// Loads the icon and has the title shaped of one window that is new or has another name.
-priv fn warm_window(mut r: BleedRuntime, at: HudViewport) needs { DesktopServices, std.sys.Process, std.sys.Clock } {
+priv fn warm_window(mut r: PnyxRuntime, at: HudViewport) needs { DesktopServices, std.sys.Process, std.sys.Clock } {
     let .Some(i) = r.windows.find_index({ w => w.world == 1 && (w.warm_app != w.info.app_id || w.warm_title != w.info.title) }) else { return }
     let (app, title) = (r.windows[i].info.app_id.clone(), r.windows[i].info.title.clone())
     let (px, room) = title_size(at)
@@ -1688,7 +1688,7 @@ priv fn warm_window(mut r: BleedRuntime, at: HudViewport) needs { DesktopService
     r.windows[i].warm_title = title
 }
 
-priv fn find_texture(mut r: BleedRuntime, key: HudTexKey) -> Option<(u64, u32, u32)> {
+priv fn find_texture(mut r: PnyxRuntime, key: HudTexKey) -> Option<(u64, u32, u32)> {
     let .Some(i) = r.hud_textures.find_index({ t => t.key == key }) else { return .None }
     r.hud_textures[i].used = r.hud_pass
     .Some((r.hud_textures[i].id, r.hud_textures[i].width, r.hud_textures[i].height))
@@ -1696,7 +1696,7 @@ priv fn find_texture(mut r: BleedRuntime, key: HudTexKey) -> Option<(u64, u32, u
 
 /// Uploads a picture in place of the one that was not used for the longest time. None when all are in use or the GPU
 /// has no room: there is a way to draw without any of them.
-priv fn keep_texture(mut r: BleedRuntime, key: HudTexKey, width: u32, height: u32, move rgba: Vec<u8>) -> Option<(u64, u32, u32)> needs { Renderer } {
+priv fn keep_texture(mut r: PnyxRuntime, key: HudTexKey, width: u32, height: u32, move rgba: Vec<u8>) -> Option<(u64, u32, u32)> needs { Renderer } {
     if r.hud_textures.len() >= HUD_TEX_MAX {
         let oldest: u64 = 0
         for i in 1..r.hud_textures.len() { if r.hud_textures[i].used < r.hud_textures[oldest].used { oldest = i } }
@@ -1713,11 +1713,11 @@ priv fn keep_texture(mut r: BleedRuntime, key: HudTexKey, width: u32, height: u3
 }
 
 /// The window as it is now, on the GPU alone. It is drawn anew when its client drew or the device was lost.
-priv fn live_thumb(mut r: BleedRuntime, id: WinId, room: (u32, u32)) -> Option<ResId> needs { Renderer, BleedVk } {
+priv fn live_thumb(mut r: PnyxRuntime, id: WinId, room: (u32, u32)) -> Option<ResId> needs { Renderer, PnyxVk } {
     let .Some(w) = r.windows.find({ w => w.id == id }) else { return .None }
     if w.buffer == 0 || w.width == 0 || w.height == 0 { return .None }
     let old = r.hud_thumbs.find { t => t.win == id }
-    if old is .Some(t) && t.seq == w.damage_seq && t.buffer == w.buffer && t.room == room && BleedVk.has_layer(r.gpu_raw, t.image) { return .Some(t.image) }
+    if old is .Some(t) && t.seq == w.damage_seq && t.buffer == w.buffer && t.room == room && PnyxVk.has_layer(r.gpu_raw, t.image) { return .Some(t.image) }
     let handle = RendererHandle.from_raw(r.gpu_raw)
     defer RendererHandle.close_noop(move handle)
     let drawn = try render_thumb(r, handle, w, room)
@@ -1729,7 +1729,7 @@ priv fn live_thumb(mut r: BleedRuntime, id: WinId, room: (u32, u32)) -> Option<R
 }
 
 /// Halves the picture for as long as it stays larger than its place, so that no pixel of it is skipped.
-priv fn render_thumb(r: BleedRuntime, handle: RendererHandle, w: LiveWindow, room: (u32, u32)) -> ResId needs { BleedVk } fails { RendererError } {
+priv fn render_thumb(r: PnyxRuntime, handle: RendererHandle, w: LiveWindow, room: (u32, u32)) -> ResId needs { PnyxVk } fails { RendererError } {
     let want = contain(w.width, w.height, vk_full(room.0, room.1))
     let halves: u32 = 0
     while halves < 14 && w.width >> (halves + 1) >= want.w && w.height >> (halves + 1) >= want.h { halves += 1 }
@@ -1741,15 +1741,15 @@ priv fn render_thumb(r: BleedRuntime, handle: RendererHandle, w: LiveWindow, roo
     image
 }
 
-priv fn drop_thumbs(mut r: BleedRuntime, keep: Vec<WinId>) needs { BleedVk } {
+priv fn drop_thumbs(mut r: PnyxRuntime, keep: Vec<WinId>) needs { PnyxVk } {
     if r.hud_thumbs.is_empty() { return }
     for t in r.hud_thumbs { if !keep.contains(t.win) { release_ghost(r, t.image) } }
     r.hud_thumbs.retain { t => keep.contains(t.win) }
 }
 
 /// Pictures of a lost device must not be in a frame. Their cards show the retained buffer until the next refresh.
-priv fn hud_forget_layers(mut r: BleedRuntime) needs { BleedVk } {
-    let generation = BleedVk.generation(r.gpu_raw)
+priv fn hud_forget_layers(mut r: PnyxRuntime) needs { PnyxVk } {
+    let generation = PnyxVk.generation(r.gpu_raw)
     if !(r.hud_thumbs.any { t => t.image.device_gen != generation }) { return }
     r.hud_thumbs.retain { t => t.image.device_gen == generation }
     if r.hud_state.mode is .AltTab { entries, selected, original_focus } {
@@ -1764,7 +1764,7 @@ priv fn hud_forget_layers(mut r: BleedRuntime) needs { BleedVk } {
 
 /// An area of the output without the windows that may not be recorded. It is drawn a second time for this: what is
 /// on the screen is never read.
-priv fn redacted_capture(mut r: BleedRuntime, output: OutputId, area: PixelRect) -> CaptureResult needs { Renderer, BleedVk } fails { RendererError, LayoutError } {
+priv fn redacted_capture(mut r: PnyxRuntime, output: OutputId, area: PixelRect) -> CaptureResult needs { Renderer, PnyxVk } fails { RendererError, LayoutError } {
     let scene = virtual_scene(r, output, .Some(.Screencast))?
     place_spectacle(r, mut scene, output)
     scene.draws.header.output_id = SHOT_OUTPUT
@@ -1772,18 +1772,18 @@ priv fn redacted_capture(mut r: BleedRuntime, output: OutputId, area: PixelRect)
     let y = area.y.to_u32()
     let .Some(crop) = gpu.DeviceBox.new(x, y, x + area.w, y + area.h) else { fail .InvalidDescriptor }
     let request = CaptureRequest { output: OutputId { raw: SHOT_OUTPUT }, crop }
-    BleedVk.close_fd(execute_frame_graph(mut r, scene, .Some(.Screencast))?.sync_fd)
+    PnyxVk.close_fd(execute_frame_graph(mut r, scene, .Some(.Screencast))?.sync_fd)
     Renderer.request_capture(mut r.renderer, request) catch {
         RendererError.DeviceLost => {
             reset_graph(mut r)?
-            BleedVk.close_fd(execute_frame_graph(mut r, scene, .Some(.Screencast))?.sync_fd)
+            PnyxVk.close_fd(execute_frame_graph(mut r, scene, .Some(.Screencast))?.sync_fd)
             Renderer.request_capture(mut r.renderer, request)?
         }
         e => fail e,
     }
 }
 
-priv fn start_shot(mut r: BleedRuntime, shot: HudShot) -> HudCapture needs { Renderer, BleedVk } fails { ControlError } {
+priv fn start_shot(mut r: PnyxRuntime, shot: HudShot) -> HudCapture needs { Renderer, PnyxVk } fails { ControlError } {
     if shot.kind == .Window {
         let id = shot.win_id ?? fail .InvalidParams { detail: "no window" }
         let .Some(w) = r.windows.find({ w => w.id == id && w.buffer != 0 }) else { fail .UnknownWindow { win_id: id.raw } }
@@ -1801,14 +1801,14 @@ priv fn start_shot(mut r: BleedRuntime, shot: HudShot) -> HudCapture needs { Ren
 
 /// Where the picture goes besides the clipboard: into the folder of the command line, where two of one second get a
 /// number, or else to screenshot_path.
-priv fn shot_path(r: BleedRuntime, id: u64) -> Option<str> needs { std.sys.Clock } {
+priv fn shot_path(r: PnyxRuntime, id: u64) -> Option<str> needs { std.sys.Clock } {
     let .Some(folder) = r.screenshot_dir else {
         let .Some(template) = r.config.screenshot_path else { return .None }
         let now = std.sys.Clock.wall()
         return .Some(expand_path(template, r.home, std.time.local(now) ?? std.time.at_offset(now, 0)))
     }
-    let when = std.time.local(std.sys.Clock.wall()) ?? return .Some(std.path.join(folder, "bleed-$id.png"))
-    .Some(std.path.join(folder, "bleed-${std.time.format_civil(when, "%Y-%m-%d-%H%M%S")}-$id.png"))
+    let when = std.time.local(std.sys.Clock.wall()) ?? return .Some(std.path.join(folder, "pnyx-$id.png"))
+    .Some(std.path.join(folder, "pnyx-${std.time.format_civil(when, "%Y-%m-%d-%H%M%S")}-$id.png"))
 }
 
 /// Puts the time into the fields of strftime, then the home directory into the place of ~ at the start.
@@ -1818,7 +1818,7 @@ priv fn expand_path(template: str, home: str, when: std.time.DateTime) -> str {
 }
 
 /// Moves screenshots on by one step: the GPU copies, a thread encodes, the clipboard gets the PNG. Nothing here waits.
-priv fn hud_screenshots(mut r: BleedRuntime, mut poller: std.sys.Poller) needs { DesktopServices, Renderer, BleedVk, bwl.SocketIo, std.sys.Clock } {
+priv fn hud_screenshots(mut r: PnyxRuntime, mut poller: std.sys.Poller) needs { DesktopServices, Renderer, PnyxVk, bwl.SocketIo, std.sys.Clock } {
     if r.keys.locked {
         drop_shots(mut r)
         // Only to give back what the finished ones hold.
@@ -1830,7 +1830,7 @@ priv fn hud_screenshots(mut r: BleedRuntime, mut poller: std.sys.Poller) needs {
         match begun { .Ok(c) => r.hud_captures.push(c), .Err(e) => hud_toast(mut r, "Screenshot failed: ${control_error_message(e)}", TOAST_ERROR) }
     }
     for c in std.mem.take(mut r.hud_captures) {
-        if !BleedVk.poll(c.cap.fence_fd, 0) {
+        if !PnyxVk.poll(c.cap.fence_fd, 0) {
             if r.now.saturating_sub(c.since) < SHOT_WAIT_NS { r.hud_captures.push(c); continue }
             c.cap.close_fds()
             hud_toast(mut r, "Screenshot failed: the GPU does not answer", TOAST_ERROR)
@@ -1853,7 +1853,7 @@ priv fn hud_screenshots(mut r: BleedRuntime, mut poller: std.sys.Poller) needs {
 }
 
 /// A few pixels are read at once, so that the loupe never shows where the pointer was before.
-priv fn hud_look(mut r: BleedRuntime) needs { Renderer, BleedVk, bwl.SocketIo } {
+priv fn hud_look(mut r: PnyxRuntime) needs { Renderer, PnyxVk, bwl.SocketIo } {
     if r.keys.locked { r.hud_sample = .None; return }
     let next = r.hud_sample
     // What is under a pointer at rest can change too.
@@ -1865,7 +1865,7 @@ priv fn hud_look(mut r: BleedRuntime) needs { Renderer, BleedVk, bwl.SocketIo } 
     let read: Option<Vec<u8>> = try {
         let cap = redacted_capture(mut r, s.output, rect)?
         defer cap.close_fds()
-        if !BleedVk.poll(cap.fence_fd, 1000) { fail RendererError.ReadbackFailed }
+        if !PnyxVk.poll(cap.fence_fd, 1000) { fail RendererError.ReadbackFailed }
         cap.read_rgba8()?
     }
     let .Some(pixels) = read else { if s.copy { hud_toast(mut r, "The color cannot be read", TOAST_ERROR) }; return }
@@ -1878,10 +1878,10 @@ priv fn hud_look(mut r: BleedRuntime) needs { Renderer, BleedVk, bwl.SocketIo } 
     if r.hud_state.set_sample(pixels, rect, s.x, s.y) && loupe_pixels(r) != before { r.dirty = true }
 }
 
-priv fn loupe_pixels(r: BleedRuntime) -> Vec<u8> { if r.hud_state.mode is .ColorPicker { loupe_rgba, .. } { loupe_rgba.clone() } else { [] } }
+priv fn loupe_pixels(r: PnyxRuntime) -> Vec<u8> { if r.hud_state.mode is .ColorPicker { loupe_rgba, .. } { loupe_rgba.clone() } else { [] } }
 
 /// What the HUD asked for or shows, once a pass of the loop: after all input, and before the frame.
-priv fn hud_work(mut r: BleedRuntime, mut poller: std.sys.Poller) needs { DesktopServices, Renderer, BleedVk, bwl.SocketIo, std.sys.Process, std.sys.Clock } {
+priv fn hud_work(mut r: PnyxRuntime, mut poller: std.sys.Poller) needs { DesktopServices, Renderer, PnyxVk, bwl.SocketIo, std.sys.Process, std.sys.Clock } {
     if r.hud_state.is_open() && hud_view(r, hud_output(r)).is_none() { r.hud_state.close(); r.dirty = true }
     if r.hud_state.expire_toasts(r.now) { r.dirty = true }
     hud_refresh(mut r)
@@ -1892,7 +1892,7 @@ priv fn hud_work(mut r: BleedRuntime, mut poller: std.sys.Poller) needs { Deskto
 }
 
 /// The last thing on a frame that the Human sees, and on no other: no capture, recording or Stage has any of it.
-priv fn hud_overlay(mut r: BleedRuntime, mut scene: BuiltScene, output: OutputId) {
+priv fn hud_overlay(mut r: PnyxRuntime, mut scene: BuiltScene, output: OutputId) {
     r.hud_hits.retain { h => h.output != output }
     if r.keys.locked { return }
     let .Some(at) = hud_view(r, output) else { return }
@@ -1908,7 +1908,7 @@ priv fn hud_overlay(mut r: BleedRuntime, mut scene: BuiltScene, output: OutputId
 }
 
 /// Gives the GPU back all that the HUD holds of it.
-priv fn close_hud(mut r: BleedRuntime) needs { Renderer, BleedVk } {
+priv fn close_hud(mut r: PnyxRuntime) needs { Renderer, PnyxVk } {
     r.hud_state.close()
     drop_thumbs(mut r, [])
     for c in std.mem.take(mut r.hud_captures) { c.cap.close_fds() }
@@ -1916,23 +1916,23 @@ priv fn close_hud(mut r: BleedRuntime) needs { Renderer, BleedVk } {
 }
 
 /// Starts the thread for screenshots with the first one that is asked for.
-priv fn open_encoder(mut r: BleedRuntime) needs { std.sys.Threads, std.sys.ProcSys, std.sys.Fs, BleedHw } {
+priv fn open_encoder(mut r: PnyxRuntime) needs { std.sys.Threads, std.sys.ProcSys, std.sys.Fs, PnyxHw } {
     if r.hud_shots.is_empty() || !r.screenshot_worker.is_empty() { return }
     r.screenshot_worker.push_linear(ScreenshotWorker.open() catch { std.sys.IoError { .. } => { r.hud_shots.clear(); hud_toast(mut r, "Screenshot failed: no thread for it", TOAST_ERROR); return } })
 }
 
-priv fn encode_shot(mut workers: Vec<ScreenshotWorker>, move job: ScreenshotEncodeJob, mut poller: std.sys.Poller) -> bool needs { std.sys.Poll, BleedHw } {
+priv fn encode_shot(mut workers: Vec<ScreenshotWorker>, move job: ScreenshotEncodeJob, mut poller: std.sys.Poller) -> bool needs { std.sys.Poll, PnyxHw } {
     if workers.is_empty() || !workers[0].submit(move job) { return false }
     let fds = workers[0].wake_fds()
     std.sys.Poll.register(mut poller, fds[fds.len() - 1], SHOT_TOKEN, std.sys.Interest.of(.Readable)) ?? ()
     true
 }
 
-priv fn encoded_shots(mut workers: Vec<ScreenshotWorker>, mut poller: std.sys.Poller) -> Vec<ScreenshotEncodeDone> needs { std.sys.Poll, BleedHw } {
+priv fn encoded_shots(mut workers: Vec<ScreenshotWorker>, mut poller: std.sys.Poller) -> Vec<ScreenshotEncodeDone> needs { std.sys.Poll, PnyxHw } {
     let out: Vec<ScreenshotEncodeDone> = []
     if workers.is_empty() { return out }
     for fd in workers[0].wake_fds() {
-        if !BleedHw.fd_poll(fd, 0) { break }
+        if !PnyxHw.fd_poll(fd, 0) { break }
         std.sys.Poll.deregister(mut poller, fd) ?? ()
         if workers[0].try_recv() is .Some(done) { out.push(done) }
     }
@@ -1940,14 +1940,14 @@ priv fn encoded_shots(mut workers: Vec<ScreenshotWorker>, mut poller: std.sys.Po
 }
 
 /// Waits for the pictures that are on their way to disk.
-priv fn close_shots(move workers: Vec<ScreenshotWorker>, mut poller: std.sys.Poller) needs { std.sys.Poll, BleedHw } {
+priv fn close_shots(move workers: Vec<ScreenshotWorker>, mut poller: std.sys.Poller) needs { std.sys.Poll, PnyxHw } {
     Vec.drain_with(move workers) { move w =>
         for fd in w.wake_fds() { std.sys.Poll.deregister(mut poller, fd) ?? () }
         ScreenshotWorker.close(move w)
     }
 }
 
-priv fn confirm_blank(mut r: BleedRuntime) needs { bwl.SocketIo } {
+priv fn confirm_blank(mut r: PnyxRuntime) needs { bwl.SocketIo } {
     if r.lock_pending && r.keys.locked { r.lock_pending = !r.c.confirm_session_lock(HUMAN) }
 }
 
@@ -1969,7 +1969,7 @@ priv struct ShellTarget {
 /// Test shell planes in reverse paint order, giving ordinary windows first
 /// refusal over the background and bottom planes. Coordinates are output-local.
 /// Input regions decide, and a popup counts wherever it is.
-priv fn shell_target(r: BleedRuntime, window_hit: bool) -> Option<ShellTarget> {
+priv fn shell_target(r: PnyxRuntime, window_hit: bool) -> Option<ShellTarget> {
     let target: Option<ShellTarget> = .None
     let .Some(output) = pointer_output(r.layout, r.pointer) else { return .None }
     let .Ok(i) = try output_index(r.layout, output) else { return .None }
@@ -2004,7 +2004,7 @@ priv fn shell_target(r: BleedRuntime, window_hit: bool) -> Option<ShellTarget> {
 
 /// Sends the pointer to the shell surface under it. A press gives an on-demand layer
 /// the keyboard, and one anywhere else takes it back.
-priv fn shell_pointer(mut r: BleedRuntime, event: bwl.ClientEvent, window_hit: bool, time: u32) -> bool
+priv fn shell_pointer(mut r: PnyxRuntime, event: bwl.ClientEvent, window_hit: bool, time: u32) -> bool
     needs { bwl.SocketIo } fails { bwl.CompositorError } {
     let target = shell_target(r, window_hit)
     let demand: Option<bwl.SurfaceId> = if target is .Some(t) && t.demand { .Some(t.surface) } else { .None }

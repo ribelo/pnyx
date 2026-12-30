@@ -1,6 +1,6 @@
 /// Seat and per-CRTC state. Session owns the card fd. A KmsHead owns the
 /// framebuffer IDs and one outstanding sync-file, never the device itself.
-namespace bleed
+namespace pnyx
 
 priv struct KmsConfig {
     priv desktop: RuntimeConfig = RuntimeConfig { nested: false }
@@ -76,7 +76,7 @@ priv struct KmsRuntime {
     priv suspended: bool = false
     priv next_probe_ms: u64 = 0
     priv lost: bool = false
-    /// As in BleedRuntime: which modifiers are down is a matter of what the keys mean.
+    /// As in PnyxRuntime: which modifiers are down is a matter of what the keys mean.
     priv remaps: Vec<(u32, u32)> = []
     /// The xkb_state of the keymap that the Human's clients have, or 0. It sees every key of the seat.
     priv xkb_state: u64 = 0
@@ -133,54 +133,54 @@ priv service KmsIo {
 }
 
 priv fn kms_target(raw: u64, fd: i32, id: u64, width: u32, height: u32, fourcc: u32, modifier: u64) -> u32
-    needs { BleedVk, BleedHw } fails { DisplayError, RendererError } {
+    needs { PnyxVk, PnyxHw } fails { DisplayError, RendererError } {
     let stride: u32 = 0
     let offset: u32 = 0
     let dma: i32 = -1
-    vk_status(BleedVk.scanout_format(raw, id, width, height, modifier, mut stride, mut offset, mut dma, fourcc))?
-    defer BleedVk.close_fd(dma)
+    vk_status(PnyxVk.scanout_format(raw, id, width, height, modifier, mut stride, mut offset, mut dma, fourcc))?
+    defer PnyxVk.close_fd(dma)
     let fb: u32 = 0
-    drm_status(BleedHw.drm_add_fb2(fd, width, height, fourcc, modifier, dma, stride, offset, mut fb))?
-    BleedVk.bind_fb(raw, id, fb)
+    drm_status(PnyxHw.drm_add_fb2(fd, width, height, fourcc, modifier, dma, stride, offset, mut fb))?
+    PnyxVk.bind_fb(raw, id, fb)
     fb
 }
 
 priv fn kms_gbm_target(raw: u64, fd: i32, id: u64, width: u32, height: u32, fourcc: u32, mods: [u64], cursor: bool) -> (u32, u64, u32)
-    needs { BleedVk, BleedHw } fails { DisplayError, RendererError } {
+    needs { PnyxVk, PnyxHw } fails { DisplayError, RendererError } {
     let modifier: u64 = DRM_FORMAT_MOD_INVALID
     let stride: u32 = 0
     let offset: u32 = 0
     let bytes: u64 = 0
     let dma: i32 = -1
     let fb: u32 = 0
-    drm_status(BleedHw.gbm_alloc_scanout(fd, width, height, fourcc, mods, cursor, mut modifier, mut stride, mut offset, mut bytes, mut dma, mut fb))?
-    defer BleedHw.fd_close(dma)
-    errdefer { let _ = BleedHw.drm_rm_fb(fd, fb) }
-    vk_status(BleedVk.import_scanout(raw, id, width, height, fourcc, modifier, dma, stride, offset, bytes))?
-    BleedVk.bind_fb(raw, id, fb)
+    drm_status(PnyxHw.gbm_alloc_scanout(fd, width, height, fourcc, mods, cursor, mut modifier, mut stride, mut offset, mut bytes, mut dma, mut fb))?
+    defer PnyxHw.fd_close(dma)
+    errdefer { let _ = PnyxHw.drm_rm_fb(fd, fb) }
+    vk_status(PnyxVk.import_scanout(raw, id, width, height, fourcc, modifier, dma, stride, offset, bytes))?
+    PnyxVk.bind_fb(raw, id, fb)
     (fb, modifier, stride)
 }
 
-priv layer KmsIo.Live(input: InputHandle, raw: u64, timeout: u32, formats: Vec<bwl.DmabufFormat>): KmsIo needs { BleedHw, BleedVk, Display, std.sys.Stdio } {
+priv layer KmsIo.Live(input: InputHandle, raw: u64, timeout: u32, formats: Vec<bwl.DmabufFormat>): KmsIo needs { PnyxHw, PnyxVk, Display, std.sys.Stdio } {
     fn arm(fd: i32, restarting: bool) fails { SessionError, InputError } {
-        if restarting && BleedHw.watchdog_start(timeout, -1) != 0 { fail .OpenFailed }
-        BleedHw.watchdog_set_drm_fd(fd)
+        if restarting && PnyxHw.watchdog_start(timeout, -1) != 0 { fail .OpenFailed }
+        PnyxHw.watchdog_set_drm_fd(fd)
         input.resume()?
     }
     fn pause(fd: i32) {
         input.suspend()
-        BleedHw.watchdog_set_drm_fd(-1)
-        if fd >= 0 { let _ = BleedHw.drm_drop_master(fd) }
-        BleedHw.watchdog_stop()
+        PnyxHw.watchdog_set_drm_fd(-1)
+        if fd >= 0 { let _ = PnyxHw.drm_drop_master(fd) }
+        PnyxHw.watchdog_stop()
     }
-    fn async_capable(fd: i32) -> bool { BleedHw.drm_has_cap(fd, 0x15) == 1 }
+    fn async_capable(fd: i32) -> bool { PnyxHw.drm_has_cap(fd, 0x15) == 1 }
     fn target(fd: i32, id: u64, mode: DisplayMode, connector: ConnectorState) -> u32 fails { DisplayError, RendererError } {
         let mods = [f.modifier for f in formats if f.format == connector.fourcc]
         let shared = Display.negotiate_modifiers(connector.scanout_modifiers, mods)
         if !shared.is_empty() {
             let gbm: Option<(u32, u64, u32)> = try kms_gbm_target(raw, fd, id, mode.width, mode.height, connector.fourcc, shared, false)
             if gbm is .Some((fb, modifier, stride)) {
-                std.sys.Stdio.eprintln("bleed KMS: ${connector.name} slot=$id ${mode.width}x${mode.height} gbm mod=$modifier stride=$stride fb=$fb")
+                std.sys.Stdio.eprintln("pnyx KMS: ${connector.name} slot=$id ${mode.width}x${mode.height} gbm mod=$modifier stride=$stride fb=$fb")
                 return fb
             }
         }
@@ -189,7 +189,7 @@ priv layer KmsIo.Live(input: InputHandle, raw: u64, timeout: u32, formats: Vec<b
                 RendererError.UnsupportedModifier | RendererError.InvalidDescriptor | DisplayError.InvalidArgument => continue,
                 e => fail e,
             }
-            std.sys.Stdio.eprintln("bleed KMS: ${connector.name} slot=$id ${mode.width}x${mode.height} vk-fallback mod=$modifier fb=$fb")
+            std.sys.Stdio.eprintln("pnyx KMS: ${connector.name} slot=$id ${mode.width}x${mode.height} vk-fallback mod=$modifier fb=$fb")
             return fb
         }
         fail .UnsupportedModifier
@@ -197,17 +197,17 @@ priv layer KmsIo.Live(input: InputHandle, raw: u64, timeout: u32, formats: Vec<b
     fn client(fd: i32, buffer: u64, candidate: ScanoutCandidate) -> u32 {
         let stride: u32 = 0
         let offset: u32 = 0
-        let dma = BleedVk.client_fd(raw, buffer, mut stride, mut offset)
+        let dma = PnyxVk.client_fd(raw, buffer, mut stride, mut offset)
         if dma < 0 { return 0 }
-        defer BleedVk.close_fd(dma)
+        defer PnyxVk.close_fd(dma)
         let fb: u32 = 0
-        if BleedHw.drm_add_fb2(fd, candidate.width, candidate.height, candidate.fourcc, candidate.modifier,
+        if PnyxHw.drm_add_fb2(fd, candidate.width, candidate.height, candidate.fourcc, candidate.modifier,
             dma, stride, offset, mut fb) != 0 { return 0 }
         fb
     }
-    fn ready(fd: i32) -> bool { fd < 0 || BleedVk.poll(fd, 0) }
-    fn close(fd: i32) { if fd >= 0 { BleedVk.close_fd(fd) } }
-    fn retire(fd: i32, fb: u32) { if fb != 0 { let _ = BleedVk.release_fb(raw, fb); let _ = BleedHw.drm_rm_fb(fd, fb) } }
+    fn ready(fd: i32) -> bool { fd < 0 || PnyxVk.poll(fd, 0) }
+    fn close(fd: i32) { if fd >= 0 { PnyxVk.close_fd(fd) } }
+    fn retire(fd: i32, fb: u32) { if fb != 0 { let _ = PnyxVk.release_fb(raw, fb); let _ = PnyxHw.drm_rm_fb(fd, fb) } }
 }
 
 /// The mode that the configuration asks for. A size without a rate gets the highest one, and nothing at all the mode
@@ -578,7 +578,7 @@ priv fn kms_switch(mut k: KmsRuntime, card: SeatDevice, i: u64, on: bool) needs 
 
 /// Takes the power from every head, or gives it back to those that lost it that way once the Human does something.
 /// Heads that a client or display settings turned off stay as they are.
-priv fn kms_monitors(mut k: KmsRuntime, mut r: BleedRuntime) needs { Display } {
+priv fn kms_monitors(mut k: KmsRuntime, mut r: PnyxRuntime) needs { Display } {
     let .Some(card) = k.card else { return }
     if std.mem.replace(mut r.monitors_off, false) {
         for i in 0..k.heads.len() {
@@ -609,7 +609,7 @@ priv fn absolute_pointer(layout: LayoutState, x: f64, y: f64) -> PointerPos {
 
 /// New monitors stand where the configuration puts them. The first ones of the session also decide where the focus and
 /// the pointer start.
-priv fn kms_welcome(k: KmsRuntime, mut r: BleedRuntime) {
+priv fn kms_welcome(k: KmsRuntime, mut r: PnyxRuntime) {
     let connectors = [h.connector.clone() for h in k.heads]
     order_outputs(mut r.layout, r.config.outputs, connectors)
     if r.outputs_ready || !(r.layout.outputs.any { o => o.connected }) { return }
@@ -622,7 +622,7 @@ priv fn kms_welcome(k: KmsRuntime, mut r: BleedRuntime) {
 }
 
 /// Gives the seat and the Human's clients the keyboard that [input] describes.
-priv fn kms_keymap(mut k: KmsRuntime, mut r: BleedRuntime) needs { BleedHw, bwl.SocketIo, bwl.ScmSys } {
+priv fn kms_keymap(mut k: KmsRuntime, mut r: PnyxRuntime) needs { PnyxHw, bwl.SocketIo, bwl.ScmSys } {
     let before = r.keymap.clone()
     sync_keyboard(mut r, true)
     k.remaps = r.remaps.clone()
@@ -651,7 +651,7 @@ priv fn kms_bind_mods(mut k: KmsRuntime) {
 }
 
 /// A key of the board went down or up.
-priv fn kms_step_key(mut k: KmsRuntime, code: u32, pressed: bool) needs { BleedHw } {
+priv fn kms_step_key(mut k: KmsRuntime, code: u32, pressed: bool) needs { PnyxHw } {
     if k.xkb_state == 0 { return }
     if pressed { k.held.push(code) } else if k.held.find_index({ h => h == code }) is .Some(i) { let _ = k.held.try_remove(i) }
     k.seat_mods = step_xkb_state(k.xkb_state, code, pressed)
@@ -660,14 +660,14 @@ priv fn kms_step_key(mut k: KmsRuntime, code: u32, pressed: bool) needs { BleedH
 
 /// No key is down and nothing is locked any more. A key that stayed down in the xkb_state would do nothing when it is
 /// pressed again, so each goes up first.
-priv fn kms_lift_keys(mut k: KmsRuntime) needs { BleedHw } {
+priv fn kms_lift_keys(mut k: KmsRuntime) needs { PnyxHw } {
     if k.xkb_state == 0 { return }
     for code in std.mem.take(mut k.held) { k.seat_mods = step_xkb_state(k.xkb_state, code, false) }
     k.seat_mods = set_xkb_mask(k.xkb_state, bwl.ModifierState { depressed: 0, latched: 0, locked: 0, group: k.seat_mods.group })
 }
 
 /// The next key switches from the layout of the window that has the keyboard, not from that of the one before.
-priv fn kms_window_group(mut k: KmsRuntime, mut r: BleedRuntime) needs { BleedHw } {
+priv fn kms_window_group(mut k: KmsRuntime, mut r: PnyxRuntime) needs { PnyxHw } {
     if k.xkb_state == 0 { return }
     let .Some(id) = agent_keyboard(r) else { return }
     let group = window_group(r, id)
@@ -743,8 +743,8 @@ priv fn on_desk(layout: LayoutState, id: OutputId) -> bool { layout.outputs.any 
 
 /// Applies a request of display settings, or only finds out whether it could. None means that the answer is up to the
 /// next frames, see kms_settle. After any other answer nothing is different.
-priv fn kms_configure(mut k: KmsRuntime, mut r: BleedRuntime, node: GpuIdentity, ask: OutputAsk) -> Option<bwl.OutputConfigOutcome>
-    needs { Display, KmsIo, bwl.SocketIo, BleedVk } {
+priv fn kms_configure(mut k: KmsRuntime, mut r: PnyxRuntime, node: GpuIdentity, ask: OutputAsk) -> Option<bwl.OutputConfigOutcome>
+    needs { Display, KmsIo, bwl.SocketIo, PnyxVk } {
     let .Some(card) = k.card else { return .Some(.Failed) }
     let heads = r.c.output_heads(HUMAN)
     let .Some(plans) = plan_outputs(heads, ask.heads) else { return .Some(.Failed) }
@@ -778,7 +778,7 @@ priv fn kms_configure(mut k: KmsRuntime, mut r: BleedRuntime, node: GpuIdentity,
 
 /// Ends the request that is on its way: all heads took it, or everything is to be as before. Only now display settings
 /// hear of it, and of the outputs that came of it.
-priv fn kms_settle(mut k: KmsRuntime, mut r: BleedRuntime, node: GpuIdentity, worked: bool) needs { Display, KmsIo, bwl.SocketIo, BleedVk } {
+priv fn kms_settle(mut k: KmsRuntime, mut r: PnyxRuntime, node: GpuIdentity, worked: bool) needs { Display, KmsIo, bwl.SocketIo, PnyxVk } {
     let .Some(undo) = std.mem.replace(mut k.undo, .None) else { return }
     // A frame that was refused with VRR may have gone through without.
     let whole = worked && !(k.heads.any { h => undo.vrr.contains(h.id) && !h.sleeping && !h.vrr })
@@ -789,7 +789,7 @@ priv fn kms_settle(mut k: KmsRuntime, mut r: BleedRuntime, node: GpuIdentity, wo
 
 /// Puts the desk, the configuration and the power of each head back. A step that fails does not keep the others from
 /// it, and is told on the screen. Heads with another mode get their old one with their next frame.
-priv fn kms_rollback(mut k: KmsRuntime, mut r: BleedRuntime, node: GpuIdentity, undo: KmsUndo) needs { Display, KmsIo, bwl.SocketIo, BleedVk } {
+priv fn kms_rollback(mut k: KmsRuntime, mut r: PnyxRuntime, node: GpuIdentity, undo: KmsUndo) needs { Display, KmsIo, bwl.SocketIo, PnyxVk } {
     let failed: Option<str> = .None
     release_resize(mut r)
     r.config.outputs = undo.configs.clone()
@@ -834,8 +834,8 @@ priv fn kms_set_mode(mut h: KmsHead, mode: DisplayMode) {
 
 /// The next frame of each head that changed is its modeset. A head that was powered off stays so, unless its output
 /// was off the desk too and comes back.
-priv fn kms_apply(mut k: KmsRuntime, mut r: BleedRuntime, node: GpuIdentity, plans: Vec<OutputPlan>, configs: Vec<OutputConfig>)
-    needs { Display, KmsIo, bwl.SocketIo, BleedVk } fails { DisplayError, LayoutError, bwl.CompositorError } {
+priv fn kms_apply(mut k: KmsRuntime, mut r: PnyxRuntime, node: GpuIdentity, plans: Vec<OutputPlan>, configs: Vec<OutputConfig>)
+    needs { Display, KmsIo, bwl.SocketIo, PnyxVk } fails { DisplayError, LayoutError, bwl.CompositorError } {
     let .Some(card) = k.card else { fail .DeviceLost }
     release_resize(mut r)
     r.config.outputs = configs.clone()
@@ -869,7 +869,7 @@ priv fn kms_apply(mut k: KmsRuntime, mut r: BleedRuntime, node: GpuIdentity, pla
 }
 
 /// A head that comes back with the seat, but was turned off before.
-priv fn kms_keep_off(mut k: KmsRuntime, mut r: BleedRuntime) needs { Display } {
+priv fn kms_keep_off(mut k: KmsRuntime, mut r: PnyxRuntime) needs { Display } {
     let .Some(card) = k.card else { return }
     for i in 0..k.heads.len() {
         if k.heads[i].sleeping || !k.off.contains(k.heads[i].connector.name) { continue }
@@ -880,7 +880,7 @@ priv fn kms_keep_off(mut k: KmsRuntime, mut r: BleedRuntime) needs { Display } {
 }
 
 /// Tells the client with the keyboard which modifiers are down or locked. Without an xkb_state those are the ones of binds.
-priv fn kms_modifiers(k: KmsRuntime, mut r: BleedRuntime) needs { bwl.SocketIo, std.sys.Process } {
+priv fn kms_modifiers(k: KmsRuntime, mut r: PnyxRuntime) needs { bwl.SocketIo, std.sys.Process } {
     hud_mods(mut r)
     if k.xkb_state != 0 { return seat_modifiers(mut r, k.seat_mods) }
     let bits = r.mods.bits.to_u32()
@@ -889,7 +889,7 @@ priv fn kms_modifiers(k: KmsRuntime, mut r: BleedRuntime) needs { bwl.SocketIo, 
 }
 
 /// The end of a gesture may never come, so the client that has it is told of one.
-priv fn kms_cancel_gesture(mut k: KmsRuntime, mut r: BleedRuntime) needs { bwl.SocketIo } {
+priv fn kms_cancel_gesture(mut k: KmsRuntime, mut r: PnyxRuntime) needs { bwl.SocketIo } {
     if std.mem.replace(mut k.gesture, .None) is .Some(g) { let _ = client_gesture(mut r, pad_end(g, true)) }
 }
 
@@ -897,7 +897,7 @@ priv fn pad_end(g: PadGesture, cancelled: bool) -> bwl.PointerGesture {
     match g { .Swipe { .. } => .SwipeEnd { cancelled }, .Pinch { .. } => .PinchEnd { cancelled }, .Hold => .HoldEnd { cancelled } }
 }
 
-priv fn kms_begin_gesture(mut k: KmsRuntime, mut r: BleedRuntime, g: PadGesture, fingers: u32) needs { bwl.SocketIo } {
+priv fn kms_begin_gesture(mut k: KmsRuntime, mut r: PnyxRuntime, g: PadGesture, fingers: u32) needs { bwl.SocketIo } {
     let begin: bwl.PointerGesture = match g { .Swipe { .. } => .SwipeBegin { fingers }, .Pinch { .. } => .PinchBegin { fingers }, .Hold => .HoldBegin { fingers } }
     let _ = client_gesture(mut r, begin)
     k.gesture = .Some(g)
@@ -905,15 +905,15 @@ priv fn kms_begin_gesture(mut k: KmsRuntime, mut r: BleedRuntime, g: PadGesture,
     k.scale = 1.0
 }
 
-priv fn kms_pending_vt(mut k: KmsRuntime, mut r: BleedRuntime) needs { Session } {
+priv fn kms_pending_vt(mut k: KmsRuntime, mut r: PnyxRuntime) needs { Session } {
     if !k.paused && r.pending_vt is .Some(vt) {
         r.pending_vt = .None
         if (try Session.switch_vt(mut k.seat, vt)).is_err() { r.config_error = .Some(config_banner("Cannot switch to VT $vt")); r.dirty = true }
     }
 }
 
-priv fn kms_input_batch(mut k: KmsRuntime, mut r: BleedRuntime)
-    needs { Input, BleedHw, bwl.SocketIo, bwl.ScmSys, std.sys.Env, std.sys.Process } fails { SessionError } {
+priv fn kms_input_batch(mut k: KmsRuntime, mut r: PnyxRuntime)
+    needs { Input, PnyxHw, bwl.SocketIo, bwl.ScmSys, std.sys.Env, std.sys.Process } fails { SessionError } {
     let now = r.now / 1_000_000
     let time = runtime_ms(r)
     while kms_next_input(mut k, r.config.input, r.focus, now)? is .Some(event) {
@@ -988,7 +988,7 @@ priv fn kms_input_batch(mut k: KmsRuntime, mut r: BleedRuntime)
     if kms_repeat(mut k, r.focus, now) is .Some(key) { dispatch_key(mut r, key, .Repeat) }
 }
 
-priv fn kms_publish(mut r: BleedRuntime, heads: Vec<KmsHead>) needs { bwl.SocketIo } fails { bwl.CompositorError, LayoutError } {
+priv fn kms_publish(mut r: PnyxRuntime, heads: Vec<KmsHead>) needs { bwl.SocketIo } fails { bwl.CompositorError, LayoutError } {
     apply_layout_config(mut r.layout, r.config.layout)?
     r.layout.adopt_workspaces(r.config.workspaces)
     r.pointer = clamp_pointer(r.layout, r.pointer)
@@ -1011,7 +1011,7 @@ priv fn kms_publish(mut r: BleedRuntime, heads: Vec<KmsHead>) needs { bwl.Socket
 }
 
 /// Follow a changed topology, for clients and for the modes a reload may ask of it.
-priv fn kms_adopt(mut r: BleedRuntime, heads: Vec<KmsHead>) needs { bwl.SocketIo, BleedVk } fails { bwl.CompositorError, LayoutError } {
+priv fn kms_adopt(mut r: PnyxRuntime, heads: Vec<KmsHead>) needs { bwl.SocketIo, PnyxVk } fails { bwl.CompositorError, LayoutError } {
     // Input runs before redraw. Keep the last frame for unchanged heads.
     let previous = r.c.world_outputs(HUMAN)
     let keep: Vec<OutputId> = []
@@ -1047,11 +1047,11 @@ priv fn cursor_slot(h: KmsHead, version: u64, generation: u64) -> u64 {
 }
 
 priv fn kms_cursor(mut h: KmsHead, raw: u64, fd: i32, mut renderer: RendererState, quad: DrawQuad, version: u64) -> Option<CursorCommit>
-    needs { BleedHw, BleedVk, Renderer } fails { DisplayError, RendererError } {
+    needs { PnyxHw, PnyxVk, Renderer } fails { DisplayError, RendererError } {
     if h.cursor_caps.is_none() {
         let w: u32 = 0
         let height: u32 = 0
-        drm_status(BleedHw.drm_cursor_caps(fd, mut w, mut height))?
+        drm_status(PnyxHw.drm_cursor_caps(fd, mut w, mut height))?
         h.cursor_caps = .Some((w, height))
     }
     let .Some((w, height)) = h.cursor_caps else { return .None }
@@ -1061,8 +1061,8 @@ priv fn kms_cursor(mut h: KmsHead, raw: u64, fd: i32, mut renderer: RendererStat
     let id = kms_slot(h) + 2 + i
     let slot = h.cursor_slots[i]
     if slot.fence >= 0 {
-        if !BleedVk.poll(slot.fence, 0) { return .None }
-        BleedVk.close_fd(slot.fence)
+        if !PnyxVk.poll(slot.fence, 0) { return .None }
+        PnyxVk.close_fd(slot.fence)
         h.cursor_slots[i].fence = -1
     }
     if slot.version != version || slot.generation != generation || slot.fb == 0 {
@@ -1070,20 +1070,20 @@ priv fn kms_cursor(mut h: KmsHead, raw: u64, fd: i32, mut renderer: RendererStat
         if slot.fb == 0 || slot.generation != generation {
             let gbm: Option<(u32, u64, u32)> = try kms_gbm_target(raw, fd, id, w, height, bwl.DRM_FORMAT_ARGB8888, [DRM_FORMAT_MOD_LINEAR], true)
             let fb = if gbm is .Some((gbm_fb, _, _)) { gbm_fb } else { kms_target(raw, fd, id, w, height, bwl.DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_LINEAR)? }
-            if slot.fb != 0 { let _ = BleedHw.drm_rm_fb(fd, slot.fb) }
+            if slot.fb != 0 { let _ = PnyxHw.drm_rm_fb(fd, slot.fb) }
             h.cursor_slots[i] = CursorSlot { fb, generation }
         }
         let draws = OutputDrawList { header: OutputDrawHeader { output_id: id, width: w, height, rect_count: 0, quad_count: 0, glyph_count: 0 } }
         append_cursor(mut draws, DrawQuad { x: 0, y: 0, ..quad })
         let sub = Renderer.submit_output(mut renderer, draws)?
         h.cursor_slots[i].version = version
-        if sub.sync_fd >= 0 && !BleedVk.poll(sub.sync_fd, 0) { h.cursor_slots[i].fence = sub.sync_fd; return .None }
-        if sub.sync_fd >= 0 { BleedVk.close_fd(sub.sync_fd) }
+        if sub.sync_fd >= 0 && !PnyxVk.poll(sub.sync_fd, 0) { h.cursor_slots[i].fence = sub.sync_fd; return .None }
+        if sub.sync_fd >= 0 { PnyxVk.close_fd(sub.sync_fd) }
     }
     .Some(CursorCommit { fb_id: h.cursor_slots[i].fb, x: quad.x, y: quad.y, width: w, height })
 }
 
-priv fn kms_build(mut r: BleedRuntime, h: KmsHead) -> KmsScene needs { Renderer,BleedVk } fails { LayoutError,RendererError } {
+priv fn kms_build(mut r: PnyxRuntime, h: KmsHead) -> KmsScene needs { Renderer,PnyxVk } fails { LayoutError,RendererError } {
     let built = frame_scene(mut r, h.id)?
     spectacle_frame(mut r,mut built,h.id)
     let graph = desktop_graph(mut r,built,.None)?
@@ -1132,13 +1132,13 @@ priv fn kms_close_release(move release: KmsRelease) needs { std.sys.Fs } {
 
 /// bwl's timeline fd expires at the next step. Hold a duplicate until the
 /// previous buffer has actually left scanout; queue reads also precede release.
-priv fn kms_releases(mut pending: Vec<KmsRelease>, heads: Vec<KmsHead>, mut r: BleedRuntime, raw: u64, mut poller: std.sys.Poller)
-    needs { Renderer, BleedVk, std.sys.Fs, bwl.SocketIo, std.sys.Poll } fails { RendererError } {
+priv fn kms_releases(mut pending: Vec<KmsRelease>, heads: Vec<KmsHead>, mut r: PnyxRuntime, raw: u64, mut poller: std.sys.Poller)
+    needs { Renderer, PnyxVk, std.sys.Fs, bwl.SocketIo, std.sys.Poll } fails { RendererError } {
     retry_points(mut r, mut poller, raw)
     if pending.is_empty() { return }
     let barrier = OutputDrawList { header: OutputDrawHeader { output_id: 5, width: 1, height: 1, rect_count: 0, quad_count: 0, glyph_count: 0 } }
     let fence = Renderer.submit_output(mut r.renderer, barrier)?.sync_fd
-    defer BleedVk.close_fd(fence)
+    defer PnyxVk.close_fd(fence)
     let old = std.mem.replace(mut pending, Vec.new_linear<KmsRelease>())
     for rel in move old {
         if rel.after is .Some((output, seq)) && (heads.any { h => h.id == output && (h.seq == seq || (h.seq == seq + 1 && h.clock.pending)) }) {
@@ -1156,12 +1156,12 @@ priv fn kms_flip(mut h: KmsHead, fd: i32, event: HwPageFlipC) -> bool needs { Km
     true
 }
 
-priv fn kms_drain(mut k: KmsRuntime, mut r: BleedRuntime) needs { KmsIo, BleedHw, bwl.SocketIo } fails { DisplayError } {
+priv fn kms_drain(mut k: KmsRuntime, mut r: PnyxRuntime) needs { KmsIo, PnyxHw, bwl.SocketIo } fails { DisplayError } {
     let .Some(card) = k.card else { return }
     if !k.drm_events { return }
     if k.flips.is_empty() { k.flips = Vec.filled<HwPageFlipC>(256, HwPageFlipC {}) }
     let count: u32 = 0
-    drm_status(BleedHw.drm_handle_events(card.fd, mut k.flips, mut count))?
+    drm_status(PnyxHw.drm_handle_events(card.fd, mut k.flips, mut count))?
     for i in 0..count.to_u64() {
         let event = k.flips[i]
         for h in mut k.heads {
@@ -1170,7 +1170,7 @@ priv fn kms_drain(mut k: KmsRuntime, mut r: BleedRuntime) needs { KmsIo, BleedHw
     }
 }
 
-priv fn kms_present(mut h: KmsHead, mut r: BleedRuntime, flip: Option<HwPageFlipC> = .None) needs { bwl.SocketIo } {
+priv fn kms_present(mut h: KmsHead, mut r: PnyxRuntime, flip: Option<HwPageFlipC> = .None) needs { bwl.SocketIo } {
     let refresh = (1_000_000_000_000u64 / h.mode.refresh_mhz.to_u64()).to_u32()
     for (surface, commit) in h.presentations {
         if flip is .Some(ev) {
@@ -1187,7 +1187,7 @@ priv fn kms_present(mut h: KmsHead, mut r: BleedRuntime, flip: Option<HwPageFlip
 
 /// Sample only the owning head, after its scene has refreshed the hit list.
 /// Hidden clients still need their pacing and presentation feedback resolved.
-priv fn kms_human_visibility(mut r: BleedRuntime, output: OutputId, awake: bool) needs { bwl.SocketIo } {
+priv fn kms_human_visibility(mut r: PnyxRuntime, output: OutputId, awake: bool) needs { bwl.SocketIo } {
     for i in 0..r.windows.len() {
         let w: view LiveWindow = r.windows[i]
         if w.world != 1 || human_output(r, w.id) != .Some(output) { continue }
@@ -1203,23 +1203,23 @@ priv service KmsColorIo {
     fn cursor(mut h: KmsHead, raw: u64, fd: i32, mut renderer: RendererState, quad: DrawQuad, version: u64) -> Option<CursorCommit> fails { DisplayError, RendererError }
 }
 
-priv layer KmsColorIo.Live: KmsColorIo needs { BleedHw, BleedVk, Renderer } {
+priv layer KmsColorIo.Live: KmsColorIo needs { PnyxHw, PnyxVk, Renderer } {
     fn set_gamma_lut(fd: i32, crtc: u32, entries: [GammaLutEntry]) fails { DisplayError } {
-        drm_status(BleedHw.drm_set_gamma_lut(fd, crtc, entries))?
+        drm_status(PnyxHw.drm_set_gamma_lut(fd, crtc, entries))?
     }
     fn cursor(mut h: KmsHead, raw: u64, fd: i32, mut renderer: RendererState, quad: DrawQuad, version: u64) -> Option<CursorCommit> fails { DisplayError, RendererError } {
         kms_cursor(mut h, raw, fd, mut renderer, quad, version)?
     }
 }
 
-priv fn kms_redraw(mut k: KmsRuntime, mut r: BleedRuntime, raw: u64)
-    needs { Renderer, Display, KmsIo, BleedVk, BleedHw, bwl.SocketIo } fails { RendererError, DisplayError, LayoutError } {
+priv fn kms_redraw(mut k: KmsRuntime, mut r: PnyxRuntime, raw: u64)
+    needs { Renderer, Display, KmsIo, PnyxVk, PnyxHw, bwl.SocketIo } fails { RendererError, DisplayError, LayoutError } {
     kms_drain(mut k, mut r)?
     provide { KmsColorIo.Live } { kms_redraw_heads(mut k, mut r, raw)? }
 }
 
-priv fn kms_redraw_heads(mut k: KmsRuntime, mut r: BleedRuntime, raw: u64)
-    needs { Renderer, Display, KmsIo, BleedVk, KmsColorIo, bwl.SocketIo } fails { RendererError, DisplayError, LayoutError } {
+priv fn kms_redraw_heads(mut k: KmsRuntime, mut r: PnyxRuntime, raw: u64)
+    needs { Renderer, Display, KmsIo, PnyxVk, KmsColorIo, bwl.SocketIo } fails { RendererError, DisplayError, LayoutError } {
     let .Some(card) = k.card else { return }
     tick_wallpaper(mut r)
     tick_spectacle(mut r)
@@ -1303,7 +1303,7 @@ priv fn kms_unwatch(k: KmsRuntime, mut poller: std.sys.Poller) needs { std.sys.P
     if k.drm_events && k.card is .Some(card) { std.sys.Poll.deregister(mut poller, card.fd) ?? () }
 }
 
-priv fn kms_wait(k: KmsRuntime, r: BleedRuntime) -> u64 {
+priv fn kms_wait(k: KmsRuntime, r: PnyxRuntime) -> u64 {
     if k.paused { return 100_000_000 }
     let deadline = std.num.min(cursor_deadline(r), edge_deadline(r))
     deadline = std.num.min(deadline,r.spectacle_due ?? std.u64.MAX)
@@ -1317,14 +1317,14 @@ priv fn kms_wait(k: KmsRuntime, r: BleedRuntime) -> u64 {
     std.num.min(100_000_000, deadline.saturating_sub(r.now))
 }
 
-priv fn kms_failure(mut k: KmsRuntime, message: str) needs { BleedHw } {
+priv fn kms_failure(mut k: KmsRuntime, message: str) needs { PnyxHw } {
     if k.last_error == message { return }
-    BleedHw.kms_log("present: $message")
+    PnyxHw.kms_log("present: $message")
     k.last_error = message.clone()
 }
 
-priv fn kms_draw_checked(mut k: KmsRuntime, mut r: BleedRuntime, raw: u64)
-    needs { Renderer, Display, KmsIo, BleedVk, BleedHw, bwl.SocketIo } fails { RendererError, DisplayError, LayoutError } {
+priv fn kms_draw_checked(mut k: KmsRuntime, mut r: PnyxRuntime, raw: u64)
+    needs { Renderer, Display, KmsIo, PnyxVk, PnyxHw, bwl.SocketIo } fails { RendererError, DisplayError, LayoutError } {
     kms_redraw(mut k, mut r, raw) catch {
         RendererError.DeviceLost => { kms_failure(mut k, "RendererError.DeviceLost"); fail RendererError.DeviceLost }
         RendererError.OutOfMemory => { kms_failure(mut k, "RendererError.OutOfMemory"); fail RendererError.OutOfMemory }
@@ -1343,12 +1343,12 @@ priv fn kms_draw_checked(mut k: KmsRuntime, mut r: BleedRuntime, raw: u64)
     k.last_error = ""
 }
 
-priv layer SeatDriver(node: DrmNode): DisplayDriver needs { Display, Session, Input, Renderer, KmsIo, BleedHw, BleedVk,
+priv layer SeatDriver(node: DrmNode): DisplayDriver needs { Display, Session, Input, Renderer, KmsIo, PnyxHw, PnyxVk,
     bwl.SocketIo, bwl.ScmSys, std.sys.Poll, std.sys.Process, std.sys.Env, std.sys.Fs } {
-    fn open(mut k: KmsRuntime, mut r: BleedRuntime, mut poller: std.sys.Poller) fails { InputError, SessionError, std.sys.IoError } {
+    fn open(mut k: KmsRuntime, mut r: PnyxRuntime, mut poller: std.sys.Poller) fails { InputError, SessionError, std.sys.IoError } {
         kms_keymap(mut k, mut r)
         r.kms_mode = true
-        r.trace_keys = std.sys.Env.var("BLEED_TRACE_KEYS") == .Some("1")
+        r.trace_keys = std.sys.Env.var("PNYX_TRACE_KEYS") == .Some("1")
         r.layout = LayoutState.new()
         let seat_fd = Session.poll_fd(k.seat)?
         let input_fd = Input.poll_fd(k.input)
@@ -1357,8 +1357,8 @@ priv layer SeatDriver(node: DrmNode): DisplayDriver needs { Display, Session, In
         std.sys.Poll.register(mut poller, input_fd, std.sys.Token { raw: 0x7400000000000002 }, std.sys.Interest.of(.Readable))?
         r.agent_base = GPU_BASE
     }
-    fn prepare_polled(mut k: KmsRuntime, mut r: BleedRuntime, mut poller: std.sys.Poller) -> u64 fails { SessionError, InputError, DisplayError, RendererError, LayoutError, bwl.CompositorError, std.sys.IoError } {
-        BleedHw.watchdog_kick()
+    fn prepare_polled(mut k: KmsRuntime, mut r: PnyxRuntime, mut poller: std.sys.Poller) -> u64 fails { SessionError, InputError, DisplayError, RendererError, LayoutError, bwl.CompositorError, std.sys.IoError } {
+        PnyxHw.watchdog_kick()
         let now = r.now / 1_000_000
         let changed = false
         while Session.dispatch(mut k.seat)? is .Some(ev) {
@@ -1401,14 +1401,14 @@ priv layer SeatDriver(node: DrmNode): DisplayDriver needs { Display, Session, In
         kms_pending_vt(mut k, mut r)
         kms_wait(k, r)
     }
-    fn reload(mut k: KmsRuntime, mut r: BleedRuntime) fails { LayoutError, bwl.CompositorError } {
+    fn reload(mut k: KmsRuntime, mut r: PnyxRuntime) fails { LayoutError, bwl.CompositorError } {
         k.next_probe_ms = 0
         kms_keymap(mut k, mut r)
         // What the files say now is not to be taken back.
         if k.undo is .Some(undo) { k.undo = .Some(KmsUndo { configs: r.config.outputs.clone(), ..undo.clone() }) }
         if !k.paused { kms_publish(mut r, k.heads)? }
     }
-    fn configure(mut k: KmsRuntime, mut r: BleedRuntime, nested: bool) {
+    fn configure(mut k: KmsRuntime, mut r: PnyxRuntime, nested: bool) {
         while k.undo.is_none() && r.output_asks.try_remove(0) is .Some(ask) {
             let answer: Option<bwl.OutputConfigOutcome> = if r.keys.locked || k.paused { .Some(.Failed) }
                 else if ask.epoch != r.heads_epoch { .Some(.Cancelled) }
@@ -1427,10 +1427,10 @@ priv layer SeatDriver(node: DrmNode): DisplayDriver needs { Display, Session, In
         // Heads that wait for the seat to come back are not gone.
         if !k.paused { announce_heads(mut r, kms_heads(k, r.layout)) }
     }
-    fn present(mut k: KmsRuntime, mut r: BleedRuntime, raw: u64, mut poller: std.sys.Poller, mut releases: Vec<KmsRelease>, mut hosts: Vec<NestedHost>) fails { RendererError, LayoutError, DisplayError, bwl.ClientError } {
+    fn present(mut k: KmsRuntime, mut r: PnyxRuntime, raw: u64, mut poller: std.sys.Poller, mut releases: Vec<KmsRelease>, mut hosts: Vec<NestedHost>) fails { RendererError, LayoutError, DisplayError, bwl.ClientError } {
         retire_closing(mut r, false)
         for (surface, timeline, fd, point) in r.releases {
-            let dup = bwl.scm_dup_cloexec(fd) catch { std.os.Errno { .. } => { BleedHw.kms_log("cannot duplicate release timeline"); continue } }
+            let dup = bwl.scm_dup_cloexec(fd) catch { std.os.Errno { .. } => { PnyxHw.kms_log("cannot duplicate release timeline"); continue } }
             // A new buffer on the same fullscreen surface must not keep
             // every older release point alive until the window closes.
             let after: Option<(OutputId, u64)> = .None
@@ -1469,7 +1469,7 @@ priv layer SeatDriver(node: DrmNode): DisplayDriver needs { Display, Session, In
         }
         if !(k.heads.any { h => !h.sleeping && h.modeset }) { kms_settle(mut k, mut r, node.identity, true) }
     }
-    fn release(k: KmsRuntime, mut r: BleedRuntime, raw: u64, mut poller: std.sys.Poller, mut releases: Vec<KmsRelease>) fails { RendererError } {
+    fn release(k: KmsRuntime, mut r: PnyxRuntime, raw: u64, mut poller: std.sys.Poller, mut releases: Vec<KmsRelease>) fails { RendererError } {
         kms_releases(mut releases, k.heads, mut r, raw, mut poller)?
     }
     fn close(mut k: KmsRuntime) {
@@ -1480,17 +1480,17 @@ priv layer SeatDriver(node: DrmNode): DisplayDriver needs { Display, Session, In
 }
 
 priv fn run_kms(cfg: KmsConfig)
-    needs { CgroupFreezer, BleedHw, BleedVk, bwl.ScmSys, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Signals, std.sys.Poll,
+    needs { CgroupFreezer, PnyxHw, PnyxVk, bwl.ScmSys, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Signals, std.sys.Poll,
         std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process, std.sys.Threads, std.sys.ProcSys, std.sys.Stdio }
     fails { ConfigError, RendererError, std.sys.IoError, std.Malformed, bwl.CompositorError, bwl.ClientError, LayoutError, DisplayError, SessionError, InputError } {
     let node = kms_node(cfg.pci)?
-    std.sys.Stdio.eprintln("bleed KMS: pci=${cfg.pci} card=${node.path} render=${node.identity.render_major}:${node.identity.render_minor} socket=${cfg.desktop.human_socket}")
+    std.sys.Stdio.eprintln("pnyx KMS: pci=${cfg.pci} card=${node.path} render=${node.identity.render_major}:${node.identity.render_minor} socket=${cfg.desktop.human_socket}")
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer { std.sys.Signals.close(move signals) ?? () }
-    if BleedHw.raise_nofile() != 0 { fail .OpenFailed }
-    defer { let _ = BleedHw.child_restore_nofile() }
-    if BleedHw.watchdog_start(cfg.watchdog_ms, -1) != 0 { fail .OpenFailed }
-    defer { BleedHw.watchdog_set_drm_fd(-1); BleedHw.watchdog_stop() }
+    if PnyxHw.raise_nofile() != 0 { fail .OpenFailed }
+    defer { let _ = PnyxHw.child_restore_nofile() }
+    if PnyxHw.watchdog_start(cfg.watchdog_ms, -1) != 0 { fail .OpenFailed }
+    defer { PnyxHw.watchdog_set_drm_fd(-1); PnyxHw.watchdog_stop() }
     let handle = open_render_node(false, node.identity.render_major, node.identity.render_minor)?
     defer RendererHandle.close_vulkan(move handle)
     let seat = LibseatHandle.open_live()?
@@ -1508,7 +1508,7 @@ priv fn run_kms(cfg: KmsConfig)
 
 // Bind only the output submission. KMS still owns target allocation, the
 // direct-scanout decision and the atomic fence, including the cursor quad.
-priv layer Renderer.Scanout(raw: u64, graph: FrameGraph): Renderer needs { Renderer,BleedVk } {
+priv layer Renderer.Scanout(raw: u64, graph: FrameGraph): Renderer needs { Renderer,PnyxVk } {
     fn submit_output(mut state: RendererState, draws: OutputDrawList) -> RenderSubmission fails { RendererError } {
         if graph.tier is .Tier0DirectScanout | .Tier1Flat { return Renderer.submit_output(mut state,draws)? }
         let result = submit_graph(mut state,raw,graph,draws)?
@@ -1551,7 +1551,7 @@ priv fn kms_color_target(h: KmsHead, fd: i32, id: u64) -> u32 needs { KmsIo } fa
     fail .UnsupportedModifier
 }
 
-priv fn kms_gamma(h: KmsHead, r: BleedRuntime) -> u32 {
+priv fn kms_gamma(h: KmsHead, r: PnyxRuntime) -> u32 {
     if h.color.transfer == .Pq { return 6500 }
     r.night_override ?? output_settings(r.config.outputs, connector_identity(h.connector)).night_light_kelvin
 }
@@ -1561,7 +1561,7 @@ priv fn kms_lut(caps: ConnectorColorCaps, kelvin: u32) -> Vec<GammaLutEntry> {
     night_lut(kelvin, caps.gamma_lut_size)
 }
 
-priv fn kms_configure_color(mut h: KmsHead, r: BleedRuntime) {
+priv fn kms_configure_color(mut h: KmsHead, r: PnyxRuntime) {
     let .Some(desc) = r.output_colors.get_view(h.id) else { return }
     let caps = h.connector.color_caps
     let policy = output_settings(r.config.outputs, connector_identity(h.connector)).vrr
@@ -1574,7 +1574,7 @@ priv fn kms_configure_color(mut h: KmsHead, r: BleedRuntime) {
     h.modeset = true
 }
 
-priv fn kms_degrade(mut h: KmsHead, mut r: BleedRuntime) needs { bwl.SocketIo } {
+priv fn kms_degrade(mut h: KmsHead, mut r: PnyxRuntime) needs { bwl.SocketIo } {
     let cfg = output_settings(r.config.outputs, connector_identity(h.connector))
     let sdr = resolve_color(cfg, h.connector.color_caps, false, r.night_override ?? cfg.night_light_kelvin)
     sdr.bit_depth = 8

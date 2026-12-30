@@ -1,16 +1,16 @@
-namespace bleed
+namespace pnyx
 
 // A second Vulkan device owns the client allocation. Only this device may
 // read back the exported memory when checking the pixels after ready.
 priv fn cast_buffer(client: RendererHandle, format: u32, width: u32, height: u32) -> bwl.DmabufSpec
-    needs { BleedVk } fails { RendererError } {
+    needs { PnyxVk } fails { RendererError } {
     provide { DmabufBackend.Vulkan(client) } {
         for f in bwl.DmabufBackend.supported_formats() {
             if f.format != format { continue }
             let stride = 0u32
             let offset = 0u32
             let fd = -1i32
-            if BleedVk.scanout_format(client.raw(),16,width,height,f.modifier,mut stride,mut offset,mut fd,format) == 0 {
+            if PnyxVk.scanout_format(client.raw(),16,width,height,f.modifier,mut stride,mut offset,mut fd,format) == 0 {
                 return bwl.DmabufSpec { width,height,format,flags: 0,
                     planes: [bwl.DmabufPlane { plane_idx: 0,fd,stride,offset,modifier: f.modifier }] }
             }
@@ -19,7 +19,7 @@ priv fn cast_buffer(client: RendererHandle, format: u32, width: u32, height: u32
     }
 }
 
-priv fn client_pixels(client: RendererHandle, spec: bwl.DmabufSpec) -> Vec<u8> needs { BleedVk } fails { bwl.DmabufError } {
+priv fn client_pixels(client: RendererHandle, spec: bwl.DmabufSpec) -> Vec<u8> needs { PnyxVk } fails { bwl.DmabufError } {
     provide { DmabufBackend.Vulkan(client) } {
         let id = bwl.DmabufBackend.import_buffer(spec)?
         defer bwl.DmabufBackend.release_buffer(id)
@@ -28,7 +28,7 @@ priv fn client_pixels(client: RendererHandle, spec: bwl.DmabufSpec) -> Vec<u8> n
 }
 
 test "M28 GPU copies and blits all four RGB formats, bounds-checks crops and rejects unknown buffers" {
-    provide { std.Unsafe } { provide { std.sys.Host,bgpu_vk.Driver,BleedHw,std.sys.Threads.Live,BleedVk.Pure } {
+    provide { std.Unsafe } { provide { std.sys.Host,bgpu_vk.Driver,PnyxHw,std.sys.Threads.Live,PnyxVk.Pure } {
         let handle = RendererHandle.open_vulkan(false)?
         defer RendererHandle.close_vulkan(move handle)
         let client = RendererHandle.open_vulkan(false)?
@@ -39,33 +39,33 @@ test "M28 GPU copies and blits all four RGB formats, bounds-checks crops and rej
             let draws = graph_solid(96,80,0x446699ff)
             draws.rects.push(DrawRect { x: 32,y: 16,width: 64,height: 64,z: 1,rgba8: 0x2a70ceff })
             draws.header.rect_count = 2
-            BleedVk.close_fd(submit_frame(mut state,draws)?.sync_fd)
+            PnyxVk.close_fd(submit_frame(mut state,draws)?.sync_fd)
             let base = vk_counts(handle)
             let area = bwl.Rect { x: 32,y: 16,width: 64,height: 64 }
             for format in [bwl.DRM_FORMAT_XRGB8888,bwl.DRM_FORMAT_ARGB8888,bwl.DRM_FORMAT_XBGR8888,bwl.DRM_FORMAT_ABGR8888] {
                 let spec = cast_buffer(client,format,64,64)?
-                defer BleedVk.close_fd(spec.planes[0].fd)
+                defer PnyxVk.close_fd(spec.planes[0].fd)
                 let id = bwl.DmabufBackend.import_buffer(spec)?
                 defer bwl.DmabufBackend.release_buffer(id)
                 for bad in [bwl.Rect { x: -1,..area },bwl.Rect { y: -1,..area },bwl.Rect { width: 63,..area },
                     bwl.Rect { height: 0,..area },bwl.Rect { x: std.i32.MAX,..area },bwl.Rect { y: 17,..area }] {
-                    assert BleedVk.dmabuf_copy_from_target(raw,7,.None,id.raw,bad) != 0
+                    assert PnyxVk.dmabuf_copy_from_target(raw,7,.None,id.raw,bad) != 0
                 }
-                vk_status(BleedVk.dmabuf_copy_from_target(raw,7,.None,id.raw,area))?
+                vk_status(PnyxVk.dmabuf_copy_from_target(raw,7,.None,id.raw,area))?
                 assert count_rgb(client_pixels(client,spec)?,42,112,206) == 64*64
             }
-            assert BleedVk.dmabuf_copy_from_target(raw,7,.None,GPU_BASE,area) != 0
+            assert PnyxVk.dmabuf_copy_from_target(raw,7,.None,GPU_BASE,area) != 0
             let after = vk_counts(handle)
-            let totals = BleedVk.capture_totals(raw)
+            let totals = PnyxVk.capture_totals(raw)
             assert totals.dmabuf_screencopy_blits == 4 && totals.readback_count == 0
             assert after.live_bytes == base.live_bytes && after.live_images == base.live_images && after.live_fds == base.live_fds
-            assert BleedVk.capture_totals(client.raw()).readback_count == 4
+            assert PnyxVk.capture_totals(client.raw()).readback_count == 4
         }
     } }
 }
 
 test "M28 live wlr v3 and ext DMA-BUF captures redact the desktop and Stage alongside SHM" {
-    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, PnyxHw, std.sys.Threads.Live, PnyxVk.Pure } {
         let dir = service_dir()?
         defer { std.sys.Fs.remove_tree(dir) ?? () }
         let handle = RendererHandle.open_vulkan(false)?
@@ -84,7 +84,7 @@ test "M28 live wlr v3 and ext DMA-BUF captures redact the desktop and Stage alon
             defer std.sys.Net.close_quiet(move listener)
             let spec = cast_buffer(client,bwl.DRM_FORMAT_XRGB8888,320,240)?
             let p = spec.planes[0]
-            defer BleedVk.close_fd(p.fd)
+            defer PnyxVk.close_fd(p.fd)
             std.sys.write_text("$dir/spec","${p.stride} ${p.offset} ${p.modifier}")?
             let child = wire_peer(dir,"""
                 shell_globals()
@@ -172,11 +172,11 @@ test "M28 live wlr v3 and ext DMA-BUF captures redact the desktop and Stage alon
                     assert count_rgb(pixels,28,198,40) == 320*24 && count_rgb(pixels,36,41,49) > 1000
                 }
                 n += 1
-                let c = BleedVk.capture_totals(raw)
+                let c = PnyxVk.capture_totals(raw)
                 assert c.dmabuf_screencopy_blits == n && c.readback_count == 0 && vk_counts(handle).live_staging == 0
                 std.sys.write_text("$dir/$name.ok","")?
             }
-            std.sys.Stdio.eprintln("${handle.device_name()?}: wlr + ext desktop and Stage, blits=$n readbacks=${BleedVk.capture_totals(raw).readback_count}")
+            std.sys.Stdio.eprintln("${handle.device_name()?}: wlr + ext desktop and Stage, blits=$n readbacks=${PnyxVk.capture_totals(raw).readback_count}")
             wire_stage(mut r,mut poller,raw,"$dir/queued")?
             assert r.casts.pending.len() == 1
             let before = vk_counts(handle)
@@ -184,10 +184,10 @@ test "M28 live wlr v3 and ext DMA-BUF captures redact the desktop and Stage alon
             wire_stage(mut r,mut poller,raw,"$dir/destroyed")?
             flush_screencopy(mut r)
             let after = vk_counts(handle)
-            assert BleedVk.capture_totals(raw).dmabuf_screencopy_blits == n && after.live_fds == base.live_fds && after.live_images+1 == before.live_images
+            assert PnyxVk.capture_totals(raw).dmabuf_screencopy_blits == n && after.live_fds == base.live_fds && after.live_images+1 == before.live_images
             std.sys.write_text("$dir/destroyed.ok","")?
             cast_stage(mut r,mut poller,raw,"$dir/done")?
-            assert BleedVk.capture_totals(raw).readback_count == 1 && BleedVk.capture_totals(client.raw()).readback_count == n
+            assert PnyxVk.capture_totals(raw).readback_count == 1 && PnyxVk.capture_totals(client.raw()).readback_count == n
         }
     } }
 }

@@ -1,4 +1,4 @@
-namespace bleed
+namespace pnyx
 
 priv fn sample_desk() -> DeskSnapshot fails { LayoutError } {
     let layout = LayoutState.new()
@@ -11,7 +11,7 @@ priv fn sample_desk() -> DeskSnapshot fails { LayoutError } {
     DeskSnapshot { layout, floats, focus: .Some(wid(2)) }
 }
 
-priv fn cases_for_undo() -> Vec<BleedAction> {
+priv fn cases_for_undo() -> Vec<PnyxAction> {
     [.FocusNext, .FocusPrev, .WorkspaceNext, .WorkspacePrev, .ConsumeIntoColumn, .ExpelFromColumn,
         .ToggleColumnTabbed, .MoveColumnToOutput { output_id: 2 }, .ToggleFullscreen, .ToggleFloating,
         .TogglePinned, .ToggleScratch { name: "pad" }, .FocusDirectionOrMonitor { dir: .Right }, .MoveDirectionOrMonitor { dir: .Right },
@@ -28,7 +28,7 @@ priv fn cases_for_undo() -> Vec<BleedAction> {
 
 /// One edge per action x desk size x release boundary. Every edge runs the
 /// implementation and checks both directions, including after lifecycle churn.
-priv fn desk_law(action: BleedAction, extra: u64, fault: str) -> str fails { LayoutError } {
+priv fn desk_law(action: PnyxAction, extra: u64, fault: str) -> str fails { LayoutError } {
     let d = sample_desk()?
     for i in 0..extra { d.layout.map_window(oid(2), wid(20 + i), .FixedPx { px: 111 })? }
     d.layout.focus_output(oid(1))?
@@ -64,7 +64,7 @@ priv fn desk_law(action: BleedAction, extra: u64, fault: str) -> str fails { Lay
     d.layout.unmap_window(wid(1))?
     d.layout.map_window(oid(2), wid(10), .FixedPx { px: 200 })?
     d.floats.add_floating(d.layout, rule_float(d.layout.outputs[1], wid(11), true))?
-    for step in [BleedAction.LayoutUndo, .LayoutRedo, .RestoreScene { name: "before" }] {
+    for step in [PnyxAction.LayoutUndo, .LayoutRedo, .RestoreScene { name: "before" }] {
         let _ = apply_desk_action(mut d, mut ring, step, false)
         if fault == "dead" { d.layout.map_window(oid(1), wid(1), .FixedPx { px: 200 })? }
         if fault == "new" { d.layout.unmap_window(wid(10))? }
@@ -76,7 +76,7 @@ priv fn desk_law(action: BleedAction, extra: u64, fault: str) -> str fails { Lay
 }
 
 priv fn key_law(boundary: u64, fault: str) -> str {
-    let cfg = BleedConfig { binds: [KeybindEntry { chord: KeyChord { mods: ModMask {}, key: "p" }, action: .Emit { name: "ptt" } }] }
+    let cfg = PnyxConfig { binds: [KeybindEntry { chord: KeyChord { mods: ModMask {}, key: "p" }, action: .Emit { name: "ptt" } }] }
     let keys = KeyMachine.new()
     let plain = ModMask {}
     if !(keys.on_key(cfg, plain, "q", .Press) is .PassToClient) { return "forward" }
@@ -157,14 +157,14 @@ test "rebase across unplug and newly connected output retains the live inventory
 }
 
 test "action catalog and canonical wire cover every bind spelling" {
-    let specs = bleed_action_specs()
+    let specs = pnyx_action_specs()
     assert specs.len() == 119
     let names: Set<str> = Set.new()
     for action in action_examples() {
         let meta = action_spec(action)
         assert names.insert(meta.name.clone())
         let raw = std.json.encode(action)
-        assert raw.contains(meta.name) && std.json.decode<BleedAction>(raw)? == action
+        assert raw.contains(meta.name) && std.json.decode<PnyxAction>(raw)? == action
         let arg = meta.args_schema.required.get_cloned(0) ?? ""
         let value = match arg {
             "output_id" if meta.name == "SetOutputHdr" => "{ set-output-hdr = { output_id = 1, enabled = true } }",
@@ -186,11 +186,11 @@ test "action catalog and canonical wire cover every bind spelling" {
             "" => "'${meta.bind}'",
             _ => "'${meta.bind} example'",
         }
-        let cfg = parse_bleed_config("[binds]\nX = $value\n[submaps.example]")?
+        let cfg = parse_pnyx_config("[binds]\nX = $value\n[submaps.example]")?
         assert action_spec(cfg.binds[0].action).name == meta.name
         if is_lease_action(action) { assert cfg.binds[0].action == action }
     }
-    let spawn = std.json.decode<BleedAction>(r#"{"Spawn":{"argv":["foot"]}}"#)?
+    let spawn = std.json.decode<PnyxAction>(r#"{"Spawn":{"argv":["foot"]}}"#)?
     assert spawn is .Spawn { world_id: 1, .. }
 }
 
@@ -199,7 +199,7 @@ test "bounded undo evicts oldest snapshots and named scenes survive branching" {
     let ring = DeskUndoRing { capacity: 2 }
     let start = d.clone()
     let _ = apply_desk_action(mut d, mut ring, .SaveScene { name: "home" }, false)
-    for a in [BleedAction.ToggleColumnTabbed, .ConsumeIntoColumn, .ToggleFullscreen] {
+    for a in [PnyxAction.ToggleColumnTabbed, .ConsumeIntoColumn, .ToggleFullscreen] {
         assert apply_desk_action(mut d, mut ring, a, false).changed
     }
     assert ring.past.len() == 2 && ring.past[0] != start
@@ -208,7 +208,7 @@ test "bounded undo evicts oldest snapshots and named scenes survive branching" {
     assert apply_desk_action(mut d, mut ring, .LayoutUndo, false).desk == undo.desk
     assert apply_desk_action(mut d, mut ring, .RestoreScene { name: "home" }, false).desk == start
     assert ring.future.is_empty() && ring.named_scenes.len() == 1
-    let cfg = default_bleed_config()
+    let cfg = default_pnyx_config()
     let machine = KeyMachine.new()
     assert machine.on_key(cfg, ModMask { bits: MOD_SUPER }, "z", .Press) is .Consumed { actions, .. } && actions[0] is .LayoutUndo
     assert machine.on_key(cfg, ModMask {}, "Z", .Release) is .SwallowedRelease
@@ -220,20 +220,20 @@ test "nested chains delimit undo groups and preserve redo branches" {
     let start = d.clone()
     let ring = DeskUndoRing {}
     let next = apply_desk_action(mut d, mut ring, .FocusNext, true).desk
-    let cancel: BleedAction = .Chain { actions: [.FocusNext, .LayoutUndo] }
+    let cancel: PnyxAction = .Chain { actions: [.FocusNext, .LayoutUndo] }
     let _ = apply_desk_action(mut d, mut ring, cancel, false)
     assert d == start && ring.past.is_empty() && ring.future == [next.clone()]
     let _ = apply_desk_action(mut d, mut ring, .LayoutRedo, false)
     assert d == next && ring.past == [start.clone()] && ring.future.is_empty()
-    let pair: BleedAction = .Chain { actions: [.LayoutUndo, .LayoutRedo] }
+    let pair: PnyxAction = .Chain { actions: [.LayoutUndo, .LayoutRedo] }
     let _ = apply_desk_action(mut d, mut ring, pair, false)
     assert d == next && ring.past == [start.clone()] && ring.future.is_empty()
-    let nested: BleedAction = .Chain { actions: [pair, .Chain { actions: [.LayoutUndo] }] }
+    let nested: PnyxAction = .Chain { actions: [pair, .Chain { actions: [.LayoutUndo] }] }
     let history = ring.clone()
     assert apply_desk_action(mut d, mut ring, nested, true).desk == start && history == ring && d == next
     assert apply_desk_action(mut d, mut ring, nested, false).desk == start
     assert ring.past.is_empty() && ring.future == [next.clone()]
-    let branch: BleedAction = .Chain { actions: [.Chain { actions: [.LayoutRedo, .FocusPrev] }, .ToggleColumnTabbed] }
+    let branch: PnyxAction = .Chain { actions: [.Chain { actions: [.LayoutRedo, .FocusPrev] }, .ToggleColumnTabbed] }
     let end = apply_desk_action(mut d, mut ring, branch, false).desk
     assert ring.past == [start.clone(), next.clone()] && ring.future.is_empty()
     assert apply_desk_action(mut d, mut ring, .LayoutUndo, false).desk == next
@@ -267,19 +267,19 @@ test "rebase keeps live tab stacks order slot and focus through mapping unplug a
 }
 
 test "catalog action IDs start at one and Chain owns its recursive schema" {
-    let specs = bleed_action_specs()
+    let specs = pnyx_action_specs()
     let .Some(spawn) = specs.find({ meta => meta.name == "Spawn" }) else { assert false; return }
     let .Some(output) = specs.find({ meta => meta.name == "MoveColumnToOutput" }) else { assert false; return }
     let .Some(chain) = specs.find({ meta => meta.name == "Chain" }) else { assert false; return }
     assert spawn.args_schema.properties.get("world_id")?.minimum == .Some(1)
     assert output.args_schema.properties.get("output_id")?.minimum == .Some(1)
     let json = std.json.encode(chain.args_schema)
-    assert json.contains(r#""$anchor":"bleedAction""#) && json.contains(r##""$ref":"#bleedAction""##)
+    assert json.contains(r#""$anchor":"pnyxAction""#) && json.contains(r##""$ref":"#pnyxAction""##)
     assert !json.contains("#/properties/action") && json.contains("FocusNext") && json.contains("Spawn")
 }
 
 test "M15 R1 schemas bound the points of a width and refuse the tags and names that the seat refuses" {
-    let schemas: Vec<(BleedAction, str)> = [
+    let schemas: Vec<(PnyxAction, str)> = [
         (.AdjustColumnWidth { delta_pct: 1 }, r#""delta_pct":{"type":"integer","minimum":-100,"maximum":100}"#),
         (.TagAdd { tag: "a" }, r#""tag":{"type":"string","minLength":1,"pattern":"^[^\\s+-]\\S*$"}"#),
         (.TagRemove { tag: "a" }, r#""tag":{"type":"string","minLength":1,"pattern":"^[^\\s+-]\\S*$"}"#),
@@ -336,14 +336,14 @@ test "blocked directional actions leave focus layers and undo untouched" {
     d.layout.focus_column_delta(-1)?
     let ring = DeskUndoRing {}
     let before = d.clone()
-    for a in [BleedAction.FocusDirection { dir: .Left }, .MoveDirection { dir: .Left }] {
+    for a in [PnyxAction.FocusDirection { dir: .Left }, .MoveDirection { dir: .Left }] {
         let result = apply_desk_action(mut d, mut ring, a, false)
         assert result.error.is_none() && !result.changed && ring.past.is_empty() && d == before
     }
 }
 
 test "M23 Stage and freeze verbs stay outside undo and belong to the Human alone" {
-    let verbs: Vec<BleedAction> = [.StageAdd { win_id: 2 },.StageRemove { win_id: 2 },.StageClear,.FreezeWorld { world_id: 2 },.ThawWorld { world_id: 2 }]
+    let verbs: Vec<PnyxAction> = [.StageAdd { win_id: 2 },.StageRemove { win_id: 2 },.StageClear,.FreezeWorld { world_id: 2 },.ThawWorld { world_id: 2 }]
     for verb in verbs {
         let desk = sample_desk()?
         let before = desk.clone()
@@ -357,14 +357,14 @@ test "M23 Stage and freeze verbs stay outside undo and belong to the Human alone
 }
 
 test "M21 R1 lease verbs are catalog actions with exact schemas that stay outside undo" {
-    let verbs: Vec<(BleedAction,str,str)> = [
+    let verbs: Vec<(PnyxAction,str,str)> = [
         (.LeaseAcquire { win_id: 2 },r#"{"LeaseAcquire":{"win_id":2,"ttl_ms":15000}}"#,r#"{"ttl_ms":{"type":"integer","minimum":1,"maximum":60000,"default":15000},"win_id":{"type":"integer","minimum":1}},"required":["win_id"]"#)
         (.LeaseUpdate { lease_id: 1,partial: "ą" },r#"{"LeaseUpdate":{"lease_id":1,"partial":"ą"}}"#,r#"{"partial":{"type":"string"},"lease_id":{"type":"integer","minimum":1}},"required":["lease_id","partial"]"#)
         (.LeaseCommit { lease_id: 1,text: "ą" },r#"{"LeaseCommit":{"lease_id":1,"text":"ą"}}"#,r#"{"text":{"type":"string"},"lease_id":{"type":"integer","minimum":1}},"required":["lease_id","text"]"#)
         (.LeaseAbort { lease_id: 1 },r#"{"LeaseAbort":{"lease_id":1}}"#,r#"{"lease_id":{"type":"integer","minimum":1}},"required":["lease_id"]"#)
     ]
     for (verb,wire,schema) in verbs {
-        assert std.json.encode(verb) == wire && std.json.decode<BleedAction>(wire)? == verb
+        assert std.json.encode(verb) == wire && std.json.decode<PnyxAction>(wire)? == verb
         let meta = action_spec(verb)
         assert is_lease_action(verb) && !meta.undoable && meta.category == "input"
         assert std.json.encode(meta.args_schema) == "{\"type\":\"object\",\"properties\":$schema,\"additionalProperties\":false}"
@@ -376,19 +376,19 @@ test "M21 R1 lease verbs are catalog actions with exact schemas that stay outsid
         // An Agent has these too. The window and the lease decide, not the verb.
         for caller in [1u64,2] { check_action_principal(caller,[verb.clone()])? }
     }
-    assert std.json.decode<BleedAction>(r#"{"LeaseAcquire":{"win_id":2}}"#)? == .LeaseAcquire { win_id: 2,ttl_ms: 15_000 }
-    assert (try std.json.decode<BleedAction>(r#"{"LeaseAbort":{"lease_id":1,"why":"x"}}"#)).is_err()
+    assert std.json.decode<PnyxAction>(r#"{"LeaseAcquire":{"win_id":2}}"#)? == .LeaseAcquire { win_id: 2,ttl_ms: 15_000 }
+    assert (try std.json.decode<PnyxAction>(r#"{"LeaseAbort":{"lease_id":1,"why":"x"}}"#)).is_err()
     assert !is_lease_action(.StageClear)
 }
 
 test "M13 spectacle verbs run bare or narrowed, stay outside undo and belong to the Human alone" {
-    let verbs: Vec<(BleedAction,str,str)> = [
+    let verbs: Vec<(PnyxAction,str,str)> = [
         (.SetSpectaclePreset { preset: .Visceral },r#"{"SetSpectaclePreset":{"preset":"Visceral"}}"#,r#"{"preset":{"type":"string","enum":["Off","Subtle","Crimson","Visceral"]}},"required":["preset"]"#)
         (.TriggerBloodPulse { win_id: .Some(7) },r#"{"TriggerBloodPulse":{"win_id":7}}"#,r#"{"win_id":{"type":"integer","minimum":1}},"required":[]"#)
         (.DemoBloodExplosion { win_id: .Some(7),preset: .Some(.Subtle) },r#"{"DemoBloodExplosion":{"win_id":7,"preset":"Subtle"}}"#,r#"{"win_id":{"type":"integer","minimum":1},"preset":{"type":"string","enum":["Subtle","Crimson","Visceral"]}},"required":[]"#)
     ]
     for (verb,wire,schema) in verbs {
-        assert std.json.encode(verb) == wire && std.json.decode<BleedAction>(wire)? == verb
+        assert std.json.encode(verb) == wire && std.json.decode<PnyxAction>(wire)? == verb
         let meta = action_spec(verb)
         assert !meta.undoable && meta.category == "view"
         assert std.json.encode(meta.args_schema) == "{\"type\":\"object\",\"properties\":$schema,\"additionalProperties\":false}"
@@ -408,20 +408,20 @@ test "M13 spectacle verbs run bare or narrowed, stay outside undo and belong to 
         let _ = apply_desk_action(mut desk,mut ring,.LayoutUndo,false)
         assert desk == before
         assert (try check_action_principal(1,[verb.clone()])).is_ok()
-        let alone: Vec<BleedAction> = [verb.clone()]
-        let chained: Vec<BleedAction> = [.FocusNext,verb.clone()]
+        let alone: Vec<PnyxAction> = [verb.clone()]
+        let chained: Vec<PnyxAction> = [.FocusNext,verb.clone()]
         for steps in [alone,chained] {
             assert (try check_action_principal(2,steps)) is .Err(.BackendFailed { detail }) && detail == "human control required"
         }
     }
-    assert std.json.decode<BleedAction>(r#"{"DemoBloodExplosion":{}}"#)? == .DemoBloodExplosion {}
-    assert (try std.json.decode<BleedAction>(r#"{"SetSpectaclePreset":{"preset":"Gore"}}"#)).is_err()
+    assert std.json.decode<PnyxAction>(r#"{"DemoBloodExplosion":{}}"#)? == .DemoBloodExplosion {}
+    assert (try std.json.decode<PnyxAction>(r#"{"SetSpectaclePreset":{"preset":"Gore"}}"#)).is_err()
     // An action whose arguments are all optional is an object on the wire, as its schema says.
     let schema = std.json.encode(action_items())
     assert schema.contains(r#"{"type":"object","properties":{"TriggerBloodPulse":"#) && !schema.contains(r#""const":"TriggerBloodPulse""#)
 }
 
-priv fn act(mut d: DeskSnapshot, a: BleedAction) -> bool fails { LayoutError } {
+priv fn act(mut d: DeskSnapshot, a: PnyxAction) -> bool fails { LayoutError } {
     let ring = DeskUndoRing {}
     let result = apply_desk_action(mut d, mut ring, a, false)
     if result.error is .Some(e) { fail e }
@@ -504,7 +504,7 @@ test "M15 a named workspace follows its output through unplug, first plug and a 
 
 test "M15 the previous window comes back across workspaces and floats, and a closed one never does" {
     let d = sample_desk()?
-    for a in [BleedAction.FocusNext, .FocusWindowPrevious] { let _ = act(mut d, a)? }
+    for a in [PnyxAction.FocusNext, .FocusWindowPrevious] { let _ = act(mut d, a)? }
     assert d.focus == .Some(wid(2))
     let _ = act(mut d, .FocusWindowPrevious)?
     assert d.focus == .Some(wid(3))
@@ -522,7 +522,7 @@ test "M15 the previous window comes back across workspaces and floats, and a clo
 test "M15 an edge leads to a monitor alone or to a workspace alone" {
     let d = sample_desk()?
     d.layout.map_window(oid(2), wid(7), HALF)?
-    for a in [BleedAction.FocusDirectionOrMonitor { dir: .Down }, .MoveDirectionOrMonitor { dir: .Up }] { assert !act(mut d, a)? && d.focus == .Some(wid(2)) }
+    for a in [PnyxAction.FocusDirectionOrMonitor { dir: .Down }, .MoveDirectionOrMonitor { dir: .Up }] { assert !act(mut d, a)? && d.focus == .Some(wid(2)) }
     for id in [3u64, 7] { assert act(mut d, .FocusDirectionOrMonitor { dir: .Right })? && d.focus == .Some(wid(id)) }
     assert !act(mut d, .FocusDirectionOrMonitor { dir: .Right })?
     assert act(mut d, .MoveDirectionOrMonitor { dir: .Left })? && d.focus == .Some(wid(7)) && window_path(d.layout, wid(7))?.output == 0
@@ -593,7 +593,7 @@ test "M15 widths and heights step through presets, move by points and maximize t
 
     let f = sample_desk()?
     let _ = act(mut f, .ToggleFloating)?
-    for (a, w, h) in [(BleedAction.CycleColumnWidth, 599u32, 300u32), (.AdjustColumnWidth { delta_pct: -20 }, 420, 300), (.CycleWindowHeight, 420, 400)] {
+    for (a, w, h) in [(PnyxAction.CycleColumnWidth, 599u32, 300u32), (.AdjustColumnWidth { delta_pct: -20 }, 420, 300), (.CycleWindowHeight, 420, 400)] {
         f.floats.windows[0].rect = PixelRect { w: if a is .CycleColumnWidth { 450 } else { f.floats.windows[0].rect.w }, h: 300, ..f.floats.windows[0].rect }
         let _ = act(mut f, a)?
         let rect = f.floats.windows[0].rect
@@ -649,54 +649,54 @@ test "M15 windowed fullscreen changes what the client is told and nothing else" 
 }
 
 test "M15 verbs that move the Human or change tags are the Human's alone, and tags stay outside undo" {
-    let human: Vec<BleedAction> = [.FocusWorkspace { index: 1 }, .FocusWorkspacePrevious, .FocusWorkspaceNamed { name: "a" }, .FocusWindowPrevious,
+    let human: Vec<PnyxAction> = [.FocusWorkspace { index: 1 }, .FocusWorkspacePrevious, .FocusWorkspaceNamed { name: "a" }, .FocusWindowPrevious,
         .FocusDirectionOrMonitor { dir: .Left }, .FocusDirectionOrWorkspace { dir: .Left }, .MoveDirectionOrMonitor { dir: .Left },
         .TagAdd { tag: "a" }, .TagRemove { tag: "a" }, .TagToggle { tag: "a" }]
     for verb in human {
         assert (try check_action_principal(1, [verb.clone()])).is_ok() && (try check_action_principal(2, [verb.clone()])).is_err()
     }
     // These act on the one window that the consent of an Agent is about.
-    for verb in [BleedAction.ConsumeOrExpel { dir: .Left }, .CycleColumnWidth, .MaximizeColumn, .CenterColumn] { check_action_principal(2, [verb.clone()])? }
-    for verb in [BleedAction.TagAdd { tag: "a" }, .TagRemove { tag: "a" }, .TagToggle { tag: "a" }] {
+    for verb in [PnyxAction.ConsumeOrExpel { dir: .Left }, .CycleColumnWidth, .MaximizeColumn, .CenterColumn] { check_action_principal(2, [verb.clone()])? }
+    for verb in [PnyxAction.TagAdd { tag: "a" }, .TagRemove { tag: "a" }, .TagToggle { tag: "a" }] {
         let d = sample_desk()?
         assert !act(mut d, verb)? && !action_spec(verb).undoable
         let result = ControlActionResult { overview: false, zoom: 1.0 }
         view_step(mut result, verb)?
         for bad in ["", "two words", "+a"] { assert (try view_step(mut result, .TagAdd { tag: bad.clone() })).is_err() }
     }
-    for (text, action) in [("focus-workspace 3", BleedAction.FocusWorkspace { index: 3 }), ("adjust-column-width +10", .AdjustColumnWidth { delta_pct: 10 }),
+    for (text, action) in [("focus-workspace 3", PnyxAction.FocusWorkspace { index: 3 }), ("adjust-column-width +10", .AdjustColumnWidth { delta_pct: 10 }),
         ("adjust-column-width -10", .AdjustColumnWidth { delta_pct: -10 }), ("consume-or-expel right", .ConsumeOrExpel { dir: .Right }), ("tag-toggle work", .TagToggle { tag: "work" })] {
-        assert parse_bleed_config("binds.X = '$text'")?.binds[0].action == action
+        assert parse_pnyx_config("binds.X = '$text'")?.binds[0].action == action
     }
-    for bad in ["focus-workspace 0", "focus-workspace", "adjust-column-width 101", "tag-add +x", "consume-or-expel in"] { assert (try parse_bleed_config("binds.X = '$bad'")).is_err() }
+    for bad in ["focus-workspace 0", "focus-workspace", "adjust-column-width 101", "tag-add +x", "consume-or-expel in"] { assert (try parse_pnyx_config("binds.X = '$bad'")).is_err() }
     let wired = LayoutState.new()
-    apply_layout_config(mut wired, parse_bleed_config("[layout]\nworkspace_auto_back_and_forth = true\ncolumn_width_presets = [0.25]")?.layout)?
+    apply_layout_config(mut wired, parse_pnyx_config("[layout]\nworkspace_auto_back_and_forth = true\ncolumn_width_presets = [0.25]")?.layout)?
     assert wired.settings.back_and_forth && wired.settings.width_presets == [0.25f32]
-    assert parse_bleed_config("binds.X = { focus-workspace = { index = 4 } }")?.binds[0].action == .FocusWorkspace { index: 4 }
+    assert parse_pnyx_config("binds.X = { focus-workspace = { index = 4 } }")?.binds[0].action == .FocusWorkspace { index: 4 }
 }
 
-priv fn hud_actions() -> Vec<BleedAction> {
+priv fn hud_actions() -> Vec<PnyxAction> {
     [.ScreenshotUi, .ScreenshotOutput, .ScreenshotWindow, .AltTabNext, .AltTabPrev, .ToggleHotkeyOverlay, .OpenColorPicker, .RequestExit, .KillUnresponsive {}]
 }
 
 test "M17 HUD actions are in the catalog, survive JSON and leave the desk alone" {
-    let specs = bleed_action_specs()
+    let specs = pnyx_action_specs()
     for action in hud_actions() {
         let meta = action_spec(action)
         assert specs.any({ s => s.name == meta.name && s.bind == meta.bind }) && !meta.undoable && meta.args_schema.required.is_empty()
-        assert std.json.decode<BleedAction>(std.json.encode(action))? == action
+        assert std.json.decode<PnyxAction>(std.json.encode(action))? == action
         let desk = sample_desk()?
         let before = desk.clone()
         let ring = DeskUndoRing {}
         let out = apply_desk_action(mut desk, mut ring, action, false)
         assert !out.changed && out.error.is_none() && desk == before && ring.past.is_empty()
     }
-    assert std.json.encode(BleedAction.AltTabNext) == "\"AltTabNext\""
-    assert std.json.decode<BleedAction>(r#"{"KillUnresponsive":{}}"#)? == .KillUnresponsive {}
+    assert std.json.encode(PnyxAction.AltTabNext) == "\"AltTabNext\""
+    assert std.json.decode<PnyxAction>(r#"{"KillUnresponsive":{}}"#)? == .KillUnresponsive {}
     assert std.json.encode(kill_spec().args_schema).contains(r#""win_id":{"type":"integer","minimum":1}"#)
 }
 
-priv fn parity_actions() -> Vec<BleedAction> {
+priv fn parity_actions() -> Vec<PnyxAction> {
     [.MoveColumnToWorkspace { index: 3 }, .MoveColumnToWorkspaceUp, .MoveColumnToWorkspaceDown, .MoveWorkspaceToMonitor { dir: .Left }, .MoveWorkspaceUp, .MoveWorkspaceDown,
         .FocusColumnFirst, .FocusColumnLast, .MoveColumn { dir: .Left }, .MoveColumnToFirst, .MoveColumnToLast, .CycleColumnWidthBack, .ExpandColumnToAvailableWidth,
         .MaximizeWindowToEdges, .ResetWindowHeight, .AdjustWindowWidth { delta_pct: -10 }, .AdjustWindowHeight { delta_pct: 10 }, .FocusMonitor { dir: .Up },
@@ -709,7 +709,7 @@ test "M26 every new verb survives JSON, parses from its bind and knows whose it 
         "MaximizeWindowToEdges", "ResetWindowHeight", "AdjustWindowWidth", "AdjustWindowHeight"]
     assert parity_actions().len() == 27
     for action in parity_actions() {
-        assert std.json.decode<BleedAction>(std.json.encode(action))? == action
+        assert std.json.decode<PnyxAction>(std.json.encode(action))? == action
         let meta = action_spec(action)
         let words = match action {
             .MoveColumnToWorkspace { index } => " $index",
@@ -717,12 +717,12 @@ test "M26 every new verb survives JSON, parses from its bind and knows whose it 
             .AdjustWindowWidth { delta_pct } | .AdjustWindowHeight { delta_pct } => " $delta_pct%",
             _ => "",
         }
-        assert parse_bleed_config("binds.X = '${meta.bind}$words'")?.binds[0].action == action
+        assert parse_pnyx_config("binds.X = '${meta.bind}$words'")?.binds[0].action == action
         check_action_principal(1, [action.clone()])?
         let refused = try check_action_principal(2, [.ToggleOverview, action.clone()])
         assert if own.contains(meta.name) { refused.is_ok() } else { refused is .Err(.BackendFailed { detail }) && detail == "human control required" }
     }
-    for verb in [BleedAction.SetDynamicCastWindow, .SetDynamicCastMonitor, .ClearDynamicCastTarget, .PowerOffMonitors, .ToggleKeyboardShortcutsInhibit] {
+    for verb in [PnyxAction.SetDynamicCastWindow, .SetDynamicCastMonitor, .ClearDynamicCastTarget, .PowerOffMonitors, .ToggleKeyboardShortcutsInhibit] {
         let d = sample_desk()?
         assert !act(mut d, verb)? && !action_spec(verb).undoable
     }
@@ -770,7 +770,7 @@ test "M26 floating windows go along, and the focus changes between the layers" {
     let before = d.floats.windows[0].rect
     assert act(mut d, .AdjustWindowHeight { delta_pct: -10 })? && d.floats.windows[0].rect.h + 60 == before.h
     assert act(mut d, .AdjustWindowWidth { delta_pct: 10 })? && (d.floats.windows[0].rect.w.to_i64() - before.w.to_i64() - 90).abs() <= 1
-    for idle in [BleedAction.MoveColumnToLast, .ResetWindowHeight, .ExpandColumnToAvailableWidth] { assert !act(mut d, idle)? }
+    for idle in [PnyxAction.MoveColumnToLast, .ResetWindowHeight, .ExpandColumnToAvailableWidth] { assert !act(mut d, idle)? }
     // A step to the side is 50 logical units, and the edge of the screen ends it.
     d.floats.windows[0].rect.x = 100
     let still = d.floats.windows[0].rect
@@ -797,7 +797,7 @@ test "M26 a window goes to the edges and back, and a new width takes it off them
     assert slot.x >= 30 && slot.y == 15 && slot.h == 600 - 12 - 20
     assert act(mut d, .MaximizeWindowToEdges)? && at(d, 2).1 == whole && !focused_col(d).windows[0].fullscreen
     assert act(mut d, .MaximizeWindowToEdges)? && at(d, 2).1 == slot
-    for back in [BleedAction.MaximizeColumn, .CycleColumnWidth, .AdjustColumnWidth { delta_pct: 10 }] {
+    for back in [PnyxAction.MaximizeColumn, .CycleColumnWidth, .AdjustColumnWidth { delta_pct: 10 }] {
         let _ = act(mut d, .MaximizeWindowToEdges)?
         assert act(mut d, back)? && at(d, 2).1 != whole && !focused_col(d).windows[0].tile.to_edges
         d.layout = start.layout.clone()

@@ -1,4 +1,4 @@
-namespace bleed
+namespace pnyx
 
 // A retired slot remains occupied until both its allocation counter and any
 // outstanding references have cleared. Slot order is part of the voice API.
@@ -56,7 +56,7 @@ priv struct HelloParams { priv client: Option<str> = .None, priv wants: Vec<str>
 @derive(std.Json)
 priv struct HelloReply { priv lease_owner: str = INPUT_LEASE_OWNER, priv principal: str, priv world_id: u64, priv capabilities: Vec<str> }
 
-priv fn negotiate(config: BleedConfig, caller: u64, recorder_active: bool, wants: [str],freezer_available: bool = false) -> HelloReply fails { ControlError } {
+priv fn negotiate(config: PnyxConfig, caller: u64, recorder_active: bool, wants: [str],freezer_available: bool = false) -> HelloReply fails { ControlError } {
     let caps: Vec<str> = ["actions.v1", "scene_graph.v1", "batch.commit_gate.v1", "handles.phonetic.v1", "undo.v1", "dry_run.v1", "utterance_lease.v1"]
     for cap in INPUT_CAPABILITIES { caps.push(cap.clone()) }
     let human = caller == 1
@@ -150,7 +150,7 @@ priv fn painting_fps(stamps: [u64], now: u64) -> u64 {
     count
 }
 
-priv fn probe_clients(mut r: BleedRuntime) needs { bwl.SocketIo } {
+priv fn probe_clients(mut r: PnyxRuntime) needs { bwl.SocketIo } {
     for w in r.windows {
         let client = w.client
         if client.raw == 0 || r.c.world_suspended(bwl.WorldId { raw: w.world }) { continue }
@@ -159,7 +159,7 @@ priv fn probe_clients(mut r: BleedRuntime) needs { bwl.SocketIo } {
     }
 }
 
-priv fn resolve_address(r: BleedRuntime, id: Option<u64>, handle: Option<str>) -> WinId fails { ControlError } {
+priv fn resolve_address(r: PnyxRuntime, id: Option<u64>, handle: Option<str>) -> WinId fails { ControlError } {
     if id.is_some() == handle.is_some() { fail .InvalidParams { detail: "supply either a window ID or a handle" } }
     for w in r.windows {
         if r.agents.caller != 1 && (agent_hidden(r,w) || (w.world != r.agents.caller && w.world != 1)) { continue }
@@ -169,7 +169,7 @@ priv fn resolve_address(r: BleedRuntime, id: Option<u64>, handle: Option<str>) -
 }
 
 /// Whether the status is another one now.
-priv fn declare_status(mut r: BleedRuntime, p: WindowStatus) -> bool fails { ControlError } {
+priv fn declare_status(mut r: PnyxRuntime, p: WindowStatus) -> bool fails { ControlError } {
     if p.status is .Some(text) && text.len() > 128 { fail .InvalidParams { detail: "status exceeds 128 bytes" } }
     let id = resolve_address(r, p.win_id, p.handle)?
     for w in mut r.windows {
@@ -188,7 +188,7 @@ priv fn require_visible_world(worlds: [ControlWorldInfo], caller: u64, world: u6
     if !allowed || !(worlds.any { w => w.world_id == world }) { fail .UnknownWorld { world_id: world } }
 }
 
-priv fn semantic_scene(mut r: BleedRuntime, p: SceneQuery) -> SceneReply fails { ControlError } {
+priv fn semantic_scene(mut r: PnyxRuntime, p: SceneQuery) -> SceneReply fails { ControlError } {
     for name in p.include {
         if name != "neighbors" && name != "painting_fps" { fail .InvalidParams { detail: "unknown include: $name" } }
     }
@@ -248,7 +248,7 @@ priv fn reserve_slot(layout: LayoutState, pending: [SpawnSlot], world: u64, toke
     SpawnSlot { token: token.clone(), world, expires: now.saturating_add(30_000_000_000), output, workspace, column, opener }
 }
 
-priv fn take_spawn_slot(mut r: BleedRuntime, id: WinId, world: u64) -> Option<SpawnSlot> {
+priv fn take_spawn_slot(mut r: PnyxRuntime, id: WinId, world: u64) -> Option<SpawnSlot> {
     let now = r.now
     r.pending_tokens.retain { t => t.expires > now }
     let .Some(i) = r.pending_tokens.find_index({ t => t.world == world && t.claimed == .Some(id) }) else { return .None }
@@ -289,7 +289,7 @@ priv fn resize_deadline(now: u64, timeout_ms: u32, active: ResizeTransaction) ->
     let deadline = now.saturating_add(std.num.min(timeout_ms, 250).to_u64()*1_000_000)
     if active.members.is_empty() { deadline } else { std.num.min(active.deadline, deadline) }
 }
-priv fn shown_rect(r: BleedRuntime, w: LiveWindow) -> PixelRect {
+priv fn shown_rect(r: PnyxRuntime, w: LiveWindow) -> PixelRect {
     for member in r.resize.members { if member.id == w.id { return member.old_rect } }
     w.rect
 }
@@ -302,7 +302,7 @@ priv fn resize_participant(old: PixelRect, rect: PixelRect, o: OutputState) -> b
     old.w > 0 && old.h > 0 && in_view(rect,o) && (old.w != rect.w || old.h != rect.h)
 }
 
-priv fn release_member(mut r: BleedRuntime, member: ResizeMember) {
+priv fn release_member(mut r: PnyxRuntime, member: ResizeMember) {
     let ready = r.c.commit_gate_ready(member.surface)
     let _ = r.c.release_commit_gate(member.surface)
     for w in mut r.windows {
@@ -310,7 +310,7 @@ priv fn release_member(mut r: BleedRuntime, member: ResizeMember) {
     }
 }
 
-priv fn release_resize(mut r: BleedRuntime) {
+priv fn release_resize(mut r: PnyxRuntime) {
     if r.resize.members.is_empty() { return }
     for member in r.resize.members { release_member(mut r, member) }
     r.resize.members.clear()
@@ -318,7 +318,7 @@ priv fn release_resize(mut r: BleedRuntime) {
     sync_tile_springs(mut r)
 }
 
-priv fn tick_resize(mut r: BleedRuntime) {
+priv fn tick_resize(mut r: PnyxRuntime) {
     if r.resize.members.is_empty() { return }
     let waiting = false
     for m in r.resize.members {
@@ -333,7 +333,7 @@ priv fn tick_resize(mut r: BleedRuntime) {
 priv struct BatchOp {
     priv target_win_id: Option<u64> = .None
     priv target_handle: Option<str> = .None
-    priv action: BleedAction
+    priv action: PnyxAction
 }
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
@@ -357,7 +357,7 @@ priv struct DeskBatchReply {
     priv windows: Vec<BatchWindow> = []
 }
 
-priv fn preview_batch(r: BleedRuntime, mut desk: DeskSnapshot, mut reply: DeskBatchReply) fails { LayoutError } {
+priv fn preview_batch(r: PnyxRuntime, mut desk: DeskSnapshot, mut reply: DeskBatchReply) fails { LayoutError } {
     for i in 0..desk.layout.outputs.len() {
         if !desk.layout.outputs[i].connected { continue }
         let output = desk.layout.outputs[i].id
@@ -377,7 +377,7 @@ priv fn preview_batch(r: BleedRuntime, mut desk: DeskSnapshot, mut reply: DeskBa
     }
 }
 
-priv fn desk_batch(mut r: BleedRuntime, p: DeskBatch) -> DeskBatchReply needs { bwl.SocketIo } fails { ControlError } {
+priv fn desk_batch(mut r: PnyxRuntime, p: DeskBatch) -> DeskBatchReply needs { bwl.SocketIo } fails { ControlError } {
     if p.ops.is_empty() { fail .InvalidParams { detail: "empty batch" } }
     let start = DeskSnapshot { layout: r.layout.clone(), floats: r.floats.clone(), focus: r.focus }
     let desk = start.clone()
@@ -385,7 +385,7 @@ priv fn desk_batch(mut r: BleedRuntime, p: DeskBatch) -> DeskBatchReply needs { 
     let targets: Vec<WinId> = []
     let caller = r.agents.caller
     for op in p.ops {
-        let steps: Vec<BleedAction> = []
+        let steps: Vec<PnyxAction> = []
         flatten_bind(op.action, mut steps)
         check_action_principal(caller, steps)?
         if steps.is_empty() { fail .InvalidParams { detail: "empty chain" } }

@@ -1,6 +1,6 @@
-/// The desktop protocols of M16 over real sockets: scripted clients that know nothing of bleed against the live loop
+/// The desktop protocols of M16 over real sockets: scripted clients that know nothing of pnyx against the live loop
 /// of either runtime.
-namespace bleed
+namespace pnyx
 
 /// Two monitors. The kernel behind them refuses 1920x1080 at 50 Hz when asked, and 1280x720 only once it is to be real.
 priv layer Display.Desk(tests: std.sync.Atomic<u64>, commits: std.sync.Atomic<u64>): Display {
@@ -28,19 +28,19 @@ priv layer Display.Desk(tests: std.sync.Atomic<u64>, commits: std.sync.Atomic<u6
 }
 
 /// The scripted leaves, but the fences are real ones to close.
-pub layer KmsIo.Desk: KmsIo needs { BleedVk } {
+pub layer KmsIo.Desk: KmsIo needs { PnyxVk } {
     fn arm(fd: i32, restarting: bool) {}
     fn pause(fd: i32) {}
     fn async_capable(fd: i32) -> bool { false }
     fn target(fd: i32, id: u64, mode: DisplayMode, connector: ConnectorState) -> u32 { id.to_u32() }
     fn client(fd: i32, buffer: u64, candidate: ScanoutCandidate) -> u32 { 0 }
     fn ready(fd: i32) -> bool { true }
-    fn close(fd: i32) { if fd >= 0 { BleedVk.close_fd(fd) } }
+    fn close(fd: i32) { if fd >= 0 { PnyxVk.close_fd(fd) } }
     fn retire(fd: i32, fb: u32) {}
 }
 
 /// One pass of the whole loop, frames included.
-priv fn desk_turn(mut rig: LoopRig) needs { CgroupFreezer, DisplayDriver, DesktopServices, Display, Renderer, BleedVk, BleedHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend,
+priv fn desk_turn(mut rig: LoopRig) needs { CgroupFreezer, DisplayDriver, DesktopServices, Display, Renderer, PnyxVk, PnyxHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend,
         std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process }
     fails { std.sys.IoError, RendererError, LayoutError, DisplayError, bwl.ClientError } {
     rig.turn()?
@@ -56,7 +56,7 @@ priv fn desk_turn(mut rig: LoopRig) needs { CgroupFreezer, DisplayDriver, Deskto
 }
 
 /// Runs the loop until a client is at `stage`.
-priv fn serve(mut rig: LoopRig, stage: str) needs { CgroupFreezer, DisplayDriver, DesktopServices, Display, Renderer, BleedVk, BleedHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend,
+priv fn serve(mut rig: LoopRig, stage: str) needs { CgroupFreezer, DisplayDriver, DesktopServices, Display, Renderer, PnyxVk, PnyxHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend,
         std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process }
     fails { std.sys.IoError, RendererError, LayoutError, DisplayError, bwl.ClientError } {
     let until = std.sys.Clock.now() + 12_000_000_000
@@ -67,14 +67,14 @@ priv fn serve(mut rig: LoopRig, stage: str) needs { CgroupFreezer, DisplayDriver
 }
 
 /// Lets the client that waits at `last` go on to `next`.
-priv fn onward(mut rig: LoopRig, last: str, next: str) needs { CgroupFreezer, DisplayDriver, DesktopServices, Display, Renderer, BleedVk, BleedHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend,
+priv fn onward(mut rig: LoopRig, last: str, next: str) needs { CgroupFreezer, DisplayDriver, DesktopServices, Display, Renderer, PnyxVk, PnyxHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend,
         std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process }
     fails { std.sys.IoError, RendererError, LayoutError, DisplayError, bwl.ClientError } {
     std.sys.write_text("${rig.dir}/$last.ok", "")?
     serve(mut rig, next)?
 }
 
-priv fn turns(mut rig: LoopRig, n: u64) needs { CgroupFreezer, DisplayDriver, DesktopServices, Display, Renderer, BleedVk, BleedHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend,
+priv fn turns(mut rig: LoopRig, n: u64) needs { CgroupFreezer, DisplayDriver, DesktopServices, Display, Renderer, PnyxVk, PnyxHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend,
         std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process }
     fails { std.sys.IoError, RendererError, LayoutError, DisplayError, bwl.ClientError } { for _ in 0..n { desk_turn(mut rig)? } }
 
@@ -127,7 +127,7 @@ priv fn desk_client(dir: str, script: str, socket: str = "human") -> std.sys.IoC
     wire_peer(dir, source, socket)?
 }
 
-priv fn float_of(r: BleedRuntime, id: WinId) -> Option<FloatingWindow> { r.floats.windows.find { f => f.win_id == id } }
+priv fn float_of(r: PnyxRuntime, id: WinId) -> Option<FloatingWindow> { r.floats.windows.find { f => f.win_id == id } }
 
 /// Whether `inner` lies over the middle of `outer`, give or take a pixel.
 priv fn over_middle(inner: PixelRect, outer: PixelRect) -> bool {
@@ -138,7 +138,7 @@ priv fn over_middle(inner: PixelRect, outer: PixelRect) -> bool {
 
 @timeout(secs: 90)
 test "M16 live ext-workspace-v1 pager sees both monitors, activates, assigns and leaves workspaces, and is refused behind the lock" {
-    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, PnyxHw, std.sys.Threads.Live, PnyxVk.Pure } {
         let handle = RendererHandle.open_vulkan(false)?
         defer RendererHandle.close_vulkan(move handle)
         let dir = service_dir()?
@@ -262,7 +262,7 @@ test "M16 a removed workspace hands its columns, fullscreen and floating windows
 
 @timeout(secs: 90)
 test "M16 live wlr and ext foreign-toplevel taskbars follow a window across monitors and activate, minimize, maximize, fill and close it" {
-    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, PnyxHw, std.sys.Threads.Live, PnyxVk.Pure } {
         let handle = RendererHandle.open_vulkan(false)?
         defer RendererHandle.close_vulkan(move handle)
         let dir = service_dir()?
@@ -384,7 +384,7 @@ test "M16 live wlr and ext foreign-toplevel taskbars follow a window across moni
 }
 
 /// Moves the column of a window to an output, as the key does, wherever the focus is.
-priv fn target_out(mut r: BleedRuntime, id: WinId, output: OutputId) -> bool needs { bwl.SocketIo } {
+priv fn target_out(mut r: PnyxRuntime, id: WinId, output: OutputId) -> bool needs { bwl.SocketIo } {
     (try r.layout.move_column_to_output(id, output)).is_ok() && (try reflow(mut r)).is_ok()
 }
 
@@ -415,7 +415,7 @@ priv const HEADS: str = """
 
 @timeout(secs: 90)
 test "M16 live zwlr-output-management-v1 tests without a trace, rolls back whole and applies mode and scale to a headless output" {
-    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, PnyxHw, std.sys.Threads.Live, PnyxVk.Pure } {
         let handle = RendererHandle.open_vulkan(false)?
         defer RendererHandle.close_vulkan(move handle)
         let dir = service_dir()?
@@ -429,7 +429,7 @@ test "M16 live zwlr-output-management-v1 tests without a trace, rolls back whole
                 script.push("\n")
                 script.push("""
                     screens(90)
-                    head=heads()['BLEED-1']
+                    head=heads()['PNYX-1']
                     assert mode(head)==(1280,800,60000) and at(head)==[0,0] and scale(head)==1 and on(head)
                     sync()
                     told=len(log)
@@ -483,7 +483,7 @@ test "M16 live zwlr-output-management-v1 tests without a trace, rolls back whole
 
 @timeout(secs: 90)
 test "M16 live KMS output manager asks the kernel with TEST_ONLY, keeps everything on a refusal, and undoes a mode that only fails for real" {
-    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, PnyxHw, std.sys.Threads.Live, PnyxVk.Pure } {
         let handle = RendererHandle.open_vulkan(false)?
         defer RendererHandle.close_vulkan(move handle)
         let dir = service_dir()?
@@ -495,7 +495,7 @@ test "M16 live KMS output manager asks the kernel with TEST_ONLY, keeps everythi
 }
 
 priv fn check_kms_outputs(handle: RendererHandle, dir: str, tests: std.sync.Atomic<u64>, commits: std.sync.Atomic<u64>)
-    needs { CgroupFreezer, DesktopServices, Session, Input, Renderer, BleedVk, BleedHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend, std.sys.Random,
+    needs { CgroupFreezer, DesktopServices, Session, Input, Renderer, PnyxVk, PnyxHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend, std.sys.Random,
         std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process }
     fails { ConfigError, RendererError, std.sys.IoError, std.Malformed, bwl.CompositorError, bwl.ClientError, LayoutError, SessionError, InputError, DisplayError } {
     provide { Display.Desk(tests, commits), KmsIo.Desk } { provide { SeatDriver(kms_test_node()) } {
@@ -604,7 +604,7 @@ priv layer Display.Dpms(wakes: std.sync.Atomic<u64>, stuck: std.sync.Atomic<bool
 
 @timeout(secs: 90)
 test "M16 R1 KMS a modeset that fails for real answers failed and brings back layout, floats, order and power" {
-    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, PnyxHw, std.sys.Threads.Live, PnyxVk.Pure } {
         let handle = RendererHandle.open_vulkan(false)?
         defer RendererHandle.close_vulkan(move handle)
         let dir = service_dir()?
@@ -616,7 +616,7 @@ test "M16 R1 KMS a modeset that fails for real answers failed and brings back la
 }
 
 priv fn check_kms_failure(handle: RendererHandle, dir: str, wakes: std.sync.Atomic<u64>, stuck: std.sync.Atomic<bool>)
-    needs { CgroupFreezer, DesktopServices, Session, Input, Renderer, BleedVk, BleedHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend, std.sys.Random,
+    needs { CgroupFreezer, DesktopServices, Session, Input, Renderer, PnyxVk, PnyxHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend, std.sys.Random,
         std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process }
     fails { ConfigError, RendererError, std.sys.IoError, std.Malformed, bwl.CompositorError, bwl.ClientError, LayoutError, SessionError, InputError, DisplayError } {
     provide { Display.Desk(std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64)), KmsIo.Desk } { provide { Display.Dpms(wakes, stuck) } { provide { SeatDriver(kms_test_node()) } {
@@ -680,7 +680,7 @@ priv fn check_kms_failure(handle: RendererHandle, dir: str, wakes: std.sync.Atom
 
 @timeout(secs: 90)
 test "M16 R1 KMS an output configuration wakes no monitor without power, which has its new mode once it is on" {
-    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, PnyxHw, std.sys.Threads.Live, PnyxVk.Pure } {
         let handle = RendererHandle.open_vulkan(false)?
         defer RendererHandle.close_vulkan(move handle)
         let dir = service_dir()?
@@ -692,7 +692,7 @@ test "M16 R1 KMS an output configuration wakes no monitor without power, which h
 }
 
 priv fn check_kms_dark(handle: RendererHandle, dir: str, wakes: std.sync.Atomic<u64>, stuck: std.sync.Atomic<bool>)
-    needs { CgroupFreezer, DesktopServices, Session, Input, Renderer, BleedVk, BleedHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend, std.sys.Random,
+    needs { CgroupFreezer, DesktopServices, Session, Input, Renderer, PnyxVk, PnyxHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend, std.sys.Random,
         std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process }
     fails { ConfigError, RendererError, std.sys.IoError, std.Malformed, bwl.CompositorError, bwl.ClientError, LayoutError, SessionError, InputError, DisplayError } {
     provide { Display.Desk(std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64)), KmsIo.Desk } { provide { Display.Dpms(wakes, stuck) } { provide { SeatDriver(kms_test_node()) } {
@@ -735,7 +735,7 @@ priv fn check_kms_dark(handle: RendererHandle, dir: str, wakes: std.sync.Atomic<
 
 @timeout(secs: 90)
 test "M16 R1 KMS configurations of one serial go one by one: the second is cancelled after a success, applied after a failure, and a VT switch fails it" {
-    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, PnyxHw, std.sys.Threads.Live, PnyxVk.Pure } {
         let handle = RendererHandle.open_vulkan(false)?
         defer RendererHandle.close_vulkan(move handle)
         let dir = service_dir()?
@@ -747,7 +747,7 @@ test "M16 R1 KMS configurations of one serial go one by one: the second is cance
 }
 
 priv fn check_kms_serial(handle: RendererHandle, dir: str, wakes: std.sync.Atomic<u64>, stuck: std.sync.Atomic<bool>)
-    needs { CgroupFreezer, DesktopServices, Session, Input, Renderer, BleedVk, BleedHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend, std.sys.Random,
+    needs { CgroupFreezer, DesktopServices, Session, Input, Renderer, PnyxVk, PnyxHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend, std.sys.Random,
         std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process }
     fails { ConfigError, RendererError, std.sys.IoError, std.Malformed, bwl.CompositorError, bwl.ClientError, LayoutError, SessionError, InputError, DisplayError } {
     provide { Display.Desk(std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64)), KmsIo.Desk } { provide { Display.Dpms(wakes, stuck) } { provide { SeatDriver(kms_test_node()) } {
@@ -818,7 +818,7 @@ priv fn check_kms_serial(handle: RendererHandle, dir: str, wakes: std.sync.Atomi
 
 @timeout(secs: 90)
 test "M16 live zwlr-output-power-management-v1 turns a monitor off and on without taking it from its clients, also past the unplug grace" {
-    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, PnyxHw, std.sys.Threads.Live, PnyxVk.Pure } {
         let handle = RendererHandle.open_vulkan(false)?
         defer RendererHandle.close_vulkan(move handle)
         let dir = service_dir()?
@@ -830,7 +830,7 @@ test "M16 live zwlr-output-power-management-v1 turns a monitor off and on withou
 }
 
 priv fn check_kms_power(handle: RendererHandle, dir: str, tests: std.sync.Atomic<u64>, commits: std.sync.Atomic<u64>)
-    needs { CgroupFreezer, DesktopServices, Session, Input, Renderer, BleedVk, BleedHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend, std.sys.Random,
+    needs { CgroupFreezer, DesktopServices, Session, Input, Renderer, PnyxVk, PnyxHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend, std.sys.Random,
         std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process }
     fails { ConfigError, RendererError, std.sys.IoError, std.Malformed, bwl.CompositorError, bwl.ClientError, LayoutError, SessionError, InputError, DisplayError } {
     provide { Display.Desk(tests, commits), KmsIo.Desk } { provide { SeatDriver(kms_test_node()) } {
@@ -888,7 +888,7 @@ priv fn check_kms_power(handle: RendererHandle, dir: str, tests: std.sync.Atomic
 
 @timeout(secs: 90)
 test "M16 live zwlr-data-control-v1 clipboard managers read and set the clipboard of their own World alone" {
-    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, PnyxHw, std.sys.Threads.Live, PnyxVk.Pure } {
         let handle = RendererHandle.open_vulkan(false)?
         defer RendererHandle.close_vulkan(move handle)
         let dir = service_dir()?
@@ -974,7 +974,7 @@ test "M16 live zwlr-data-control-v1 clipboard managers read and set the clipboar
 
 @timeout(secs: 90)
 test "M16 live xdg-dialog-v1 and zxdg-foreign-v2 dialogs float over the middle of their parent, across clients, and stand before it while modal" {
-    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, PnyxHw, std.sys.Threads.Live, PnyxVk.Pure } {
         let handle = RendererHandle.open_vulkan(false)?
         defer RendererHandle.close_vulkan(move handle)
         let dir = service_dir()?
@@ -1065,8 +1065,8 @@ test "M16 live xdg-dialog-v1 and zxdg-foreign-v2 dialogs float over the middle o
 }
 
 @timeout(secs: 90)
-test "M16 live KMS touchpad gestures go to the client that listens for them, and otherwise to bleed's binds" {
-    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+test "M16 live KMS touchpad gestures go to the client that listens for them, and otherwise to pnyx's binds" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, PnyxHw, std.sys.Threads.Live, PnyxVk.Pure } {
         let handle = RendererHandle.open_vulkan(false)?
         defer RendererHandle.close_vulkan(move handle)
         let dir = service_dir()?
@@ -1131,7 +1131,7 @@ test "M16 live KMS touchpad gestures go to the client that listens for them, and
                 kms_input_batch(mut rig.k, mut rig.r)?
                 assert rig.k.gesture.is_none() && rig.r.gesture.is_none()
                 onward(mut rig, "swiped", "cut")?
-                // The window that asked for nothing leaves them to bleed.
+                // The window that asked for nothing leaves them to pnyx.
                 aim_at(mut rig, a)?
                 rehome_desktop(mut rig.r, .Some(a))?
                 for events in [zoom, rest] {
@@ -1155,7 +1155,7 @@ test "M16 live KMS touchpad gestures go to the client that listens for them, and
     } }
 }
 
-/// Gesture events as c/bleed_hw.c gives them: kind, finger count and whether it was cancelled.
+/// Gesture events as c/pnyx_hw.c gives them: kind, finger count and whether it was cancelled.
 priv fn pad_events(raw: Vec<(u32, u32, u32)>) -> Vec<InputEvent> {
     let events: Vec<InputEvent> = []
     for (kind, detail, pressed) in raw {
@@ -1166,7 +1166,7 @@ priv fn pad_events(raw: Vec<(u32, u32, u32)>) -> Vec<InputEvent> {
 }
 
 /// Moves the mouse to the middle of a window.
-priv fn aim_at(mut rig: LoopRig, id: WinId) needs { Input, BleedHw, bwl.SocketIo, bwl.ScmSys, std.sys.Env, std.sys.Process } fails { SessionError } {
+priv fn aim_at(mut rig: LoopRig, id: WinId) needs { Input, PnyxHw, bwl.SocketIo, bwl.ScmSys, std.sys.Env, std.sys.Process } fails { SessionError } {
     let to = desktop_point(output_space(rig.r.layout, human_output(rig.r, id) ?? DESKTOP), middle(rig.r, id))
     rig.k.input.events = [.PointerMotion { device: InputDeviceId { raw: 7 }, time_us: 0, dx: to.x - rig.r.pointer.x, dy: to.y - rig.r.pointer.y }]
     kms_input_batch(mut rig.k, mut rig.r)?
@@ -1175,7 +1175,7 @@ priv fn aim_at(mut rig: LoopRig, id: WinId) needs { Input, BleedHw, bwl.SocketIo
 
 @timeout(secs: 90)
 test "M16 live wp-security-context-v1 client gets a window and none of the privileged globals, which the desktop still has" {
-    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, PnyxHw, std.sys.Threads.Live, PnyxVk.Pure } {
         let handle = RendererHandle.open_vulkan(false)?
         defer RendererHandle.close_vulkan(move handle)
         let dir = service_dir()?

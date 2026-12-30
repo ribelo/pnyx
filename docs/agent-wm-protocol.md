@@ -1,7 +1,7 @@
 # Open Agent-WM & Voice-Era Protocol Specification (v1)
 
 **Status:** Normative v1 (`agent-wm.v1`)
-**Reference implementations:** [`bleed`](https://github.com/ribelo/bleed) (full Wayland desktop compositor) and [`argos`](https://github.com/ribelo/argos) (headless Agent-WM daemon).
+**Reference implementations:** [`pnyx`](https://github.com/ribelo/pnyx) (full Wayland desktop compositor) and [`argos`](https://github.com/ribelo/argos) (headless Agent-WM daemon).
 
 This specification defines a vendor-neutral, capability-negotiated control protocol for Wayland compositors and headless desktop servers that host isolated AI agent workspaces and zero-focus-steal voice routers. Any compositor, headless runner, AI agent harness, or voice daemon can implement the Core Profile without lock-in to a specific compositor, language, or runtime.
 
@@ -47,12 +47,12 @@ This specification defines a vendor-neutral, capability-negotiated control proto
 
 ### 2.3 MCP Surface
 
-Servers exposing MCP over stdio (`bleed mcp`, `argos mcp`) mirror the control-socket verbs with a server prefix (`bleed_*`, `argos_*`, or neutral `wm_*`):
+Servers exposing MCP over stdio (`pnyx mcp`, `argos mcp`) mirror the control-socket verbs with a server prefix (`pnyx_*`, `argos_*`, or neutral `wm_*`):
 
 - Every tool `inputSchema` MUST be a flat JSON Schema object (`"type": "object"`, `"additionalProperties": false`) with NO top-level `oneOf`, `anyOf`, or `allOf`.
 - Every MCP tool call enforces the exact same socket-derived principal isolation, `block_out` redaction, Takeover guard, and World Freeze guards as the control socket.
 - Successful tool replies return JSON-encoded text content matching the corresponding JSON-RPC result object; protocol errors return MCP tool error payloads carrying the JSON-RPC error code and message.
-- Binary frame tools (such as `bleed_dvr_frame`) write the sealed memfd/frame to a private temporary path valid until the next frame request or session exit, returning the frame metadata plus the local path.
+- Binary frame tools (such as `pnyx_dvr_frame`) write the sealed memfd/frame to a private temporary path valid until the next frame request or session exit, returning the frame metadata plus the local path.
 
 ---
 
@@ -106,7 +106,7 @@ Every conforming server MUST implement `hello`.
 
 ## 4. Core Profile (Required by Full Compositors and Headless Daemons)
 
-Any server claiming `agent-wm.v1` conformance (both full compositors like `bleed` and headless runners like `argos`) MUST implement Sections 3, 4.1, 4.2, and 4.3.
+Any server claiming `agent-wm.v1` conformance (both full compositors like `pnyx` and headless runners like `argos`) MUST implement Sections 3, 4.1, 4.2, and 4.3.
 
 ### 4.1 Phonetic Handles (`handles.phonetic.v1`)
 
@@ -211,7 +211,7 @@ Servers advertising any extension capability in `hello` MUST satisfy its normati
 
 ### 5.1 Canonical Actions, Dry-Run & Layout Undo (`actions.v1`, `dry_run.v1`, `undo.v1`)
 
-#### Tagged-Union `BleedAction` Wire Format
+#### Tagged-Union `PnyxAction` Wire Format
 Unit variants are bare strings. Variants with fields use a single key whose value is an object. Each element below is one action; use `Chain` to send several as one action.
 
 ```json
@@ -233,7 +233,7 @@ Unit variants are bare strings. Variants with fields use a single key whose valu
 - **Reply:** `[ActionSpec]` where each entry has `{ "name": str, "bind": str, "category": str, "undoable": bool, "description": str, "args_schema": { "type": "object", "properties": {...}, "required": [...], "additionalProperties": false } }`.
 
 #### `action`
-- **Params:** `{ "action": <BleedAction>, "dry_run"?: bool }`
+- **Params:** `{ "action": <PnyxAction>, "dry_run"?: bool }`
 - **Reply (`ControlActionResult`):** `{ "applied": bool, "dry_run": bool, "changed": bool, "overview": bool, "zoom": f64, "undo_depth": u64, "redo_depth": u64, "focused": u64 | null, "tiles": [...] }`
 - **Rules:**
   - `dry_run: true` MUST NOT mutate desk state, enqueue permission asks, or consume grants.
@@ -290,7 +290,7 @@ Unit variants are bare strings. Variants with fields use a single key whose valu
 - **Security:** Event/damage-driven capture strictly from `Canonical` pre-spectacle tap (never `Presented`); immediate redaction purge on `block_out` rule changes and World close/reuse; all DVR reads/exports fail with `-32006 SessionLocked` while locked; Agent callers can query ONLY their own World (`-32007 UnknownWorld` for any other World).
 
 #### Live GPU Filmstrip Contract
-- Controlled by Human-only `BleedAction` verbs `DvrScrub { world_id: u64, delta: i32 }` (opens or steps the hot GPU thumbnail strip backward/forward through recorded DVR bookmarks) and `DvrClose` (dismisses the overlay).
+- Controlled by Human-only `PnyxAction` verbs `DvrScrub { world_id: u64, delta: i32 }` (opens or steps the hot GPU thumbnail strip backward/forward through recorded DVR bookmarks) and `DvrClose` (dismisses the overlay).
 - **Strict isolation:** The Filmstrip overlay renders exclusively on Human `Presented` frames (from Tier-1 hot VRAM thumbnails backed by Tier-2 pure-Blood tile-delta GOP frames). It MUST NEVER appear in `Canonical` captures, Agent screenshots, DVR recordings, or `Stage` casts, and MUST dismiss cleanly on session lock or World close.
 
 ### 5.5 Stage Synthetic Screencast Output (`stage.v1`)
@@ -317,7 +317,7 @@ Unit variants are bare strings. Variants with fields use a single key whose valu
 
 ### 5.8 Concurrent seats and scoped input (`seats.v1`, `input_lease.v1`)
 
-Negotiate both capabilities before use. The compositor advertises both even when concurrent Human seats are off. `hello.lease_owner` is `"principal"` in bleed (the control socket's World, never a request field) and `"connection"` in argos. Closing a one-shot bleed connection does not end a grant. Closing an argos connection does.
+Negotiate both capabilities before use. The compositor advertises both even when concurrent Human seats are off. `hello.lease_owner` is `"principal"` in pnyx (the control socket's World, never a request field) and `"connection"` in argos. Closing a one-shot pnyx connection does not end a grant. Closing an argos connection does.
 
 ```toml
 [agents]
@@ -331,9 +331,9 @@ With both switches enabled, each Agent World has one additional real seat in Hum
 #### Discovery and ownership
 
 - `seats {world_id?}` defaults to the caller's World and returns `{world_id, focus_policy, seats: [{seat, name, primary, mine}]}`. Seat numbers are local to a World. In World 1 (`single_active`), an Agent sees only its assigned seat through this RPC. A foreign Agent World is not addressable.
-- `input_lease_acquire {win_id?, handle?, seat?, classes, region?, ttl_ms?}` names exactly one window by id or handle. It returns `{grant_id, win_id, handle, seat, route, classes, region, ttl_ms, bound: {keyboard, pointer, text_input}, seq}`. Bleed also returns `support: "measured" | "unverified"`. The grant id is opaque, unique across the session's input and utterance leases.
+- `input_lease_acquire {win_id?, handle?, seat?, classes, region?, ttl_ms?}` names exactly one window by id or handle. It returns `{grant_id, win_id, handle, seat, route, classes, region, ttl_ms, bound: {keyboard, pointer, text_input}, seq}`. Pnyx also returns `support: "measured" | "unverified"`. The grant id is opaque, unique across the session's input and utterance leases.
 - In World 1 an omitted seat means the caller's own agent seat. Only `real_seat` is valid. Explicit seat 0 fails with `primary_seat`, any other agent's with `foreign_seat`. `LeaseConflict.free_seats` is empty here. On the caller's isolated `per_client_spoofed` World, seat 0 defaults to `spoofed`; additional seats are `real_seat`. The reply always identifies the effective route.
-- Bleed grants last 15,000 ms by default, range 1–60,000 ms. `input_lease_renew {grant_id, ttl_ms}` replaces the deadline from now and returns `{grant_id, ttl_ms}` without dropping holds. It cannot revive a grant. Argos can also issue an unlimited grant when TTL is omitted.
+- Pnyx grants last 15,000 ms by default, range 1–60,000 ms. `input_lease_renew {grant_id, ttl_ms}` replaces the deadline from now and returns `{grant_id, ttl_ms}` without dropping holds. It cannot revive a grant. Argos can also issue an unlimited grant when TTL is omitted.
 
 #### Admission and delivery
 
@@ -374,7 +374,7 @@ Each visible scope has a 2 px outline and a matching World-tagged arrow. Use the
 Run the built-in protocol conformance suite against any Unix control socket speaking `agent-wm.v1`:
 
 ```sh
-bleed conformance --socket /path/to/control.sock [--json] [--allow-empty]
+pnyx conformance --socket /path/to/control.sock [--json] [--allow-empty]
 ```
 
 The runner negotiates `hello`, verifies all Core Profile invariants (`hello` negative capability check, strict unknown-field `-32602` enforcement, `scene_graph` + foreign `world_id` `-32007` check, `handles.phonetic.v1`, `set_window_status`, `utterance_lease.v1` including `lease_update`, `lease_commit`, `lease_abort`, and `lease_events`), and verifies every advertised extension capability (plus Human-only `-32006` refusal on Agent sockets). By default, exiting `0` requires all checks to pass with zero failures and zero skips (pass `--allow-empty` to permit skipping window-dependent checks on an intentionally empty session).

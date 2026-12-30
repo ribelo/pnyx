@@ -10,7 +10,7 @@
 #include <xf86drm.h>
 #include <xkbcommon/xkbcommon.h>
 
-#include "bleed_probe_abi.h"
+#include "pnyx_probe_abi.h"
 
 enum {
     PROBE_VULKAN = 1u << 0,
@@ -22,9 +22,9 @@ enum {
     PROBE_XKBCOMMON = 1u << 6,
 };
 
-int32_t bleed_probe_run(ProbeReport *out);
+int32_t pnyx_probe_run(ProbeReport *out);
 
-int32_t bleed_probe_run(ProbeReport *out) {
+int32_t pnyx_probe_run(ProbeReport *out) {
     if (out == NULL) return -1;
     *out = (ProbeReport){0};
 

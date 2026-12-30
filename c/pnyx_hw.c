@@ -1,5 +1,5 @@
 #define _GNU_SOURCE
-#include "bleed_hw_abi.h"
+#include "pnyx_hw_abi.h"
 #include <errno.h>
 #include <dirent.h>
 #include <poll.h>
@@ -31,8 +31,8 @@
 
 // Only the main loop controls the watchdog. Its borrowed fd must be cleared
 // before closing a card (the fd number may immediately be recycled).
-void bleed_hw_kms_log(const uint8_t *message, size_t len) {
-    fprintf(stderr, "bleed KMS: %.*s\n", (int)(len > INT_MAX ? INT_MAX : len), (const char *)message);
+void pnyx_hw_kms_log(const uint8_t *message, size_t len) {
+    fprintf(stderr, "pnyx KMS: %.*s\n", (int)(len > INT_MAX ? INT_MAX : len), (const char *)message);
 }
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
@@ -63,7 +63,7 @@ static void *watch(void *unused) {
     pthread_mutex_unlock(&lock);
     return NULL;
 }
-int bleed_hw_watchdog_start(uint32_t ms, int fd) {
+int pnyx_hw_watchdog_start(uint32_t ms, int fd) {
     if (!ms)
         return -EINVAL;
     if (timeout)
@@ -76,17 +76,17 @@ int bleed_hw_watchdog_start(uint32_t ms, int fd) {
         timeout = 0;
     return -rc;
 }
-void bleed_hw_watchdog_set_drm_fd(int fd) {
+void pnyx_hw_watchdog_set_drm_fd(int fd) {
     pthread_mutex_lock(&lock);
     master = fd;
     pthread_mutex_unlock(&lock);
 }
-void bleed_hw_watchdog_kick(void) {
+void pnyx_hw_watchdog_kick(void) {
     pthread_mutex_lock(&lock);
     renew();
     pthread_mutex_unlock(&lock);
 }
-void bleed_hw_watchdog_stop(void) {
+void pnyx_hw_watchdog_stop(void) {
     if (!timeout)
         return;
     pthread_mutex_lock(&lock);
@@ -97,7 +97,7 @@ void bleed_hw_watchdog_stop(void) {
     pthread_join(guard, NULL);
 }
 // Exercise the fatal path without forking into the Blood runtime.
-int bleed_hw_watchdog_child(bool heartbeat) {
+int pnyx_hw_watchdog_child(bool heartbeat) {
     if (timeout)
         return -EBUSY;
     pid_t pid = fork();
@@ -106,7 +106,7 @@ int bleed_hw_watchdog_child(bool heartbeat) {
     if (!pid) {
         // The healthy poll loop must survive beyond the initial deadline.
         alarm(3);
-        if (bleed_hw_watchdog_start(heartbeat ? 300 : 100, -1))
+        if (pnyx_hw_watchdog_start(heartbeat ? 300 : 100, -1))
             _exit(125);
         if (!heartbeat) {
             for (;;)
@@ -120,9 +120,9 @@ int bleed_hw_watchdog_child(bool heartbeat) {
             uint64_t ticks;
             if (read(fd, &ticks, sizeof ticks) != sizeof ticks)
                 _exit(127);
-            bleed_hw_watchdog_kick();
+            pnyx_hw_watchdog_kick();
         }
-        bleed_hw_watchdog_stop();
+        pnyx_hw_watchdog_stop();
         _exit(0);
     }
     int status;
@@ -133,7 +133,7 @@ int bleed_hw_watchdog_child(bool heartbeat) {
 }
 static rlim_t saved;
 static bool raised;
-int bleed_hw_raise_nofile(void) {
+int pnyx_hw_raise_nofile(void) {
     struct rlimit lim;
     if (getrlimit(RLIMIT_NOFILE, &lim))
         return -errno;
@@ -158,7 +158,7 @@ int bleed_hw_raise_nofile(void) {
     raised = true;
     return 0;
 }
-int bleed_hw_child_restore_nofile(void) {
+int pnyx_hw_child_restore_nofile(void) {
     if (!raised)
         return 0;
     struct rlimit lim;
@@ -170,7 +170,7 @@ int bleed_hw_child_restore_nofile(void) {
     raised = false;
     return 0;
 }
-int bleed_hw_nofile(uint64_t *soft, uint64_t *hard) {
+int pnyx_hw_nofile(uint64_t *soft, uint64_t *hard) {
     struct rlimit lim;
     if (getrlimit(RLIMIT_NOFILE, &lim))
         return -errno;
@@ -214,7 +214,7 @@ static void disable(struct libseat *seat, void *data) {
     enqueue(data, 2);
 }
 static const struct libseat_seat_listener listener = {enable, disable};
-struct seat *bleed_hw_seat_open(int *status) {
+struct seat *pnyx_hw_seat_open(int *status) {
     struct seat *s = calloc(1, sizeof *s);
     if (!s) {
         *status = -ENOMEM;
@@ -246,7 +246,7 @@ static int acquire(struct seat *s, const char *path, int *id, int *fd) {
     *fd = d->fd;
     return 0;
 }
-int bleed_hw_seat_open_device(struct seat *s, const uint8_t *path, size_t len, int *id, int *fd) {
+int pnyx_hw_seat_open_device(struct seat *s, const uint8_t *path, size_t len, int *id, int *fd) {
     char *p = text(path, len);
     if (!p)
         return -errno;
@@ -255,7 +255,7 @@ int bleed_hw_seat_open_device(struct seat *s, const uint8_t *path, size_t len, i
     return rc;
 }
 static void forget_card(int fd);
-int bleed_hw_seat_close_device(struct seat *s, int id) {
+int pnyx_hw_seat_close_device(struct seat *s, int id) {
     struct device **p = &s->devices;
     while (*p && (*p)->id != id)
         p = &(*p)->next;
@@ -269,21 +269,21 @@ int bleed_hw_seat_close_device(struct seat *s, int id) {
     free(d);
     return rc;
 }
-void bleed_hw_seat_close(struct seat *s) {
+void pnyx_hw_seat_close(struct seat *s) {
     if (--s->refs)
         return;
     while (s->devices)
-        bleed_hw_seat_close_device(s, s->devices->id);
+        pnyx_hw_seat_close_device(s, s->devices->id);
     libseat_close_seat(s->handle);
     free(s);
 }
-int bleed_hw_seat_fd(struct seat *s) { return libseat_get_fd(s->handle); }
-int bleed_hw_seat_switch_vt(struct seat *s, uint32_t vt) {
+int pnyx_hw_seat_fd(struct seat *s) { return libseat_get_fd(s->handle); }
+int pnyx_hw_seat_switch_vt(struct seat *s, uint32_t vt) {
     if (!vt || vt > INT_MAX)
         return -EINVAL;
     return libseat_switch_session(s->handle, vt) < 0 ? -errno : 0;
 }
-int bleed_hw_seat_dispatch(struct seat *s, int *event) {
+int pnyx_hw_seat_dispatch(struct seat *s, int *event) {
     // Give the caller one iteration to suspend input and release devices.
     if (s->ack && libseat_disable_seat(s->handle) < 0)
         return -errno;
@@ -326,7 +326,7 @@ static int display_error(int rc, bool async) {
         return MODESET;
     }
 }
-int bleed_hw_find_drm_device_by_pci(uint32_t domain, uint32_t bus, uint32_t dev, uint32_t func, uint8_t *path,
+int pnyx_hw_find_drm_device_by_pci(uint32_t domain, uint32_t bus, uint32_t dev, uint32_t func, uint8_t *path,
                                     size_t cap, HwGpuC *gpu) {
     drmDevicePtr list[64];
     int n = drmGetDevices2(0, list, 64);
@@ -361,7 +361,7 @@ int bleed_hw_find_drm_device_by_pci(uint32_t domain, uint32_t bus, uint32_t dev,
     drmFreeDevices(list, n);
     return status;
 }
-int bleed_hw_open_drm_readonly(const uint8_t *path, size_t len) {
+int pnyx_hw_open_drm_readonly(const uint8_t *path, size_t len) {
     char *p = text(path, len);
     if (!p)
         return -EINVAL;
@@ -370,7 +370,7 @@ int bleed_hw_open_drm_readonly(const uint8_t *path, size_t len) {
     free(p);
     return rc;
 }
-int bleed_hw_drm_cursor_caps(int fd, uint32_t *width, uint32_t *height) {
+int pnyx_hw_drm_cursor_caps(int fd, uint32_t *width, uint32_t *height) {
     uint64_t w, h;
     int rc = drmGetCap(fd, DRM_CAP_CURSOR_WIDTH, &w);
     if (!rc)
@@ -381,7 +381,7 @@ int bleed_hw_drm_cursor_caps(int fd, uint32_t *width, uint32_t *height) {
     *height = h;
     return 0;
 }
-int bleed_hw_drm_has_cap(int fd, uint64_t cap) {
+int pnyx_hw_drm_has_cap(int fd, uint64_t cap) {
     uint64_t v = 0;
     int rc = drmGetCap(fd, cap, &v);
     return rc < 0 ? -display_error(rc, false) : v != 0;
@@ -473,7 +473,7 @@ static void forget_card(int fd) {
         free(c);
     }
 }
-void bleed_hw_drm_close(int fd) {
+void pnyx_hw_drm_close(int fd) {
     forget_card(fd);
     close(fd);
 }
@@ -557,7 +557,7 @@ static void edid_text(const uint8_t *p, uint8_t kind, char out[14]) {
 }
 // Make, model and serial number on a line each, as libdisplay-info has them. Without a descriptor the
 // numbers of the header stand in. Returns the length, or 0 when the block says nothing.
-int bleed_hw_edid_identity(const uint8_t *p, size_t n, uint8_t *out, size_t cap) {
+int pnyx_hw_edid_identity(const uint8_t *p, size_t n, uint8_t *out, size_t cap) {
     static const uint8_t magic[8] = {0, 255, 255, 255, 255, 255, 255, 0};
     if (n < 128 || memcmp(p, magic, sizeof magic))
         return 0;
@@ -588,7 +588,7 @@ static uint32_t edid_key(int fd, uint32_t id, char *out, size_t cap, uint32_t *s
     uint32_t n = b && b->length >= 16 ? 16 : 0;
     for (uint32_t j = 0; j < n / 2; j++)
         sprintf(out + 2 * j, "%02x", ((uint8_t *)b->data)[8 + j]);
-    int len = b ? bleed_hw_edid_identity(b->data, b->length, (uint8_t *)out + n, cap - n) : 0;
+    int len = b ? pnyx_hw_edid_identity(b->data, b->length, (uint8_t *)out + n, cap - n) : 0;
     out[n + len] = 0;
     *said = len + 1;
     if (b)
@@ -615,7 +615,7 @@ static int scanout_formats(int fd, uint32_t blob, uint32_t fourcc, uint64_t *mod
     drmModeFreePropertyBlob(b);
     return rc;
 }
-int bleed_hw_drm_plane_modifiers(int fd, uint32_t plane, uint32_t fourcc, uint64_t *mods, size_t cap,
+int pnyx_hw_drm_plane_modifiers(int fd, uint32_t plane, uint32_t fourcc, uint64_t *mods, size_t cap,
                                  uint32_t *count) {
     uint64_t blob = 0;
     *count = 0;
@@ -664,7 +664,7 @@ static void parse_edid(const uint8_t *p, size_t n, HwColorC *c) {
         }
     }
 }
-void bleed_hw_drm_color_caps(int fd, uint32_t id, uint32_t crtc, HwColorC *c) {
+void pnyx_hw_drm_color_caps(int fd, uint32_t id, uint32_t crtc, HwColorC *c) {
     *c = (HwColorC){0};
     uint64_t edid = 0, vrr = 0, size = 0;
     prop(fd, id, DRM_MODE_OBJECT_CONNECTOR, "EDID", &edid);
@@ -719,7 +719,7 @@ static void planes_for(struct card *c, struct route *r, drmModePlaneResPtr plane
             r->cursor = read_plane(c->fd, id);
     }
 }
-int bleed_hw_drm_enumerate(int fd, uint32_t maj, uint32_t min, HwConnectorC *rows, size_t rowcap,
+int pnyx_hw_drm_enumerate(int fd, uint32_t maj, uint32_t min, HwConnectorC *rows, size_t rowcap,
                            HwModeC *modes, size_t modecap, uint64_t *mods, size_t modcap, uint8_t *names,
                            size_t namecap, uint32_t *n) {
     struct stat st;
@@ -849,7 +849,7 @@ done:
     drmModeFreeResources(res);
     return rc;
 }
-int bleed_hw_drm_add_fb2(int fd, uint32_t w, uint32_t h, uint32_t format, uint64_t modifier, int dma,
+int pnyx_hw_drm_add_fb2(int fd, uint32_t w, uint32_t h, uint32_t format, uint64_t modifier, int dma,
                          uint32_t stride, uint32_t offset, uint32_t *fb) {
     if (modifier == DRM_FORMAT_MOD_INVALID || !stride || !w || !h)
         return INVALID;
@@ -864,7 +864,7 @@ int bleed_hw_drm_add_fb2(int fd, uint32_t w, uint32_t h, uint32_t format, uint64
     drmCloseBufferHandle(fd, handles[0]);
     return rc;
 }
-int bleed_hw_gbm_alloc_scanout(int fd, uint32_t w, uint32_t h, uint32_t fourcc, const uint64_t *mods,
+int pnyx_hw_gbm_alloc_scanout(int fd, uint32_t w, uint32_t h, uint32_t fourcc, const uint64_t *mods,
                                size_t mod_count, bool cursor, uint64_t *out_mod, uint32_t *out_stride,
                                uint32_t *out_offset, uint64_t *out_bytes, int *out_fd, uint32_t *out_fb) {
     *out_mod = DRM_FORMAT_MOD_INVALID;
@@ -951,12 +951,12 @@ int bleed_hw_gbm_alloc_scanout(int fd, uint32_t w, uint32_t h, uint32_t fourcc, 
     *out_fb = fb;
     return 0;
 }
-int bleed_hw_drm_rm_fb(int fd, uint32_t fb) {
+int pnyx_hw_drm_rm_fb(int fd, uint32_t fb) {
     int rc = display_error(drmModeRmFB(fd, fb), false);
     forget_fb_bo(fd, fb);
     return rc;
 }
-int bleed_hw_drm_drop_master(int fd) { return display_error(drmDropMaster(fd), false); }
+int pnyx_hw_drm_drop_master(int fd) { return display_error(drmDropMaster(fd), false); }
 static bool add(drmModeAtomicReqPtr q, uint32_t obj, uint32_t id, uint64_t value) {
     return id && drmModeAtomicAddProperty(q, obj, id, value) >= 0;
 }
@@ -983,7 +983,7 @@ static int create_mode(int fd, uint32_t connector, const HwModeC *want, uint32_t
     drmModeFreeConnector(c);
     return rc;
 }
-int bleed_hw_drm_set_dpms(int fd, uint32_t crtc, bool on) {
+int pnyx_hw_drm_set_dpms(int fd, uint32_t crtc, bool on) {
     struct route *r = lookup(fd, crtc);
     if (!r)
         return INVALID;
@@ -996,12 +996,12 @@ int bleed_hw_drm_set_dpms(int fd, uint32_t crtc, bool on) {
     drmModeAtomicFree(q);
     return rc;
 }
-void bleed_hw_drm_plane_ids(int fd, uint32_t crtc, uint32_t *primary, uint32_t *cursor) {
+void pnyx_hw_drm_plane_ids(int fd, uint32_t crtc, uint32_t *primary, uint32_t *cursor) {
     struct route *r = lookup(fd, crtc);
     *primary = r ? r->primary.id : 0;
     *cursor = r ? r->cursor.id : 0;
 }
-int bleed_hw_drm_set_gamma_lut(int fd, uint32_t crtc, const GammaLutEntry *entries, size_t count) {
+int pnyx_hw_drm_set_gamma_lut(int fd, uint32_t crtc, const GammaLutEntry *entries, size_t count) {
     struct route *r = lookup(fd, crtc);
     if (!r || !r->gamma || count > UINT32_MAX / sizeof(struct drm_color_lut))
         return INVALID;
@@ -1035,14 +1035,14 @@ int bleed_hw_drm_set_gamma_lut(int fd, uint32_t crtc, const GammaLutEntry *entri
         drmModeDestroyPropertyBlob(fd, blob);
     return rc;
 }
-int bleed_hw_drm_create_lease(int fd, const uint32_t *objects, size_t count, uint32_t *lessee) {
+int pnyx_hw_drm_create_lease(int fd, const uint32_t *objects, size_t count, uint32_t *lessee) {
     *lessee = 0;
     return count && count <= INT_MAX ? drmModeCreateLease(fd, objects, count, O_CLOEXEC, lessee) : -EINVAL;
 }
-int bleed_hw_drm_revoke_lease(int fd, uint32_t lessee) {
+int pnyx_hw_drm_revoke_lease(int fd, uint32_t lessee) {
     return display_error(drmModeRevokeLease(fd, lessee), false);
 }
-int bleed_hw_drm_commit_crtc(int fd, uint32_t crtc, uint32_t primary, uint32_t cursor, uint32_t fb, int fence,
+int pnyx_hw_drm_commit_crtc(int fd, uint32_t crtc, uint32_t primary, uint32_t cursor, uint32_t fb, int fence,
                              const HwModeC *mode, uint32_t cursor_fb, int x, int y, uint32_t w, uint32_t h,
                              bool async, bool on, const HwAtomicC *c, int *out, uint64_t *seq) {
     *out = -1;
@@ -1133,7 +1133,7 @@ static void record_flip(int fd, unsigned seq, unsigned sec, unsigned usec, unsig
     if (b && b->count < b->cap)
         b->out[b->count++] = (HwPageFlipC){crtc ? crtc : (uint32_t)(uintptr_t)cookie, seq, sec, usec * 1000};
 }
-int bleed_hw_drm_handle_events(int fd, HwPageFlipC *out, size_t cap, uint32_t *count) {
+int pnyx_hw_drm_handle_events(int fd, HwPageFlipC *out, size_t cap, uint32_t *count) {
     // libdrm reads at most 4096 bytes in one call. Leave space for a full
     // batch even when more than one poll succeeds. Only this loop reads fd.
     const size_t batch = 4096 / sizeof(struct drm_event_vblank);
@@ -1191,7 +1191,7 @@ static int restricted(const char *path, int flags, void *data) {
     if (old < 0 || fcntl(fd, F_SETFL, (old & ~O_NONBLOCK) | (flags & O_NONBLOCK)) < 0 ||
         fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) {
         rc = -errno;
-        bleed_hw_seat_close_device(ctx->seat, id);
+        pnyx_hw_seat_close_device(ctx->seat, id);
         return rc;
     }
     return fd;
@@ -1204,7 +1204,7 @@ static void release(int fd, void *data) {
     }
     for (struct device *d = ctx->seat->devices; d; d = d->next)
         if (d->fd == fd) {
-            bleed_hw_seat_close_device(ctx->seat, d->id);
+            pnyx_hw_seat_close_device(ctx->seat, d->id);
             return;
         }
 }
@@ -1215,17 +1215,17 @@ static void remove_source(struct source **p) {
     libinput_device_unref(s->dev);
     free(s);
 }
-void bleed_hw_input_close(struct input *ctx) {
+void pnyx_hw_input_close(struct input *ctx) {
     free(ctx->pending_seat);
     while (ctx->sources)
         remove_source(&ctx->sources);
     if (ctx->li)
         libinput_unref(ctx->li);
     if (ctx->seat)
-        bleed_hw_seat_close(ctx->seat);
+        pnyx_hw_seat_close(ctx->seat);
     free(ctx);
 }
-struct input *bleed_hw_input_open_udev(struct seat *s, const uint8_t *name, size_t len) {
+struct input *pnyx_hw_input_open_udev(struct seat *s, const uint8_t *name, size_t len) {
     struct input *ctx = calloc(1, sizeof *ctx);
     if (!ctx)
         return NULL;
@@ -1241,12 +1241,12 @@ struct input *bleed_hw_input_open_udev(struct seat *s, const uint8_t *name, size
     // immediately. Wait for libseat's first enable before doing that.
     ctx->pending_seat = text(name, len);
     if (!ctx->li || !ctx->pending_seat) {
-        bleed_hw_input_close(ctx);
+        pnyx_hw_input_close(ctx);
         return NULL;
     }
     return ctx;
 }
-struct input *bleed_hw_input_open_path(void) {
+struct input *pnyx_hw_input_open_path(void) {
     struct input *ctx = calloc(1, sizeof *ctx);
     if (!ctx)
         return NULL;
@@ -1257,12 +1257,12 @@ struct input *bleed_hw_input_open_path(void) {
     }
     return ctx;
 }
-int bleed_hw_input_fd(struct input *ctx) { return libinput_get_fd(ctx->li); }
-void bleed_hw_input_suspend(struct input *ctx) {
+int pnyx_hw_input_fd(struct input *ctx) { return libinput_get_fd(ctx->li); }
+void pnyx_hw_input_suspend(struct input *ctx) {
     if (!ctx->pending_seat)
         libinput_suspend(ctx->li);
 }
-int bleed_hw_input_resume(struct input *ctx) {
+int pnyx_hw_input_resume(struct input *ctx) {
     if (!ctx->pending_seat)
         return libinput_resume(ctx->li);
     int rc = libinput_udev_assign_seat(ctx->li, ctx->pending_seat);
@@ -1390,7 +1390,7 @@ static int translate(struct input *ctx, struct libinput_event *e, HwInputEventC 
     }
     return 1;
 }
-int bleed_hw_input_next_event(struct input *ctx, HwInputEventC *out) {
+int pnyx_hw_input_next_event(struct input *ctx, HwInputEventC *out) {
     if (libinput_next_event_type(ctx->li) == LIBINPUT_EVENT_NONE) {
         int rc = libinput_dispatch(ctx->li);
         if (rc < 0)
@@ -1406,7 +1406,7 @@ int bleed_hw_input_next_event(struct input *ctx, HwInputEventC *out) {
     return 0;
 }
 // A touchpad without a keyboard beside it, or one that cannot tap, does without "dwt" and "middle".
-int bleed_hw_input_apply_device_config(struct input *ctx, uint64_t id, double accel, int natural, int tap, int dwt,
+int pnyx_hw_input_apply_device_config(struct input *ctx, uint64_t id, double accel, int natural, int tap, int dwt,
                                        int middle) {
     struct source *s = ctx->sources;
     while (s && s->id != id)
@@ -1461,7 +1461,7 @@ static xkb_keysym_t base_sym(struct xkb_keymap *map, uint32_t code) {
 }
 // The keys that the options turn into another key of the keyboard, as pairs of evdev codes: with caps:escape
 // that is 58 and 1. Returns how many pairs there are.
-int bleed_hw_xkb_remaps(const uint8_t *text, size_t n, uint32_t *pairs, size_t cap) {
+int pnyx_hw_xkb_remaps(const uint8_t *text, size_t n, uint32_t *pairs, size_t cap) {
     struct xkb_rule_names names, plain;
     if (!rule_names(text, n, &names))
         return -EINVAL;
@@ -1486,7 +1486,7 @@ int bleed_hw_xkb_remaps(const uint8_t *text, size_t n, uint32_t *pairs, size_t c
         xkb_keymap_unref(before);
     return count;
 }
-int64_t bleed_hw_xkb_keymap(const uint8_t *text, size_t n, uint8_t *out, size_t cap) {
+int64_t pnyx_hw_xkb_keymap(const uint8_t *text, size_t n, uint8_t *out, size_t cap) {
     struct xkb_rule_names names;
     if (!rule_names(text, n, &names))
         return -EINVAL;
@@ -1511,7 +1511,7 @@ static void write_mods(struct xkb_state *st, uint32_t *mods4) {
     mods4[2] = xkb_state_serialize_mods(st, XKB_STATE_MODS_LOCKED);
     mods4[3] = xkb_state_serialize_layout(st, XKB_STATE_LAYOUT_EFFECTIVE);
 }
-uint64_t bleed_hw_xkb_state_open(const uint8_t *text, size_t n) {
+uint64_t pnyx_hw_xkb_state_open(const uint8_t *text, size_t n) {
     struct xkb_rule_names names;
     if (!rule_names(text, n, &names))
         return 0;
@@ -1521,12 +1521,12 @@ uint64_t bleed_hw_xkb_state_open(const uint8_t *text, size_t n) {
         xkb_keymap_unref(map);
     return (uint64_t)(uintptr_t)st;
 }
-void bleed_hw_xkb_state_close(uint64_t handle) {
+void pnyx_hw_xkb_state_close(uint64_t handle) {
     if (handle)
         xkb_state_unref((struct xkb_state *)(uintptr_t)handle);
 }
 // Returns 1 if the key changed anything.
-int bleed_hw_xkb_state_key(uint64_t handle, uint32_t evdev_code, int pressed, uint32_t *mods4, size_t cap) {
+int pnyx_hw_xkb_state_key(uint64_t handle, uint32_t evdev_code, int pressed, uint32_t *mods4, size_t cap) {
     struct xkb_state *st = (struct xkb_state *)(uintptr_t)handle;
     if (!st || !mods4 || cap < 4)
         return -EINVAL;
@@ -1534,7 +1534,7 @@ int bleed_hw_xkb_state_key(uint64_t handle, uint32_t evdev_code, int pressed, ui
     write_mods(st, mods4);
     return changed != 0 ? 1 : 0;
 }
-int bleed_hw_xkb_state_set_mask(uint64_t handle, uint32_t depressed, uint32_t latched, uint32_t locked, uint32_t group,
+int pnyx_hw_xkb_state_set_mask(uint64_t handle, uint32_t depressed, uint32_t latched, uint32_t locked, uint32_t group,
                                 uint32_t *mods4, size_t cap) {
     struct xkb_state *st = (struct xkb_state *)(uintptr_t)handle;
     if (!st || !mods4 || cap < 4)
@@ -1544,7 +1544,7 @@ int bleed_hw_xkb_state_set_mask(uint64_t handle, uint32_t depressed, uint32_t la
     return 0;
 }
 
-int bleed_hw_inotify_open(const uint8_t *parent, size_t len) {
+int pnyx_hw_inotify_open(const uint8_t *parent, size_t len) {
     char *dir = text(parent, len);
     if (!dir) return -1;
     int fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
@@ -1557,7 +1557,7 @@ int bleed_hw_inotify_open(const uint8_t *parent, size_t len) {
     return fd;
 }
 
-int bleed_hw_inotify_drain(int fd) {
+int pnyx_hw_inotify_drain(int fd) {
     _Alignas(struct inotify_event) unsigned char buf[4096];
     int count = 0;
     for (;;) {
@@ -1573,14 +1573,14 @@ int bleed_hw_inotify_drain(int fd) {
     }
 }
 
-void bleed_hw_inotify_close(int fd) { if (fd >= 0) close(fd); }
+void pnyx_hw_inotify_close(int fd) { if (fd >= 0) close(fd); }
 
 // Only the listener copy passed to -listenfd may survive exec.
-int bleed_hw_listener_dup(int fd) { return fcntl(fd, F_DUPFD, 3); }
-void bleed_hw_listener_close(int fd) { if (fd >= 0) close(fd); }
+int pnyx_hw_listener_dup(int fd) { return fcntl(fd, F_DUPFD, 3); }
+void pnyx_hw_listener_close(int fd) { if (fd >= 0) close(fd); }
 
 // Match the PCI render node by kernel device identity, never a card number.
-int bleed_hw_open_render_node(uint32_t maj, uint32_t min) {
+int pnyx_hw_open_render_node(uint32_t maj, uint32_t min) {
     DIR *dir = opendir("/dev/dri/by-path");
     if (!dir) return -1;
     int fd = -1;
@@ -1600,29 +1600,29 @@ int bleed_hw_open_render_node(uint32_t maj, uint32_t min) {
     return fd;
 }
 
-uint64_t bleed_hw_fd_rdev(int fd) {
+uint64_t pnyx_hw_fd_rdev(int fd) {
     struct stat s;
     return fd >= 0 && !fstat(fd, &s) ? s.st_rdev : 0;
 }
 
-uint64_t bleed_hw_fd_size(int fd) {
+uint64_t pnyx_hw_fd_size(int fd) {
     struct stat s;
     return fd >= 0 && !fstat(fd, &s) && s.st_size > 0 ? (uint64_t)s.st_size : 0;
 }
 
-int bleed_hw_fd_dup_cloexec(int fd) { return fcntl(fd, F_DUPFD_CLOEXEC, 0); }
-void bleed_hw_fd_close(int fd) { if (fd >= 0) close(fd); }
-void bleed_hw_block_signals(void) {
+int pnyx_hw_fd_dup_cloexec(int fd) { return fcntl(fd, F_DUPFD_CLOEXEC, 0); }
+void pnyx_hw_fd_close(int fd) { if (fd >= 0) close(fd); }
+void pnyx_hw_block_signals(void) {
     sigset_t all;
     sigfillset(&all);
     pthread_sigmask(SIG_SETMASK, &all, NULL);
 }
-int bleed_hw_eventfd_new(void) { return eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK); }
-void bleed_hw_eventfd_signal(int fd, uint64_t value) {
+int pnyx_hw_eventfd_new(void) { return eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK); }
+void pnyx_hw_eventfd_signal(int fd, uint64_t value) {
     while (write(fd, &value, sizeof(value)) < 0 && errno == EINTR) {}
 }
-int bleed_hw_memfd_new(void) { return memfd_create("bleed-rgba8", MFD_CLOEXEC | MFD_ALLOW_SEALING); }
-bool bleed_hw_memfd_write_seal(int fd, const uint8_t *bytes, size_t len) {
+int pnyx_hw_memfd_new(void) { return memfd_create("pnyx-rgba8", MFD_CLOEXEC | MFD_ALLOW_SEALING); }
+bool pnyx_hw_memfd_write_seal(int fd, const uint8_t *bytes, size_t len) {
     size_t n=0;
     while (n<len) {
         ssize_t written=pwrite(fd,bytes+n,len-n,n);
@@ -1633,15 +1633,15 @@ bool bleed_hw_memfd_write_seal(int fd, const uint8_t *bytes, size_t len) {
     return fcntl(fd,F_ADD_SEALS,F_SEAL_WRITE|F_SEAL_SHRINK|F_SEAL_GROW|F_SEAL_SEAL)==0;
 }
 
-bool bleed_hw_fd_poll(int fd, int timeout_ms) {
+bool pnyx_hw_fd_poll(int fd, int timeout_ms) {
     struct pollfd p={.fd=fd,.events=POLLIN};
     return poll(&p,1,timeout_ms)==1 && (p.revents&POLLIN) && !(p.revents&POLLERR);
 }
 
-int bleed_hw_fd_seals(int fd) { return fcntl(fd,F_GET_SEALS); }
+int pnyx_hw_fd_seals(int fd) { return fcntl(fd,F_GET_SEALS); }
 
-int bleed_hw_fd_read_exact(int fd, uint8_t *bytes, size_t len) {
-    int seals=bleed_hw_fd_seals(fd), required=F_SEAL_WRITE|F_SEAL_GROW|F_SEAL_SHRINK;
+int pnyx_hw_fd_read_exact(int fd, uint8_t *bytes, size_t len) {
+    int seals=pnyx_hw_fd_seals(fd), required=F_SEAL_WRITE|F_SEAL_GROW|F_SEAL_SHRINK;
     if (seals<0 || (seals&required)!=required) return -1;
     size_t n=0;
     while (n<len) {
@@ -1654,7 +1654,7 @@ int bleed_hw_fd_read_exact(int fd, uint8_t *bytes, size_t len) {
 }
 
 // The kernel keeps the point alive past handle destruction. Input fds are borrowed.
-int bleed_hw_syncobj_arm_eventfd(int fd, int timeline, uint64_t point) {
+int pnyx_hw_syncobj_arm_eventfd(int fd, int timeline, uint64_t point) {
     uint32_t obj;
     if (fd<0) return -1;
     if (drmSyncobjFDToHandle(fd,timeline,&obj)) return -2;
@@ -1664,7 +1664,7 @@ int bleed_hw_syncobj_arm_eventfd(int fd, int timeline, uint64_t point) {
     return ev;
 }
 
-int bleed_hw_syncobj_signal_from_syncfd(int fd, int timeline, uint64_t point, int sync_fd) {
+int pnyx_hw_syncobj_signal_from_syncfd(int fd, int timeline, uint64_t point, int sync_fd) {
     int rc=-1;
     uint32_t dst, src;
     if (fd<0) return -1;

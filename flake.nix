@@ -1,5 +1,5 @@
 {
-  description = "bleed: pure-Blood, human-first scrollable tiling Wayland compositor with opt-in god-mode Agent Worlds";
+  description = "pnyx: pure-Blood, human-first scrollable tiling Wayland compositor with opt-in god-mode Agent Worlds";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -39,8 +39,8 @@
         pkgs.libxkbcommon
         pkgs.wayland
       ];
-      bleedPkg = pkgs.clangStdenv.mkDerivation {
-        pname = "bleed";
+      pnyxPkg = pkgs.clangStdenv.mkDerivation {
+        pname = "pnyx";
         version = "0.0.1-dev";
         src = pkgs.lib.cleanSourceWith {
           src = self;
@@ -69,9 +69,9 @@
           export XDG_CACHE_HOME="$TMPDIR/cache"
           mkdir -p "$HOME" "$XDG_CACHE_HOME" "$TMPDIR/ws"
 
-          # Stage bleed, bwl, and blood's first-party pkg/* under $TMPDIR/ws (outside $XDG_CACHE_HOME)
+          # Stage pnyx, bwl, and blood's first-party pkg/* under $TMPDIR/ws (outside $XDG_CACHE_HOME)
           # so nix build runs 100% offline inside the pure Nix sandbox.
-          cp -r . "$TMPDIR/ws/bleed"
+          cp -r . "$TMPDIR/ws/pnyx"
           cp -r "${bwl}" "$TMPDIR/ws/bwl"
           chmod -R u+w "$TMPDIR/ws/bwl"
           cp -r "${bgpu-src}/pkg/bnaga" "$TMPDIR/ws/bnaga"
@@ -83,9 +83,9 @@
 Workspace {
     toolchain: "0.0.26"
     members: [
-        "bleed"
-        "bleed/vendor/bgpu-vk"
-        "bleed/vendor/psychoscript"
+        "pnyx"
+        "pnyx/vendor/bgpu-vk"
+        "pnyx/vendor/psychoscript"
         "bnaga"
         "bwl"
         "pkg/abi"
@@ -131,62 +131,62 @@ WS
               "$file"
           }
 
-          rewrite_pkg "$TMPDIR/ws/bleed/package.blood" "../"
-          rewrite_pkg "$TMPDIR/ws/bleed/vendor/psychoscript/package.blood" "../../../"
+          rewrite_pkg "$TMPDIR/ws/pnyx/package.blood" "../"
+          rewrite_pkg "$TMPDIR/ws/pnyx/vendor/psychoscript/package.blood" "../../../"
           rewrite_pkg "$TMPDIR/ws/bwl/package.blood" "../"
           rewrite_pkg "$TMPDIR/ws/pkg/mcp/package.blood" "../../"
           rewrite_pkg "$TMPDIR/ws/pkg/mcp/stdio/package.blood" "../../../"
-          rm -f "$TMPDIR/ws/bleed/workspace.blood" "$TMPDIR/ws/bleed/package.lock" "$TMPDIR/ws/bwl/package.lock"
+          rm -f "$TMPDIR/ws/pnyx/workspace.blood" "$TMPDIR/ws/pnyx/package.lock" "$TMPDIR/ws/bwl/package.lock"
 
-          (cd "$TMPDIR/ws/bleed" && blood build --opt 3 -o "$TMPDIR/ws/bleed/bleed")
-          cp "$TMPDIR/ws/bleed/bleed" ./bleed
+          (cd "$TMPDIR/ws/pnyx" && blood build --opt 3 -o "$TMPDIR/ws/pnyx/pnyx")
+          cp "$TMPDIR/ws/pnyx/pnyx" ./pnyx
           runHook postBuild
         '';
 
         installPhase = ''
           runHook preInstall
           mkdir -p "$out/bin" "$out/share/wayland-sessions"
-          cp bleed "$out/bin/bleed"
-          chmod +x "$out/bin/bleed"
+          cp pnyx "$out/bin/pnyx"
+          chmod +x "$out/bin/pnyx"
 
           # Ensure all runtime libraries resolve via RUNPATH without LD_LIBRARY_PATH (for greetd/systemd).
-          old_rpath="$(patchelf --print-rpath "$out/bin/bleed" || true)"
+          old_rpath="$(patchelf --print-rpath "$out/bin/pnyx" || true)"
           extra_rpath="${pkgs.lib.makeLibraryPath nativeDeps}"
           if [ -n "$old_rpath" ]; then
-            patchelf --set-rpath "$old_rpath:$extra_rpath" "$out/bin/bleed"
+            patchelf --set-rpath "$old_rpath:$extra_rpath" "$out/bin/pnyx"
           else
-            patchelf --set-rpath "$extra_rpath" "$out/bin/bleed"
+            patchelf --set-rpath "$extra_rpath" "$out/bin/pnyx"
           fi
 
-          cat > "$out/share/wayland-sessions/bleed.desktop" <<'DESKTOP'
+          cat > "$out/share/wayland-sessions/pnyx.desktop" <<'DESKTOP'
 [Desktop Entry]
-Name=Bleed
+Name=Pnyx
 Comment=Scrollable-tiling Wayland compositor
-Exec=bleed --kms
+Exec=pnyx --kms
 Type=Application
-DesktopNames=bleed
+DesktopNames=pnyx
 DESKTOP
 
           # The binary is the only source of this file.
           mkdir -p "$out/share/xdg-desktop-portal"
-          "$out/bin/bleed" portals-conf > "$out/share/xdg-desktop-portal/bleed-portals.conf"
+          "$out/bin/pnyx" portals-conf > "$out/share/xdg-desktop-portal/pnyx-portals.conf"
           runHook postInstall
         '';
 
-        passthru.providedSessions = [ "bleed" ];
+        passthru.providedSessions = [ "pnyx" ];
 
         meta = {
           description = "Pure-Blood scrollable tiling Wayland compositor with opt-in Agent Worlds";
           license = pkgs.lib.licenses.mit;
           platforms = [ "x86_64-linux" ];
-          mainProgram = "bleed";
+          mainProgram = "pnyx";
         };
       };
     in
     {
       packages.${system} = {
-        bleed = bleedPkg;
-        default = bleedPkg;
+        pnyx = pnyxPkg;
+        default = pnyxPkg;
       };
 
       devShells.${system}.default = (pkgs.mkShell.override { stdenv = pkgs.clangStdenv; }) {

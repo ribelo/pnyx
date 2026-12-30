@@ -3,11 +3,11 @@
 set -euo pipefail
 umask 077
 cd "$(dirname "$0")/.."
-out="${MR_ROBOT_SCRATCH:?private scratch directory required}/bleed-m29-launch-pack"
+out="${MR_ROBOT_SCRATCH:?private scratch directory required}/pnyx-m29-launch-pack"
 mkdir -p "$out"
 if [[ ${1:-} != --assemble ]]; then
-    nix develop --accept-flake-config -c bash -lc 'export TMPDIR=/tmp BLOOD_TOOLCHAIN=local && blood check && blood build --opt 3 bleed.main -o "$MR_ROBOT_SCRATCH/bleed-m29-launch-pack/bleed-opt"'
-    "$out/bleed-opt" demo --out "$out" --preset visceral --width 1920 --height 1080 --fps 60
+    nix develop --accept-flake-config -c bash -lc 'export TMPDIR=/tmp BLOOD_TOOLCHAIN=local && blood check && blood build --opt 3 pnyx.main -o "$MR_ROBOT_SCRATCH/pnyx-m29-launch-pack/pnyx-opt"'
+    "$out/pnyx-opt" demo --out "$out" --preset visceral --width 1920 --height 1080 --fps 60
 fi
 export BASE_SHA=$(git rev-parse HEAD)
 export SOURCE_SHA=$(cat demo.blood main.blood | sha256sum | cut -d' ' -f1)
@@ -43,7 +43,7 @@ acts = [Path(c['path']).name for c in summary['clips']]
 sheets = [f'act{i}-sheet.jpg' for i in range(1, 6)] + ['flagship-sheet.jpg']
 clips = [inspect(name, sheets[i], summary['clips'][i]['frames']) for i, name in enumerate(acts)]
 Path('concat.txt').write_text(''.join(f'file {name}\n' for name in acts))
-master = 'bleed-flagship-1080p60.mp4'
+master = 'pnyx-flagship-1080p60.mp4'
 ffmpeg('-f', 'concat', '-safe', '0', '-i', 'concat.txt', '-c', 'copy', '-movflags', '+faststart', master)
 reel = inspect(master, sheets[-1], sum(c['frames'] for c in clips))
 summary['images'] = [Path(p).name for p in summary['images']]

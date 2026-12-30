@@ -1,5 +1,5 @@
-#ifndef BLEED_PROBE_ABI_H
-#define BLEED_PROBE_ABI_H
+#ifndef PNYX_PROBE_ABI_H
+#define PNYX_PROBE_ABI_H
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>

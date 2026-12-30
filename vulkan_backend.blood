@@ -1,4 +1,4 @@
-namespace bleed
+namespace pnyx
 
 // One instance per linear renderer handle. Only client descriptors and the
 // capture worker survive a logical-device reset.
@@ -153,7 +153,7 @@ priv struct VkGpu {
 priv fn VkGpu.extent(r: VkGpu, w: u32, h: u32) -> bool {
     w > 0 && h > 0 && w <= r.max_size && h <= r.max_size && w <= std.u32.MAX / 4
 }
-priv fn vk_select(mut r: VkGpu, software: bool, major: u32, minor: u32) needs { bgpu_vk.Driver, BleedHw } fails { bgpu_vk.Error, VkFault } {
+priv fn vk_select(mut r: VkGpu, software: bool, major: u32, minor: u32) needs { bgpu_vk.Driver, PnyxHw } fails { bgpu_vk.Error, VkFault } {
     let best = 0u32
     for physical in r.instance.enumerate_physical_devices()? {
         let drm = bgpu_vk.PhysicalDeviceDrmPropertiesEXT {}
@@ -174,9 +174,9 @@ priv fn vk_select(mut r: VkGpu, software: bool, major: u32, minor: u32) needs { 
         let families = r.instance.get_physical_device_queue_family_properties(physical)
         for j in 0..families.len() {
             if !families[j].queue_flags.contains(bgpu_vk.QueueFlags.GRAPHICS) { continue }
-            let fd = if cpu { -1 } else { BleedHw.open_render_node(drm.render_major.to_u32(), drm.render_minor.to_u32()) }
+            let fd = if cpu { -1 } else { PnyxHw.open_render_node(drm.render_major.to_u32(), drm.render_minor.to_u32()) }
             if fd < 0 && !cpu { break }
-            BleedHw.fd_close(r.render_fd)
+            PnyxHw.fd_close(r.render_fd)
             r.render_fd = fd
             r.gpu = physical
             r.vendor_id = p.vendor_id
@@ -464,7 +464,7 @@ priv fn vk_descriptor(v: VkDevice, iv: bgpu_vk.ImageView, sampler: bgpu_vk.Sampl
     v.d.update_descriptor_sets([tex, filter], [])
     sets[0]
 }
-priv fn vk_image(v: VkDevice, b: VkSpec, sampler: bgpu_vk.Sampler, transfer_dst: bool = false) -> VkImage needs { bgpu_vk.Driver, BleedHw } fails { bgpu_vk.Error, VkFault } {
+priv fn vk_image(v: VkDevice, b: VkSpec, sampler: bgpu_vk.Sampler, transfer_dst: bool = false) -> VkImage needs { bgpu_vk.Driver, PnyxHw } fails { bgpu_vk.Error, VkFault } {
     let im = VkImage { transfer_dst }
     errdefer vk_drop_image(v, im)
     let usage = if b.offscreen { bgpu_vk.ImageUsageFlags.COLOR_ATTACHMENT.or(bgpu_vk.ImageUsageFlags.SAMPLED).or(bgpu_vk.ImageUsageFlags.TRANSFER_SRC) }
@@ -508,12 +508,12 @@ priv fn vk_image(v: VkDevice, b: VkSpec, sampler: bgpu_vk.Sampler, transfer_dst:
     let exp = bgpu_vk.ExportMemoryAllocateInfo { p_next: bgpu_vk.At.memory_dedicated_allocate_info(dedicated), handle_types: dma }
     if b.fd >= 0 {
         if (!b.scanout || b.bytes != 0) && b.bytes < req.size { fail VkFault { code: 4 } }
-        imp.fd = BleedHw.fd_dup_cloexec(b.fd)
+        imp.fd = PnyxHw.fd_dup_cloexec(b.fd)
         if imp.fd < 0 { fail VkFault { code: 2 } }
         ai.p_next = bgpu_vk.At.import_memory_fd_info_khr(imp)
     } else if b.scanout { ai.p_next = bgpu_vk.At.export_memory_allocate_info(exp) }
     im.allocation = req.size
-    im.memory = try { v.d.allocate_memory(ai)? } catch { e => { BleedHw.fd_close(imp.fd); fail e } }
+    im.memory = try { v.d.allocate_memory(ai)? } catch { e => { PnyxHw.fd_close(imp.fd); fail e } }
     v.d.bind_image_memory(im.image, im.memory, 0)?
     let vi = bgpu_vk.ImageViewCreateInfo { image: im.image, view_type: bgpu_vk.ImageViewType.TYPE_2D, format: b.format, subresource_range: vk_range() }
     if !b.scanout && (b.fourcc == bwl.DRM_FORMAT_XRGB8888 || b.fourcc == bwl.DRM_FORMAT_XBGR8888 || b.fourcc == XB30 || b.fourcc == XB4H) { vi.components.a = bgpu_vk.ComponentSwizzle.ONE }
@@ -572,7 +572,7 @@ priv fn vk_pipeline(v: VkDevice, module: bgpu_vk.ShaderModule, format: bgpu_vk.F
     let _ = v.d.create_graphics_pipelines(v.cache, [ci], mut result)?
     result[0]
 }
-priv fn vk_setup(mut v: VkDevice) needs { bgpu_vk.Driver, BleedHw } fails { bgpu_vk.Error, VkFault } {
+priv fn vk_setup(mut v: VkDevice) needs { bgpu_vk.Driver, PnyxHw } fails { bgpu_vk.Error, VkFault } {
     let bindings = [bgpu_vk.DescriptorSetLayoutBinding { descriptor_count: 1, descriptor_type: bgpu_vk.DescriptorType.SAMPLED_IMAGE, stage_flags: bgpu_vk.ShaderStageFlags.FRAGMENT },
         bgpu_vk.DescriptorSetLayoutBinding { binding: 1, descriptor_count: 1, descriptor_type: bgpu_vk.DescriptorType.SAMPLER, stage_flags: bgpu_vk.ShaderStageFlags.FRAGMENT }]
     defer bgpu_vk.keep(bindings)
@@ -624,7 +624,7 @@ priv fn vk_setup(mut v: VkDevice) needs { bgpu_vk.Driver, BleedHw } fails { bgpu
     v.atlas = vk_image(v, VkSpec { w: MSDF_ATLAS_SIZE, h: MSDF_ATLAS_SIZE, format: bgpu_vk.Format.R8G8B8A8_UNORM }, v.bilinear)?
     vk_upload(v, v.atlas, MSDF_ATLAS_SIZE, MSDF_ATLAS_SIZE, msdf_atlas_pixels())?
 }
-priv fn vk_rebuild(r: VkGpu, b: VkSpec, pixels: [u8]) -> VkImage needs { bgpu_vk.Driver, BleedHw } fails { bgpu_vk.Error, VkFault } {
+priv fn vk_rebuild(r: VkGpu, b: VkSpec, pixels: [u8]) -> VkImage needs { bgpu_vk.Driver, PnyxHw } fails { bgpu_vk.Error, VkFault } {
     // A sample-only modifier remains a valid surface, but never a capture target.
     let writable = false
     if b.fd >= 0 {
@@ -641,11 +641,11 @@ priv fn vk_rebuild(r: VkGpu, b: VkSpec, pixels: [u8]) -> VkImage needs { bgpu_vk
 priv fn vk_lookup(r: VkGpu, id: u64) -> Option<u64> {
     r.clients.find_index { c => c.id == id }
 }
-priv fn vk_retain(mut r: VkGpu, id: u64, desc: VkSpec, pixels: [u8]) needs { bgpu_vk.Driver, BleedHw } fails { bgpu_vk.Error, VkFault } {
+priv fn vk_retain(mut r: VkGpu, id: u64, desc: VkSpec, pixels: [u8]) needs { bgpu_vk.Driver, PnyxHw } fails { bgpu_vk.Error, VkFault } {
     let b = desc
     if b.fd >= 0 || b.fourcc != 0 {
         if !r.device.dma || b.modifier == VK_INVALID_MOD { fail VkFault { code: 3 } }
-        let size = BleedHw.fd_size(b.fd)
+        let size = PnyxHw.fd_size(b.fd)
         if b.bytes == 0 { b.bytes = size }
         let row = b.w.to_u64() * (if b.fourcc == AB4H || b.fourcc == XB4H { 8 } else { 4 })
         if size == 0 || !r.extent(b.w, b.h) || b.stride.to_u64() < row || b.usage > 2 || size < b.bytes ||
@@ -658,10 +658,10 @@ priv fn vk_retain(mut r: VkGpu, id: u64, desc: VkSpec, pixels: [u8]) needs { bgp
     if replace is .Some(i) && (b.fd >= 0 || r.clients[i].spec.fd >= 0 || !r.graveyard.contains(id)) { fail VkFault { code: 4 } }
     if b.fd >= 0 {
         b.format = vk_format(b.fourcc)?
-        b.fd = BleedHw.fd_dup_cloexec(b.fd)
+        b.fd = PnyxHw.fd_dup_cloexec(b.fd)
         if b.fd < 0 { fail VkFault { code: 4 } }
     }
-    errdefer BleedHw.fd_close(b.fd)
+    errdefer PnyxHw.fd_close(b.fd)
     if replace.is_some() { vk_wait(r.device.d, mut r.upload.batch)? }
     let im = vk_rebuild(r, b, pixels)?
     if replace is .Some(i) {
@@ -767,7 +767,7 @@ priv fn vk_patch_region(mut r: VkGpu, id: u64, patches: [ShmPatch])
 }
 
 priv fn vk_update_shm(mut r: VkGpu, id: u64, w: u32, h: u32, pixels: [u8], damage: [PixelRect])
-    needs { bgpu_vk.Driver, BleedHw } fails { bgpu_vk.Error, VkFault } {
+    needs { bgpu_vk.Driver, PnyxHw } fails { bgpu_vk.Error, VkFault } {
     if r.lost { fail VkFault { code: 1 } }
     let spec = VkSpec { w, h, bytes: pixels.len() }
     let .Some(i) = vk_lookup(r, id) else { vk_retain(mut r, id, spec, pixels)?; return }
@@ -784,7 +784,7 @@ priv fn vk_update_shm(mut r: VkGpu, id: u64, w: u32, h: u32, pixels: [u8], damag
     }
 }
 
-priv fn vk_retire(mut r: VkGpu, id: u64) needs { bgpu_vk.Driver, BleedHw } fails { bgpu_vk.Error, VkFault } {
+priv fn vk_retire(mut r: VkGpu, id: u64) needs { bgpu_vk.Driver, PnyxHw } fails { bgpu_vk.Error, VkFault } {
     let .Some(i) = vk_lookup(r, id) else { fail VkFault { code: 4 } }
     // A client sampled by the recorder outlives dispatch, even if it is
     // destroyed before the next Human flip. Reap it on a later flush.
@@ -801,9 +801,9 @@ priv fn vk_retire(mut r: VkGpu, id: u64) needs { bgpu_vk.Driver, BleedHw } fails
     for b in mut r.frames { vk_wait(r.device.d, mut b)? }
     let client = r.clients.swap_remove(i) ?? fail VkFault { code: 4 }
     if !r.device.d.handle.is_null() { vk_drop_image(r.device, client.gpu) }
-    BleedHw.fd_close(client.spec.fd)
+    PnyxHw.fd_close(client.spec.fd)
 }
-priv fn vk_target(mut r: VkGpu, id: u64, spec: VkSpec) -> u64 needs { bgpu_vk.Driver, BleedHw } fails { bgpu_vk.Error, VkFault } {
+priv fn vk_target(mut r: VkGpu, id: u64, spec: VkSpec) -> u64 needs { bgpu_vk.Driver, PnyxHw } fails { bgpu_vk.Error, VkFault } {
     for i in 0..r.outputs.len() {
         let out = r.outputs[i]
         if out.id != id { continue }
@@ -819,7 +819,7 @@ priv fn vk_target(mut r: VkGpu, id: u64, spec: VkSpec) -> u64 needs { bgpu_vk.Dr
     r.outputs.len() - 1
 }
 priv fn vk_scanout(mut r: VkGpu, id: u64, w: u32, h: u32, fourcc: u32, modifier: u64, mut stride: u32, mut offset: u32, mut fd: i32)
-    needs { bgpu_vk.Driver, BleedHw } fails { bgpu_vk.Error, VkFault } {
+    needs { bgpu_vk.Driver, PnyxHw } fails { bgpu_vk.Error, VkFault } {
     if r.lost { fail VkFault { code: 1 } }
     if !r.device.dma || modifier == VK_INVALID_MOD || !r.extent(w, h) { fail VkFault { code: 3 } }
     let spec = VkSpec { w, h, modifier, scanout: true, fourcc, format: vk_format(fourcc)?, usage: 2 }
@@ -846,7 +846,7 @@ priv fn vk_release_fb(mut r: VkGpu, fb: u32) -> bool needs { bgpu_vk.Driver } {
 }
 
 priv fn vk_import_scanout(mut r: VkGpu, id: u64, w: u32, h: u32, fourcc: u32, modifier: u64, fd: i32, stride: u32, offset: u32, bytes: u64)
-    needs { bgpu_vk.Driver, BleedHw } fails { bgpu_vk.Error, VkFault } {
+    needs { bgpu_vk.Driver, PnyxHw } fails { bgpu_vk.Error, VkFault } {
     if r.lost { fail VkFault { code: 1 } }
     if !r.device.dma || fd < 0 || modifier == VK_INVALID_MOD || !r.extent(w, h) || stride == 0 { fail VkFault { code: 3 } }
     let spec = VkSpec { w, h, format: vk_format(fourcc)?, fd, usage: 2, fourcc, modifier, stride, offset, bytes, scanout: true }
@@ -1027,7 +1027,7 @@ priv fn vk_wall_drop(v: VkDevice, pic: VkWallpaper) needs { bgpu_vk.Driver } {
 }
 
 priv fn vk_wall_load(r: VkGpu, mut pic: VkWallpaper)
-    needs { bgpu_vk.Driver, BleedHw, VkDisk } fails { bgpu_vk.Error, VkFault } {
+    needs { bgpu_vk.Driver, PnyxHw, VkDisk } fails { bgpu_vk.Error, VkFault } {
     let .Some(stamp) = pic.stamp else { return }
     let .Some(bytes) = VkDisk.wall_read(pic.path,stamp,if pic.shader { 65536 } else { 67108864 }) else { return }
     if pic.shader {
@@ -1059,7 +1059,7 @@ priv fn vk_wall_load(r: VkGpu, mut pic: VkWallpaper)
 }
 
 priv fn vk_wall_asset(mut r: VkGpu, path: str, shader: bool) -> VkWallpaper
-    needs { bgpu_vk.Driver, BleedHw, VkDisk } {
+    needs { bgpu_vk.Driver, PnyxHw, VkDisk } {
     let stamp = VkDisk.wall_stat(path)
     for pic in mut r.wallpaper {
         if pic.path == path && pic.shader == shader && pic.stamp == stamp {
@@ -1075,7 +1075,7 @@ priv fn vk_wall_asset(mut r: VkGpu, path: str, shader: bool) -> VkWallpaper
 }
 
 priv fn vk_wall_draw(mut r: VkGpu, move item: VkDraw, w: WallpaperConfig, t: f32, format: bgpu_vk.Format, opacity: f32) -> VkDraw
-    needs { bgpu_vk.Driver, BleedHw, VkDisk } {
+    needs { bgpu_vk.Driver, PnyxHw, VkDisk } {
     let x = item.rect.width.to_f32()
     let y = item.rect.height.to_f32()
     let a = w.palette.get_cloned(0) ?? w.color_a
@@ -1123,7 +1123,7 @@ priv fn vk_wall_draw(mut r: VkGpu, move item: VkDraw, w: WallpaperConfig, t: f32
 /// The two endpoints share a cache. Only retire unused resources once earlier
 /// submissions can no longer reference them. Non-desktop draws do not evict.
 priv fn vk_wallpaper(mut r: VkGpu, draws: OutputDrawList, mut items: Vec<VkDraw>, format: bgpu_vk.Format)
-    needs { bgpu_vk.Driver, BleedHw, VkDisk } fails { bgpu_vk.Error, VkFault } {
+    needs { bgpu_vk.Driver, PnyxHw, VkDisk } fails { bgpu_vk.Error, VkFault } {
     if draws.wallpaper.is_none() && draws.wall_from.is_none() && draws.header.output_id != r.wall_owner { return }
     if items.is_empty() || items[0].rect.z != 0 || items[0].mode != 0 { return }
     for pic in mut r.wallpaper { pic.used = false }
@@ -1152,7 +1152,7 @@ priv fn vk_wallpaper(mut r: VkGpu, draws: OutputDrawList, mut items: Vec<VkDraw>
 }
 
 priv fn vk_submit(mut r: VkGpu, draws: OutputDrawList, mut fd: i32)
-    needs { bgpu_vk.Driver, BleedHw, VkDisk } fails { bgpu_vk.Error, VkFault } {
+    needs { bgpu_vk.Driver, PnyxHw, VkDisk } fails { bgpu_vk.Error, VkFault } {
     if r.lost { fail VkFault { code: 1 } }
     let h = draws.header
     if !r.extent(h.width, h.height) || h.rect_count.to_u64() != draws.rects.len() || h.quad_count.to_u64() != draws.quads.len() || h.glyph_count.to_u64() != draws.glyphs.len() { fail VkFault { code: 4 } }
@@ -1204,22 +1204,22 @@ priv linear struct VkSession {
     priv staging_bytes: u64 = 0
     priv exports: Map<i32, bool> = Map.new()
 }
-priv fn vk_seal(c: VkCapture) -> bool needs { bgpu_vk.Driver, BleedHw } {
+priv fn vk_seal(c: VkCapture) -> bool needs { bgpu_vk.Driver, PnyxHw } {
     let waited = c.d.wait_for_fences([c.batch.fence], 1, std.u64.MAX) ?? return false
     if waited != bgpu_vk.VkResult.SUCCESS { return false }
     let range = bgpu_vk.MappedMemoryRange { memory: c.staging.memory, size: bgpu_vk.WHOLE_SIZE }
     c.d.invalidate_mapped_memory_ranges([range]) ?? return false
-    BleedHw.memfd_write_seal(c.memfd, c.staging.mapped.addr, c.bytes)
+    PnyxHw.memfd_write_seal(c.memfd, c.staging.mapped.addr, c.bytes)
 }
-priv fn vk_worker(move rx: VkReceiver) needs { bgpu_vk.Driver, BleedHw } {
+priv fn vk_worker(move rx: VkReceiver) needs { bgpu_vk.Driver, PnyxHw } {
     loop {
         let c = rx.jobs.recv() ?? break
         let ok = vk_seal(c)
         vk_drop_staging(c.d, c.staging)
         vk_drop_batch(c.d, c.batch)
-        BleedHw.fd_close(c.memfd)
-        BleedHw.eventfd_signal(c.event, if ok { 1 } else { 2 })
-        BleedHw.fd_close(c.event)
+        PnyxHw.fd_close(c.memfd)
+        PnyxHw.eventfd_signal(c.event, if ok { 1 } else { 2 })
+        PnyxHw.fd_close(c.event)
         let _ = rx.done.send(c.staging.allocation)
     }
     let VkReceiver { jobs, done } = move rx
@@ -1228,7 +1228,7 @@ priv fn vk_worker(move rx: VkReceiver) needs { bgpu_vk.Driver, BleedHw } {
 }
 // Never copy native HDR bytes into an RGBA8 memfd. Recompose the protected,
 // effect-free tap from the retained recipe, not from quantized PQ scanout.
-priv fn vk_capture_source(mut r: VkGpu, id: u64) -> Option<ResId> needs { bgpu_vk.Driver, BleedHw, VkDisk } fails { bgpu_vk.Error, VkFault } {
+priv fn vk_capture_source(mut r: VkGpu, id: u64) -> Option<ResId> needs { bgpu_vk.Driver, PnyxHw, VkDisk } fails { bgpu_vk.Error, VkFault } {
     let .Some((graph,draws)) = r.recipes.get_cloned(id) else { return .None }
     if graph.blend != .Linear { return .None }
     let pass = plan_frame(FramePlanInput { tap: .Canonical,source_color: graph.source_color,surface_colors: graph.surface_colors,block_out: graph.redact })
@@ -1300,7 +1300,7 @@ priv fn vk_cast(mut r: VkGpu, output: u64, resource: Option<ResId>, id: u64, are
 }
 
 priv fn vk_enqueue(mut s: VkSession, id: u64, x: u32, y: u32, w: u32, h: u32, mut event: i32, mut memfd: i32, resource: Option<ResId> = .None)
-    needs { bgpu_vk.Driver, BleedHw } fails { bgpu_vk.Error, VkFault } {
+    needs { bgpu_vk.Driver, PnyxHw } fails { bgpu_vk.Error, VkFault } {
     if s.r.lost { fail VkFault { code: 1 } }
     let image = bgpu_vk.Image {}
     for out in s.r.outputs {
@@ -1316,14 +1316,14 @@ priv fn vk_enqueue(mut s: VkSession, id: u64, x: u32, y: u32, w: u32, h: u32, mu
     }
     vk_reap(mut s, false)
     if image.is_null() || s.pending >= 16 { fail VkFault { code: 6 } }
-    let ev = BleedHw.eventfd_new()
-    errdefer BleedHw.fd_close(ev)
-    let file = BleedHw.memfd_new()
-    errdefer BleedHw.fd_close(file)
-    event = BleedHw.fd_dup_cloexec(ev)
-    errdefer BleedHw.fd_close(event)
-    memfd = BleedHw.fd_dup_cloexec(file)
-    errdefer BleedHw.fd_close(memfd)
+    let ev = PnyxHw.eventfd_new()
+    errdefer PnyxHw.fd_close(ev)
+    let file = PnyxHw.memfd_new()
+    errdefer PnyxHw.fd_close(file)
+    event = PnyxHw.fd_dup_cloexec(ev)
+    errdefer PnyxHw.fd_close(event)
+    memfd = PnyxHw.fd_dup_cloexec(file)
+    errdefer PnyxHw.fd_close(memfd)
     if event < 0 || memfd < 0 { fail VkFault { code: 6 } }
     let bytes = w.to_u64() * h.to_u64() * 4
     let staging = vk_staging(s.r.device, bytes, true)?
@@ -1414,7 +1414,7 @@ priv fn vk_shutdown(mut s: VkSession) needs { bgpu_vk.Driver } {
     if !v.sets.is_null() { v.d.destroy_descriptor_set_layout(v.sets) }
     v.d.destroy_device()
 }
-priv fn vk_restart(mut s: VkSession) needs { VkDisk, bgpu_vk.Driver, BleedHw } fails { bgpu_vk.Error, VkFault } {
+priv fn vk_restart(mut s: VkSession) needs { VkDisk, bgpu_vk.Driver, PnyxHw } fails { bgpu_vk.Error, VkFault } {
     if s.r.lost && !s.r.shader_path.is_empty() && s.r.resources.age - s.r.shader_age <= 60 {
         VkDisk.quarantine(s.r.shader_path)
     }
@@ -1432,21 +1432,21 @@ priv fn vk_restart(mut s: VkSession) needs { VkDisk, bgpu_vk.Driver, BleedHw } f
     s.r.generation += 1
     s.r.lost = false
 }
-priv fn vk_close(move s: VkSession) needs { bgpu_vk.Driver, BleedHw } {
+priv fn vk_close(move s: VkSession) needs { bgpu_vk.Driver, PnyxHw } {
     vk_shutdown(mut s)
     let VkSession { jobs, done, worker, r, .. } = move s
     jobs.close()
     std.sys.Thread.join(move worker)
     std.sync.Sink.release(move jobs)
     std.sync.Channel.release(move done)
-    for client in r.clients { BleedHw.fd_close(client.spec.fd) }
-    BleedHw.fd_close(r.render_fd)
+    for client in r.clients { PnyxHw.fd_close(client.spec.fd) }
+    PnyxHw.fd_close(r.render_fd)
     r.instance.destroy_instance()
     r.entry.close()
 }
-priv fn vk_open(software: bool, major: u32, minor: u32) -> VkSession needs { VkDisk, bgpu_vk.Driver, BleedHw, std.sys.Threads, std.sys.ProcSys } fails { bgpu_vk.Error, VkFault } {
+priv fn vk_open(software: bool, major: u32, minor: u32) -> VkSession needs { VkDisk, bgpu_vk.Driver, PnyxHw, std.sys.Threads, std.sys.ProcSys } fails { bgpu_vk.Error, VkFault } {
     let entry = bgpu_vk.Entry.load() ?? fail VkFault { code: 5 }
-    let app = bgpu_vk.ApplicationInfo { p_application_name: bgpu_vk.CStrPtr.of(c"bleed"), api_version: bgpu_vk.API_VERSION_1_3 }
+    let app = bgpu_vk.ApplicationInfo { p_application_name: bgpu_vk.CStrPtr.of(c"pnyx"), api_version: bgpu_vk.API_VERSION_1_3 }
     let ci = bgpu_vk.InstanceCreateInfo { p_application_info: bgpu_vk.At.application_info(app) }
     let handle = try { entry.create_instance(ci)? } catch { e => { entry.close(); fail e } }
     let instance = try { bgpu_vk.Instance.load(entry, handle, bgpu_vk.API_VERSION_1_3)? } catch {
@@ -1602,7 +1602,7 @@ priv fn vk_trim(mut r: VkGpu, budget: u64) needs { bgpu_vk.Driver } fails { bgpu
     }
 }
 priv fn vk_acquire(mut r: VkGpu, kind: TargetClass, w: u32, h: u32, tap: CaptureTap, key: Option<LayerTexKey>, source: u64 = 0, format: bgpu_vk.Format = bgpu_vk.Format.R8G8B8A8_UNORM) -> VkOutput
-    needs { bgpu_vk.Driver, BleedHw } fails { bgpu_vk.Error, VkFault } {
+    needs { bgpu_vk.Driver, PnyxHw } fails { bgpu_vk.Error, VkFault } {
     if !r.extent(w,h) { fail VkFault { code: 4 } }
     // A scratch image dies after its single consumer. Recycle the storage,
     // not the object: age still fences destruction until the next graph.
@@ -1684,7 +1684,7 @@ priv fn vk_decor(v: VkDevice, item: VkDraw, slot: PixelRect, style: SdfDecorStyl
     draw
 }
 priv fn vk_filter(mut r: VkGpu, src: VkOutput, w: u32, h: u32, params: KawaseBlurParams, up: bool, finish: bool,
-    tap: CaptureTap, key: Option<LayerTexKey>) -> VkOutput needs { bgpu_vk.Driver, BleedHw } fails { bgpu_vk.Error, VkFault } {
+    tap: CaptureTap, key: Option<LayerTexKey>) -> VkOutput needs { bgpu_vk.Driver, PnyxHw } fails { bgpu_vk.Error, VkFault } {
     let dst = vk_acquire(mut r,if key.is_some() { .Layer } else { .Blur },w,h,tap,key,src.id,src.spec.format)?
     let draw = vk_texture(src,vk_full(w,h),0)
     draw.pipeline = if src.spec.format == bgpu_vk.Format.R16G16B16A16_SFLOAT { r.device.blur_fp } else { r.device.kawase }
@@ -1718,7 +1718,7 @@ priv fn layer_crop(rect: PixelRect, w: u32, h: u32) -> Option<[f32; 4]> {
 }
 
 priv fn vk_graph_scene(mut r: VkGpu, graph: FrameGraph, draws: OutputDrawList, mut foreign: Vec<bgpu_vk.Image>) -> Vec<VkDraw>
-    needs { bgpu_vk.Driver, BleedHw, VkDisk } fails { bgpu_vk.Error, VkFault } {
+    needs { bgpu_vk.Driver, PnyxHw, VkDisk } fails { bgpu_vk.Error, VkFault } {
     let input = vk_draws(r,draws.rects,draws.quads,draws.glyphs,mut foreign)?
     vk_wallpaper(mut r,draws,mut input,vk_work_format(graph))?
     // A surging window is seen through its frozen image alone. Its live quad stays in the draw list, for a
@@ -1788,7 +1788,7 @@ priv fn vk_graph_scene(mut r: VkGpu, graph: FrameGraph, draws: OutputDrawList, m
     move items
 }
 priv fn vk_pyramid(mut r: VkGpu, graph: FrameGraph, w: u32, h: u32, items: [VkDraw]) -> VkOutput
-    needs { bgpu_vk.Driver, BleedHw } fails { bgpu_vk.Error, VkFault } {
+    needs { bgpu_vk.Driver, PnyxHw } fails { bgpu_vk.Error, VkFault } {
     let b = graph.blur
     let current = vk_acquire(mut r,.Blur,w,h,graph.tap,.None,0,vk_work_format(graph))?
     vk_pass(r.device,r.graph_batch.cmd,current,items)
@@ -1806,7 +1806,7 @@ priv fn vk_pyramid(mut r: VkGpu, graph: FrameGraph, w: u32, h: u32, items: [VkDr
 // Plan rectangles are sorted by z. Extend the visible prefix strictly up to
 // the next band, so equal-z regions never sample one another.
 priv fn vk_blur(mut r: VkGpu, graph: FrameGraph, w: u32, h: u32, mut items: Vec<VkDraw>)
-    needs { bgpu_vk.Driver, BleedHw } fails { bgpu_vk.Error, VkFault } {
+    needs { bgpu_vk.Driver, PnyxHw } fails { bgpu_vk.Error, VkFault } {
     let regions = graph.blur_rects.clone()
     if regions.is_empty() { regions.push((graph.blur_z, graph.blur_rect ?? vk_full(w,h))) }
     let combined: Vec<VkDraw> = []
@@ -1891,7 +1891,7 @@ priv fn vk_finish_graph(mut r: VkGpu, measured: bool, builtin: bool = false) -> 
     ns
 }
 priv fn vk_trial(mut r: VkGpu, words: [u32], slot: EffectSlot, path: str, budget: u64, mut started: bool) -> u64
-    needs { bgpu_vk.Driver, BleedHw, VkDisk } fails { bgpu_vk.Error, VkFault } {
+    needs { bgpu_vk.Driver, PnyxHw, VkDisk } fails { bgpu_vk.Error, VkFault } {
     if r.lost { fail VkFault { code: VK_LOST } }
     if r.timestamp_bits == 0 { fail VkFault { code: 3 } }
     errdefer vk_abandon(r.device,mut r.graph_batch)
@@ -1950,7 +1950,7 @@ priv fn vk_paper_white(sink: ColorDesc) -> f32 {
     if sink.transfer is .Pq | .Hlg { sink.sdr_white_nits } else { sink.ref_nits }
 }
 priv fn vk_decode_scene(mut r: VkGpu, graph: FrameGraph, mut items: Vec<VkDraw>) -> f32
-    needs { bgpu_vk.Driver, BleedHw } fails { bgpu_vk.Error, VkFault } {
+    needs { bgpu_vk.Driver, PnyxHw } fails { bgpu_vk.Error, VkFault } {
     // FP16 BT.2020 is relative to paper white, including during blur and Post.
     let white = vk_paper_white(graph.sink)
     let peak: f32 = 0.0
@@ -2007,7 +2007,7 @@ priv fn vk_encode_draw(v: VkDevice, src: VkOutput, sink: ColorDesc, peak: f32, f
 
 // Keep successful partial allocations on the device so a retry never leaks
 // them. vk_shutdown owns every handle, including after device loss.
-priv fn vk_glass_setup(mut v: VkDevice) needs { bgpu_vk.Driver,BleedHw } fails { bgpu_vk.Error,VkFault } {
+priv fn vk_glass_setup(mut v: VkDevice) needs { bgpu_vk.Driver,PnyxHw } fails { bgpu_vk.Error,VkFault } {
     if v.glass_sets.is_null() {
         let image = bgpu_vk.DescriptorType.SAMPLED_IMAGE
         let stage = bgpu_vk.ShaderStageFlags.FRAGMENT
@@ -2101,7 +2101,7 @@ priv fn vk_glass_draw(mut v: VkDevice,slot: u64,src: VkOutput,fx: SpectacleDraw,
 }
 
 priv fn vk_execute(mut r: VkGpu, graph: FrameGraph, draws: OutputDrawList, mut result: GraphResult)
-    needs { bgpu_vk.Driver, BleedHw, VkDisk } fails { bgpu_vk.Error, VkFault } {
+    needs { bgpu_vk.Driver, PnyxHw, VkDisk } fails { bgpu_vk.Error, VkFault } {
     if r.lost { fail VkFault { code: VK_LOST } }
     result.device_gen = r.generation
     let h = draws.header
@@ -2246,7 +2246,7 @@ priv fn vk_execute(mut r: VkGpu, graph: FrameGraph, draws: OutputDrawList, mut r
 // Snapshot the dependency list only on loss. Rebuild the live sources in
 // order, then replay the original redaction, decoration and blur. Never use
 // old-generation images or a quarantined shader in a retried capture.
-priv fn vk_replay(mut s: VkSession, output: u64) needs { bgpu_vk.Driver,BleedHw,VkDisk } fails { bgpu_vk.Error,VkFault } {
+priv fn vk_replay(mut s: VkSession, output: u64) needs { bgpu_vk.Driver,PnyxHw,VkDisk } fails { bgpu_vk.Error,VkFault } {
     let .Some((graph,draws)) = s.r.recipes.remove(output) else { fail VkFault { code: VK_LOST } }
     if graph.view is .Some(view_item) { graph.views.push(view_item); graph.view = .None }
     let sources: Vec<(LayerView,LayerTexKey,OutputDrawList,u32)> = []
@@ -2271,7 +2271,7 @@ priv fn vk_replay(mut s: VkSession, output: u64) needs { bgpu_vk.Driver,BleedHw,
     }
     let sent = GraphResult {}
     vk_execute(mut s.r,graph,draws,mut sent)?
-    BleedHw.fd_close(sent.sync_fd)
+    PnyxHw.fd_close(sent.sync_fd)
 }
 
 // A world owns two independent command buffers in one resettable pool. Neither
@@ -2304,7 +2304,7 @@ priv fn vk_drop_dvr(v: VkDevice, dvr: VkDvr) needs { bgpu_vk.Driver } {
     for out in dvr.pair { vk_drop_image(v,out.gpu) }
     for out in dvr.hot { vk_drop_image(v,out.gpu) }
 }
-priv fn vk_dvr_configure(mut r: VkGpu, world: u64, capacity: u64) needs { bgpu_vk.Driver, BleedHw } fails { bgpu_vk.Error, VkFault } {
+priv fn vk_dvr_configure(mut r: VkGpu, world: u64, capacity: u64) needs { bgpu_vk.Driver, PnyxHw } fails { bgpu_vk.Error, VkFault } {
     if r.lost { fail VkFault { code: VK_LOST } }
     if capacity > 64*DVR_MIB { fail VkFault { code: 4 } }
     if r.dvrs.find_index({ d => d.world == world }) is .Some(i) {

@@ -1,4 +1,4 @@
-namespace bleed
+namespace pnyx
 
 // This ID lives in bwl's Human namespace only. It never enters LayoutState.
 priv const STAGE_OUTPUT: u32 = 0x7fff_fffe
@@ -56,7 +56,7 @@ priv fn stage_descriptor(cfg: StageConfig, desktop: Vec<bwl.OutputDescriptor>) -
         refresh_mhz: cfg.refresh_mhz, synthetic: true, capture_only: true }
 }
 
-priv fn stage_ids(r: BleedRuntime, target: StageTarget) -> Vec<WinId> {
+priv fn stage_ids(r: PnyxRuntime, target: StageTarget) -> Vec<WinId> {
     match target {
         .Empty => [],
         .Windows { win_ids } => win_ids.clone(),
@@ -70,11 +70,11 @@ priv fn stage_ids(r: BleedRuntime, target: StageTarget) -> Vec<WinId> {
 }
 
 /// The windows that are cast themselves, not as a part of their monitor. The rules call them cast targets.
-priv fn cast_windows(r: BleedRuntime, target: StageTarget) -> Vec<WinId> { if target is .Monitor { .. } { [] } else { stage_ids(r,target) } }
+priv fn cast_windows(r: PnyxRuntime, target: StageTarget) -> Vec<WinId> { if target is .Monitor { .. } { [] } else { stage_ids(r,target) } }
 
 /// What the desktop scene draws for this workspace, also while another one is on show:
 /// no swallowed parent, minimized tile or inactive tab, and no float under a fullscreen window.
-priv fn workspace_windows(r: BleedRuntime,id: WorkspaceId) -> Vec<WinId> {
+priv fn workspace_windows(r: PnyxRuntime,id: WorkspaceId) -> Vec<WinId> {
     let .Some(at) = workspace_home(r.layout,id) else { return [] }
     let o: view OutputState = r.layout.outputs[at]
     let .Some(index) = workspace_index(o,id) else { return [] }
@@ -84,7 +84,7 @@ priv fn workspace_windows(r: BleedRuntime,id: WorkspaceId) -> Vec<WinId> {
     ids
 }
 
-priv fn stage_status(r: BleedRuntime) -> StageStatus {
+priv fn stage_status(r: PnyxRuntime) -> StageStatus {
     let status = StageStatus { config: r.config.stage.clone() }
     match r.stage {
         .Empty => (),
@@ -103,7 +103,7 @@ priv fn stage_windows(ids: Vec<WinId>) -> StageTarget {
     if ids.is_empty() { .Empty } else { .Windows { win_ids: ids.clone() } }
 }
 
-priv fn stage_selection(r: BleedRuntime,p: StageParams) -> StageTarget fails { ControlError } {
+priv fn stage_selection(r: PnyxRuntime,p: StageParams) -> StageTarget fails { ControlError } {
     let windows = !p.win_ids.is_empty() || !p.handles.is_empty()
     if p.output_id is .Some(output_id) {
         if p.mode != "output" || windows || p.workspace_id.is_some() || p.world_id.is_some() { fail .InvalidParams { detail: "invalid Stage target" } }
@@ -135,7 +135,7 @@ priv fn stage_selection(r: BleedRuntime,p: StageParams) -> StageTarget fails { C
     fail .InvalidParams { detail: "invalid Stage target" }
 }
 
-priv fn stage_edit(r: BleedRuntime, target: StageTarget, win_id: u64, add: bool) -> StageTarget fails { ControlError } {
+priv fn stage_edit(r: PnyxRuntime, target: StageTarget, win_id: u64, add: bool) -> StageTarget fails { ControlError } {
     let id = resolve_address(r,.Some(win_id),.None)?
     let ids = stage_ids(r,target)
     if add { if !ids.contains(id) { ids.push(id) } }
@@ -143,14 +143,14 @@ priv fn stage_edit(r: BleedRuntime, target: StageTarget, win_id: u64, add: bool)
     stage_windows(ids)
 }
 
-priv fn set_stage(mut r: BleedRuntime, move target: StageTarget) {
+priv fn set_stage(mut r: PnyxRuntime, move target: StageTarget) {
     if r.stage == target { return }
     r.stage = move target
     cast_touch(mut r.casts,STAGE_OUTPUT.to_u64())
     r.dirty = true
 }
 
-priv fn forget_stage_window(mut r: BleedRuntime, id: WinId) {
+priv fn forget_stage_window(mut r: PnyxRuntime, id: WinId) {
     if r.stage is .Windows { win_ids } && win_ids.contains(id) {
         let ids = win_ids.clone()
         ids.retain { v => v != id }
@@ -180,13 +180,13 @@ priv struct StageBlocked {
     priv shm: Set<u32> = Set.new()
 }
 
-priv fn stage_shm(r: BleedRuntime,id: WinId) -> Option<u32> {
+priv fn stage_shm(r: PnyxRuntime,id: WinId) -> Option<u32> {
     if r.c.surface_buffer(surface_of(id)) is .Some(.Shm { buffer_id,.. }) { .Some(buffer_id) } else { .None }
 }
 
 /// A protected window need not be on Stage itself for its buffer to be: another window can show it too.
 /// Stage makes a window of an Agent World public, so the rules of both audiences hold for it.
-priv fn stage_blocked(r: BleedRuntime) -> StageBlocked {
+priv fn stage_blocked(r: PnyxRuntime) -> StageBlocked {
     let out = StageBlocked {}
     for w in r.windows {
         let audience: Vec<BlockOut> = if w.world == 1 { [.Screencast] } else { [.Agent,.Screencast] }
@@ -197,7 +197,7 @@ priv fn stage_blocked(r: BleedRuntime) -> StageBlocked {
     out
 }
 
-priv fn stage_draws(r: BleedRuntime) -> OutputDrawList fails { ControlError } {
+priv fn stage_draws(r: PnyxRuntime) -> OutputDrawList fails { ControlError } {
     let cfg: view StageConfig = r.config.stage
     let d = new_draws(OutputId { raw: STAGE_OUTPUT.to_u64() },cfg.width,cfg.height) ?? fail .InvalidParams { detail: "invalid Stage mode" }
     d.solid(PixelRect { x: 0,y: 0,w: cfg.width,h: cfg.height },if r.keys.locked { 0x000000ff } else { 0x11151cff })
@@ -228,7 +228,7 @@ priv fn shrunk(r: PixelRect,width: u32,height: u32,place: PixelRect) -> PixelRec
 }
 
 /// A recording of the whole output, as large as it fits. What hangs over its edges stays out of the bars beside it.
-priv fn monitor_draws(r: BleedRuntime,output: OutputId,move d: OutputDrawList) -> OutputDrawList {
+priv fn monitor_draws(r: PnyxRuntime,output: OutputId,move d: OutputDrawList) -> OutputDrawList {
     let cfg: view StageConfig = r.config.stage
     let scene: Option<BuiltScene> = if on_desk(r.layout,output) { try virtual_scene(r,output,.Some(.Screencast)) } else { .None }
     if scene is .Some(shown) {
@@ -264,7 +264,7 @@ priv fn monitor_draws(r: BleedRuntime,output: OutputId,move d: OutputDrawList) -
 /// Window damage has its own stamp. Whatever else changes Stage (a closed window, the focus of an
 /// Agent World, the lock, a rule, the layout of a workspace) shows in its draw list, so a client
 /// that waits for damage gets a frame of it too.
-priv fn sync_stage_stamp(mut r: BleedRuntime) {
+priv fn sync_stage_stamp(mut r: PnyxRuntime) {
     if !(r.casts.pending.any { p => p.request.world == HUMAN && p.request.output == STAGE_OUTPUT }) { return }
     let next: Option<OutputDrawList> = try stage_draws(r)
     if next == r.stage_shown { return }
@@ -272,7 +272,7 @@ priv fn sync_stage_stamp(mut r: BleedRuntime) {
     cast_touch(mut r.casts,STAGE_OUTPUT.to_u64())
 }
 
-priv fn stage_pixels(mut r: BleedRuntime,area: bwl.Rect) -> Vec<u8> needs { Renderer,BleedVk } fails { ControlError,RendererError } {
+priv fn stage_pixels(mut r: PnyxRuntime,area: bwl.Rect) -> Vec<u8> needs { Renderer,PnyxVk } fails { ControlError,RendererError } {
     let draws = stage_draws(r)?
     let (width,height) = (draws.header.width,draws.header.height)
     let key = LayerTexKey { source: .Output(STAGE_OUTPUT.to_u64()),width,height,redaction: .Some(.Screencast) }
@@ -286,7 +286,7 @@ priv fn stage_pixels(mut r: BleedRuntime,area: bwl.Rect) -> Vec<u8> needs { Rend
         e => fail e,
     }
     defer cap.close_fds()
-    if !BleedVk.poll(cap.fence_fd,5000) { fail .CaptureFailed { detail: "Stage capture timeout" } }
+    if !PnyxVk.poll(cap.fence_fd,5000) { fail .CaptureFailed { detail: "Stage capture timeout" } }
     let pixels = cap.read_rgba8() ?? fail .CaptureFailed { detail: "Stage readback failed" }
     crop_rgba(move pixels,width,height,area) ?? fail .InvalidDescriptor
 }
@@ -319,10 +319,10 @@ priv fn user_app_slice() -> str needs { std.sys.Fs } {
     ""
 }
 
-priv fn slice_name(pid: u32,world: u64) -> str { "app-bleed-$pid-w$world.slice" }
+priv fn slice_name(pid: u32,world: u64) -> str { "app-pnyx-$pid-w$world.slice" }
 priv fn slice_path(root: str,pid: u32,world: u64) -> str {
     let name = slice_name(pid,world)
-    "$root/app-bleed.slice/app-bleed-$pid.slice/$name"
+    "$root/app-pnyx.slice/app-pnyx-$pid.slice/$name"
 }
 
 priv fn scope_argv(world: u64,argv: Vec<str>) -> Vec<str> {
@@ -412,17 +412,19 @@ priv fn foreign_peer(path: str,pids: Vec<i32>) -> bool needs { std.sys.Fs } {
 // systemd expands a dashed slice name to a hierarchy, not a flat directory.
 priv fn sweep_slices(root: str) needs { std.sys.Fs } {
     if root.is_empty() { return }
-    let base = "$root/app-bleed.slice"
+    let base = "$root/app-pnyx.slice"
+    let pid_prefix = "app-pnyx-"
+    let suffix = ".slice"
     for entry in (std.sys.Fs.list(base) ?? []) {
         let name = entry.name
-        if !name.starts_with("app-bleed-") || !name.ends_with(".slice") || name.len() <= 16 { continue }
-        let pid = std.num.parse_u64(name[10..name.len()-6]) ?? continue
-        if pid == 0 || pid > std.u32.MAX.to_u64() || name != "app-bleed-$pid.slice" || (std.sys.Fs.exists("/proc/$pid") ?? true) { continue }
+        if !name.starts_with(pid_prefix) || !name.ends_with(suffix) || name.len() <= pid_prefix.len() + suffix.len() { continue }
+        let pid = std.num.parse_u64(name[pid_prefix.len()..name.len()-suffix.len()]) ?? continue
+        if pid == 0 || pid > std.u32.MAX.to_u64() || name != "app-pnyx-$pid.slice" || (std.sys.Fs.exists("/proc/$pid") ?? true) { continue }
         for child in (std.sys.Fs.list("$base/$name") ?? []) {
-            let prefix = "app-bleed-$pid-w"
+            let prefix = "app-pnyx-$pid-w"
             let leaf = child.name
-            if !leaf.starts_with(prefix) || !leaf.ends_with(".slice") || leaf.len() <= prefix.len()+6 { continue }
-            let world = std.num.parse_u64(leaf[prefix.len()..leaf.len()-6]) ?? continue
+            if !leaf.starts_with(prefix) || !leaf.ends_with(suffix) || leaf.len() <= prefix.len()+suffix.len() { continue }
+            let world = std.num.parse_u64(leaf[prefix.len()..leaf.len()-suffix.len()]) ?? continue
             if world >= 2 && leaf == slice_name(pid.to_u32(),world) { let _ = cgroup_write("$base/$name/$leaf/cgroup.freeze","0") }
         }
     }
@@ -482,12 +484,12 @@ priv fn scoped_spawn(available: bool,world: u64,argv: Vec<str>) -> Vec<str> {
     scope_argv(world,argv)
 }
 
-priv fn check_stage(r: BleedRuntime) fails { ControlError } {
+priv fn check_stage(r: PnyxRuntime) fails { ControlError } {
     if r.agents.caller != 1 { fail .BackendFailed { detail: "human control required" } }
     if !r.config.stage.enabled { fail .BackendFailed { detail: "Stage disabled" } }
 }
 
-priv fn stage_rpc(mut r: BleedRuntime,req: jsonrpc.Request) fails { ControlError } {
+priv fn stage_rpc(mut r: PnyxRuntime,req: jsonrpc.Request) fails { ControlError } {
     if req.method is "stage_status" | "stage_clear" { no_params(req)? }
     if req.method == "stage_status" { return }
     check_stage(r)?
@@ -503,24 +505,24 @@ priv fn stage_rpc(mut r: BleedRuntime,req: jsonrpc.Request) fails { ControlError
     set_stage(mut r,move target)
 }
 
-priv fn require_awake(r: BleedRuntime,world: u64) fails { ControlError } {
+priv fn require_awake(r: PnyxRuntime,world: u64) fails { ControlError } {
     if r.c.world_suspended(bwl.WorldId { raw: world }) { fail .BackendFailed { detail: "World $world is frozen" } }
 }
 
-priv fn check_freeze(r: BleedRuntime,world_id: u64) fails { ControlError } {
+priv fn check_freeze(r: PnyxRuntime,world_id: u64) fails { ControlError } {
     if r.agents.caller != 1 { fail .BackendFailed { detail: "human control required" } }
     if world_id < 2 || !(r.worlds.any { w => w.world_id == world_id }) { fail .UnknownWorld { world_id } }
     if !r.freezer_available { fail .BackendFailed { detail: "World freezer unavailable" } }
 }
 
-priv fn change_freeze(mut r: BleedRuntime,world_id: u64,freeze: bool) -> FreezeOutcome
-    needs { BleedVk,bwl.SocketIo,CgroupFreezer } fails { ControlError } {
+priv fn change_freeze(mut r: PnyxRuntime,world_id: u64,freeze: bool) -> FreezeOutcome
+    needs { PnyxVk,bwl.SocketIo,CgroupFreezer } fails { ControlError } {
     check_freeze(r,world_id)?
     transition_world(mut r,world_id,freeze)?
 }
 
-priv fn transition_world(mut r: BleedRuntime,world_id: u64,freeze: bool) -> FreezeOutcome
-    needs { BleedVk,bwl.SocketIo,CgroupFreezer } fails { ControlError } {
+priv fn transition_world(mut r: PnyxRuntime,world_id: u64,freeze: bool) -> FreezeOutcome
+    needs { PnyxVk,bwl.SocketIo,CgroupFreezer } fails { ControlError } {
     let world = bwl.WorldId { raw: world_id }
     if r.c.world_suspended(world) == freeze {
         return FreezeOutcome { world_id,frozen: freeze,partial: r.frozen_partial.lookup(world_id) ?? false }
@@ -549,10 +551,10 @@ priv fn transition_world(mut r: BleedRuntime,world_id: u64,freeze: bool) -> Free
 }
 
 /// A graceful end thaws by itself. The guard is for the ends that run no code, and may die with this process.
-priv fn thaw_worlds(r: BleedRuntime) needs { CgroupFreezer } {
+priv fn thaw_worlds(r: PnyxRuntime) needs { CgroupFreezer } {
     for w in r.worlds { if r.c.world_suspended(bwl.WorldId { raw: w.world_id }) { let _ = CgroupFreezer.thaw_world(w.world_id) } }
 }
 
-priv fn flush_freeze_actions(mut r: BleedRuntime) needs { BleedVk,bwl.SocketIo,CgroupFreezer } fails { ControlError } {
+priv fn flush_freeze_actions(mut r: PnyxRuntime) needs { PnyxVk,bwl.SocketIo,CgroupFreezer } fails { ControlError } {
     for (world,freeze) in move std.mem.take(mut r.freeze_jobs) { let _ = change_freeze(mut r,world,freeze)? }
 }

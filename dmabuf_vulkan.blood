@@ -1,6 +1,6 @@
 /// Wayland imports share the renderer cache. Output 1 is the human desktop;
 /// scratch targets are reused across captures, never allocated per window.
-namespace bleed
+namespace pnyx
 
 priv const GPU_BASE: u64 = 0x4000_0000_0000_0000
 priv const READBACK_OUTPUT: u64 = 0x8000_0000_0000_0000
@@ -32,7 +32,7 @@ priv fn retire_texture(mut state: RendererState, id: u64) needs { Renderer } fai
 /// Queue the readback of a submitted frame. A reset discards the rendered
 /// target, so the frame is drawn again before the single retry.
 priv fn capture_frame(mut state: RendererState, draws: OutputDrawList) -> CaptureResult
-    needs { Renderer, BleedVk } fails { RendererError } {
+    needs { Renderer, PnyxVk } fails { RendererError } {
     let h = draws.header
     let .Some(crop) = gpu.DeviceBox.new(0, 0, h.width, h.height) else { fail .ReadbackFailed }
     let request = CaptureRequest { output: OutputId { raw: h.output_id }, crop }
@@ -40,7 +40,7 @@ priv fn capture_frame(mut state: RendererState, draws: OutputDrawList) -> Captur
         RendererError.DeviceLost => {
             Renderer.reset_device(mut state)?
             let sub = submit_frame(mut state, draws)?
-            BleedVk.close_fd(sub.sync_fd)
+            PnyxVk.close_fd(sub.sync_fd)
             Renderer.request_capture(mut state, request)?
         }
         e => fail e
@@ -48,37 +48,37 @@ priv fn capture_frame(mut state: RendererState, draws: OutputDrawList) -> Captur
 }
 
 priv fn read_frame(mut state: RendererState, draws: OutputDrawList) -> Vec<u8>
-    needs { Renderer, BleedVk } fails { RendererError } {
+    needs { Renderer, PnyxVk } fails { RendererError } {
     let cap = capture_frame(mut state, draws)?
     defer cap.close_fds()
-    if !BleedVk.poll(cap.fence_fd, 5000) { fail .ReadbackFailed }
+    if !PnyxVk.poll(cap.fence_fd, 5000) { fail .ReadbackFailed }
     cap.read_rgba8()?
 }
 
 priv fn gpu_readback(raw: u64, width: u32, height: u32) -> Vec<u8>
-    needs { Renderer, BleedVk } fails { RendererError } {
+    needs { Renderer, PnyxVk } fails { RendererError } {
     let state = RendererState.new([])?
     let draws = build_window_offscreen_scene(OutputId { raw: READBACK_OUTPUT }, WinId { raw }, width, height, raw, false) catch { _ => fail .ReadbackFailed }
     let submission = submit_frame(mut state, draws)?
-    BleedVk.close_fd(submission.sync_fd)
+    PnyxVk.close_fd(submission.sync_fd)
     read_frame(mut state, draws)?
 }
 
-pub layer DmabufBackend.Vulkan(handle: RendererHandle): bwl.DmabufBackend needs { BleedVk } {
+pub layer DmabufBackend.Vulkan(handle: RendererHandle): bwl.DmabufBackend needs { PnyxVk } {
     let next: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex(GPU_BASE)
 
     fn main_device() -> Option<u64> {
-        let dev = BleedVk.render_node_rdev(handle.raw())
+        let dev = PnyxVk.render_node_rdev(handle.raw())
         if dev == 0 { .None } else { .Some(dev) }
     }
     fn supported_formats() -> Vec<bwl.DmabufFormat> {
         let formats: Vec<bwl.DmabufFormat> = []
         for format in [bwl.DRM_FORMAT_ARGB8888, bwl.DRM_FORMAT_XRGB8888, bwl.DRM_FORMAT_ABGR8888, bwl.DRM_FORMAT_XBGR8888, AB30, XB30, AB4H, XB4H] {
             let empty: Vec<u64> = []
-            let capacity = BleedVk.supported_dmabuf_modifiers(handle.raw(), format, mut empty)
+            let capacity = PnyxVk.supported_dmabuf_modifiers(handle.raw(), format, mut empty)
             if capacity == 0 { continue }
             let mods = Vec.filled<u64>(capacity, 0)
-            let n = BleedVk.supported_dmabuf_modifiers(handle.raw(), format, mut mods)
+            let n = PnyxVk.supported_dmabuf_modifiers(handle.raw(), format, mut mods)
             for modifier in mods[0..n] { formats.push(bwl.DmabufFormat { format, modifier }) }
         }
         formats
@@ -93,10 +93,10 @@ pub layer DmabufBackend.Vulkan(handle: RendererHandle): bwl.DmabufBackend needs 
             id += 1
             current
         }
-        let rc = BleedVk.import_dmabuf(handle.raw(), raw, spec.width, spec.height, spec.format,
+        let rc = PnyxVk.import_dmabuf(handle.raw(), raw, spec.width, spec.height, spec.format,
             plane.modifier, 0, plane.fd, plane.stride, plane.offset, 0)
         if rc == VK_LOST && vk_reset(handle) == 0 {
-            rc = BleedVk.import_dmabuf(handle.raw(), raw, spec.width, spec.height, spec.format,
+            rc = PnyxVk.import_dmabuf(handle.raw(), raw, spec.width, spec.height, spec.format,
                 plane.modifier, 0, plane.fd, plane.stride, plane.offset, 0)
         }
         if rc != 0 { fail .ImportFailed { detail: "Vulkan import: $rc" } }
@@ -108,37 +108,37 @@ pub layer DmabufBackend.Vulkan(handle: RendererHandle): bwl.DmabufBackend needs 
         }
     }
     fn release_buffer(id: bwl.DmabufId) {
-        if BleedVk.release_client(handle.raw(), id.raw) == VK_LOST {
+        if PnyxVk.release_client(handle.raw(), id.raw) == VK_LOST {
             // Even a failed reset drops the dead device, so the retry can free the fd.
             let _ = vk_reset(handle)
-            let _ = BleedVk.release_client(handle.raw(), id.raw)
+            let _ = PnyxVk.release_client(handle.raw(), id.raw)
         }
     }
 }
 
-priv fn execute_gpu(raw: u64, graph: FrameGraph, draws: OutputDrawList) -> GraphResult needs { BleedVk } fails { RendererError } {
+priv fn execute_gpu(raw: u64, graph: FrameGraph, draws: OutputDrawList) -> GraphResult needs { PnyxVk } fails { RendererError } {
     let result = GraphResult {}
-    vk_status(BleedVk.execute(raw,graph,draws,mut result))?
+    vk_status(PnyxVk.execute(raw,graph,draws,mut result))?
     move result
 }
 
-priv fn shader_failed(mut r: BleedRuntime) needs { BleedVk } {
+priv fn shader_failed(mut r: PnyxRuntime) needs { PnyxVk } {
     if r.shader_gen.is_none() { return }
-    let _ = BleedVk.clear_user(r.gpu_raw)
+    let _ = PnyxVk.clear_user(r.gpu_raw)
     r.shader_gen = .None
     r.shader_error = .Some(config_banner("Shader disabled: GPU budget or device failure"))
     r.dirty = true
 }
 
-priv fn reset_graph(mut r: BleedRuntime) needs { Renderer,BleedVk } fails { RendererError } {
+priv fn reset_graph(mut r: PnyxRuntime) needs { Renderer,PnyxVk } fails { RendererError } {
     Renderer.reset_device(mut r.renderer)?
     shader_failed(mut r)
     for p in mut r.agents.portals { p.cached_id = .None }
     r.dirty = true
 }
 
-priv fn layer_source(mut r: BleedRuntime, w: LiveWindow, source: LayerTexSource, redaction: Option<BlockOut>, fps: u32, mip_levels: u32, views: [LayerView])
-    -> GraphResult needs { BleedVk } fails { RendererError } {
+priv fn layer_source(mut r: PnyxRuntime, w: LiveWindow, source: LayerTexSource, redaction: Option<BlockOut>, fps: u32, mip_levels: u32, views: [LayerView])
+    -> GraphResult needs { PnyxVk } fails { RendererError } {
     let draws = build_window_offscreen_scene(OutputId { raw: READBACK_OUTPUT },w.id,w.width,w.height,w.buffer,false, window_source(w)) ?? fail .InvalidDescriptor
     let key = LayerTexKey { source,width: w.width,height: w.height,max_fps: fps,redaction }
     let graph = plan_frame(FramePlanInput { layer: .Some(key),mip_levels })
@@ -146,19 +146,19 @@ priv fn layer_source(mut r: BleedRuntime, w: LiveWindow, source: LayerTexSource,
     execute_gpu(r.gpu_raw,graph,draws)?
 }
 
-priv fn layer_hidden(r: BleedRuntime, w: LiveWindow, redaction: Option<BlockOut>) -> bool {
+priv fn layer_hidden(r: PnyxRuntime, w: LiveWindow, redaction: Option<BlockOut>) -> bool {
     r.keys.locked || (redaction is .Some(kind) && ghost_policy(r,w).contains(kind))
 }
 
-priv fn live_views(mut r: BleedRuntime, scene: BuiltScene, redaction: Option<BlockOut>) -> Vec<LayerView>
-    needs { BleedVk } fails { RendererError } {
+priv fn live_views(mut r: PnyxRuntime, scene: BuiltScene, redaction: Option<BlockOut>) -> Vec<LayerView>
+    needs { PnyxVk } fails { RendererError } {
     let views: Vec<LayerView> = []
     for (world,rect,z) in scene.portals {
         let .Some(i) = r.agents.portals.find_index({ p => p.world_id == world }) else { continue }
         let p = r.agents.portals[i].clone()
         let .Some(w) = portal_window(r,p) else { continue }
         if layer_hidden(r,w,redaction) { continue }
-        let valid = p.cached_id is .Some(id) && BleedVk.has_layer(r.gpu_raw,id)
+        let valid = p.cached_id is .Some(id) && PnyxVk.has_layer(r.gpu_raw,id)
         let due = r.now.saturating_sub(p.last_update_ns) >= 1000000000/p.max_fps.to_u64()
         if !valid || p.cached_window != .Some(w.id) || p.cached_size != (w.width,w.height) || p.cached_redaction != redaction ||
             rect != p.rect || (p.cached_seq != w.damage_seq && due) {
@@ -196,8 +196,8 @@ priv fn live_views(mut r: BleedRuntime, scene: BuiltScene, redaction: Option<Blo
     views
 }
 
-priv fn desktop_graph(mut r: BleedRuntime, scene: BuiltScene, redaction: Option<BlockOut>) -> FrameGraph
-    needs { Renderer,BleedVk } fails { RendererError } {
+priv fn desktop_graph(mut r: PnyxRuntime, scene: BuiltScene, redaction: Option<BlockOut>) -> FrameGraph
+    needs { Renderer,PnyxVk } fails { RendererError } {
     if r.shader_gen is .Some(gen) && Renderer.counters(r.renderer).device_gen != gen { shader_failed(mut r) }
     let views = live_views(mut r,scene,redaction)?
     plan_frame(build_frame_plan(r,scene,.Presented,redaction,move views))
@@ -206,7 +206,7 @@ priv fn desktop_graph(mut r: BleedRuntime, scene: BuiltScene, redaction: Option<
 // Optional effects never spend the last frame. Preserve protected bands
 // even if no intermediate image fits (including during a screencast).
 priv fn submit_graph(mut state: RendererState, raw: u64, graph: FrameGraph, draws: OutputDrawList) -> GraphResult
-    needs { Renderer,BleedVk } fails { RendererError } {
+    needs { Renderer,PnyxVk } fails { RendererError } {
     execute_gpu(raw,graph,draws) catch {
         RendererError.OutOfMemory => {
             if graph.sink.transfer == .Pq { fail .OutOfMemory }
@@ -229,8 +229,8 @@ priv fn submit_graph(mut state: RendererState, raw: u64, graph: FrameGraph, draw
     }
 }
 
-priv fn present_scene(mut r: BleedRuntime, scene: BuiltScene, redaction: Option<BlockOut> = .None) -> GraphResult
-    needs { Renderer,BleedVk } fails { RendererError } {
+priv fn present_scene(mut r: PnyxRuntime, scene: BuiltScene, redaction: Option<BlockOut> = .None) -> GraphResult
+    needs { Renderer,PnyxVk } fails { RendererError } {
     let graph = desktop_graph(mut r,scene,redaction)?
     if graph.tier is .Tier0DirectScanout | .Tier1Flat && graph.redact.is_empty() {
         return GraphResult { sync_fd: Renderer.submit_output(mut r.renderer,scene.draws)?.sync_fd }
@@ -247,8 +247,8 @@ priv fn present_scene(mut r: BleedRuntime, scene: BuiltScene, redaction: Option<
 
 // A retry rebuilds the entire dependency chain, not just the sink: no old
 // generation layer handle or cached pipeline survives a device reset.
-priv fn execute_frame_graph(mut r: BleedRuntime, scene: BuiltScene, redaction: Option<BlockOut> = .None) -> GraphResult
-    needs { Renderer,BleedVk } fails { RendererError } {
+priv fn execute_frame_graph(mut r: PnyxRuntime, scene: BuiltScene, redaction: Option<BlockOut> = .None) -> GraphResult
+    needs { Renderer,PnyxVk } fails { RendererError } {
     present_scene(mut r,scene,redaction) catch {
         RendererError.DeviceLost => { reset_graph(mut r)?; present_scene(mut r,scene,redaction)? }
         e => fail e,
@@ -257,12 +257,12 @@ priv fn execute_frame_graph(mut r: BleedRuntime, scene: BuiltScene, redaction: O
 
 // A canonical graph is offscreen. On loss, rebuild the graph and its layer
 // together; a flat resubmission would silently reinterpret HDR as sRGB.
-priv fn color_shot(raw: u64, graph: FrameGraph, draws: OutputDrawList) -> CaptureResult needs { BleedVk } fails { RendererError } {
+priv fn color_shot(raw: u64, graph: FrameGraph, draws: OutputDrawList) -> CaptureResult needs { PnyxVk } fails { RendererError } {
     let result = execute_gpu(raw,graph,draws)?
     let h = draws.header
     capture_gpu_layer(raw,result.levels[0],h.width,h.height)?
 }
-priv fn canonical_capture(mut r: BleedRuntime, draws: OutputDrawList) -> CaptureResult needs { Renderer,BleedVk } fails { ControlError } {
+priv fn canonical_capture(mut r: PnyxRuntime, draws: OutputDrawList) -> CaptureResult needs { Renderer,PnyxVk } fails { ControlError } {
     let input = FramePlanInput { tap: .Canonical,block_out: [item.z for item in draws.rects if item.rgba8 == BLOCKED_RGBA] }
     for q in draws.quads {
         if input.block_out.contains(q.z) { fail .CaptureFailed { detail: "invalid canonical scene" } }
@@ -281,6 +281,6 @@ priv fn canonical_capture(mut r: BleedRuntime, draws: OutputDrawList) -> Capture
         }
     }
     let sub = submit_frame(mut r.renderer,draws) catch { e => fail .CaptureFailed { detail: "submit: $e" } }
-    BleedVk.close_fd(sub.sync_fd)
+    PnyxVk.close_fd(sub.sync_fd)
     capture_frame(mut r.renderer,draws) catch { e => fail .CaptureFailed { detail: "capture: $e" } }
 }

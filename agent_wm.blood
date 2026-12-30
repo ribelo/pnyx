@@ -1,6 +1,6 @@
 /// The compositor owns this state. No socket thread waits for a decision, and
 /// no input, clipboard or focus state is shared between synthetic seats.
-namespace bleed
+namespace pnyx
 
 priv const AGENT_WIDTH: u32 = 1280
 priv const AGENT_HEIGHT: u32 = 800
@@ -33,8 +33,8 @@ priv fn prepare_agent_spawn_argv(argv: Vec<str>, wayland: str, display: str, pro
     }
     for i in end..argv.len() { command.push(argv[i].clone()) }
     let env = desktop_env(wayland, display)
-    env.retain { v => !v.starts_with("BLEED_SOCKET=") }
-    env.push("BLEED_SOCKET=$wayland.ctl")
+    env.retain { v => !v.starts_with("PNYX_SOCKET=") }
+    env.push("PNYX_SOCKET=$wayland.ctl")
     (command, env)
 }
 
@@ -313,7 +313,7 @@ priv fn resolve_button(mut q: PermissionHudQueue, button: u64) -> Option<u64> {
 /// Resolve only on physical down. The engine owns the matching up even if the
 /// last request disappeared, the modifiers changed or a lock arrived meanwhile.
 priv fn resolve_input_precedence(locked: bool, has_pending_ask: bool, mut engine: KeyMachine,
-    config: BleedConfig, mods: ModMask, key: str, phase: KeyPhase) -> KeyMatchOutcome {
+    config: PnyxConfig, mods: ModMask, key: str, phase: KeyPhase) -> KeyMatchOutcome {
     engine.set_locked(locked)
     if !locked && has_pending_ask && phase == .Press && !is_emergency_escape(mods, key) {
         let logical = logical_mod(config, engine.nested)
@@ -332,7 +332,7 @@ priv fn resolve_input_precedence(locked: bool, has_pending_ask: bool, mut engine
     engine.on_key(config, mods, key, phase)
 }
 
-priv fn runtime_key(mut r: BleedRuntime, key: u32, phase: KeyPhase) -> KeyMatchOutcome {
+priv fn runtime_key(mut r: PnyxRuntime, key: u32, phase: KeyPhase) -> KeyMatchOutcome {
     let locked = r.keys.locked
     let pending = r.config.agents.enabled && !r.agents.queue.pending.is_empty()
     r.keys.now_ms = r.now / 1_000_000
@@ -380,42 +380,42 @@ priv fn finish_gate(mut q: PermissionHudQueue, ctx: AgentWorldCtx, operation: st
     q.once.retain { p => p.request.world_id != ctx.caller_world || p.operation != operation }
 }
 
-priv fn agent_hidden(r: BleedRuntime, w: LiveWindow) -> bool {
+priv fn agent_hidden(r: PnyxRuntime, w: LiveWindow) -> bool {
     hidden_for(r.layout,w.id,w.blocked,[.Agent])
 }
 
-priv fn agent_meta(r: BleedRuntime, w: LiveWindow) -> Option<AgentWindowMeta> {
+priv fn agent_meta(r: PnyxRuntime, w: LiveWindow) -> Option<AgentWindowMeta> {
     let .Some(s) = r.c.window_snapshot(surface_of(w.id)) else { return .None }
     .Some(AgentWindowMeta { win_id: w.id, world_id: WorldId { raw: w.world }, client_id: ClientId { raw: s.client_id.raw },
         app_id: s.app_id, title: s.title, blocked_from_agent: agent_hidden(r,w) })
 }
 
-priv fn agent_focus(r: BleedRuntime, world: u64) -> Option<WinId> {
+priv fn agent_focus(r: PnyxRuntime, world: u64) -> Option<WinId> {
     if world == 1 { return r.focus }
     for v in r.agents.visuals { if v.world == world { return v.focus } }
     .None
 }
 
-priv fn set_agent_focus(mut r: BleedRuntime, world: u64, id: Option<WinId>) {
+priv fn set_agent_focus(mut r: PnyxRuntime, world: u64, id: Option<WinId>) {
     for v in mut r.agents.visuals { if v.world == world { v.focus = id } }
     r.dirty = true
 }
 
-priv fn drop_agent_focus(mut r: BleedRuntime, world: u64, id: WinId) {
+priv fn drop_agent_focus(mut r: PnyxRuntime, world: u64, id: WinId) {
     if agent_focus(r, world) != .Some(id) { return }
     let next: Option<WinId> = .None
     for w in r.windows { if w.world == world { next = .Some(w.id) } }
     set_agent_focus(mut r, world, next)
 }
 
-priv fn agent_client(r: BleedRuntime, id: WinId) -> Option<ClientId> {
+priv fn agent_client(r: PnyxRuntime, id: WinId) -> Option<ClientId> {
     let .Some(s) = r.c.window_snapshot(surface_of(id)) else { return .None }
     .Some(ClientId { raw: s.client_id.raw })
 }
 
 /// Ends what a client owned that is gone or has no window left. Nothing remains to release its
 /// takeover on, and a pending wait_handoff would otherwise never wake.
-priv fn abandon_client(mut r: BleedRuntime, client: ClientId) {
+priv fn abandon_client(mut r: PnyxRuntime, client: ClientId) {
     r.synth_mods.retain { m => m.client != client }
     let locked = r.agents.controller.state.is_client_locked(client)
     let _ = end_takeover(mut r.agents.controller, client)
@@ -428,7 +428,7 @@ priv fn abandon_client(mut r: BleedRuntime, client: ClientId) {
 
 /// Follow a closed window: held input moves to another window of its client,
 /// where its release can still be delivered. The last window ends the takeover.
-priv fn agent_window_closed(mut r: BleedRuntime, client: ClientId, id: WinId) {
+priv fn agent_window_closed(mut r: PnyxRuntime, client: ClientId, id: WinId) {
     r.agents.portals.retain { p => p.win_id != .Some(id.raw) }
     if r.agents.portal_target == .Some(id) {
         // The surface is already gone, so rehome_transition cannot find
@@ -443,7 +443,7 @@ priv fn agent_window_closed(mut r: BleedRuntime, client: ClientId, id: WinId) {
     for held in mut r.agents.controller.held { if held.client == client && held.surface == id { held.surface = next } }
 }
 
-priv fn agent_slots(r: BleedRuntime, o: OutputState) -> Vec<(u64, PixelRect)> {
+priv fn agent_slots(r: PnyxRuntime, o: OutputState) -> Vec<(u64, PixelRect)> {
     let slots: Vec<(u64, PixelRect)> = []
     if !r.config.agents.enabled || r.keys.locked || o.width == 0 || o.height == 0 { return slots }
     if (r.agents.output ?? home_output(r.layout)) != o.id { return slots }
@@ -467,7 +467,7 @@ priv fn agent_slots(r: BleedRuntime, o: OutputState) -> Vec<(u64, PixelRect)> {
     slots
 }
 
-priv fn agent_scene(r: BleedRuntime, move input: SceneBuildInput) -> BuiltScene fails { LayoutError } {
+priv fn agent_scene(r: PnyxRuntime, move input: SceneBuildInput) -> BuiltScene fails { LayoutError } {
     input.card_active_color = r.config.overview.active_border_color
     if !r.config.agents.enabled || r.keys.locked { return desktop_scene(r, move input)? }
     let o: view OutputState = r.layout.outputs[holding_output(r.layout, input.output_id)?]
@@ -533,7 +533,7 @@ priv fn agent_scene(r: BleedRuntime, move input: SceneBuildInput) -> BuiltScene 
 priv fn agent_names(cfg: RuntimeConfig, agents: AgentsConfig) -> Vec<str> {
     if !agents.enabled { return [] }
     if cfg.agent_socket.is_none() && !agents.sockets.is_empty() { return agents.sockets.clone() }
-    let names: Vec<str> = [cfg.agent_socket.clone() ?? "bleed-agent-1"]
+    let names: Vec<str> = [cfg.agent_socket.clone() ?? "pnyx-agent-1"]
     names.append_cloned(cfg.more_agent_sockets)
     names
 }
@@ -556,7 +556,7 @@ priv fn open_agent_worlds(cfg: RuntimeConfig, agents: AgentsConfig, dir: str, mu
     for i in 0..wm.names.len() { open_agent_world(socket_path(dir, wm.names[i]), i + 2, mut c, mut poller, mut worlds, mut wm)? }
 }
 
-priv fn animate_agents(r: BleedRuntime) -> bool {
+priv fn animate_agents(r: PnyxRuntime) -> bool {
     if !r.config.agents.enabled || r.keys.locked { return false }
     for v in r.agents.visuals {
         if r.overview || r.agents.peek == .Some(v.world) {
@@ -566,7 +566,7 @@ priv fn animate_agents(r: BleedRuntime) -> bool {
     false
 }
 
-priv fn agent_keyboard(r: BleedRuntime) -> Option<WinId> {
+priv fn agent_keyboard(r: PnyxRuntime) -> Option<WinId> {
     if !r.keys.locked && r.agents.portal_target is .Some(id) && agent_client(r,id) is .Some(client) && peek_pointer_allowed(r.agents.controller,client) { return .Some(id) }
     if r.config.agents.enabled && !r.keys.locked && !r.overview && r.agents.peek is .Some(world) {
         if agent_focus(r, world) is .Some(win) && agent_client(r, win) is .Some(client) && peek_pointer_allowed(r.agents.controller, client) {
@@ -576,7 +576,7 @@ priv fn agent_keyboard(r: BleedRuntime) -> Option<WinId> {
     desktop_keyboard(r)
 }
 
-priv fn agent_pointer(mut r: BleedRuntime, event: bwl.ClientEvent) -> bool needs { bwl.SocketIo, bwl.ScmSys } fails { bwl.CompositorError } {
+priv fn agent_pointer(mut r: PnyxRuntime, event: bwl.ClientEvent) -> bool needs { bwl.SocketIo, bwl.ScmSys } fails { bwl.CompositorError } {
     if r.keys.locked { return false }
     let pos = r.pointer
     if event is .PointerButton { button, pressed: false, .. } && r.agents.eaten.contains(button) {
@@ -632,8 +632,8 @@ priv fn guarded_input(mut ctx: AgentWorldCtx, id: WinId, payload: str) -> Option
     .None
 }
 
-priv fn agent_input(mut r: BleedRuntime, world: u64, target: Option<WinId>, req: ControlInputRequest, guard: Option<PixelRect> = .None, record: bool = false, batch: bool = false)
-    needs { BleedVk, bwl.SocketIo } fails { ControlError } {
+priv fn agent_input(mut r: PnyxRuntime, world: u64, target: Option<WinId>, req: ControlInputRequest, guard: Option<PixelRect> = .None, record: bool = false, batch: bool = false)
+    needs { PnyxVk, bwl.SocketIo } fails { ControlError } {
     require_awake(r,world)?
     if !r.config.agents.enabled || world == 1 { fail .UnknownWorld { world_id: world } }
     let .Some(i) = r.agents.visuals.find_index({ v => v.world == world }) else { fail .UnknownWorld { world_id: world } }
@@ -716,7 +716,7 @@ priv fn enter_human(mut layout: LayoutState, mut floats: FloatingLayerState, rul
 }
 
 /// Whether the Human sees this window on the workspace that has the focus.
-priv fn shown_to_human(r: BleedRuntime, id: WinId) -> bool {
+priv fn shown_to_human(r: PnyxRuntime, id: WinId) -> bool {
     let ws = active_ws(r.layout)
     if find_window(r.layout, id) is .Some(p) { return r.layout.outputs[p.output].workspaces[p.workspace].id == ws }
     r.floats.windows.any { f => f.win_id == id && shows_on(f, home_output(r.layout), ws) }
@@ -724,7 +724,7 @@ priv fn shown_to_human(r: BleedRuntime, id: WinId) -> bool {
 
 /// Shared seat transition. bwl moves the whole connection and announces the
 /// new output globals before withdrawing the old ones, never one surface alone.
-priv fn rehome_transition(mut r: BleedRuntime, id: WinId, to: Option<u64>, human: bool) -> u64
+priv fn rehome_transition(mut r: PnyxRuntime, id: WinId, to: Option<u64>, human: bool) -> u64
     needs { bwl.SocketIo, bwl.ScmSys } fails { ControlError } {
     let .Some(client) = agent_client(r, id) else { fail .UnknownWindow { win_id: id.raw } }
     let connection = bwl.ClientId { raw: client.raw }
@@ -849,7 +849,7 @@ priv fn world_text(c: bwl.Compositor, world: u64) -> str {
     ""
 }
 
-priv fn world_clipboard(mut r: BleedRuntime, caller: u64, human: bool, write: Option<str>) -> str needs { BleedVk, bwl.SocketIo } fails { ControlError } {
+priv fn world_clipboard(mut r: PnyxRuntime, caller: u64, human: bool, write: Option<str>) -> str needs { PnyxVk, bwl.SocketIo } fails { ControlError } {
     if !r.config.agents.enabled || !(r.agents.visuals.any { v => v.world == caller }) { fail .UnknownWorld { world_id: caller } }
     require_awake(r,caller)?
     let world = if human { 1u64 } else { caller }
@@ -873,7 +873,7 @@ priv fn world_clipboard(mut r: BleedRuntime, caller: u64, human: bool, write: Op
     world_text(r.c, world)
 }
 
-priv fn filter_agent_windows(mut r: BleedRuntime, mut windows: Vec<ControlWindowInfo>) fails { ControlError } {
+priv fn filter_agent_windows(mut r: PnyxRuntime, mut windows: Vec<ControlWindowInfo>) fails { ControlError } {
     let caller = r.agents.caller
     if caller == 1 { return }
     let ctx = agent_context(r.agents, r.config.agents, caller, "windows")
@@ -892,7 +892,7 @@ priv fn filter_agent_windows(mut r: BleedRuntime, mut windows: Vec<ControlWindow
 }
 
 /// Check the entire flattened request before any step can enqueue or consume a grant.
-priv fn check_action_principal(caller: u64, steps: [BleedAction]) fails { ControlError } {
+priv fn check_action_principal(caller: u64, steps: [PnyxAction]) fails { ControlError } {
     if caller == 1 { return }
     for step in steps {
         match step {
@@ -918,7 +918,7 @@ priv fn check_action_principal(caller: u64, steps: [BleedAction]) fails { Contro
     }
 }
 
-priv fn gate_target(r: BleedRuntime, ctx: AgentWorldCtx, action: AgentActionKind, id: Option<WinId>) -> (PolicyTarget, PermissionLevel) fails { ControlError } {
+priv fn gate_target(r: PnyxRuntime, ctx: AgentWorldCtx, action: AgentActionKind, id: Option<WinId>) -> (PolicyTarget, PermissionLevel) fails { ControlError } {
     let caller = ctx.caller_world.raw
     let target = PolicyTarget { in_own_world: action == .Spawn }
     if id is .Some(win) {
@@ -932,7 +932,7 @@ priv fn gate_target(r: BleedRuntime, ctx: AgentWorldCtx, action: AgentActionKind
     (target, level)
 }
 
-priv fn gate_action(mut r: BleedRuntime, action: AgentActionKind, id: Option<WinId>, operation: str, dry_run: bool = false, crop: Option<PixelRect> = .None) fails { ControlError } {
+priv fn gate_action(mut r: PnyxRuntime, action: AgentActionKind, id: Option<WinId>, operation: str, dry_run: bool = false, crop: Option<PixelRect> = .None) fails { ControlError } {
     let caller = r.agents.caller
     if caller == 1 { return }
     let ctx = agent_context(r.agents, r.config.agents, caller, operation)
@@ -954,7 +954,7 @@ priv fn gate_action(mut r: BleedRuntime, action: AgentActionKind, id: Option<Win
     finish_gate(mut r.agents.queue, ctx, operation, error)?
 }
 
-priv fn agent_capture(mut r: BleedRuntime, target: ControlShotTarget) -> ControlShotTarget fails { ControlError } {
+priv fn agent_capture(mut r: PnyxRuntime, target: ControlShotTarget) -> ControlShotTarget fails { ControlError } {
     let caller = r.agents.caller
     if caller == 1 { return target }
     if target is .Window { win_id, .. } {
@@ -986,8 +986,8 @@ priv struct AgentBatchParams { priv win_id: u64, priv ops: Vec<ControlInputReque
 @std.Json(deny_unknown_fields)
 priv struct AgentResolveParams { priv req_id: u64, priv decision: str }
 
-priv fn agent_call(mut r: BleedRuntime, req: jsonrpc.Request, mut out: std.bytes.Bytes) -> bool
-    needs { BleedVk, bwl.SocketIo, bwl.ScmSys } fails { ControlError } {
+priv fn agent_call(mut r: PnyxRuntime, req: jsonrpc.Request, mut out: std.bytes.Bytes) -> bool
+    needs { PnyxVk, bwl.SocketIo, bwl.ScmSys } fails { ControlError } {
     let caller = r.agents.caller
     if caller != 1 && (!r.config.agents.enabled || !(r.agents.visuals.any { v => v.world == caller })) { fail .UnknownWorld { world_id: caller } }
     if !r.config.agents.enabled { return false }
@@ -1017,7 +1017,7 @@ priv fn agent_call(mut r: BleedRuntime, req: jsonrpc.Request, mut out: std.bytes
             }
             "action" => {
                 let p: ControlActionParams = control_params(req)?
-                let steps: Vec<BleedAction> = []
+                let steps: Vec<PnyxAction> = []
                 flatten_bind(p.action, mut steps)
                 check_action_principal(caller, steps)?
                 // Before the first gate: no step may ask for or use up a grant in a chain that cannot run.
@@ -1035,7 +1035,7 @@ priv fn agent_call(mut r: BleedRuntime, req: jsonrpc.Request, mut out: std.bytes
                     } else if step is .KillUnresponsive { win_id } {
                         // The consent is for the window that dies, and a later request of the same words may mean another.
                         let id = hung_window(r,win_id)?
-                        gate_action(mut r, .ManageHumanWindow, .Some(id), std.json.encode(BleedAction.KillUnresponsive { win_id: .Some(id.raw) }), p.dry_run)?
+                        gate_action(mut r, .ManageHumanWindow, .Some(id), std.json.encode(PnyxAction.KillUnresponsive { win_id: .Some(id.raw) }), p.dry_run)?
                     } else {
                         gate_action(mut r, .ManageHumanWindow, r.focus, std.json.encode(step), p.dry_run)?
                     }
@@ -1102,7 +1102,7 @@ priv fn agent_call(mut r: BleedRuntime, req: jsonrpc.Request, mut out: std.bytes
 
 /// Yield between operations. The next poll can interrupt a drag without losing
 /// the exact number of already-delivered operations.
-priv fn agent_batches(mut r: BleedRuntime) needs { bwl.SocketIo, BleedVk } {
+priv fn agent_batches(mut r: PnyxRuntime) needs { bwl.SocketIo, PnyxVk } {
     for mark in move std.mem.take(mut r.agents.controller.aborted) { post_action(mut r,mark) }
     let running = std.mem.take(mut r.agents.controller.batches)
     for batch in move running {
@@ -1135,7 +1135,7 @@ priv fn agent_listener(w: ControlWorldInfo) -> AgentListener
     AgentListener { world: w.world_id, path, fd }
 }
 
-priv fn agent_listeners(r: BleedRuntime, mut listeners: Vec<AgentListener>)
+priv fn agent_listeners(r: PnyxRuntime, mut listeners: Vec<AgentListener>)
     needs { std.sys.Net, std.sys.Fs, std.sys.Unix } fails { std.sys.IoError } {
     for w in r.worlds { if w.world_id != 1 { listeners.push_linear(agent_listener(w)?) } }
 }
@@ -1150,7 +1150,7 @@ priv fn accept_agents(listeners: Vec<AgentListener>, mut peers: Vec<ControlPeer>
 }
 
 /// Open one World while running. On failure close_agent_world undoes the part that succeeded.
-priv fn attach_agent_world(mut r: BleedRuntime, path: str, world: u64, mut poller: std.sys.Poller, mut listeners: Vec<AgentListener>)
+priv fn attach_agent_world(mut r: PnyxRuntime, path: str, world: u64, mut poller: std.sys.Poller, mut listeners: Vec<AgentListener>)
     needs { DesktopServices, std.sys.Poll, std.sys.Fs, std.sys.Net, std.sys.Unix, bwl.SocketIo } fails { std.sys.IoError, bwl.CompositorError } {
     open_agent_world(path, world, mut r.c, mut poller, mut r.worlds, mut r.agents)?
     let added: Vec<ControlWorldInfo> = [ControlWorldInfo { world_id: world, kind: "Agent", socket_path: path.clone(), window_count: 0 }]
@@ -1160,8 +1160,8 @@ priv fn attach_agent_world(mut r: BleedRuntime, path: str, world: u64, mut polle
 
 /// Drop accepted peers as well as listeners, and whatever was asked for or
 /// granted: none of it may survive the World ID being reused.
-priv fn close_agent_world(mut r: BleedRuntime, world: u64, mut poller: std.sys.Poller, mut listeners: Vec<AgentListener>, mut peers: Vec<ControlPeer>)
-    needs { bwl.ScmSys, CgroupFreezer, BleedVk, std.sys.Poll, std.sys.Fs, std.sys.Net, std.sys.Process, bwl.SocketIo, bwl.DmabufBackend } {
+priv fn close_agent_world(mut r: PnyxRuntime, world: u64, mut poller: std.sys.Poller, mut listeners: Vec<AgentListener>, mut peers: Vec<ControlPeer>)
+    needs { bwl.ScmSys, CgroupFreezer, PnyxVk, std.sys.Poll, std.sys.Fs, std.sys.Net, std.sys.Process, bwl.SocketIo, bwl.DmabufBackend } {
     if r.stage is .World { world_id } && world_id == world { set_stage(mut r,.Empty) }
     for w in r.windows.filter({ w => w.world == world }) { forget_stage_window(mut r,w.id) }
     if r.c.world_suspended(bwl.WorldId { raw: world }) {
@@ -1211,9 +1211,9 @@ priv fn close_agent_world(mut r: BleedRuntime, world: u64, mut poller: std.sys.P
 /// Follow the configured Agent Worlds on hot reload. A World whose socket stays
 /// configured keeps its ID, its clients and its peers. A new one takes the
 /// lowest free ID. One that cannot open raises a banner, never ends the session.
-priv fn sync_agent_worlds(mut r: BleedRuntime, cfg: RuntimeConfig, dir: str, mut poller: std.sys.Poller,
+priv fn sync_agent_worlds(mut r: PnyxRuntime, cfg: RuntimeConfig, dir: str, mut poller: std.sys.Poller,
     mut listeners: Vec<AgentListener>, mut peers: Vec<ControlPeer>)
-    needs { bwl.ScmSys, CgroupFreezer, BleedVk, std.sys.Env, DesktopServices, std.sys.Poll, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process, bwl.SocketIo, bwl.DmabufBackend } {
+    needs { bwl.ScmSys, CgroupFreezer, PnyxVk, std.sys.Env, DesktopServices, std.sys.Poll, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process, bwl.SocketIo, bwl.DmabufBackend } {
     if r.agents.queue.changed {
         save_agent_grants(mut r.agents.queue, r.worlds) catch {
             std.sys.IoError { .. } => {
@@ -1250,7 +1250,7 @@ priv fn sync_agent_worlds(mut r: BleedRuntime, cfg: RuntimeConfig, dir: str, mut
 
 /// Agent slots follow the last desktop workspace on the selected monitor.
 /// Keep desktop focus intact while peeking, including while typing.
-priv fn agent_workspace(mut r: BleedRuntime, action: BleedAction, dry_run: bool) -> Option<bool> {
+priv fn agent_workspace(mut r: PnyxRuntime, action: PnyxAction, dry_run: bool) -> Option<bool> {
     if !r.config.agents.enabled || r.keys.locked || r.agents.visuals.is_empty() { return .None }
     if !(action is .WorkspacePrev || action is .WorkspaceNext) { return .None }
     let output = home_output(r.layout)
@@ -1275,7 +1275,7 @@ priv fn agent_workspace(mut r: BleedRuntime, action: BleedAction, dry_run: bool)
     .Some(changed)
 }
 
-priv fn track_keyboard(mut r: BleedRuntime, id: WinId, key: u32, pressed: bool) {
+priv fn track_keyboard(mut r: PnyxRuntime, id: WinId, key: u32, pressed: bool) {
     if !r.config.agents.enabled || r.keys.locked { return }
     let .Some(client) = agent_client(r, id) else { return }
     record_held(mut r.agents.controller, client, id, .Key { world_id: 1, keycode: key, pressed })
@@ -1322,7 +1322,7 @@ priv fn window_evidence(w: LiveWindow, crop: Option<PixelRect>) -> Option<Eviden
     .Some(EvidenceRect { win_id: w.id.raw, rect: crop ?? vk_full(w.width,w.height) })
 }
 
-priv fn portal_window(r: BleedRuntime, p: PinnedPortal) -> Option<LiveWindow> {
+priv fn portal_window(r: PnyxRuntime, p: PinnedPortal) -> Option<LiveWindow> {
     let target: Option<WinId> = if p.win_id is .Some(id) { .Some(WinId { raw: id }) } else if r.agents.portal_takeover == .Some(p.world_id) {
         r.agents.portal_target
     } else { agent_focus(r,p.world_id) }
@@ -1335,20 +1335,20 @@ priv fn portal_rect(o: OutputState, index: u64, count: u64) -> PixelRect {
     PixelRect { x: layout_px(o.width.to_i64()-w.to_i64()-12), y: layout_px(o.height.to_i64()-12-h.to_i64()-index.to_i64()*(h.to_i64()+32)), w,h }
 }
 
-priv fn clear_portal(mut r: BleedRuntime) {
+priv fn clear_portal(mut r: PnyxRuntime) {
     r.agents.portal_takeover = .None
     r.agents.portal_target = .None
     r.dirty = true
 }
 
-priv fn release_portal(mut r: BleedRuntime) needs { bwl.SocketIo, bwl.ScmSys } {
+priv fn release_portal(mut r: PnyxRuntime) needs { bwl.SocketIo, bwl.ScmSys } {
     let .Some(id) = r.agents.portal_target else { return }
     let _ = rehome_transition(mut r,id,.None,false) ?? 0
     clear_portal(mut r)
     focus_keyboard(mut r)
 }
 
-priv fn portal_pointer(mut r: BleedRuntime, event: bwl.ClientEvent) -> bool needs { bwl.SocketIo,bwl.ScmSys } fails { bwl.CompositorError } {
+priv fn portal_pointer(mut r: PnyxRuntime, event: bwl.ClientEvent) -> bool needs { bwl.SocketIo,bwl.ScmSys } fails { bwl.CompositorError } {
     if r.agents.portals.is_empty() || r.overview || r.agents.peek.is_some() { return false }
     let output = home_output(r.layout)
     let .Some(o) = r.layout.outputs.find({ item => item.id == output }) else { return false }
@@ -1388,7 +1388,7 @@ priv fn portal_pointer(mut r: BleedRuntime, event: bwl.ClientEvent) -> bool need
     false
 }
 
-priv fn portal_visible(r: BleedRuntime, w: LiveWindow) -> bool {
+priv fn portal_visible(r: PnyxRuntime, w: LiveWindow) -> bool {
     for p in r.agents.portals {
         if p.world_id == w.world && portal_window(r,p) is .Some(target) && target.id == w.id { return true }
     }
@@ -1397,7 +1397,7 @@ priv fn portal_visible(r: BleedRuntime, w: LiveWindow) -> bool {
 
 /// Portal textures are composited by the render graph, not client quads.
 /// Control reports the presentation slot, keeping the logical Agent output.
-priv fn agent_projection(r: BleedRuntime, w: LiveWindow) -> Option<PixelRect> {
+priv fn agent_projection(r: PnyxRuntime, w: LiveWindow) -> Option<PixelRect> {
     if !r.config.agents.enabled || r.keys.locked { return .None }
     for o in r.layout.outputs {
         if !o.connected { continue }
@@ -1416,7 +1416,7 @@ priv fn agent_projection(r: BleedRuntime, w: LiveWindow) -> Option<PixelRect> {
 }
 
 
-priv fn recorder_index(mut r: BleedRuntime, world: u64) -> u64 needs { BleedVk } fails { ControlError } {
+priv fn recorder_index(mut r: PnyxRuntime, world: u64) -> u64 needs { PnyxVk } fails { ControlError } {
     let caller = r.agents.caller
     if r.keys.locked { fail .BackendFailed { detail: "session locked" } }
     if world < 2 || (caller != 1 && caller != world) { fail .UnknownWorld { world_id: world } }
@@ -1430,7 +1430,7 @@ priv fn recorder_index(mut r: BleedRuntime, world: u64) -> u64 needs { BleedVk }
     i
 }
 
-priv fn dvr_rpc(mut r: BleedRuntime,req: jsonrpc.Request,mut out: std.bytes.Bytes) -> bool needs { BleedVk } fails { ControlError } {
+priv fn dvr_rpc(mut r: PnyxRuntime,req: jsonrpc.Request,mut out: std.bytes.Bytes) -> bool needs { PnyxVk } fails { ControlError } {
     match req.method {
         "dvr_list" => {
             let p: DvrListQuery = control_params(req)?
@@ -1468,8 +1468,8 @@ priv fn dvr_rpc(mut r: BleedRuntime,req: jsonrpc.Request,mut out: std.bytes.Byte
     true
 }
 
-priv fn export_dvr(mut r: BleedRuntime,req: jsonrpc.Request,mut out: std.bytes.Bytes) -> i32
-    needs { BleedVk,bwl.ScmSys } fails { ControlError } {
+priv fn export_dvr(mut r: PnyxRuntime,req: jsonrpc.Request,mut out: std.bytes.Bytes) -> i32
+    needs { PnyxVk,bwl.ScmSys } fails { ControlError } {
     let p: DvrFrameQuery = control_params(req)?
     let i = recorder_index(mut r,p.world_id)?
     if p.format != "png" && p.format != "rgba8" { fail .InvalidParams { detail: "expected png or rgba8" } }
@@ -1478,7 +1478,7 @@ priv fn export_dvr(mut r: BleedRuntime,req: jsonrpc.Request,mut out: std.bytes.B
     let bytes = if p.format == "png" {
         image.png_encode(image.Image { w: spec.width,h: spec.height,pixels }) catch { _ => fail .CaptureFailed { detail: "PNG encoding failed" } }
     } else { move pixels }
-    let fd = bwl.memfd_from_bytes(c"bleed-dvr",bytes,true) catch { _ => fail .CaptureFailed { detail: "DVR memfd" } }
+    let fd = bwl.memfd_from_bytes(c"pnyx-dvr",bytes,true) catch { _ => fail .CaptureFailed { detail: "DVR memfd" } }
     jsonrpc.encode_result_into(req.id,DvrFrameInfo { world_id: p.world_id,seq: p.seq,width: spec.width,height: spec.height,
         format: p.format,bytes: bytes.len(),blake3: std.enc.hex_str(std.hash.blake3(bytes)),memfd_attached: true },mut out)
     std.os.into_raw(move fd)

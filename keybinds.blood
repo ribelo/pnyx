@@ -1,6 +1,6 @@
 /// One engine per seat. Keep it across config swaps: outstanding key releases
 /// belong to whoever handled the press, not the current mode, modifiers or focus.
-namespace bleed
+namespace pnyx
 
 /// Auto-repeat is a press phase, never a property of a release.
 @derive(Copy, std.Eq, std.Show)
@@ -39,7 +39,7 @@ priv fn drop_held(mut list: Vec<HeldTrigger>, trigger: BindTrigger, key: str) {
 /// An on_release bind between its press and its release.
 priv struct DeferredBind {
     priv input: HeldTrigger
-    priv action: BleedAction
+    priv action: PnyxAction
     priv non_consuming: bool
     priv allow_inhibiting: bool
     priv cooldown_ms: u32
@@ -56,7 +56,7 @@ pub struct KeyMachine {
     priv deferred: Vec<DeferredBind> = []
     // Keyed by bind_id: a cooldown belongs to the bind, not to the key.
     priv last_fire: Map<str, u64> = Map.new()
-    priv passthrough: Vec<BleedAction> = []
+    priv passthrough: Vec<PnyxAction> = []
     pub active_submap: Option<str> = .None
     pub locked: bool = false
     priv forwarded_to: Option<WinId> = .None
@@ -76,7 +76,7 @@ pub struct KeyMachine {
 }
 
 /// The modifier that [input] makes of Mod.
-priv fn logical_mod(config: BleedConfig, nested: bool) -> u8 {
+priv fn logical_mod(config: PnyxConfig, nested: bool) -> u8 {
     mod_bit(if nested { config.input.mod_key_nested } else { config.input.mod_key }) ?? MOD_SUPER
 }
 
@@ -136,7 +136,7 @@ pub fn emergency_fallback_binds() -> Vec<KeybindEntry> {
 /// Those transitions have already been applied when on_key returns.
 pub enum KeyMatchOutcome {
     PassToClient
-    Consumed { actions: Vec<BleedAction>, entered_submap: Option<str>, exited_submap: bool }
+    Consumed { actions: Vec<PnyxAction>, entered_submap: Option<str>, exited_submap: bool }
     SwallowedRelease
 }
 
@@ -187,7 +187,7 @@ pub fn KeyMachine.clear_transient(mut engine: KeyMachine) {
     engine.repeating = .None
 }
 
-priv fn flatten_bind(action: BleedAction, mut actions: Vec<BleedAction>) {
+priv fn flatten_bind(action: PnyxAction, mut actions: Vec<PnyxAction>) {
     if action is .Chain { actions: items } {
         for item in items { flatten_bind(item, mut actions) }
     } else {
@@ -201,9 +201,9 @@ priv fn claim_input(mut engine: KeyMachine, key: str) {
     }
 }
 
-priv fn consume_bind(mut engine: KeyMachine, config: BleedConfig, key: str, action: BleedAction) -> KeyMatchOutcome {
+priv fn consume_bind(mut engine: KeyMachine, config: PnyxConfig, key: str, action: PnyxAction) -> KeyMatchOutcome {
     claim_input(mut engine, key)
-    let actions: Vec<BleedAction> = []
+    let actions: Vec<PnyxAction> = []
     flatten_bind(action, mut actions)
     let entered_submap: Option<str> = .None
     let exited_submap = false
@@ -251,7 +251,7 @@ priv fn names_chord(binds: Vec<KeybindEntry>, mods: ModMask, key: str, logical: 
 }
 
 /// The bind that a key means: one of the submap or a submap_universal one of [binds], and without a submap any of [binds].
-priv fn bind_in_force(config: BleedConfig, submap: Option<str>, mods: ModMask, key: str, nested: bool) -> Option<KeybindEntry> {
+priv fn bind_in_force(config: PnyxConfig, submap: Option<str>, mods: ModMask, key: str, nested: bool) -> Option<KeybindEntry> {
     let logical = logical_mod(config, nested)
     let map: Option<u64> = if submap is .Some(name) { config.submaps.find_index { m => m.name == name } } else { .None }
     if map is .Some(i) && find_bind(config.submaps[i].binds, .Key, mods, key, false, logical) is .Some(k) { return .Some(config.submaps[i].binds[k].clone()) }
@@ -265,7 +265,7 @@ priv fn is_barred(engine: KeyMachine, flags: BindFlags) -> bool {
 }
 
 /// Whether a bind that names the chord itself would run now. One that only cools down still owns its chord.
-priv fn chord_taken(engine: KeyMachine, config: BleedConfig, mods: ModMask, key: str) -> bool {
+priv fn chord_taken(engine: KeyMachine, config: PnyxConfig, mods: ModMask, key: str) -> bool {
     let submap: Option<str> = if engine.locked { .None } else { engine.active_submap }
     bind_in_force(config, submap, mods, key, engine.nested) is .Some(b) && !b.flags.catchall && !is_barred(engine, b.flags)
 }
@@ -279,7 +279,7 @@ priv fn cooling(engine: KeyMachine, id: str, cooldown_ms: u32) -> bool {
 }
 
 /// A press or repeat of a chord that `entry` is bound to. An empty submap is [binds].
-priv fn press_bind(mut engine: KeyMachine, config: BleedConfig, entry: KeybindEntry, submap: str,
+priv fn press_bind(mut engine: KeyMachine, config: PnyxConfig, entry: KeybindEntry, submap: str,
                    key: str, phase: KeyPhase) -> KeyMatchOutcome {
     let flags = entry.flags
     if is_barred(engine, flags) {
@@ -318,7 +318,7 @@ priv fn press_bind(mut engine: KeyMachine, config: BleedConfig, entry: KeybindEn
 
 /// The release of an on_release bind. It fires unless a surface began to inhibit
 /// shortcuts, or a twin of the bind fired, while the key was down.
-priv fn release_deferred(mut engine: KeyMachine, config: BleedConfig, bind: DeferredBind, key: str) -> KeyMatchOutcome {
+priv fn release_deferred(mut engine: KeyMachine, config: PnyxConfig, bind: DeferredBind, key: str) -> KeyMatchOutcome {
     let result = KeyMatchOutcome.SwallowedRelease
     if !(engine.inhibits() && bind.allow_inhibiting) && !cooling(engine, bind.id, bind.cooldown_ms) {
         if bind.cooldown_ms != 0 { engine.last_fire.insert(bind.id.clone(), engine.now_ms) }
@@ -336,20 +336,20 @@ priv fn release_deferred(mut engine: KeyMachine, config: BleedConfig, bind: Defe
 /// the VT switches, unless a bind that can run now names their chord. The seat supplies the same base keysym on
 /// down and up, even if a modifier changed. Unclaimed input goes to the seat's
 /// current client (the lock surface while locked).
-pub fn KeyMachine.on_key(mut engine: KeyMachine, config: BleedConfig, mods: ModMask, key: str,
+pub fn KeyMachine.on_key(mut engine: KeyMachine, config: PnyxConfig, mods: ModMask, key: str,
                             phase: KeyPhase) -> KeyMatchOutcome {
     engine.on_trigger(config, .Key, mods, key, phase)
 }
 
 /// A pointer button by its evdev code, never with a Repeat.
-priv fn press_button(mut engine: KeyMachine, config: BleedConfig, mods: ModMask, code: u32, pressed: bool) -> KeyMatchOutcome {
+priv fn press_button(mut engine: KeyMachine, config: PnyxConfig, mods: ModMask, code: u32, pressed: bool) -> KeyMatchOutcome {
     let key = match code { 272 => "MouseLeft", 273 => "MouseRight", 274 => "MouseMiddle", _ => "Mouse$code" }
     engine.on_trigger(config, .Button, mods, key, if pressed { .Press } else { .Release })
 }
 
 /// One notch of a wheel, down and up at once. The larger axis names it; positive
 /// is down and right. PassToClient hands the scroll to the client.
-priv fn turn_wheel(mut engine: KeyMachine, config: BleedConfig, mods: ModMask, dx: f64, dy: f64) -> KeyMatchOutcome {
+priv fn turn_wheel(mut engine: KeyMachine, config: PnyxConfig, mods: ModMask, dx: f64, dy: f64) -> KeyMatchOutcome {
     let key = if dy < 0.0 && -dy >= dx.abs() { WHEEL_KEYS[0] } else if dy > 0.0 && dy >= dx.abs() { WHEEL_KEYS[1] }
         else if dx < 0.0 { WHEEL_KEYS[2] } else if dx > 0.0 { WHEEL_KEYS[3] } else { return .PassToClient }
     let down = engine.on_trigger(config, .Wheel, mods, key, .Press)
@@ -358,7 +358,7 @@ priv fn turn_wheel(mut engine: KeyMachine, config: BleedConfig, mods: ModMask, d
     if up is .Consumed { .. } { up } else { down }
 }
 
-pub fn KeyMachine.on_trigger(mut engine: KeyMachine, config: BleedConfig, trigger: BindTrigger, mods: ModMask,
+pub fn KeyMachine.on_trigger(mut engine: KeyMachine, config: PnyxConfig, trigger: BindTrigger, mods: ModMask,
                              key: str, phase: KeyPhase) -> KeyMatchOutcome {
     engine.trigger = trigger
     let outcome = match_trigger(mut engine, config, mods, key, phase)
@@ -376,7 +376,7 @@ pub fn KeyMachine.on_trigger(mut engine: KeyMachine, config: BleedConfig, trigge
     outcome
 }
 
-priv fn match_trigger(mut engine: KeyMachine, config: BleedConfig, mods: ModMask, key: str, phase: KeyPhase) -> KeyMatchOutcome {
+priv fn match_trigger(mut engine: KeyMachine, config: PnyxConfig, mods: ModMask, key: str, phase: KeyPhase) -> KeyMatchOutcome {
     let trigger = engine.trigger
     let logical = logical_mod(config, engine.nested)
     let held = is_held(engine.swallowed_keys, trigger, key)
@@ -435,8 +435,8 @@ priv fn match_trigger(mut engine: KeyMachine, config: BleedConfig, mods: ModMask
 
 /// Exact directions take precedence over a kind-wide binding. This is a pure
 /// lookup; the caller dispatches the returned flat sequence on gesture end.
-pub fn KeyMachine.on_gesture(engine: KeyMachine, config: BleedConfig, kind: GestureKind, direction: str) -> Vec<BleedAction> {
-    let actions: Vec<BleedAction> = []
+pub fn KeyMachine.on_gesture(engine: KeyMachine, config: PnyxConfig, kind: GestureKind, direction: str) -> Vec<PnyxAction> {
+    let actions: Vec<PnyxAction> = []
     if engine.locked { return actions }
     let fallback: Option<u64> = .None
     for i in 0..config.gestures.len() {
