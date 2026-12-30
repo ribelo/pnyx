@@ -5704,6 +5704,7 @@ test "Human wallpaper, cursor trail and click ring reach Presented, shot and opt
             defer { std.sys.Fs.remove_tree(dir) ?? () }
             let rig = open_rig(handle,dir,"[spectacle]\npreset='off'\n",false)?
             defer close_rig(move rig)
+            check_cursor_deadlines(mut rig)?
             // Real MCP and PsychoScript calls share the Human control socket.
             let baseline = rig.present_at(rig.r.now)?
             let dry: BleedAction = .SetWallpaper { mode: .Some(.Shader) }
@@ -5851,4 +5852,31 @@ test "Human wallpaper, cursor trail and click ring reach Presented, shot and opt
             assert rgb_at(rig.present_at(rig.r.now+WALL_FADE_NS)?,1200,400) == background
         }
     } }
+}
+
+priv fn check_cursor_deadlines(mut rig: LoopRig)
+    needs { Renderer, BleedVk, bwl.SocketIo, std.sys.Poll, std.sys.Fs, std.sys.Env, bwl.ScmSys, bwl.DmabufBackend }
+    fails { RendererError, LayoutError } {
+    let saved = rig.r.config.cursor.clone()
+    rig.r.config.cursor.xcursor_theme = .Some("sample")
+    rig.r.config.cursor.xcursor_size = 48
+    rig.r.config.cursor.hide_after_inactive_ms = 0
+    let cursor = LoadedCursor { frames: parse_xcursor(example_xcursor(), 48) ?? [], theme: "sample", name: "default", nominal_size: 48 }
+    rig.r.cursor_cache.entries.insert("48:6:sample:7:default:8:left_ptr:5:arrow", move cursor)
+    let start = rig.r.now
+    let cases: Vec<(u64, u64, i32)> = [(0, 30_000_000, 1), (57_123_456, 100_000_000, 0),
+        (205_000_001, 230_000_000, 1), (230_000_000, 300_000_000, 0)]
+    for (elapsed, due, hx) in cases {
+        rig.r.now = start + elapsed
+        sync_cursors(mut rig.r)?
+        assert cursor_deadline(rig.r) == start + due
+        assert rig.r.cursors[0].hx == hx && rig.r.cursors[0].hy == 0
+        let pixels = rig.present_at(rig.r.now)?
+        let expected: (u8,u8,u8) = if hx == 1 { (1,35,69) } else { (255,255,255) }
+        assert rgb_at(pixels,rig.r.pointer.x.to_i32(),rig.r.pointer.y.to_i32()) == expected
+    }
+    rig.r.config.cursor = move saved
+    rig.r.cursor_cache.clear()
+    for t in mut rig.r.cursors { t.version = 0 }
+    sync_cursors(mut rig.r)?
 }

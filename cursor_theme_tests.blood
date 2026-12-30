@@ -22,9 +22,9 @@ test "Xcursor selects the nearest size and decodes each animation frame to strai
         assert frames[0].hotspot_x == 1 && frames[0].hotspot_y == 0 && frames[1].hotspot_x == 0
         assert frames[0].rgba == [128, 64, 32, 128, 1, 35, 69, 255]
         let cursor = LoadedCursor { frames: move frames, theme: "sample", name: "wait", nominal_size: 48 }
-        assert cursor.next_frame_delay_ms() == .Some(30)
-        assert cursor.frame_at(29).delay_ms == 30 && cursor.frame_at(30).delay_ms == 70
-        assert cursor.frame_at(99).delay_ms == 70 && cursor.frame_at(100).delay_ms == 30
+        assert cursor.frame_and_remaining_ns(0).1 == .Some(30_000_000)
+        assert cursor.frame_and_remaining_ns(29_000_000).0.delay_ms == 30 && cursor.frame_and_remaining_ns(30_000_000).0.delay_ms == 70
+        assert cursor.frame_and_remaining_ns(99_000_000).0.delay_ms == 70 && cursor.frame_and_remaining_ns(100_000_000).0.delay_ms == 30
     }
 }
 
@@ -53,7 +53,7 @@ test "Xcursor resolves legacy aliases through cyclic and multiple inherited them
         let dirs = [root.clone()]
         let .Some(cursor) = find_cursor(dirs, "Child", cursor_shape_names(.Default), 27) else { fail std.NotFound {} }
         assert cursor.name == "left_ptr" && cursor.theme == "Parent" && cursor.nominal_size == 24
-        assert cursor.next_frame_delay_ms().is_none()
+        assert cursor.frame_and_remaining_ns(0).1.is_none()
         assert find_cursor(dirs, "Child", cursor_shape_names(.Text), 24).is_none()
     }
 }
@@ -111,11 +111,11 @@ test "Xcursor system Adwaita decodes real arrow, I-beam, hand, resize and crossh
                     let names = cursor_shape_names(shape)
                     let cursor = cache.resolve(.Some("Adwaita"), shape, size)
                     assert cursor.theme == "Adwaita" && cursor.name == names[0] && cursor.nominal_size == size
-                    let frame = cursor.frame_at(0)
+                    let frame = cursor.frame_and_remaining_ns(0).0
                     check_cursor_frame(frame, size)
                     let .Some(real) = find_cursor(roots, "Adwaita", names, size) else { fail std.NotFound {} }
-                    assert real.frame_at(0).rgba == frame.rgba
-                    assert cache.resolve_name(.Some("Adwaita"), names, size).frame_at(0).rgba == frame.rgba
+                    assert real.frame_and_remaining_ns(0).0.rgba == frame.rgba
+                    assert cache.resolve_name(.Some("Adwaita"), names, size).frame_and_remaining_ns(0).0.rgba == frame.rgba
                 }
             }
             assert cache.entries.len() == 10
@@ -123,4 +123,32 @@ test "Xcursor system Adwaita decodes real arrow, I-beam, hand, resize and crossh
             assert cache.entries.is_empty()
         }
     }
+}
+
+test "Xcursor late draws preserve nanosecond phase across zero delays and cycle wraps" {
+    let bytes = example_xcursor()
+    bytes.put_u32_le(84, 0)
+    let cursor = LoadedCursor { frames: parse_xcursor(bytes, 48) ?? [], theme: "sample", name: "wait", nominal_size: 48 }
+    assert cursor.frame_and_remaining_ns(0).1 == .Some(1_000_000)
+    let cases: Vec<(u64, u32, u64)> = [(0, 0, 1_000_000), (999_999, 0, 1), (1_000_000, 70, 70_000_000),
+        (70_999_999, 70, 1), (71_000_000, 0, 1_000_000), (222_123_456, 70, 61_876_544)]
+    for (elapsed, delay, left) in cases {
+        let (frame, remaining) = cursor.frame_and_remaining_ns(elapsed)
+        assert frame.delay_ms == delay && remaining == .Some(left)
+    }
+    let still = LoadedCursor { frames: parse_xcursor(bytes, 24) ?? [], theme: "sample", name: "arrow", nominal_size: 24 }
+    assert still.frame_and_remaining_ns(std.u64.MAX).1.is_none()
+}
+
+test "Xcursor aliased TOC positions preserve order and charge every decoded frame" {
+    let bytes = example_xcursor()
+    bytes.put_u32_le(48, 52)
+    let frames = parse_xcursor(bytes, 48) ?? []
+    assert frames.len() == 2 && frames[0].rgba == frames[1].rgba && frames[1].hotspot_x == 1
+    let large: Vec<u8> = []
+    for word in [0x72756358u32, 16, 0x10000, 17] { large.push_u32_le(word) }
+    for i in 0..17 { for word in [XCUR_IMAGE, 48, 220] { large.push_u32_le(word) } }
+    for word in [36u32, XCUR_IMAGE, 48, 1, 512, 512, 0, 0, 1] { large.push_u32_le(word) }
+    for i in 0..262144 { large.push_u32_le(0xffffffff) }
+    assert parse_xcursor(large, 48).is_none()
 }
