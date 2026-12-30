@@ -3,10 +3,10 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-    bwl.url = "github:ribelo/bwl/7db1f9b0ff951d1e55d8ee0de87160fa99b2c375";
+    bwl.url = "github:ribelo/bwl/c3d0e6fb2b17f41b4f31bd9eb7d5ea29432897a1";
     bwl.inputs.nixpkgs.follows = "nixpkgs";
     blood-src = {
-      url = "github:anomalyco/blood/5e39bf1df33b6f948a10ad29dc8060682bf0233d";
+      url = "github:anomalyco/blood/c3b7430d145ebedb7248e0b92a86780d14c8c211";
       flake = false;
     };
     bgpu-src = {
@@ -81,7 +81,7 @@
 
           cat > "$TMPDIR/ws/workspace.blood" <<'WS'
 Workspace {
-    toolchain: "0.0.26"
+    toolchain: "0.0.28"
     members: [
         "pnyx"
         "pnyx/vendor/bgpu-vk"
@@ -126,7 +126,7 @@ WS
               -e 's|Dep { name: "ui\.tokens", source: \.Blood|Dep { name: "ui.tokens", source: .Path { path: "'"$prefix"'pkg/ui/tokens" }|g' \
               -e 's|Dep { name: "verify", source: \.Blood|Dep { name: "verify", source: .Path { path: "'"$prefix"'pkg/verify" }|g' \
               -e 's|Dep { name: "xml", source: \.Blood|Dep { name: "xml", source: .Path { path: "'"$prefix"'pkg/xml" }|g' \
-              -e 's|source: \.Git { url: "https://github.com/ribelo/bwl", rev: "7db1f9b0ff951d1e55d8ee0de87160fa99b2c375" }|source: .Path { path: "'"$prefix"'bwl" }|g' \
+              -e 's|source: \.Git { url: "https://github.com/ribelo/bwl", rev: "c3d0e6fb2b17f41b4f31bd9eb7d5ea29432897a1" }|source: .Path { path: "'"$prefix"'bwl" }|g' \
               -e 's|source: \.Git { url: "https://github.com/Joseluk/bgpu", tag: "v0.1.3", path: "pkg/bnaga" }|source: .Path { path: "'"$prefix"'bnaga" }|g' \
               "$file"
           }

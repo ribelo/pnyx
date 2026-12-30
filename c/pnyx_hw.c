@@ -1689,3 +1689,53 @@ int pnyx_hw_syncobj_signal_from_syncfd(int fd, int timeline, uint64_t point, int
     drmSyncobjDestroy(fd,dst);
     return rc ? -1 : 0;
 }
+
+// A child inherits exactly the worker channel above stderr. Avoid fork hooks
+// and process-wide CLOEXEC toggles in the threaded Vulkan host.
+#include <spawn.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+int pnyx_hw_worker_pair(int *hub, int *worker) {
+    int pair[2];
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, pair)) return -errno;
+    *hub = pair[0];
+    *worker = pair[1];
+    return 0;
+}
+int pnyx_hw_worker_spawn(const uint8_t *path, size_t n, int fd, uint64_t epoch) {
+    if (!n || n >= PATH_MAX || path[0] != '/' || memchr(path, 0, n)) return -EINVAL;
+    char exe[PATH_MAX], number[32];
+    memcpy(exe, path, n);
+    exe[n] = 0;
+    snprintf(number, sizeof(number), "%llu", (unsigned long long)epoch);
+    char *args[] = {exe, "--worker", number, NULL};
+    posix_spawn_file_actions_t actions;
+    int err = posix_spawn_file_actions_init(&actions);
+    if (err) return -err;
+    pid_t pid = 0;
+    err = posix_spawn_file_actions_adddup2(&actions, fd, 3);
+    if (!err) err = posix_spawn_file_actions_addclosefrom_np(&actions, 4);
+    if (!err) err = posix_spawn(&pid, exe, &actions, NULL, args, environ);
+    posix_spawn_file_actions_destroy(&actions);
+    return err ? -err : pid;
+}
+int pnyx_hw_worker_status(int pid, bool wait) {
+    if (pid <= 0) return -EINVAL;
+    int status;
+    pid_t rc;
+    do { rc = waitpid(pid, &status, wait ? 0 : WNOHANG); } while (rc < 0 && errno == EINTR);
+    if (rc < 0) return -errno;
+    if (!rc) return 256;
+    return WIFSIGNALED(status) ? 128 + WTERMSIG(status) : WEXITSTATUS(status);
+}
+bool pnyx_hw_worker_sealed(int fd) {
+    const int seals = F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE;
+    int got = fcntl(fd, F_GET_SEALS);
+    return got >= 0 && (got & seals) == seals;
+}
+bool pnyx_hw_worker_adopt(int fd) {
+    int type = 0;
+    socklen_t len = sizeof(type);
+    return !getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &len) && type == SOCK_SEQPACKET &&
+        !fcntl(fd, F_SETFD, FD_CLOEXEC);
+}

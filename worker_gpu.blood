@@ -1,0 +1,141 @@
+/// Detached sources only: no worker ever borrows a client buffer, release point or output framebuffer.
+namespace pnyx
+
+priv fn worker_wait(mut link: Link,mut rights: Rights) -> Envelope needs { WorkerIo,PnyxHw } fails { Fault } {
+    if !PnyxHw.fd_poll(link.fd,15000) { fail .Timeout }
+    let .Some(reply) = WorkerIo.recv(mut link,mut rights)? else { fail .Timeout }
+    move reply
+}
+
+/// The submitted marker is not a completion fence. Until Released arrives the
+/// output is private to the worker and the hub must never present it.
+priv fn worker_render(mut link: Link,at: Stamp,r: Resource,fd: i32)
+    needs { WorkerIo,bwl.ScmSys,PnyxHw,PnyxVk,std.sys.Stdio } fails { Fault,RendererError,LayoutError,bwl.DmabufError } {
+    let software = r.fourcc == 0
+    let handle = RendererHandle.open_vulkan(software)?
+    defer RendererHandle.close_vulkan(move handle)
+    let name = handle.device_name() ?? "unknown"
+    std.sys.Stdio.eprintln("worker GPU: $name epoch=${at.epoch}")
+    provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle) } {
+        let state = RendererState.new([])?
+        let id: u64 = 1
+        if software {
+            if r.offset != 0 || r.stride != r.width * 4 { fail .Decode }
+            let pixels = read_sealed(fd,r.height.to_u64()*r.stride.to_u64())?
+            Renderer.update_shm(mut state,id,r.width,r.height,pixels,[])?
+        } else {
+            let imported = bwl.DmabufBackend.import_buffer(bwl.DmabufSpec { width: r.width,height: r.height,format: r.fourcc,flags: 0,
+                planes: [bwl.DmabufPlane { fd,plane_idx: 0,offset: r.offset,stride: r.stride,modifier: r.modifier }] })?
+            id = imported.raw
+        }
+        let draws = build_window_offscreen_scene(OutputId { raw: 8 },WinId { raw: 1 },r.width,r.height,id,false)?
+        let sub = submit_frame(mut state,draws)?
+        defer PnyxVk.close_fd(sub.sync_fd)
+        if !WorkerIo.send(mut link,Envelope { at,payload: .Worker(.Ready) },[])? { fail .Capacity }
+        let next = Rights {}
+        defer close_rights(move next)
+        let command = worker_wait(mut link,mut next)?
+        if command.at != at || !(command.payload is .Hub(.Activate)) { fail .Stale }
+        let pixels = read_frame(mut state,draws)?
+        let result = bwl.memfd_from_bytes(c"pnyx-pixels",pixels,true) catch { _ => fail .Capacity }
+        defer PnyxHw.fd_close(std.os.into_raw(move result))
+        let reply = Resource { fourcc: 0,offset: 0,stride: r.width * 4,modifier: 0,..r }
+        if !WorkerIo.send(mut link,Envelope { at,payload: .Worker(.Released(reply)) },[result.borrow().raw_fd()])? { fail .Capacity }
+        if !software { bwl.DmabufBackend.release_buffer(bwl.DmabufId { raw: id }) }
+    }
+}
+priv fn worker_entry(epoch: u64) needs { WorkerIo,bwl.ScmSys,PnyxHw,PnyxVk,std.sys.Stdio }
+    fails { Fault,RendererError,LayoutError,bwl.DmabufError } {
+    if !PnyxHw.worker_adopt(3) { fail .Launch }
+    let link = Link { fd: 3,pid: 0,epoch }
+    defer WorkerIo.retire(move link)
+    let rights = Rights {}
+    defer close_rights(move rights)
+    let msg = worker_wait(mut link,mut rights)?
+    let .Hub(.Resources(r)) = msg.payload else { fail .Decode }
+    if rights.files.len() != 1 || r.generation != epoch { fail .Stale }
+    worker_render(mut link,msg.at,r,rights.files[0])?
+}
+
+/// Blocking only in the standalone doctor probe, never the desktop loop.
+priv fn bridge_round(mut link: Link,r: Resource,fd: i32,cut: bool) -> Option<Vec<u8>>
+    needs { WorkerIo,PnyxHw,bwl.ScmSys,std.sys.Process,std.sys.Stdio } fails { Fault } {
+    let at = Stamp { epoch: link.epoch,turn: 1 }
+    if !WorkerIo.send(mut link,Envelope { at,payload: .Hub(.Resources(r)) },[fd])? { fail .Capacity }
+    let rights = Rights {}
+    defer close_rights(move rights)
+    let ready = worker_wait(mut link,mut rights)?
+    if ready.at != at || !(ready.payload is .Worker(.Ready)) { fail .Decode }
+    if cut {
+        std.sys.Process.kill(link.pid.to_u64(),std.sys.SIGKILL) catch { _ => fail .Launch }
+        let status = PnyxHw.worker_status(link.pid,true)
+        link.status = .Some(status)
+        if status != 137 { fail .Render }
+        std.sys.Stdio.eprintln("post-submit SIGKILL: 137; no output accepted")
+        return .None
+    }
+    if !WorkerIo.send(mut link,Envelope { at,payload: .Hub(.Activate) },[])? { fail .Capacity }
+    let result = worker_wait(mut link,mut rights)?
+    let .Worker(.Released(out)) = result.payload else { fail .Decode }
+    if result.at != at || out != (Resource { fourcc: 0,offset: 0,stride: r.width * 4,modifier: 0,..r }) || rights.files.len() != 1 { fail .Stale }
+    let pixels = read_sealed(rights.files[0],r.width.to_u64()*r.height.to_u64()*4)?
+    let status = PnyxHw.worker_status(link.pid,true)
+    link.status = .Some(status)
+    if status != 0 { fail .Render }
+    .Some(move pixels)
+}
+priv fn bridge_probe(software: bool) needs { WorkerIo,PnyxHw,PnyxVk,bwl.ScmSys,std.sys.Process,std.sys.Stdio }
+    fails { Fault,RendererError,LayoutError } {
+    let handle = RendererHandle.open_vulkan(software)?
+    defer RendererHandle.close_vulkan(move handle)
+    let name = handle.device_name() ?? "unknown"
+    std.sys.Stdio.eprintln("hub GPU: $name")
+    provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle) } {
+        let state = RendererState.new([])?
+        let last: Vec<u8> = []
+        for epoch in 1u64..=3 {
+            let cut = epoch == 2
+            let source = OutputDrawList { header: OutputDrawHeader { output_id: 7+epoch,width: 64,height: 64,rect_count: 1,quad_count: 0,glyph_count: 0 },
+                rects: [DrawRect { x: 0,y: 0,width: 64,height: 64,rgba8: if epoch == 1 { 0xff0000ff } else { 0x00ff00ff },z: 0 }] }
+            let fd: i32 = -1
+            let r = Resource { slot: epoch,generation: epoch,commit: epoch,width: 64,height: 64,fourcc: 0,stride: 256,offset: 0,modifier: 0 }
+            if !software {
+                r.fourcc = bwl.DRM_FORMAT_XRGB8888
+                for f in bwl.DmabufBackend.supported_formats() {
+                    if f.format != r.fourcc { continue }
+                    if PnyxVk.scanout_format(handle.raw(),7+epoch,64,64,f.modifier,mut r.stride,mut r.offset,mut fd,r.fourcc) == 0 {
+                        r.modifier = f.modifier
+                        break
+                    }
+                }
+                if fd < 0 { fail .Device }
+            }
+            defer { if software { PnyxHw.fd_close(fd) } else { PnyxVk.close_fd(fd) } }
+            let rendered = submit_frame(mut state,source)?
+            defer PnyxVk.close_fd(rendered.sync_fd)
+            if rendered.sync_fd >= 0 && !PnyxVk.poll(rendered.sync_fd,5000) { fail .Timeout }
+            if software {
+                let pixels = read_frame(mut state,source)?
+                fd = std.os.into_raw(bwl.memfd_from_bytes(c"pnyx-detached",pixels,true) catch { _ => fail .Capacity })
+            }
+            let link = WorkerIo.launch("/proc/self/exe",epoch)?
+            defer WorkerIo.retire(move link)
+            errdefer { if link.status.is_none() {
+                std.sys.Process.kill(link.pid.to_u64(),std.sys.SIGKILL) ?? ()
+                let _ = PnyxHw.worker_status(link.pid,true)
+            } }
+            let reply = bridge_round(mut link,r,fd,cut)?
+            if reply is .Some(pixels) { last = pixels.clone() }
+            let expect: Vec<u8> = if epoch == 3 { [0,255,0,255] } else { [255,0,0,255] }
+            if last.len() != 16384 { fail .Render }
+            Renderer.update_shm(mut state,81,64,64,last,[])?
+            let display = build_window_offscreen_scene(OutputId { raw: 52 },WinId { raw: 1 },64,64,81,false)?
+            let frame = submit_frame(mut state,display)?
+            PnyxVk.close_fd(frame.sync_fd)
+            let read = read_frame(mut state,display)?
+            if read != last { fail .Render }
+            for i in 0..4096u64 { if read.slice(4*i,4*i+4) != expect { fail .Render } }
+            std.sys.Stdio.eprintln("epoch=$epoch pixels=4096 exact, fourcc=${r.fourcc} modifier=${r.modifier}")
+        }
+    }
+}

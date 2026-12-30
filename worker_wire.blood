@@ -1,0 +1,233 @@
+/// Private hub/worker protocol. Never dump a Blood value, pointer or numeric descriptor.
+namespace pnyx
+
+priv const WIRE_SCHEMA: u64 = 0x706e7978_00010001
+priv const INLINE_LIMIT: u64 = 65536
+priv const BODY_LIMIT: u64 = 67108864
+priv const RIGHTS_LIMIT: u64 = 16
+priv const HEADER_LEN: u64 = 48
+
+@derive(Copy, std.Eq, std.Show)
+priv enum Fault { Busy, Launch, Abi, Device, Decode, Stale, Timeout, Gone { status: i32 }, Render, Capacity }
+@derive(Copy, std.Eq, std.Show)
+priv struct Stamp { priv epoch: u64, priv turn: u64 = 0, priv revision: u64 = 0, priv topology: u64 = 0 }
+@derive(std.Eq, std.Show)
+priv struct Build { priv id: str, priv wire: u32 = 1, priv schema: u64 = WIRE_SCHEMA, priv caps: u64 = 0 }
+
+/// Record keys and payloads are interpreted by section, never by process-local addresses.
+@derive(std.Eq, std.Show)
+priv enum Section {
+    World { id: u64, incarnation: u64 }
+    Surface { root: u64, mapping: u64, commit: u64 }
+    Placement { win: u64, workspace: u64, column: u64 }
+    Focus { seat: u64, win: u64 }
+    Config { generation: u64, resolved: str }
+    Lease { grant: u64, expires_ns: u64 }
+    Clock { now_ns: u64 }
+    Input { event: u64, seat: u64, key: u32, pressed: bool }
+    Image { slot: u64, generation: u64 }
+}
+@derive(std.Eq, std.Show)
+priv struct Seed { priv through: u64, priv state: Vec<Section> }
+@derive(std.Eq, std.Show)
+priv struct Tick { priv first: u64, priv last: u64, priv now_ns: u64, priv changes: Vec<Section> }
+@derive(std.Eq, std.Show)
+priv struct Frame {
+    priv output: u64
+    priv slot: u64
+    priv generation: u64
+    priv fence_index: Option<u32> = .None
+    priv shown: Vec<(u64, u64)> = []
+}
+@derive(std.Eq, std.Show)
+priv struct Plan { priv through: u64, priv patch: Vec<Section> = [], priv effects: Vec<Section> = [], priv frames: Vec<Frame> = [] }
+@derive(Copy, std.Eq, std.Show)
+priv struct Resource {
+    priv slot: u64
+    priv generation: u64
+    priv commit: u64
+    priv width: u32
+    priv height: u32
+    priv fourcc: u32
+    priv stride: u32
+    priv offset: u32
+    priv modifier: u64
+}
+@derive(std.Eq, std.Show)
+priv enum HubMsg { Seed(Seed), Tick(Tick), Activate, Applied, Retire, Resources(Resource) }
+@derive(std.Eq, std.Show)
+priv enum WorkerMsg { Hello(Build), Ready, Plan(Plan), Failed(Fault), Released(Resource) }
+@derive(std.Eq, std.Show)
+priv enum Payload { Hub(HubMsg), Worker(WorkerMsg) }
+@derive(std.Eq, std.Show)
+priv struct Envelope { priv at: Stamp, priv payload: Payload }
+
+@derive(Copy)
+priv struct Decoder { priv pos: u64 = 0 }
+priv fn Decoder.take(mut d: Decoder, bytes: [u8], n: u64) -> u64 fails { Fault } {
+    let at = d.pos
+    if at > bytes.len() || n > bytes.len() - at { fail .Decode }
+    d.pos += n
+    at
+}
+priv fn Decoder.word(mut d: Decoder, b: [u8]) -> u64 fails { Fault } { std.bytes.load_u64_le(b,d.take(b,8)?) }
+priv fn Decoder.small(mut d: Decoder, b: [u8]) -> u32 fails { Fault } { std.bytes.load_u32_le(b,d.take(b,4)?) }
+priv fn Decoder.flag(mut d: Decoder, b: [u8]) -> bool fails { Fault } {
+    match d.small(b)? { 0 => false, 1 => true, _ => fail .Decode }
+}
+priv fn Decoder.text(mut d: Decoder, b: [u8]) -> str fails { Fault } {
+    let n = d.small(b)?.to_u64()
+    let at = d.take(b,n)?
+    std.text.from_utf8_slice(b[at..at+n]) catch { _ => fail .Decode }
+}
+priv fn wire_text(mut b: std.bytes.Bytes, s: str) fails { Fault } {
+    if s.len() > BODY_LIMIT { fail .Capacity }
+    b.push_u32_le(s.len().to_u32())
+    b.push_str(s)
+}
+priv fn put_sections(mut b: std.bytes.Bytes, sections: Vec<Section>) fails { Fault } {
+    if sections.len() > 262144 { fail .Capacity }
+    b.push_u32_le(sections.len().to_u32())
+    for item in sections {
+        let at = b.len()
+        let tag: u16 = match item {
+            .World { .. } => 1, .Surface { .. } => 2, .Placement { .. } => 3, .Focus { .. } => 4,
+            .Config { .. } => 5, .Lease { .. } => 6, .Clock { .. } => 7, .Input { .. } => 8, .Image { .. } => 9,
+        }
+        b.push_u16_le(tag)
+        b.push_u32_le(0)
+        match item {
+            .World { id, incarnation } => { b.push_u64_le(id); b.push_u64_le(incarnation) }
+            .Surface { root, mapping, commit } => { b.push_u64_le(root); b.push_u64_le(mapping); b.push_u64_le(commit) }
+            .Placement { win, workspace, column } => { b.push_u64_le(win); b.push_u64_le(workspace); b.push_u64_le(column) }
+            .Focus { seat, win } => { b.push_u64_le(seat); b.push_u64_le(win) }
+            .Config { generation, resolved } => { b.push_u64_le(generation); wire_text(mut b,resolved)? }
+            .Lease { grant, expires_ns } => { b.push_u64_le(grant); b.push_u64_le(expires_ns) }
+            .Clock { now_ns } => b.push_u64_le(now_ns)
+            .Input { event, seat, key, pressed } => { b.push_u64_le(event); b.push_u64_le(seat); b.push_u32_le(key); b.push_u32_le(if pressed { 1 } else { 0 }) }
+            .Image { slot, generation } => { b.push_u64_le(slot); b.push_u64_le(generation) }
+        }
+        if b.len() > BODY_LIMIT { fail .Capacity }
+        b.put_u32_le(at+2,(b.len()-at-6).to_u32())
+    }
+}
+priv fn Decoder.sections(mut d: Decoder,b: [u8]) -> Vec<Section> fails { Fault } {
+    let n = d.small(b)?
+    if n > 262144 { fail .Capacity }
+    let out: Vec<Section> = []
+    for _ in 0..n {
+        let tag = std.bytes.load_u16_le(b,d.take(b,2)?)
+        let size = d.small(b)?.to_u64()
+        let end = d.pos + size
+        let a = d.word(b)?
+        out.push(match tag {
+            1 => .World { id: a, incarnation: d.word(b)? }
+            2 => .Surface { root: a, mapping: d.word(b)?, commit: d.word(b)? }
+            3 => .Placement { win: a, workspace: d.word(b)?, column: d.word(b)? }
+            4 => .Focus { seat: a, win: d.word(b)? }
+            5 => .Config { generation: a, resolved: d.text(b)? }
+            6 => .Lease { grant: a, expires_ns: d.word(b)? }
+            7 => .Clock { now_ns: a }
+            8 => .Input { event: a, seat: d.word(b)?, key: d.small(b)?, pressed: d.flag(b)? }
+            9 => .Image { slot: a, generation: d.word(b)? }
+            _ => fail .Decode
+        })
+        if d.pos != end { fail .Decode }
+    }
+    out
+}
+priv fn put_resource(mut b: std.bytes.Bytes, r: Resource) {
+    b.push_u64_le(r.slot); b.push_u64_le(r.generation); b.push_u64_le(r.commit)
+    b.push_u32_le(r.width); b.push_u32_le(r.height); b.push_u32_le(r.fourcc)
+    b.push_u32_le(r.stride); b.push_u32_le(r.offset); b.push_u64_le(r.modifier)
+}
+priv fn Decoder.resource(mut d: Decoder,b: [u8]) -> Resource fails { Fault } {
+    let r = Resource { slot: d.word(b)?, generation: d.word(b)?, commit: d.word(b)?, width: d.small(b)?, height: d.small(b)?,
+        fourcc: d.small(b)?, stride: d.small(b)?, offset: d.small(b)?, modifier: d.word(b)? }
+    if r.width == 0 || r.height == 0 || r.width > 32768 || r.height > 32768 || r.stride < r.width * 4 { fail .Decode }
+    r
+}
+priv fn put_plan(mut b: std.bytes.Bytes,p: Plan) fails { Fault } {
+    b.push_u64_le(p.through)
+    put_sections(mut b,p.patch)?
+    put_sections(mut b,p.effects)?
+    if p.frames.len() > 256 { fail .Capacity }
+    b.push_u32_le(p.frames.len().to_u32())
+    for f in p.frames {
+        b.push_u64_le(f.output); b.push_u64_le(f.slot); b.push_u64_le(f.generation)
+        b.push_u32_le(f.fence_index ?? std.u32.MAX)
+        if f.shown.len() > 65536 { fail .Capacity }
+        b.push_u32_le(f.shown.len().to_u32())
+        for (root,seq) in f.shown { b.push_u64_le(root); b.push_u64_le(seq) }
+        if b.len() > BODY_LIMIT { fail .Capacity }
+    }
+}
+priv fn Decoder.plan(mut d: Decoder,b: [u8]) -> Plan fails { Fault } {
+    let through = d.word(b)?
+    let patch = d.sections(b)?
+    let effects = d.sections(b)?
+    let n = d.small(b)?
+    if n > 256 { fail .Capacity }
+    let frames: Vec<Frame> = []
+    for _ in 0..n {
+        let f = Frame { output: d.word(b)?, slot: d.word(b)?, generation: d.word(b)? }
+        if frames.any({ old => old.slot == f.slot || old.output == f.output }) { fail .Decode }
+        let idx = d.small(b)?
+        if idx != std.u32.MAX { f.fence_index = .Some(idx) }
+        let count = d.small(b)?
+        if count > 65536 { fail .Capacity }
+        for _ in 0..count { f.shown.push((d.word(b)?,d.word(b)?)) }
+        frames.push(move f)
+    }
+    Plan { through, patch: move patch, effects: move effects, frames: move frames }
+}
+priv fn encode_body(msg: Payload,mut b: std.bytes.Bytes) -> u16 fails { Fault } {
+    match msg {
+        .Hub(h) => match h {
+            .Seed(s) => { b.push_u64_le(s.through); put_sections(mut b,s.state)?; 1 }
+            .Tick(t) => { b.push_u64_le(t.first); b.push_u64_le(t.last); b.push_u64_le(t.now_ns); put_sections(mut b,t.changes)?; 2 }
+            .Activate => 3, .Applied => 4, .Retire => 5,
+            .Resources(r) => { put_resource(mut b,r); 10 }
+        }
+        .Worker(w) => match w {
+            .Hello(v) => { wire_text(mut b,v.id)?; b.push_u32_le(v.wire); b.push_u64_le(v.schema); b.push_u64_le(v.caps); 6 }
+            .Ready => 7
+            .Plan(p) => { put_plan(mut b,p)?; 8 }
+            .Failed(e) => {
+                let code: u32 = match e { .Busy => 1, .Launch => 2, .Abi => 3, .Device => 4, .Decode => 5, .Stale => 6, .Timeout => 7, .Gone { .. } => 8, .Render => 9, .Capacity => 10 }
+                b.push_u32_le(code)
+                if e is .Gone { status } { if status < 0 { fail .Decode }; b.push_u32_le(status.to_u32()) }
+                9
+            }
+            .Released(r) => { put_resource(mut b,r); 11 }
+        }
+    }
+}
+priv fn decode_body(tag: u16,b: [u8]) -> Payload fails { Fault } {
+    let d = Decoder {}
+    let msg: Payload = match tag {
+        1 => .Hub(.Seed(Seed { through: d.word(b)?, state: d.sections(b)? }))
+        2 => .Hub(.Tick(Tick { first: d.word(b)?, last: d.word(b)?, now_ns: d.word(b)?, changes: d.sections(b)? }))
+        3 => .Hub(.Activate), 4 => .Hub(.Applied), 5 => .Hub(.Retire),
+        6 => {
+            let v = Build { id: d.text(b)?, wire: d.small(b)?, schema: d.word(b)?, caps: d.word(b)? }
+            if v.id.is_empty() || v.wire != 1 || v.schema != WIRE_SCHEMA { fail .Abi }
+            .Worker(.Hello(move v))
+        }
+        7 => .Worker(.Ready)
+        8 => .Worker(.Plan(d.plan(b)?))
+        9 => {
+            let e: Fault = match d.small(b)? {
+                1 => .Busy, 2 => .Launch, 3 => .Abi, 4 => .Device, 5 => .Decode, 6 => .Stale, 7 => .Timeout,
+                8 => { let n = d.small(b)?; if n > 255 { fail .Decode }; .Gone { status: n.to_i32() } }
+                9 => .Render, 10 => .Capacity, _ => fail .Decode
+            }
+            .Worker(.Failed(e))
+        }
+        10 => .Hub(.Resources(d.resource(b)?))
+        11 => .Worker(.Released(d.resource(b)?))
+        _ => fail .Decode
+    }
+    if d.pos != b.len() { fail .Decode }
+    move msg
+}

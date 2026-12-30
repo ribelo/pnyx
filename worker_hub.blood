@@ -1,0 +1,145 @@
+/// Single-writer authority. Worker epochs and event IDs never rewind on a rollback.
+namespace pnyx
+
+@derive(Copy, std.Eq, std.Show)
+priv enum Phase { Serving, Starting, Seeding, Shadow, Switching, Probation, Recovering, Stranded }
+priv struct Supervisor {
+    priv phase: Phase = .Serving
+    priv live: str
+    priv previous: str = ""
+    priv staged: str = ""
+    priv quarantined: Vec<str> = []
+    priv active: u64 = 1
+    priv epoch: u64 = 1
+    priv caps: u64 = 0
+    priv turn: u64 = 0
+    priv revision: u64 = 0
+    priv topology: u64 = 0
+    priv through: u64 = 0
+    priv issued: u64 = 0
+    priv pending: Option<Stamp> = .None
+    priv pending_last: u64 = 0
+    priv turn_due: u64 = 0
+    priv due: u64 = 0
+    priv healthy: u64 = 0
+    priv waiting: Vec<u64> = []
+    priv first_revision: u64 = 0
+    priv attempts: u32 = 0
+    priv cause: Option<Fault> = .None
+}
+priv fn hub_stamp(h: Supervisor,epoch: u64) -> Stamp {
+    Stamp { epoch,turn: h.turn,revision: h.revision,topology: h.topology }
+}
+priv fn hub_stage(mut h: Supervisor,id: str,now: u64) fails { Fault } {
+    if !(h.phase is .Serving | .Stranded) { fail .Busy }
+    if id.is_empty() || h.quarantined.contains(id) || id == h.live { fail .Launch }
+    if h.epoch == std.u64.MAX { fail .Capacity }
+    h.epoch += 1
+    h.staged = id.clone()
+    h.phase = .Starting
+    h.attempts = 0
+    h.due = now.saturating_add(5000)
+}
+priv fn hub_recover(mut h: Supervisor,now: u64) {
+    if h.attempts >= 2 || h.previous.is_empty() || h.epoch == std.u64.MAX {
+        h.phase = .Stranded
+        h.staged = ""
+        return
+    }
+    h.attempts += 1
+    h.epoch += 1
+    h.staged = h.previous.clone()
+    h.phase = .Recovering
+    h.due = now.saturating_add(5000)
+}
+priv fn hub_lost(mut h: Supervisor,epoch: u64,reason: Fault,now: u64) {
+    if epoch == 0 { return }
+    if epoch == h.active {
+        h.cause = .Some(reason)
+        if h.live != h.previous && !h.quarantined.contains(h.live) { h.quarantined.push(h.live.clone()) }
+        if h.previous.is_empty() { h.previous = h.live.clone() }
+        h.active = 0
+        h.live = ""
+        h.pending = .None
+        h.staged = ""
+        hub_recover(mut h,now)
+    } else if epoch == h.epoch && !h.staged.is_empty() {
+        h.cause = .Some(reason)
+        if h.active == 0 && h.attempts > 0 { hub_recover(mut h,now); return }
+        h.quarantined.push(h.staged.clone())
+        h.staged = ""
+        h.phase = if h.active == 0 { .Stranded } else { .Serving }
+    }
+}
+priv fn hub_hello(mut h: Supervisor,epoch: u64,build: Build,now: u64) fails { Fault } {
+    if epoch != h.epoch || !(h.phase is .Starting | .Recovering) { fail .Stale }
+    if build.wire != 1 || build.schema != WIRE_SCHEMA || build.id != h.staged || build.caps != h.caps {
+        hub_lost(mut h,epoch,.Abi,now)
+        fail .Abi
+    }
+    h.phase = .Seeding
+}
+/// A stale seed or shadow must catch up, never force the live session back in time.
+priv fn hub_checkpoint(mut h: Supervisor,at: Stamp,through: u64) fails { Fault } {
+    if at != hub_stamp(h,h.epoch) || through != h.through { fail .Stale }
+    match h.phase {
+        .Seeding => h.phase = .Shadow
+        .Shadow => { if h.pending.is_some() { fail .Busy }; h.phase = .Switching }
+        _ => fail .Stale
+    }
+}
+priv fn hub_activate(mut h: Supervisor,at: Stamp,heads: Vec<u64>,now: u64) fails { Fault } {
+    if h.phase != .Switching || at != hub_stamp(h,h.epoch) || h.pending.is_some() { fail .Stale }
+    if heads.is_empty() { fail .Device }
+    if h.active != 0 { h.previous = h.live.clone() }
+    h.live = std.mem.take(mut h.staged)
+    h.active = h.epoch
+    h.phase = .Probation
+    h.waiting = heads.clone()
+    h.first_revision = h.revision
+    h.healthy = now.saturating_add(500)
+    h.due = now.saturating_add(5000)
+}
+priv fn hub_issue(mut h: Supervisor) -> u64 fails { Fault } {
+    if h.issued == std.u64.MAX { fail .Capacity }
+    h.issued += 1
+    h.issued
+}
+priv fn hub_turn(mut h: Supervisor,now: u64) -> Stamp fails { Fault } {
+    if h.active == 0 || h.pending.is_some() || h.phase == .Switching { fail .Busy }
+    if h.turn == std.u64.MAX { fail .Capacity }
+    h.turn += 1
+    let at = hub_stamp(h,h.active)
+    h.pending = .Some(at)
+    h.pending_last = h.issued
+    h.turn_due = now.saturating_add(1000)
+    at
+}
+/// Return the only accepted batch; the caller applies its effects once in this hub turn.
+priv fn hub_commit(mut h: Supervisor,at: Stamp,move p: Plan) -> Plan fails { Fault } {
+    if h.pending != .Some(at) || at != hub_stamp(h,h.active) || p.through != h.pending_last { fail .Stale }
+    let cursor = h.through
+    for effect in p.effects {
+        let .Input { event, .. } = effect else { fail .Decode }
+        if event <= cursor || event > p.through { fail .Decode }
+        cursor = event
+    }
+    if h.revision == std.u64.MAX { fail .Capacity }
+    h.through = p.through
+    h.revision += 1
+    h.pending = .None
+    move p
+}
+priv fn hub_presented(mut h: Supervisor,at: Stamp,head: u64) {
+    if h.phase == .Probation && at.epoch == h.active && at.topology == h.topology &&
+        at.revision >= h.first_revision && at.revision < h.revision { h.waiting.retain { id => id != head } }
+}
+priv fn hub_clock(mut h: Supervisor,now: u64) {
+    if h.pending.is_some() && now >= h.turn_due { hub_lost(mut h,h.active,.Timeout,now); return }
+    if h.phase is .Serving | .Stranded { return }
+    if now >= h.due { hub_lost(mut h,h.epoch,.Timeout,now); return }
+    if h.phase == .Probation && h.waiting.is_empty() && now >= h.healthy && h.revision.saturating_sub(h.first_revision) >= 2 {
+        h.phase = .Serving
+        h.attempts = 0
+    }
+}

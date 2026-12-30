@@ -1,0 +1,168 @@
+/// Each Link owns its channel. Reaping is separate so retirement never waits on the display thread.
+namespace pnyx
+
+priv linear struct Link {
+    priv fd: i32
+    priv pid: i32
+    priv epoch: u64
+    priv queued: Vec<Envelope> = []
+    priv status: Option<i32> = .None
+}
+priv linear struct Rights { priv files: Vec<i32> = [] }
+priv fn close_rights(move rights: Rights) needs { PnyxHw } {
+    let Rights { files } = move rights
+    for fd in files { PnyxHw.fd_close(fd) }
+}
+priv fn expected_rights(body: Payload) -> u64 fails { Fault } {
+    if body is .Hub(.Resources(_)) || body is .Worker(.Released(_)) { return 1 }
+    let n: u64 = 0
+    if body is .Worker(.Plan(plan)) {
+        for f in plan.frames {
+            if f.fence_index is .Some(i) {
+                if i.to_u64() != n { fail .Decode }
+                n += 1
+            }
+        }
+    }
+    n
+}
+priv fn packet_header(mut out: std.bytes.Bytes, at: Stamp, kind: u16, size: u64, count: u64) fails { Fault } {
+    let spill = size > INLINE_LIMIT
+    if size > BODY_LIMIT || count > RIGHTS_LIMIT || (spill && count == RIGHTS_LIMIT) { fail .Capacity }
+    out.push_str("PNYX"); out.push_u16_le(1); out.push_u16_le(kind)
+    out.push_u32_le(if spill { 8 } else { size.to_u32() })
+    out.push_u16_le(count.to_u16() + (if spill { 1 } else { 0 }))
+    out.push_u16_le(if spill { 1 } else { 0 })
+    out.push_u64_le(at.epoch); out.push_u64_le(at.turn); out.push_u64_le(at.revision); out.push_u64_le(at.topology)
+    if spill { out.push_u64_le(size) }
+}
+priv fn send_packet(fd: i32,msg: Envelope,files: [i32]) -> bool needs { bwl.ScmSys, PnyxHw } fails { Fault } {
+    if expected_rights(msg.payload)? != files.len() { fail .Decode }
+    let body = std.bytes.Bytes.new()
+    let kind = encode_body(msg.payload,mut body)?
+    let packet = std.bytes.Bytes.new()
+    packet_header(mut packet,msg.at,kind,body.len(),files.len())?
+    let spill: i32 = -1
+    let fds: Vec<i32> = []
+    defer { if spill >= 0 { PnyxHw.fd_close(spill) } }
+    if body.len() > INLINE_LIMIT {
+        spill = std.os.into_raw(bwl.memfd_from_bytes(c"pnyx-wire",body,true) catch { _ => fail .Capacity })
+        fds.push(spill)
+    } else { packet.push_bytes(body) }
+    for file in files { fds.push(file) }
+    let sent = bwl.scm_send_raw(fd,packet,fds) catch { std.os.Errno { code } => {
+        if code == std.os.EAGAIN { return false }
+        fail .Gone { status: 1 }
+    } }
+    if sent != packet.len() { fail .Decode }
+    true
+}
+priv fn read_sealed(fd: i32,n: u64) -> Vec<u8> needs { bwl.ScmSys,PnyxHw } fails { Fault } {
+    if n > BODY_LIMIT || !PnyxHw.worker_sealed(fd) || (bwl.scm_fd_size(fd) ?? 0) != n { fail .Decode }
+    let bytes = Vec.filled<u8>(n,0)
+    bwl.scm_pread_exact(fd,mut bytes.items.slice_mut(0,n),0) catch { _ => fail .Decode }
+    bytes
+}
+priv fn unpack_packet(b: [u8],mut files: Vec<i32>,epoch: u64) -> Envelope needs { bwl.ScmSys,PnyxHw } fails { Fault } {
+    if b.len() < HEADER_LEN || std.bytes.load_u32_le(b,0) != 0x58594e50 || std.bytes.load_u16_le(b,4) != 1 { fail .Abi }
+    let kind = std.bytes.load_u16_le(b,6)
+    let size = std.bytes.load_u32_le(b,8).to_u64()
+    let flags = std.bytes.load_u16_le(b,14)
+    if flags > 1 || size > INLINE_LIMIT || size + HEADER_LEN != b.len() || files.len() > RIGHTS_LIMIT ||
+        files.len() != std.bytes.load_u16_le(b,12).to_u64() { fail .Decode }
+    let at = Stamp { epoch: std.bytes.load_u64_le(b,16), turn: std.bytes.load_u64_le(b,24),
+        revision: std.bytes.load_u64_le(b,32), topology: std.bytes.load_u64_le(b,40) }
+    if at.epoch != epoch { fail .Stale }
+    let payload = if flags == 1 {
+        if files.is_empty() || size != 8 { fail .Decode }
+        let n = std.bytes.load_u64_le(b,HEADER_LEN)
+        if n <= INLINE_LIMIT { fail .Decode }
+        let file = files[0]
+        files.drop_front(1)
+        defer PnyxHw.fd_close(file)
+        decode_body(kind,read_sealed(file,n)?)?
+    } else { decode_body(kind,b[HEADER_LEN..])? }
+    if expected_rights(payload)? != files.len() { fail .Decode }
+    Envelope { at, payload: move payload }
+}
+priv service WorkerIo {
+    fn launch(path: str,epoch: u64) -> Link fails { Fault }
+    fn send(mut link: Link,msg: Envelope,files: [i32]) -> bool fails { Fault }
+    fn recv(mut link: Link,mut rights: Rights) -> Option<Envelope> fails { Fault }
+    fn exited(mut link: Link) -> Option<i32> fails { Fault }
+    fn retire(move link: Link)
+}
+priv layer WorkerIoLive: WorkerIo needs { PnyxHw,bwl.ScmSys } {
+    fn launch(path: str,epoch: u64) -> Link fails { Fault } {
+        let hub: i32 = -1
+        let child: i32 = -1
+        if PnyxHw.worker_pair(mut hub,mut child) != 0 { fail .Launch }
+        defer PnyxHw.fd_close(child)
+        errdefer PnyxHw.fd_close(hub)
+        let pid = PnyxHw.worker_spawn(path,child,epoch)
+        if pid <= 0 { fail .Launch }
+        Link { fd: hub, pid, epoch }
+    }
+    fn send(mut link: Link,msg: Envelope,files: [i32]) -> bool fails { Fault } {
+        if msg.at.epoch != link.epoch { fail .Stale }
+        send_packet(link.fd,msg,files)?
+    }
+    fn recv(mut link: Link,mut rights: Rights) -> Option<Envelope> fails { Fault } {
+        if !rights.files.is_empty() { fail .Busy }
+        // One sentinel byte also rejects MSG_TRUNC without relying on a stream decoder.
+        let bytes: [u8; 65585] = [0; 65585]
+        let fds: [i32; 16] = [-1; 16]
+        let got = bwl.scm_recv_raw(link.fd,mut bytes,mut fds) catch { std.os.Errno { code } => {
+            if code == std.os.EAGAIN { return .None }
+            fail .Decode
+        } }
+        for i in 0..got.fds { rights.files.push(fds[i]) }
+        errdefer close_rights(Rights { files: std.mem.take(mut rights.files) })
+        if got.bytes == 0 { fail .Gone { status: 1 } }
+        .Some(unpack_packet(bytes[..got.bytes],mut rights.files,link.epoch)?)
+    }
+    fn exited(mut link: Link) -> Option<i32> fails { Fault } {
+        if link.status.is_some() { return link.status }
+        let n = PnyxHw.worker_status(link.pid,false)
+        if n < 0 { fail .Launch }
+        if n != 256 { link.status = .Some(n) }
+        link.status
+    }
+    fn retire(move link: Link) {
+        let Link { fd, .. } = move link
+        PnyxHw.fd_close(fd)
+    }
+}
+priv layer WorkerIoTest: WorkerIo {
+    fn launch(path: str,epoch: u64) -> Link fails { Fault } {
+        if path.is_empty() { fail .Launch }
+        Link { fd: -1,pid: 1,epoch }
+    }
+    fn send(mut link: Link,msg: Envelope,files: [i32]) -> bool fails { Fault } {
+        if msg.at.epoch != link.epoch { fail .Stale }
+        if !files.is_empty() { fail .Decode }
+        link.queued.push(msg.clone())
+        true
+    }
+    fn recv(mut link: Link,mut rights: Rights) -> Option<Envelope> fails { Fault } {
+        if !rights.files.is_empty() { fail .Busy }
+        let next = link.queued.get_cloned(0)
+        if next.is_some() { link.queued.drop_front(1) }
+        move next
+    }
+    fn exited(mut link: Link) -> Option<i32> fails { Fault } { link.status }
+    fn retire(move link: Link) { let Link { .. } = move link }
+}
+
+priv fn worker_cli(args: Vec<str>) -> u8 needs { bwl.ScmSys, PnyxHw, PnyxVk, std.sys.Stdio, std.sys.Process } {
+    provide { WorkerIoLive } {
+            if args[0] == "--worker" {
+                let epoch = std.num.parse_u64(args[1]) catch { _ => { std.sys.Stdio.eprintln("invalid worker epoch"); return 2 } }
+                worker_entry(epoch) catch { _ => { std.sys.Stdio.eprintln("worker failed"); return 1 } }
+            } else {
+                if !(args[1] is "software" | "drm") { return 2 }
+                bridge_probe(args[1] == "software") catch { _ => { std.sys.Stdio.eprintln("worker proof failed"); return 1 } }
+            }
+            return 0
+    }
+}

@@ -1,0 +1,151 @@
+namespace pnyx
+
+test "worker: all message tags roundtrip, reject every truncation and trailing octet" {
+    let r = Resource { slot: 1,generation: 2,commit: 3,width: 64,height: 64,stride: 256,offset: 0,fourcc: 0,modifier: 0 }
+    let sections: Vec<Section> = [.World { id: 1,incarnation: 2 },.Surface { root: 3,mapping: 4,commit: 5 },
+        .Placement { win: 4,workspace: 8,column: 7 },.Focus { seat: 2,win: 4 },.Config { generation: 1,resolved: "α" },
+        .Lease { grant: 5,expires_ns: 55 },.Clock { now_ns: 77 },.Input { event: 8,seat: 1,key: 30,pressed: true },.Image { slot: 2,generation: 1 }]
+    let messages: Vec<Payload> = [.Hub(.Seed(Seed { through: 8,state: sections.clone() })),
+        .Hub(.Tick(Tick { first: 7,last: 8,now_ns: 9,changes: sections.clone() })),.Hub(.Activate),.Hub(.Applied),.Hub(.Retire),
+        .Worker(.Hello(Build { id: "A" })),.Worker(.Ready),.Worker(.Plan(Plan { through: 8,patch: sections.clone(),
+        frames: [Frame { output: 1,slot: 3,generation: 4,fence_index: .Some(0),shown: [(1,2)] }] })),
+        .Worker(.Failed(.Gone { status: 101 })),.Hub(.Resources(r)),.Worker(.Released(r))]
+    for i in 0..messages.len() {
+        let b = std.bytes.Bytes.new()
+        let tag = encode_body(messages[i],mut b)?
+        assert tag.to_u64() == i+1 && decode_body(tag,b)? == messages[i]
+        for n in 0..b.len() { assert (try decode_body(tag,b.view_of()[..n])).is_err() }
+        b.push_byte(0)
+        assert (try decode_body(tag,b)).is_err()
+    }
+    let b = std.bytes.Bytes.new()
+    let _ = encode_body(.Worker(.Hello(Build { id: "B",schema: 3 })),mut b)?
+    assert (try decode_body(6,b)) is .Err(.Abi)
+    assert (try decode_body(0,[])).is_err()
+    let frame = Frame { slot: 4,output: 1,generation: 3 }
+    b.clear()
+    let _ = encode_body(.Worker(.Plan(Plan { through: 0,frames: [frame.clone(),frame.clone()] })),mut b)?
+    assert (try decode_body(8,b)).is_err()
+}
+
+test "worker: real seqpacket short headers, stale epoch, unexpected rights, sealed spill, bounds" {
+    provide { PnyxHw,bwl.ScmSys,WorkerIoLive } {
+        let a: i32 = -1
+        let b: i32 = -1
+        assert PnyxHw.worker_pair(mut a,mut b) == 0
+        defer PnyxHw.fd_close(a)
+        let link = Link { fd: b,pid: 0,epoch: 4 }
+        defer WorkerIo.retire(move link)
+        let rights = Rights {}
+        defer close_rights(move rights)
+        assert WorkerIo.recv(mut link,mut rights)?.is_none()
+        let header = std.bytes.Bytes.new()
+        let at = Stamp { epoch: 4,turn: 1,revision: 2,topology: 3 }
+        packet_header(mut header,at,7,0,0)?
+        assert header.len() == 48 && header.view_of()[0] == 80 && header.view_of()[4] == 1
+        for n in 0..48 { assert (try unpack_packet(header.view_of()[..n],mut rights.files,4)).is_err() }
+        assert (try unpack_packet(header,mut rights.files,1)) is .Err(.Stale)
+        assert (try packet_header(mut header,at,1,BODY_LIMIT+1,0)) is .Err(.Capacity)
+        assert (try packet_header(mut header,at,1,1,17)) is .Err(.Capacity)
+        let file = bwl.memfd_from_bytes(c"invalid",[1],false)?
+        defer PnyxHw.fd_close(std.os.into_raw(move file))
+        let raw = file.borrow().raw_fd()
+        assert (try read_sealed(raw,1)) is .Err(.Decode)
+        for _ in 0..64 {
+            assert bwl.scm_send_raw(a,header,[raw])? == HEADER_LEN
+            assert (try WorkerIo.recv(mut link,mut rights)) is .Err(.Decode)
+            assert rights.files.is_empty()
+        }
+        let large: str = ""
+        for _ in 0..4097 { large.push("0123456789abcdef") }
+        let msg = Envelope { at,payload: .Hub(.Seed(Seed { through: 1,state: [.Config { generation: 2,resolved: large.clone() }] })) }
+        assert send_packet(a,msg,[])?
+        assert WorkerIo.recv(mut link,mut rights)? == .Some(msg.clone()) && rights.files.is_empty()
+    }
+}
+
+priv fn test_switch(mut h: Supervisor,now: u64) needs { WorkerIo,PnyxHw } fails { Fault } {
+    let link = WorkerIo.launch(h.staged,h.epoch)?
+    defer WorkerIo.retire(move link)
+    let rights = Rights {}
+    defer close_rights(move rights)
+    let at = hub_stamp(h,h.epoch)
+    let expected = Build { id: h.staged.clone() }
+    assert WorkerIo.send(mut link,Envelope { at,payload: .Worker(.Hello(move expected)) },[])?
+    let .Some(reply) = WorkerIo.recv(mut link,mut rights)? else { fail .Decode }
+    let .Worker(.Hello(build)) = reply.payload else { fail .Abi }
+    hub_hello(mut h,reply.at.epoch,build,now)?
+    assert h.phase == .Seeding
+    hub_checkpoint(mut h,at,h.through)?
+    assert h.phase == .Shadow
+    hub_checkpoint(mut h,at,h.through)?
+    assert h.phase == .Switching
+    hub_activate(mut h,at,[1,2],now)?
+    assert h.phase == .Probation
+}
+
+test "worker: ABI, pre-ready 101, hung startup, bounded fallback, stranded rescue" {
+    provide { PnyxHw,WorkerIoTest } {
+        let h = Supervisor { live: "A" }
+        hub_stage(mut h,"B",0)?
+        assert (try hub_stage(mut h,"X",0)) is .Err(.Busy)
+        assert (try hub_hello(mut h,2,Build { id: "B",schema: 0 },0)) is .Err(.Abi)
+        assert h.phase == .Serving && h.live == "A" && h.quarantined.contains("B")
+        hub_stage(mut h,"C",1)?
+        let link = WorkerIo.launch("C",h.epoch)?
+        defer WorkerIo.retire(move link)
+        link.status = .Some(101)
+        let .Some(status) = WorkerIo.exited(mut link)? else { fail Fault.Launch }
+        hub_lost(mut h,link.epoch,.Gone { status },2)
+        assert h.phase == .Serving && h.active == 1 && h.quarantined.contains("C")
+        hub_stage(mut h,"D",3)?
+        hub_clock(mut h,5003)
+        assert h.phase == .Serving && h.cause == .Some(.Timeout)
+        let _ = hub_turn(mut h,5004)?
+        hub_clock(mut h,6004)
+        assert h.phase == .Recovering && h.attempts == 1
+        hub_clock(mut h,11004)
+        assert h.attempts == 2
+        hub_clock(mut h,16004)
+        assert h.phase == .Stranded && h.active == 0
+        hub_stage(mut h,"rescue",16005)?
+        test_switch(mut h,16006)?
+        assert h.live == "rescue"
+    }
+}
+
+test "worker: post-commit 101, SIGKILL and late rollback preserve event watermark" {
+    provide { PnyxHw,WorkerIoTest } {
+        for status in [101i32,137,1] {
+            let h = Supervisor { live: "A" }
+            hub_stage(mut h,"B",0)?
+            test_switch(mut h,1)?
+            assert hub_issue(mut h)? == 1
+            let at = hub_turn(mut h,2)?
+            let p = Plan { through: 1,effects: [.Input { event: 1,seat: 4,key: 30,pressed: true }] }
+            let _ = hub_commit(mut h,at,p.clone())?
+            assert (try hub_commit(mut h,at,p.clone())) is .Err(.Stale)
+            hub_presented(mut h,at,1)
+            let second = hub_turn(mut h,3)?
+            assert (try hub_commit(mut h,second,p.clone())) is .Err(.Decode)
+            let _ = hub_commit(mut h,second,Plan { through: 1 })?
+            hub_clock(mut h,502)
+            assert h.phase == .Probation
+            if status == 1 {
+                hub_presented(mut h,second,2)
+                hub_clock(mut h,503)
+                assert h.phase == .Serving
+            }
+            let _ = hub_issue(mut h)?
+            let lost = hub_turn(mut h,504)?
+            hub_lost(mut h,2,.Gone { status },505)
+            assert h.phase == .Recovering && h.staged == "A" && h.quarantined.contains("B")
+            assert h.through == 1 && h.issued == 2 && h.revision == 2
+            test_switch(mut h,506)?
+            let fresh = hub_turn(mut h,507)?
+            assert (try hub_commit(mut h,lost,Plan { through: 2 })) is .Err(.Stale)
+            let _ = hub_commit(mut h,fresh,Plan { through: 2 })?
+            assert h.live == "A" && h.through == 2 && h.active == 3
+        }
+    }
+}
