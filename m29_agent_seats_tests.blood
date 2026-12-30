@@ -1,0 +1,98 @@
+namespace bleed
+
+priv fn seat_color(owner: u64) -> Vec<u8> {
+    let h = agent_hue(owner)
+    [(h>>24).to_u8(),((h>>16)&255).to_u8(),((h>>8)&255).to_u8(),255]
+}
+
+priv fn no_seat_pixels(pixels: Vec<u8>) {
+    for owner in [2u64,3] {
+        let c = seat_color(owner)
+        assert count_rgb(pixels,c[0],c[1],c[2]) == 0
+    }
+}
+
+@timeout(secs: 90)
+test "M29 GPU two concurrent seat arrows and scopes are Presented only and gate direct scanout" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+            let dir = service_dir()?
+            defer { std.sys.Fs.remove_tree(dir) ?? () }
+            let rig = open_rig(handle,dir,"[agents]\nenabled=true\nworlds=['a','b']\nconcurrent_seats=true\n",false)?
+            defer close_rig(move rig)
+            rig.r.config.agents.policy_table.human_mutation = .Allow
+            let script = """
+                seats = [b for w,e,b in log if (w,e)==(2,0) and b[8:16]==b'wl_seat'+bytes(1)]
+                assert len(seats)==3
+                send(2,0,seats[INDEX][:4],text('wl_seat'),5,39)
+                send(39,0,33)
+                window()
+                send(12,3,text('APP'))
+                shm(13,14,0xff293949)
+                attach(10,14)
+                stage('APP')
+                """
+            let left = wire_peer(dir,script.replace("INDEX","1").replace("APP","left"))?
+            defer std.sys.IoChild.abort(move left)
+            rig.until_file("$dir/left")?
+            let right = wire_peer(dir,script.replace("INDEX","2").replace("APP","right"))?
+            defer std.sys.IoChild.abort(move right)
+            rig.until_file("$dir/right")?
+            for (socket,app) in [("a","left"),("b","right")] {
+                let w = app_window(rig.r,app)
+                let args = InputLeaseAcquireParams { win_id: .Some(w.id.raw),classes: ["motion"] }
+                if socket == "b" { args.r#region = .Some(InputRegion { x: 8,y: 8,width: 96,height: 72 }) }
+                let grant = jsonrpc.parse_response(rig.agent_request(socket,"input_lease_acquire",std.json.encode(args))?)?.decode_result<InputLeaseAcquireReply>()?
+                let batch = InputLeaseBatchParams { grant_id: grant.grant_id,events: [LeasedEvent { kind: "pointer",pointer_kind: "move",x: 32.0,y: 24.0 }] }
+                let sent = jsonrpc.parse_response(rig.agent_request(socket,"input_lease_batch",std.json.encode(batch))?)?.decode_result<InputLeaseBatchReply>()?
+                assert sent.applied == 1
+            }
+            rig.r.now += 2_000_000_000
+            let scene = frame_scene(mut rig.r,DESKTOP)?
+            assert scene.agent_overlay && rig.r.inputs.live.len() == 2
+            let pixels = proof_render(mut rig.r,scene)?
+            assert seat_color(2) != seat_color(3)
+            for l in rig.r.inputs.live {
+                let .Some(band) = scene.windows.find({ b => b.win_id == l.win_id }) else { assert false; return }
+                let .Some(q) = scene.draws.quads.find({ quad => quad.z == band.z }) else { assert false; return }
+                let hue = seat_color(l.owner)
+                let (x,y) = (q.x+(q.width/4).to_i32(),q.y+(q.height/4).to_i32())
+                assert proof_pixel(pixels,x,y) == hue
+                assert proof_pixel(pixels,x-1,y) != hue
+                let edge = q.x + if l.owner == 2 { 0 } else { (q.width/16).to_i32() }
+                assert proof_pixel(pixels,edge,y) == hue && proof_pixel(pixels,edge+1,y) == hue
+                assert proof_pixel(pixels,edge+2,y) != hue
+                assert scene.draws.glyphs.any({ g => g.rgba8 == agent_hue(l.owner) })
+            }
+            no_seat_pixels(canonical_shot(mut rig.r,.Some(.Agent))?)
+            no_seat_pixels(screencast(mut rig.r)?)
+            rig.r.stage = .Monitor { output_id: 1 }
+            let stage = stage_draws(rig.r)?
+            no_seat_pixels(rendered(mut rig.r,stage)?)
+            let full = app_window(rig.r,"right")
+            let hidden = app_window(rig.r,"left")
+            let connector = kms_test_monitor(true)
+            let mode = connector.modes[0]
+            let candidate = ScanoutCandidate { surfaces: 1,fullscreen: true,opaque: true,width: mode.width,height: mode.height,fourcc: connector.fourcc,modifier: connector.scanout_modifiers[0] }
+            let box = PixelRect { x: 0,y: 0,w: 1280,h: 800 }
+            for target in [false,true] {
+                let built = BuiltScene { draws: new_draws(DESKTOP,1280,800)? }
+                for win in [hidden.clone(),full.clone()] {
+                    built.windows.push(WindowBand { z: built.draws.next_z(),win_id: win.id,focused: win.id == full.id,fullscreen: true,redacted: false,rect: box,opacity: 255 })
+                    built.draws.content(box,win.buffer,255,false)
+                }
+                built.draws.header.quad_count = 2
+                let leases = rig.r.inputs.live.clone()
+                if !target { rig.r.inputs.live.retain({ l => l.win_id != full.id }) }
+                agent_seat_overlay(rig.r,mut built)
+                rig.r.inputs.live = move leases
+                candidate.agent_overlay = built.agent_overlay
+                assert can_direct_scanout(candidate,connector,mode) == !target
+                let frame = rendered(mut rig.r,built.draws)?
+                if target { assert proof_pixel(frame,320,200) == seat_color(3) } else { no_seat_pixels(frame) }
+            }
+        }
+    } }
+}

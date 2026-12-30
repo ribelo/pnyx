@@ -1,0 +1,95 @@
+/// Late Human presentation only. The canonical scene, cursor plane, hit tests
+/// and HUD actions never see these marks.
+namespace bleed
+
+/// Subtract higher quads from the visible pieces of one target. In particular
+/// a fullscreen surface hides the entire overlay of an unrelated window.
+priv fn seat_visible_pieces(draws: OutputDrawList, z: u32, clip: PixelRect) -> Vec<PixelRect> {
+    let pieces = [clip]
+    for q in draws.quads {
+        if q.z <= z || q.opacity == 0 { continue }
+        let cover = PixelRect { x: q.x,y: q.y,w: q.width,h: q.height }
+        for p in std.mem.take(mut pieces) {
+            let hit = clip_rect(p,cover)
+            if hit.w == 0 || hit.h == 0 { pieces.push(p); continue }
+            let dx = (hit.x.to_i64() - p.x.to_i64()).to_u32()
+            let dy = (hit.y.to_i64() - p.y.to_i64()).to_u32()
+            if dy > 0 { pieces.push(at_offset(p,0,0,p.w,dy)) }
+            if dy + hit.h < p.h { pieces.push(at_offset(p,0,dy + hit.h,p.w,p.h - dy - hit.h)) }
+            if dx > 0 { pieces.push(at_offset(p,0,dy,dx,hit.h)) }
+            if dx + hit.w < p.w { pieces.push(at_offset(p,dx + hit.w,dy,p.w - dx - hit.w,hit.h)) }
+        }
+        if pieces.is_empty() { break }
+    }
+    pieces
+}
+
+priv fn seat_ink(mut d: OutputDrawList, visible: [PixelRect], rect: PixelRect, hue: u32) {
+    for piece in visible {
+        let part = clip_rect(piece,rect)
+        if part.w != 0 && part.h != 0 { d.solid(part,hue) }
+    }
+}
+
+priv fn seat_marks(mut d: OutputDrawList, l: InputLease, projection: InputProjection, visible: Vec<PixelRect>) {
+    let hue = agent_hue(l.owner)
+    let .Some(box) = input_outline(projection,l.spec.r#region) else { return }
+    let tw = std.num.min(2u32,box.w)
+    let th = std.num.min(2u32,box.h)
+    for edge in [at_offset(box,0,0,box.w,th),at_offset(box,0,box.h-th,box.w,th),
+        at_offset(box,0,0,tw,box.h),at_offset(box,box.w-tw,0,tw,box.h)] {
+        seat_ink(mut d,visible,edge,hue)
+    }
+    let .Some((sx,sy)) = l.cursor else { return }
+    let .Some(point) = input_cursor(projection,sx,sy) else { return }
+    let (x,y) = (point.x.floor().to_i32(),point.y.floor().to_i32())
+    let .Some(piece) = visible.find({ p => x >= p.x && y >= p.y && x.to_i64() < p.x.to_i64()+p.w.to_i64() && y.to_i64() < p.y.to_i64()+p.h.to_i64() }) else { return }
+    // Arrow tip is the exact projected pixel. No sampling or cursor texture.
+    let widths: [u32; 13] = [1,2,3,4,5,6,7,8,9,5,3,2,1]
+    for i in 0..widths.len() {
+        seat_ink(mut d,visible,PixelRect { x,y: y.saturating_add(i.to_i32()),w: widths[i],h: 1 },hue)
+    }
+    let owner = l.owner
+    let tag = "W$owner"
+    let width = tag.len().to_u32()*8 + 4
+    if piece.w < width || piece.h < 10 { return }
+    let right = layout_px(piece.x.to_i64()+piece.w.to_i64()-width.to_i64())
+    let bottom = layout_px(piece.y.to_i64()+piece.h.to_i64()-10)
+    let tx = if x.saturating_add(11) <= right { x+11 } else { std.num.max(piece.x,x-width.to_i32()-2) }
+    let ty = std.num.min(bottom,y.saturating_add(2))
+    if tx <= x && x < tx.saturating_add(width.to_i32()) && ty <= y { return }
+    d.solid(PixelRect { x: tx,y: ty,w: width,h: 10 },0x171820ff)
+    let z = d.next_z(); let _ = push_hud_text(mut d.glyphs,tag,tx+2,ty+1,1,hue,z)
+}
+
+priv fn agent_seat_overlay(r: BleedRuntime, mut scene: BuiltScene) {
+    if r.keys.locked || r.inputs.live.is_empty() { return }
+    let screen = PixelRect { x: 0,y: 0,w: scene.draws.header.width,h: scene.draws.header.height }
+    let before = scene.draws.rects.len()
+    for l in r.inputs.live {
+        if l.spec.world != HUMAN { continue }
+        let .Some(i) = r.windows.find_index({ w => w.id == l.win_id && w.world == 1 && w.client == l.client }) else { continue }
+        let w: view LiveWindow = r.windows[i]
+        for band in scene.windows {
+            if band.win_id != w.id || band.redacted || band.opacity == 0 { continue }
+            let .Some(q) = scene.draws.quads.find({ quad => quad.z == band.z && quad.buffer_id == w.buffer }) else { continue }
+            let presented = PixelRect { x: q.x,y: q.y,w: q.width,h: q.height }
+            let clip = clip_rect(presented,screen)
+            if clip.w == 0 || clip.h == 0 { continue }
+            let source = PixelRect { x: 0,y: 0,w: w.width,h: w.height }
+            if w.image is .Some(image) {
+                source = image.area
+                if q.src_w > 0.0 && image.source[2] > q.src_w { source.w = (source.w.to_f64()*q.src_w.to_f64()/image.source[2].to_f64()).round().to_u32() }
+                if q.src_h > 0.0 && image.source[3] > q.src_h { source.h = (source.h.to_f64()*q.src_h.to_f64()/image.source[3].to_f64()).round().to_u32() }
+            }
+            let visible = seat_visible_pieces(scene.draws,q.z,clip)
+            if !visible.is_empty() { seat_marks(mut scene.draws,l,InputProjection { source,presented,clip },visible) }
+        }
+    }
+    if scene.draws.rects.len() != before {
+        scene.agent_overlay = true
+        scene.hud = true
+        scene.draws.header.rect_count = scene.draws.rects.len().to_u32()
+        scene.draws.header.glyph_count = scene.draws.glyphs.len().to_u32()
+    }
+}
