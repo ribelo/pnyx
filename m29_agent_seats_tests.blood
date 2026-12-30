@@ -183,6 +183,22 @@ test "M29 leased siblings, policy changes and refused routes preserve focus" {
                 shm(13,14,0xff293949)
                 attach(10,14)
                 stage('APP')
+                bind('xdg_wm_dialog_v1',41)
+                send(4,0,42)
+                send(6,2,43,42)
+                send(43,1,44)
+                send(44,3,text('child'))
+                send(44,1,12)
+                send(41,1,45,44)
+                send(45,1)
+                send(42,6)
+                send(43,4,expect(43,0))
+                shm(46,47,0xff293949)
+                attach(42,47)
+                stage('modal')
+                send(45,2)
+                send(45,1)
+                stage('changed')
                 """
             let left = wire_peer(dir,script.replace("INDEX","1").replace("APP","left"))?
             defer std.sys.IoChild.abort(move left)
@@ -227,13 +243,25 @@ test "M29 leased siblings, policy changes and refused routes preserve focus" {
                 rig.r.windows[0].info.app_id = "left"
             }
             let _ = jsonrpc.parse_response(rig.agent_request("a","input_lease_acquire",args)?)?.decode_result<InputLeaseAcquireReply>()?
+            std.sys.write_text("$dir/left.ok","")?
+            rig.until_file("$dir/modal")?
+            let dialog = app_window(rig.r,"child")
+            assert rig.r.c.window_snapshot(surface_of(dialog.id)) is .Some(snap) && snap.modal
+            assert leased_client(rig.r,dialog.client) && rig.r.focus == .Some(w.id)
+            std.sys.write_text("$dir/modal.ok","")?
+            rig.until_file("$dir/changed")?
+            assert modal_before(rig.r,w.id) == w.id && rig.r.focus == .Some(w.id)
             let damaged: Map<bwl.SurfaceId,Vec<PixelRect>> = Map.new()
             for raw in [998u64,999] {
                 let surface = bwl.SurfaceId { raw }
-                if raw == 999 { rig.r.focus = .None }
+                if raw == 999 {
+                    assert runtime_desk(mut rig.r,.FocusWorkspaceNamed { name: "empty" },false).changed
+                    assert rig.r.focus.is_none() && rig.r.last_kb_target.is_none()
+                }
                 let old = rig.r.focus
                 client_events(mut rig.r,mut rig.k,[.WindowMapped { surface,client: w.client,app_id: "sibling",title: "sibling" }],mut damaged)?
-                assert rig.r.focus == old
+                reflow(mut rig.r)?
+                assert rig.r.focus == old && rig.r.last_kb_target == old && rig.r.layout.focused_window() == old
                 desktop_event(mut rig.r,.FullscreenRequested { surface,enabled: true,output: .None },mut rig.poller,rig.raw)
                 desktop_event(mut rig.r,.MoveRequested { surface,serial: 1 },mut rig.poller,rig.raw)
                 desktop_event(mut rig.r,.ResizeRequested { surface,edges: 1,serial: 1 },mut rig.poller,rig.raw)
@@ -243,6 +271,104 @@ test "M29 leased siblings, policy changes and refused routes preserve focus" {
                 desk_event(mut rig.r,.WorkspacesRequested { world: HUMAN,client: w.client,actions: [.Activate { workspace: 2 }] })
                 assert rig.r.layout == layout && rig.r.focus == old
             }
+        }
+    } }
+}
+
+@timeout(secs: 90)
+test "M29 fullscreen explicit sync dmabuf loses direct scanout only during overlay" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+            let dir = service_dir()?
+            defer { std.sys.Fs.remove_tree(dir) ?? () }
+            let rig = open_rig(handle,dir,"[agents]\nenabled=true\nworlds=['a','b']\nconcurrent_seats=true\n",true)?
+            defer close_rig(move rig)
+            rig.r.config.agents.policy_table.human_mutation = .Allow
+            let raw = handle.raw()
+            let dev = BleedVk.render_node_rdev(raw)
+            assert dev != 0
+            let head = rig.k.heads[1].clone()
+            rig.r.layout.focus_output(head.id)?
+            let listener = control_listener("$dir/transfer")?
+            defer std.sys.Net.close_quiet(move listener)
+            let dma: i32 = -1
+            let stride: u32 = 0
+            let offset: u32 = 0
+            let modifier: u64 = 0
+            for f in bwl.DmabufBackend.supported_formats() {
+                if f.format != bwl.DRM_FORMAT_XRGB8888 || !head.connector.scanout_modifiers.contains(f.modifier) { continue }
+                if BleedVk.scanout_fd(raw, 16, head.mode.width, head.mode.height, f.modifier, mut stride, mut offset, mut dma) == 0 { modifier = f.modifier; break }
+            }
+            assert dma >= 0
+            defer BleedVk.close_fd(dma)
+            std.sys.write_text("$dir/spec", "$dev $stride $offset $modifier ${head.mode.width} ${head.mode.height}")?
+            let child = wire_peer(dir, """
+                import ctypes as c
+                dev,stride,offset,mod,width,height=map(int,(root/'spec').read_text().split())
+                node=next(p for p in Path('/dev/dri').glob('renderD*') if p.stat().st_rdev==dev)
+                drm=c.CDLL('libdrm.so.2')
+                card=os.open(node,os.O_RDWR)
+                obj=c.c_uint()
+                timeline=c.c_int()
+                assert drm.drmSyncobjCreate(card,0,c.byref(obj))==0
+                assert drm.drmSyncobjHandleToFD(card,obj,c.byref(timeline))==0
+                side=socket.socket(socket.AF_UNIX)
+                side.connect(str(root/'transfer'))
+
+                stage('connected')
+                _,fds,_,_=side.recvmsg(1,socket.CMSG_SPACE(4))
+                dma=struct.unpack('i',fds[0][2])[0]
+                window()
+                seats = [b for w,e,b in log if (w,e)==(2,0) and b[8:16]==b'wl_seat'+bytes(1)]
+                send(2,0,seats[1][:4],text('wl_seat'),5,39)
+                send(39,0,40)
+                send(12,3,text('gpu'))
+                bind('zwp_linux_dmabuf_v1',30,3)
+                bind('wp_linux_drm_syncobj_manager_v1',31)
+                send(31,1,32,10)
+                send(31,2,33,fd=timeline.value)
+                send(30,1,34)
+                send(34,1,0,offset,stride,mod>>32,mod&0xffffffff,fd=dma)
+                send(34,3,35,width,height,0x34325258,0)
+                send(32,1,33,0,5)
+                send(32,2,33,0,6)
+                attach(10,35)
+                point=c.c_uint64(5)
+                assert drm.drmSyncobjTimelineSignal(card,c.byref(obj),c.byref(point),1)==0
+                stage('gpu')
+                """)?
+            defer std.sys.IoChild.abort(move child)
+            rig.until_file("$dir/connected")?
+            let peer = std.sys.Net.accept_nonblocking(listener)?
+            defer std.sys.Net.close_quiet(move peer)
+            let _ = bwl.scm_send_raw(peer.borrow().raw_fd(), [0], [dma])?
+            std.sys.write_text("$dir/connected.ok", "")?
+            rig.until_file("$dir/gpu")?
+            let w = app_window(rig.r,"gpu")
+            assert runtime_desk(mut rig.r,.ToggleFullscreen,false).changed
+            rig.r.now += 2_000_000_000
+let settled = rig.r.now
+            let before = kms_build(mut rig.r,head)?
+            assert before.window == .Some(w.id) && !before.candidate.agent_overlay
+            assert can_direct_scanout(before.candidate,head.connector,head.mode)
+            let args = std.json.encode(InputLeaseAcquireParams { win_id: .Some(w.id.raw),classes: ["motion"] })
+            let grant = jsonrpc.parse_response(rig.agent_request("a","input_lease_acquire",args)?)?.decode_result<InputLeaseAcquireReply>()?
+rig.r.now = settled
+            let marked = kms_build(mut rig.r,head)?
+            assert marked.buffer == before.buffer && marked.candidate.agent_overlay
+            assert !can_direct_scanout(marked.candidate,head.connector,head.mode)
+            // Even without the independent HUD veto the overlay must veto scanout.
+            let isolated = marked.candidate
+            isolated.hud = false
+            assert !can_direct_scanout(isolated,head.connector,head.mode)
+            isolated.agent_overlay = false
+            assert can_direct_scanout(isolated,head.connector,head.mode)
+            assert refusal_code(rig.ask("agent.revoke",std.json.encode(AgentRevokeParams { grant_id: grant.grant_id }))?)? == 0
+rig.r.now = settled
+            let after = kms_build(mut rig.r,head)?
+            assert after.buffer == before.buffer && can_direct_scanout(after.candidate,head.connector,head.mode)
         }
     } }
 }
