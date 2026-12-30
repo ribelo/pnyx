@@ -120,6 +120,21 @@ skybleed --backend bleed --bleed-socket "$XDG_RUNTIME_DIR/bleed-agent-1.ctl" eva
 '
 ```
 
+## Concurrent input on the Human desktop
+
+By default, Agent Worlds add no seats to the Human desktop. To let two agents work in separate Human windows without taking over seat0:
+
+```toml
+[agents]
+enabled = true
+worlds = ["research", "build"]
+concurrent_seats = true
+```
+
+Each agent gets a dedicated seat visible to all Human clients. Access still needs an input lease. The Human sees a colored cursor, World label and 2 px scope outline. To end grant 7 from the Human socket, run `bleed msg agent-revoke '{"grant_id":7}'` (RPC `agent.revoke`).
+
+The nested test verified simultaneous typing and dragging with two separate foot processes and with foot plus Mousepad, while the Human moved and typed into a third foot. FeatherPad has separate-process measurements only. Keep Chrome and Electron in isolated Worlds. See [the input lease protocol and support matrix](docs/agent-wm-protocol.md#58-concurrent-seats-and-scoped-input-seatsv1-input_leasev1).
+
 ## Known Limitations & Roadmap
 
 - **Linux `x86_64` only** (Vulkan 1.3, DRM/KMS, `libseat`, `libinput`, `xkbcommon`).

@@ -317,7 +317,7 @@ Unit variants are bare strings. Variants with fields use a single key whose valu
 
 ### 5.8 Concurrent seats and scoped input (`seats.v1`, `input_lease.v1`)
 
-Negotiate both capabilities before use. This section defines the contract, not an assertion that a build advertises it. `hello.lease_owner` is `"principal"` in bleed (the control socket's World, never a request field) and `"connection"` in argos. Closing a one-shot bleed connection does not end a grant. Closing an argos connection does.
+Negotiate both capabilities before use. The compositor advertises both even when concurrent Human seats are off. `hello.lease_owner` is `"principal"` in bleed (the control socket's World, never a request field) and `"connection"` in argos. Closing a one-shot bleed connection does not end a grant. Closing an argos connection does.
 
 ```toml
 [agents]
@@ -352,6 +352,20 @@ World 1 uses the `InputWindow` permission gate (default Ask, `PendingPermission`
 `input_lease_events {after?}` defaults to zero and returns `{cursor, events: [{cursor, grant_id, win_id, reason}]}`. Each owner retains the last 64 ends, first reason wins, with cursors strictly greater than `after`. Closing a World discards its history before id reuse. Reasons include `released`, `revoked`, `expired`, `target_gone`, `client_gone`, `client_rehomed`, `seat_removed`, `world_removed`, `owner_world_frozen`, `owner_world_closed`, `taken_over`, `session_locked` and `policy_revoked`.
 
 The Human's Presented frame alone shows a muted World-labelled cursor and non-interactive scope outline, clipped to the target, hidden while locked and suppressed over unrelated direct-scanout fullscreen content. No capture, Stage or DVR frame includes them; same-World activity adds DVR bookmarks only. Hidden leased targets keep normal frame pacing. Agent move/resize requests cannot start Human drags; newly mapped unfocused sibling windows, fullscreen and activation requests must not take Human focus.
+
+#### Same-World support and measured scope
+
+| Target | Evidence or route |
+| --- | --- |
+| foot, independent processes | Nested run: both agent seats typed and dragged while seat0 typed and moved a third foot. |
+| Mousepad, independent process | Same run with Mousepad on seat2. End collapsed the drag selection before typing. Ctrl+S saved the exact expected bytes. |
+| FeatherPad, independent process | Measured in the toolkit matrix, not the nested three-client run. Sibling windows sharing a connection are not equivalent. |
+| Chrome, Electron, X11 | Use an isolated Agent World, never seat0 fallback. |
+| Other app IDs | Unverified even if all required devices bind. |
+
+A headless parent drove the nested compositor through its real Wayland seat. In each run W2 and W3 each issued 12 drags and typed 12 characters. The Human moved a floating foot by (80, 20) pixels with Mod+left drag while typing 12 characters. All three readbacks matched exactly. During agent activity the Human client trace contained only the expected 24 character key events and two Alt transitions, with no keyboard or pointer leaves. This tests separate connections, not concurrent editing in one toolkit process.
+
+Each visible scope has a 2 px outline and a matching World-tagged arrow. Use the Human socket method `agent.revoke` or the bind action `agent-revoke 7` for grant 7. A hidden leased window remains paced even on an inactive workspace.
 
 ---
 

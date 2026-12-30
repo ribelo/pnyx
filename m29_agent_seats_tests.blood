@@ -96,3 +96,67 @@ test "M29 GPU two concurrent seat arrows and scopes are Presented only and gate 
         }
     } }
 }
+
+@timeout(secs: 90)
+test "M29 default-off registry, support, human revoke and hidden workspace pacing" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+            let dir = service_dir()?
+            defer { std.sys.Fs.remove_tree(dir) ?? () }
+            for enabled in [false,true] {
+                let opt = if enabled { "concurrent_seats=true" } else { "" }
+                let rig = open_rig(handle,dir,"[agents]\nenabled=true\nworlds=['a','b']\n$opt\n",false)?
+                defer close_rig(move rig)
+                let registry = "seats = [b for w,e,b in log if (w,e)==(2,0) and b[8:16]==b'wl_seat'+bytes(1)]\n"
+                if !enabled {
+                    let peer = wire_peer(dir,"$registry\nassert len(seats)==1\nstage('primary-only')")?
+                    defer std.sys.IoChild.abort(move peer)
+                    rig.until_file("$dir/primary-only")?
+                    assert rig.r.input_seats.is_empty() && rig.r.c.world_seats(HUMAN).len() == 1
+                    continue
+                }
+                rig.r.config.agents.policy_table.human_mutation = .Allow
+                let script = """
+                    assert len(seats)==3
+                    send(2,0,seats[1][:4],text('wl_seat'),5,39)
+                    send(39,0,33)
+                    window()
+                    send(12,3,text('APP'))
+                    shm(13,14,0xff293949)
+                    attach(10,14)
+                    stage('APP')
+                    """
+                let source = "$registry\n$script"
+                let known = wire_peer(dir,source.replace("APP","foot"))?
+                defer std.sys.IoChild.abort(move known)
+                rig.until_file("$dir/foot")?
+                let unknown = wire_peer(dir,source.replace("APP","unknown"))?
+                defer std.sys.IoChild.abort(move unknown)
+                rig.until_file("$dir/unknown")?
+                for (app,support) in [("unknown","unverified"),("foot","measured")] {
+                    let w = app_window(rig.r,app)
+                    let args = InputLeaseAcquireParams { win_id: .Some(w.id.raw),classes: ["motion"] }
+                    let grant = jsonrpc.parse_response(rig.agent_request("a","input_lease_acquire",std.json.encode(args))?)?.decode_result<InputLeaseAcquireReply>()?
+                    assert grant.support == support
+                    let revoke = std.json.encode(AgentRevokeParams { grant_id: grant.grant_id })
+                    assert refusal_code(rig.agent_request("a","agent.revoke",revoke)?)? == -32011
+                    assert leased_root(rig.r,w.id)
+                    if app == "foot" {
+                        let action = std.json.encode(ControlActionParams { action: .FocusWorkspaceNamed { name: "empty" } })
+                        assert refusal_code(rig.ask("action",action)?)? == 0
+                        rig.r.now += 2_000_000_000
+                        rig.r.dirty = true
+                        let _ = desktop_render(mut rig.r,mut rig.poller,rig.raw,false)?
+                        assert rig.r.hits.is_empty()
+                        assert app_window(rig.r,"foot").told_visible == .Some(true)
+                        assert app_window(rig.r,"unknown").told_visible == .Some(false)
+                    }
+                    assert refusal_code(rig.ask("agent.revoke",revoke)?)? == 0
+                    assert !leased_root(rig.r,w.id)
+                }
+            }
+        }
+    } }
+}

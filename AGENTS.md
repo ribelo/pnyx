@@ -31,6 +31,8 @@ nix develop --accept-flake-config -c blood build --opt 3 bleed.main -o /tmp/blee
 
 ## Invariants
 
+- **Concurrent seats:** With `agents.concurrent_seats` off, expose no extra Human seats. With it on, route leased input through the assigned non-primary seat only. Keep hidden targets paced and colored cursors, World labels and outlines Presented-only. Human `agent.revoke` ends holds. Preserve the three-client typing and Mod-drag proof with separate processes, no spurious Human wire leaves or foreign keys.
+
 - **Human-first, god-mode Agent WM (zero security theater):** `bleed` is first a better `niri` for the human, with `agents.enabled = true | false` orthogonal in v1. Isolation exists strictly to prevent **accidental collisions** (focus, cursor, clipboard, X11 windows, sibling agents) — never add `bwrap` cages in `spawn`, restricted argv templates, config-reload confirmation popups, or nanny friction that handicaps agent capability.
 - **One unifying primitive (`bwl.World`):** `bwl.World` bundles `{ wayland_socket, seat (with ClipboardState), outputs, focus_policy, pacing_policy }`. `bleed` runs 1 Human World + N Agent Worlds (fixed synthetic `wl_output` projected live into a normal monitor workspace) over one surface/buffer store; `argos` stays standalone as 1 headless Agent World. Extend `bwl` rather than mirroring Wayland state locally.
 - **Batteries-included HUD, zero toolkit bloat:** ship a minimal compositor-native Vulkan HUD (bitmap/SDF glyph atlas) for clickable + Mod-chord `ask` prompts, active submaps, TOML reload errors, and agent badges — never depend on `pkg/ui` (pulls `libwayland-client`, XCB, `wgpu-native`, FreeType/HarfBuzz) and never require Quickshell for core UX.
