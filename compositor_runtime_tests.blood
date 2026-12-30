@@ -675,9 +675,21 @@ test "Live SHM partial damage preserves exact pixels and renaming updates redact
                 send(10,7,1)
                 send(10,6)
                 stage('rotated')
+                rot2=shm(46,47,0xffd32535,256,192)
+                for y in (10,11): os.pwrite(rot2,words(0xff3388ee)*4,(256*y+16)*4)
+                send(10,1,47,0,0)
+                send(10,2,8,5,4,4)
+                send(10,6)
+                stage('rotated_patch')
                 send(10,7,0)
                 send(10,6)
                 stage('normal')
+                vp2=shm(50,51,0xffd32535,256,192)
+                for y in (10,11): os.pwrite(vp2,words(0xff33cc88)*4,(256*y+16)*4)
+                send(10,1,51,0,0)
+                send(10,2,8,5,4,4)
+                send(10,6)
+                stage('viewport_patch')
                 send(4,0,40)
                 send(37,1,41,40,10)
                 send(41,1,struct.pack('<ii',-7,-4))
@@ -690,6 +702,11 @@ test "Live SHM partial damage preserves exact pixels and renaming updates redact
                 attach(40,45,1,2,1,1)
                 send(10,6)
                 stage('negative')
+                vague=shm(48,49,0xff0000ff,16,16)
+                send(40,1,49,0,0)
+                send(40,6)
+                send(10,6)
+                stage('vague_child')
                 """)?
             defer std.sys.IoChild.abort(move child)
             wire_stage(mut r, mut poller, handle.raw(), "$dir/mapped")?
@@ -723,13 +740,21 @@ test "Live SHM partial damage preserves exact pixels and renaming updates redact
             let scaled = capture_draws(r, .Window { win_id: id })?
             assert rendered(mut r, scaled)? == expected.rgba
             let surface = bwl.SurfaceId { raw: id }
-            for (prev, next) in [("scaled", "rotated"), ("rotated", "normal"), ("normal", "extended"), ("extended", "negative")] {
+            for (prev, next) in [("scaled", "rotated"), ("rotated", "rotated_patch"), ("rotated_patch", "normal"), ("normal", "viewport_patch"), ("viewport_patch", "extended"), ("extended", "negative"), ("negative", "vague_child")] {
                 std.sys.write_text("$dir/$prev.ok", "")?
                 wire_stage(mut r, mut poller, handle.raw(), "$dir/$next")?
                 let full = r.c.capture_window(surface, true)?
+                if next == "viewport_patch" {
+                    let bytes = Renderer.counters(r.renderer).last_shm_upload_bytes
+                    assert bytes > 0 && bytes < full.canvas.width.to_u64() * full.canvas.height.to_u64() * 4
+                }
                 if next == "negative" {
                     assert (full.origin_x, full.origin_y) == (-7, -4)
                     assert Renderer.counters(r.renderer).last_shm_upload_bytes == 4
+                }
+                if next == "vague_child" {
+                    assert (full.origin_x, full.origin_y) == (-7, -4)
+                    assert full.canvas.rgba[0] == 0 && full.canvas.rgba[1] == 0 && full.canvas.rgba[2] == 255
                 }
                 let width = full.canvas.width
                 let height = full.canvas.height
@@ -738,10 +763,15 @@ test "Live SHM partial damage preserves exact pixels and renaming updates redact
                     quads: [DrawQuad { buffer_id: id, x: 0, y: 0, width, height, opacity: 255, z: 1 }]
                 }
                 let actual = rendered(mut r, draws)?
+                let opaque = 0u64
                 for j in 0..width.to_u64()*height.to_u64() {
                     let at = j*4
-                    if full.canvas.rgba[at+3] == 255 { assert actual[at] == full.canvas.rgba[at] && actual[at+1] == full.canvas.rgba[at+1] && actual[at+2] == full.canvas.rgba[at+2] }
+                    if full.canvas.rgba[at+3] == 255 {
+                        opaque += 1
+                        assert actual[at] == full.canvas.rgba[at] && actual[at+1] == full.canvas.rgba[at+1] && actual[at+2] == full.canvas.rgba[at+2]
+                    }
                 }
+                assert opaque > 0
             }
         }
     } }

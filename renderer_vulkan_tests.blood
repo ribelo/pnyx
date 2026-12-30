@@ -265,12 +265,27 @@ test "Vulkan retained shm stages only damaged rows and preserves the reset shado
             Renderer.update_shm(mut state, 10, 256, 256, other_hi.rgba, [])?
             let after_grow = vk_counts(handle)
             assert after_grow.upload_staging_bytes >= 256 * 256 * 4
+            let draws_other = OutputDrawList {
+                header: OutputDrawHeader { output_id: 7, width: 256, height: 256, rect_count: 0, quad_count: 1, glyph_count: 0 }
+                quads: [DrawQuad { buffer_id: 10, x: 0, y: 0, width: 256, height: 256, opacity: 255, z: 1 }]
+            }
+            let sub_other = Renderer.submit_output(mut state, draws_other)?
+            BleedVk.close_fd(sub_other.sync_fd)
+            assert read_frame(mut state, draws_other)? == other_hi.rgba
             // Outsized >32 MiB upload drops staging right after submit.
             let huge_a = bwl.PixelCanvas.new_solid(4096, 2160, 5, 6, 7, 255)
             let huge_b = bwl.PixelCanvas.new_solid(4096, 2160, 8, 9, 10, 255)
             Renderer.update_shm(mut state, 11, 4096, 2160, huge_a.rgba, [])?
             Renderer.update_shm(mut state, 11, 4096, 2160, huge_b.rgba, [])?
             assert vk_counts(handle).upload_staging_bytes == 0
+            let draws_huge = OutputDrawList {
+                header: OutputDrawHeader { output_id: 7, width: 4, height: 4, rect_count: 0, quad_count: 1, glyph_count: 0 }
+                quads: [DrawQuad { buffer_id: 11, x: 0, y: 0, width: 4, height: 4, opacity: 255, z: 1 }]
+            }
+            let sub_huge = Renderer.submit_output(mut state, draws_huge)?
+            BleedVk.close_fd(sub_huge.sync_fd)
+            let huge_sample = read_frame(mut state, draws_huge)?
+            assert huge_sample[0] == 8 && huge_sample[1] == 9 && huge_sample[2] == 10 && huge_sample[3] == 255
             Renderer.retire_buffer(mut state, 11)?
             Renderer.retire_buffer(mut state, 10)?
             Renderer.retire_buffer(mut state, 9)?
@@ -1562,8 +1577,10 @@ test "Vulkan packed SHM patches match full RGBA through overlap device loss and 
             for row in 0..3u64 { base.rgba.copy_from_slice(((59+row)*65+56)*4, blue.rgba, row*16, 16) }
             Renderer.patch_shm(mut state, 9, patches)?
             verify_texture(mut state, 65, 64, base.rgba, 176)?
+            let green = bwl.PixelCanvas.new_solid(8, 4, 0, 255, 0, 255)
+            let lost_patches = [ShmPatch { rect: PixelRect { x: 57, y: 60, w: 8, h: 4 }, pixels: green.rgba }]
             handle.inject_device_lost()
-            assert (try Renderer.patch_shm(mut state, 9, patches)) is .Err(.DeviceLost)
+            assert (try Renderer.patch_shm(mut state, 9, lost_patches)) is .Err(.DeviceLost)
             Renderer.reset_device(mut state)?
             verify_texture(mut state, 65, 64, base.rgba, 176)?
             let resized = bwl.PixelCanvas.new_solid(64, 64, 9, 77, 5, 255)

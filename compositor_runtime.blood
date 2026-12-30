@@ -912,6 +912,18 @@ priv fn capture_patches(c: bwl.Compositor, surface: bwl.SurfaceId, area: PixelRe
     .Some(move patches)
 }
 
+priv fn vague_tree_damage(tree: bool, area: PixelRect, mapping: [ShmMapping], surface: bwl.SurfaceId, rects: [PixelRect]) -> bool {
+    if !tree { return false }
+    let root: Option<ShmMapping> = for m in mapping {
+        if m.layer.surface == surface { break .Some(m) }
+    } else { .None }
+    let .Some(rm) = root else { return true }
+    let (bw, bh) = if rm.layer.transform % 2 == 1 { (rm.height, rm.width) } else { (rm.width, rm.height) }
+    let ext = bwl.content_extent(rm.layer.scale, rm.layer.viewport, bw, bh)
+    if area.x == 0 && area.y == 0 && area.w == ext.width && area.h == ext.height { return false }
+    rects.any({ d => d.x <= 0 && d.y <= 0 && d.x.to_i64() + d.w.to_i64() >= ext.width.to_i64() && d.y.to_i64() + d.h.to_i64() >= ext.height.to_i64() })
+}
+
 priv fn upload_damage(mut r: BleedRuntime, surface: bwl.SurfaceId, rects: [PixelRect])
     needs { Renderer, bwl.ScmSys, bwl.DmabufBackend } fails { RendererError } {
     let .Some(i) = r.windows.find_index({ w => w.id.raw == surface.raw }) else { return }
@@ -937,7 +949,8 @@ priv fn upload_damage(mut r: BleedRuntime, surface: bwl.SurfaceId, rects: [Pixel
     let mapping = shm_mapping(r.c, layers)
     let retained = old == surface.raw && r.windows[i].image.is_some()
     if retained && !rects.is_empty() && !mapping.is_empty() && mapping == r.windows[i].shm_mapping &&
-        r.windows[i].image is .Some(prev) && capture_patches(r.c, surface, prev.area, rects) is .Some(patches) {
+        r.windows[i].image is .Some(prev) && !vague_tree_damage(tree, prev.area, mapping, surface, rects) &&
+        capture_patches(r.c, surface, prev.area, rects) is .Some(patches) {
         if patches.is_empty() { return }
         Renderer.patch_shm(mut r.renderer, old, patches) catch {
             RendererError.DeviceLost => {
