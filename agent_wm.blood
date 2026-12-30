@@ -646,6 +646,9 @@ priv fn agent_input(mut r: BleedRuntime, world: u64, target: Option<WinId>, req:
     let .Some(id) = focus else { fail .InvalidParams { detail: "no focused window" } }
     let .Some(window) = r.windows.find({ w => w.id == id && (w.world == world || w.world == 1) }) else { fail .UnknownWindow { win_id: id.raw } }
     let .Some(meta) = agent_meta(r, window) else { fail .UnknownWindow { win_id: id.raw } }
+    if window.world == 1 { fail .InvalidParams { detail: "Human windows require input_lease_acquire" } }
+    let keyboard = req is .Text { .. } | .Key { .. }
+    guard_input(r.inputs,id,surface_of(id),window.client,bwl.InputClasses { keys: keyboard,motion: !keyboard }) catch { _ => fail .BackendFailed { detail: "Leased" } }
     let client = meta.client_id
     let payload = std.json.encode(req)
     let operation = "input:${id.raw}:$payload"
@@ -661,12 +664,6 @@ priv fn agent_input(mut r: BleedRuntime, world: u64, target: Option<WinId>, req:
     let surface = surface_of(id)
     let time = ((r.now / 1_000_000) & 0xffff_ffff).to_u32()
     let pos = r.agents.visuals[i].pos
-    if window.world == 1 {
-        if r.keys.locked { fail .BackendFailed { detail: "session locked" } }
-        if r.focus is .Some(human) && human != id && same_client_conflict_warning(agent_client(r, human), client) {
-            fail .BackendFailed { detail: "another window of this connection has human focus; rehome it first" }
-        }
-    }
     let mark: Option<DvrBookmark> = if record { pre_action(mut r,world,if batch { "batch" } else { input_name(req) },.Some(id.raw)) } else { .None }
     defer {
         if mark is .Some(m) {
@@ -686,7 +683,6 @@ priv fn agent_input(mut r: BleedRuntime, world: u64, target: Option<WinId>, req:
             .PointerMotion { x, y, .. } => r.c.inject_pointer_move(surface, time, bwl.Fixed.from_f64(x), bwl.Fixed.from_f64(y))?,
             .PointerButton { button, pressed, .. } => r.c.inject_pointer_button(surface, time, button, pressed, bwl.Fixed.from_f64(pos.x), bwl.Fixed.from_f64(pos.y))?,
         }
-        if window.world == 1 && r.focus is .Some(human) && human != id { r.c.focus_surface(surface_of(human))? }
     } catch { _ => fail .BackendFailed { detail: "agent input delivery failed" } }
     record_held(mut r.agents.controller, client, id, req)
     track_visual(mut r.agents.visuals[i], req, r.now / 1_000_000)
@@ -769,6 +765,7 @@ priv fn rehome_transition(mut r: BleedRuntime, id: WinId, to: Option<u64>, human
         }
     }
     try {
+        for l in r.inputs.live.clone() { if l.client == connection { revoke_input(mut r,l,if moved { "client_rehomed" } else { "taken_over" }) } }
         for key in reset.released_keys { r.c.inject_key(previous, time, key, false)? }
         if !reset.released_buttons.is_empty() { r.c.cancel_drag_seat(from, bwl.PRIMARY_SEAT) }
         for button in reset.released_buttons { r.c.inject_pointer_button(previous, time, button, false, bwl.Fixed.from_f64(0.0), bwl.Fixed.from_f64(0.0))? }
@@ -911,7 +908,7 @@ priv fn check_action_principal(caller: u64, steps: [BleedAction]) fails { Contro
             .TagAdd { .. } | .TagRemove { .. } | .TagToggle { .. } |
             .StageAdd { .. } | .StageRemove { .. } | .StageClear | .FreezeWorld { .. } | .ThawWorld { .. } |
             .SetWallpaper { .. } | .SetCursorTrail { .. } | .SetSpectaclePreset { .. } | .TriggerBloodPulse { .. } | .DemoBloodExplosion { .. } |
-            .DvrScrub { .. } | .DvrClose | .ResolvePermission { .. } | .SwitchVt { .. } | .PinPortal { .. } | .UnpinPortal { .. } | .Takeover | .Release | .EnterSubmap { .. } |
+            .DvrScrub { .. } | .DvrClose | .ResolvePermission { .. } | .SwitchVt { .. } | .PinPortal { .. } | .UnpinPortal { .. } | .AgentRevoke { .. } | .Takeover | .Release | .EnterSubmap { .. } |
             .ScreenshotUi | .ScreenshotOutput | .ScreenshotWindow | .AltTabNext | .AltTabPrev | .ToggleHotkeyOverlay | .OpenColorPicker | .RequestExit |
             .SetOutputHdr { .. } | .SetNightLight { .. } | .ExitSubmap | .RunScript { .. } => fail .BackendFailed { detail: "human control required" },
             .Spawn { world_id, .. } if world_id != caller => fail .UnknownWorld { world_id },
@@ -1163,7 +1160,7 @@ priv fn attach_agent_world(mut r: BleedRuntime, path: str, world: u64, mut polle
 /// Drop accepted peers as well as listeners, and whatever was asked for or
 /// granted: none of it may survive the World ID being reused.
 priv fn close_agent_world(mut r: BleedRuntime, world: u64, mut poller: std.sys.Poller, mut listeners: Vec<AgentListener>, mut peers: Vec<ControlPeer>)
-    needs { CgroupFreezer, BleedVk, std.sys.Poll, std.sys.Fs, std.sys.Net, std.sys.Process, bwl.SocketIo, bwl.DmabufBackend } {
+    needs { bwl.ScmSys, CgroupFreezer, BleedVk, std.sys.Poll, std.sys.Fs, std.sys.Net, std.sys.Process, bwl.SocketIo, bwl.DmabufBackend } {
     if r.stage is .World { world_id } && world_id == world { set_stage(mut r,.Empty) }
     for w in r.windows.filter({ w => w.world == world }) { forget_stage_window(mut r,w.id) }
     if r.c.world_suspended(bwl.WorldId { raw: world }) {
@@ -1180,6 +1177,8 @@ priv fn close_agent_world(mut r: BleedRuntime, world: u64, mut poller: std.sys.P
     for x in move std.mem.replace(mut r.satellites, Vec.new_linear<XwaylandSupervisor>()) {
         if x.world != world { r.satellites.push_linear(move x) } else { close_x11(move x, mut poller) }
     }
+    for l in close_input_world(mut r.inputs,world) { let _ = r.c.revoke_input_grant(l.engine) }
+    drop_input_seat(mut r,world)
     end_world_leases(mut r, world)
     if r.dvrs.find_index({ d => d.capture.ring.world_id == world }) is .Some(i) {
         let handle = RendererHandle.from_raw(r.gpu_raw)
@@ -1213,7 +1212,7 @@ priv fn close_agent_world(mut r: BleedRuntime, world: u64, mut poller: std.sys.P
 /// lowest free ID. One that cannot open raises a banner, never ends the session.
 priv fn sync_agent_worlds(mut r: BleedRuntime, cfg: RuntimeConfig, dir: str, mut poller: std.sys.Poller,
     mut listeners: Vec<AgentListener>, mut peers: Vec<ControlPeer>)
-    needs { CgroupFreezer, BleedVk, std.sys.Env, DesktopServices, std.sys.Poll, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process, bwl.SocketIo, bwl.DmabufBackend } {
+    needs { bwl.ScmSys, CgroupFreezer, BleedVk, std.sys.Env, DesktopServices, std.sys.Poll, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process, bwl.SocketIo, bwl.DmabufBackend } {
     if r.agents.queue.changed {
         save_agent_grants(mut r.agents.queue, r.worlds) catch {
             std.sys.IoError { .. } => {
@@ -1224,6 +1223,7 @@ priv fn sync_agent_worlds(mut r: BleedRuntime, cfg: RuntimeConfig, dir: str, mut
         }
     }
     let names = agent_names(cfg, r.config.agents)
+    defer sync_input_seats(mut r)
     if names == r.agents.names { return }
     r.dirty = true
     let paths = [socket_path(dir, name) for name in names]

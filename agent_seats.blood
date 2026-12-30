@@ -1,0 +1,246 @@
+/// The control socket owns its grants across requests. All input goes through
+/// bwl's scoped injector, never through the physical seat's dispatch path.
+namespace bleed
+
+priv fn concurrent(r: BleedRuntime) -> bool { r.config.agents.enabled && r.config.agents.concurrent_seats }
+
+priv fn sync_input_seats(mut r: BleedRuntime) needs { bwl.SocketIo, bwl.ScmSys } {
+    if !concurrent(r) {
+        for l in r.inputs.live.clone() { if l.spec.world == HUMAN { revoke_input(mut r,l,"policy_revoked") } }
+        for owner in r.input_seats.keys_view().to_vec() { drop_input_seat(mut r,owner) }
+        return
+    }
+    add_input_seats(mut r)
+}
+
+priv fn add_input_seats(mut r: BleedRuntime) needs { bwl.SocketIo } {
+    if !concurrent(r) { return }
+    for w in r.worlds {
+        let owner = w.world_id
+        if owner <= 1 || r.input_seats.contains(owner) || owner - 1 > std.u32.MAX.to_u64() { continue }
+        let id = bwl.SeatId { raw: (owner - 1).to_u32() }
+        let map = bwl.xkb_keymap_with_unicode([]) ?? continue
+        let seat = bwl.SeatConfig { id, name: "agent-$owner", keymap: .Some(map), repeat_rate: .Some(0), repeat_delay_ms: .Some(0) }
+        r.c.add_seat(HUMAN,seat) catch { e => { r.config_error = .Some(config_banner("Cannot add seat for World $owner: $e")); continue } }
+        r.input_seats.insert(owner,id)
+    }
+}
+
+priv fn drop_input_seat(mut r: BleedRuntime, owner: u64) needs { bwl.SocketIo, bwl.ScmSys } {
+    if r.input_seats.remove(owner) is .Some(id) { r.c.remove_seat(HUMAN,id) ?? () }
+}
+
+priv fn leased_root(r: BleedRuntime, id: WinId) -> bool { r.inputs.live.any { l => l.win_id == id } }
+
+priv fn revoke_input(mut r: BleedRuntime, l: InputLease, reason: str) needs { bwl.SocketIo } {
+    if end_input(mut r.inputs,l.engine,reason).is_some() {
+        let _ = r.c.revoke_input_grant(l.engine)
+        r.dirty = true
+    }
+}
+
+priv fn revoke_root(mut r: BleedRuntime, id: WinId, reason: str) needs { bwl.SocketIo } {
+    for l in r.inputs.live.clone() { if l.win_id == id { revoke_input(mut r,l,reason) } }
+}
+
+priv fn revoke_by_human(mut r: BleedRuntime, grant_id: u64) -> bool needs { bwl.SocketIo } {
+    let .Some(l) = r.inputs.live.find({ item => item.grant_id == grant_id }) else { return false }
+    revoke_input(mut r,l,"human_revoked")
+    true
+}
+
+priv fn preempt_button(mut r: BleedRuntime, id: WinId, sx: bwl.Fixed, sy: bwl.Fixed) needs { bwl.SocketIo } {
+    for l in r.inputs.live.clone() {
+        if l.win_id != id { continue }
+        if l.spec.r#region is .Some(b) {
+            let (x,y) = (sx.to_f64(),sy.to_f64())
+            if x < b.x.to_f64() || y < b.y.to_f64() || x >= b.x.to_f64() + b.width.to_f64() || y >= b.y.to_f64() + b.height.to_f64() { continue }
+        }
+        revoke_input(mut r,l,"preempted")
+    }
+}
+
+priv fn input_target(r: BleedRuntime, owner: u64, w: LiveWindow) -> InputTarget {
+    let app = std.text.ascii_lower_str(w.info.app_id)
+    let x11 = false
+    if r.c.window_snapshot(surface_of(w.id)) is .Some(info) && info.pid > 0 {
+        for x in r.satellites { if x.state.pid == .Some(info.pid.to_u32()) { x11 = true } }
+    }
+    let shared = r.windows.any({ other => other.client == w.client && other.id != w.id && r.focus == .Some(other.id) })
+    InputTarget { world: bwl.WorldId { raw: w.world }, assigned: r.input_seats.lookup(owner), concurrent_seats: concurrent(r),
+        session_locked: r.keys.locked, frozen: r.c.world_suspended(bwl.WorldId { raw: owner }),
+        blocked: agent_hidden(r,w) || r.agents.controller.state.is_client_locked(ClientId { raw: w.client.raw }),
+        x11, shared_connection: shared, chromium: app.contains("chromium") || app.contains("chrome") || app.contains("electron") }
+}
+
+/// One-shot consent covers this grant, but not a subsequent denial or a change of target.
+priv fn input_fault(r: BleedRuntime, l: InputLease) -> Option<str> {
+    if r.keys.locked { return .Some("session_locked") }
+    let .Some(i) = r.windows.find_index({ w => w.id == l.win_id && w.client == l.client }) else { return .Some("target_gone") }
+    let w: view LiveWindow = r.windows[i]
+    if w.world != l.spec.world.raw { return .Some("client_rehomed") }
+    let facts = input_target(r,l.owner,w)
+    if facts.frozen { return .Some("owner_world_frozen") }
+    if (try input_seat(l.owner,facts,.Some(l.spec.seat.raw))).is_err() { return .Some("policy_revoked") }
+    let ctx = agent_context(r.agents,r.config.agents,l.owner,"input_lease")
+    if (try gate_target(r,ctx,.InputWindow,.Some(l.win_id))).is_err() { return .Some("policy_revoked") }
+    .None
+}
+
+priv fn check_live_inputs(mut r: BleedRuntime) needs { bwl.SocketIo } {
+    for l in r.inputs.live.clone() {
+        if input_fault(r,l) is .Some(reason) { revoke_input(mut r,l,reason) }
+    }
+}
+
+priv fn acquire_input(mut r: BleedRuntime, owner: u64, p: InputLeaseAcquireParams) -> InputLeaseAcquireReply
+    needs { bwl.SocketIo } fails { ControlError } {
+    let id = resolve_address(r,p.win_id,p.handle)?
+    let .Some(i) = r.windows.find_index({ w => w.id == id }) else { fail .UnknownWindow { win_id: id.raw } }
+    let w: view LiveWindow = r.windows[i]
+    let spec = input_scope(p,surface_of(id),owner,input_target(r,owner,w)) catch { error => fail .Input { error } }
+    let client = w.client
+    let seq = w.damage_seq
+    let handle = w.handle.clone()
+    let support = support_name(input_support(w.info.app_id))
+    gate_action(mut r,.InputWindow,.Some(id),"input_lease:$owner:${id.raw}:${std.json.encode(p)}")?
+    let bound = check_input_bindings(spec,r.c.seat_bindings(spec.world,spec.seat,client)) catch { error => fail .Input { error } }
+    for u in r.leases.leases {
+        if r.windows.find({ item => item.id == u.win_id }) is .Some(other) && excludes_utterance(spec,client,surface_of(u.win_id),other.client) {
+            fail .Input { error: .LeaseConflict { with: "utterance_lease", holder: if u.owner_world == owner { "self" } else { "other" }, free_seats: [] } }
+        }
+    }
+    let outcome = r.c.grant_input(spec) catch { _ => fail .Input { error: .NotLeasable { reason: "unavailable" } } }
+    let engine = match outcome {
+        .Granted { id: granted, .. } => granted
+        .Conflict { with } => fail .Input { error: input_conflict(r.inputs,owner,with) }
+    }
+    let l = grant_input(mut r.inputs,mut r.leases,owner,engine,id,client,spec) catch {
+        e => { let _ = r.c.revoke_input_grant(engine); fail .Input { error: e } }
+    }
+    r.dirty = true
+    InputLeaseAcquireReply { grant_id: l.grant_id,win_id: id.raw,handle,seat: spec.seat.raw,route: input_route(spec.seat.raw),
+        support,classes: p.classes.clone(),r#region: p.r#region,ttl_ms: spec.ttl_ms,bound,seq }
+}
+
+priv fn leased_batch(mut r: BleedRuntime, owner: u64, p: InputLeaseBatchParams) -> InputLeaseBatchReply
+    needs { bwl.SocketIo, bwl.ScmSys } fails { InputLeaseError } {
+    let l = owned_input(r.inputs,owner,p.grant_id)?
+    let .Some(i) = r.windows.find_index({ w => w.id == l.win_id }) else { fail .LeaseEnded { reason: "target_gone" } }
+    let w: view LiveWindow = r.windows[i]
+    let b = r.c.window_bounds(l.spec.root,true) catch { _ => fail .NotLeasable { reason: "no_bounds" } }
+    let reply = InputLeaseBatchReply { applied: 0,total: p.events.len(),released: InputHolds {},held: InputHolds {},seq: w.damage_seq }
+    let admission = admit_input_batch(r.inputs,owner,p,r.c.input_grant(l.engine),input_target(r,owner,w),w.damage_seq,w.history,b.origin_x,b.origin_y,runtime_ms(r))?
+    match admission {
+        .Refused { index,reason } => reply.refused = .Some(InputRefusal { index,reason })
+        .Ready { batches } => {
+            let _ = check_input_bindings(l.spec,r.c.seat_bindings(l.spec.world,l.spec.seat,l.client))?
+            let cursor = l.cursor
+            emit_input(mut r.c,l,batches,mut reply,mut cursor)
+            if cursor != l.cursor {
+                for live in mut r.inputs.live { if live.engine == l.engine { live.cursor = cursor } }
+                r.dirty = true
+            }
+            // Record in the owner's ring only. Never sample Human pixels.
+            lifecycle_mark(mut r,owner,.PostAction,l.win_id)
+        }
+    }
+    reply.held = input_holds(r.c,l.engine)
+    reply
+}
+
+priv fn install_grant_map(mut c: bwl.Compositor, l: InputLease, points: [u32]) needs { bwl.SocketIo,bwl.ScmSys } fails { bwl.CompositorError } {
+    if l.spec.world == HUMAN {
+        c.set_seat_keymap(HUMAN,l.spec.seat,.Some(bwl.xkb_keymap_with_unicode(points)?))?
+    } else { c.set_unicode_keymap(l.spec.root,points)? }
+}
+
+priv fn input_holds(c: bwl.Compositor, id: bwl.InputGrantId) -> InputHolds {
+    let .Some(s) = c.input_grant(id) else { return InputHolds {} }
+    InputHolds { keys: s.held_keys, buttons: s.held_buttons }
+}
+
+/// Only successful presses from this dispatch are reversible. Never synthesize
+/// releases for earlier batches, even when a refusal follows a modifier chord.
+priv fn track_press(mut undo: Vec<bwl.SeatInput>, input: bwl.SeatInput) {
+    match input {
+        .Key { key, pressed, time_ms } => {
+            if pressed { undo.push(.Key { key, pressed: false, time_ms }) }
+            else { undo.retain({ u => !(u is .Key { key: k, .. } && k == key) }) }
+        }
+        .PointerButton { button, pressed, time_ms, sx, sy } => {
+            if pressed { undo.push(.PointerButton { button, pressed: false, time_ms, sx, sy }) }
+            else { undo.retain({ u => !(u is .PointerButton { button: b, .. } && b == button) }) }
+        }
+        _ => ()
+    }
+}
+
+priv fn compensate_input(mut c: bwl.Compositor, l: InputLease, mut undo: Vec<bwl.SeatInput>) -> InputHolds needs { bwl.SocketIo } {
+    let released = InputHolds {}
+    while !undo.is_empty() {
+        let u = undo.pop() catch { NotFound { .. } => break }
+        let outcome = c.inject_granted(l.engine, u) ?? .NoGrant
+        if outcome != .Delivered { continue }
+        match u {
+            .Key { key, .. } => {
+                released.keys.push(key)
+                if modifier_bit(key) != 0 {
+                    let keys = input_holds(c, l.engine).keys
+                    let depressed: u32 = 0
+                    for (name, bit) in MODIFIERS {
+                        if bwl.evdev_key_from_name(name) is .Some(code) && keys.contains(code) { depressed |= bit }
+                    }
+                    let mods = bwl.ModifierState { depressed, latched: 0, locked: 0, group: 0 }
+                    let _ = c.inject_granted(l.engine, .Modifiers { mods }) ?? .NoGrant
+                }
+            }
+            .PointerButton { button, .. } => released.buttons.push(button)
+            _ => ()
+        }
+    }
+    released
+}
+
+priv fn emit_input(mut c: bwl.Compositor, l: InputLease, batches: [Vec<InputPrimitive>], mut reply: InputLeaseBatchReply, mut cursor: Option<(bwl.Fixed,bwl.Fixed)>)
+    needs { bwl.SocketIo, bwl.ScmSys }
+{
+    let undo: Vec<bwl.SeatInput> = []
+    for batch in batches {
+        for index in 0..batch.len() {
+            let step = batch[index]
+            let reason = match step {
+                .UnicodeKeymap { codepoints } => {
+                    if (try install_grant_map(mut c,l,codepoints)).is_err() { "no_text_sink" } else { "" }
+                }
+                .Send { input } => {
+                    let result = try c.inject_granted(l.engine, input)
+                    match result {
+                        .Ok(.Delivered) => {
+                            track_press(mut undo, input)
+                            match input {
+                                .PointerMove { sx,sy,.. } | .PointerButton { sx,sy,.. } | .PointerScroll { sx,sy,.. } => cursor = .Some((sx,sy))
+                                _ => ()
+                            }
+                            ""
+                        }
+                        .Ok(.Unheard) => if input is .Text { .. } { "no_text_sink" } else { "unheard" }
+                        .Ok(.ClassDenied) => "class_denied"
+                        .Ok(.OutOfRegion) => "out_of_region"
+                        .Ok(.Miss) => "miss"
+                        .Ok(.NotHeld) => "not_held"
+                        .Ok(.Busy) => "busy"
+                        .Ok(.NoGrant) => "ended"
+                        .Err(_) => "backend_failed"
+                    }
+                }
+            }
+            if reason != "" {
+                reply.refused = .Some(InputRefusal { index: reply.applied, reason })
+                reply.released = compensate_input(mut c, l, mut undo)
+                return
+            }
+        }
+        reply.applied += 1
+    }
+}

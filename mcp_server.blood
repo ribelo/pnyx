@@ -82,6 +82,13 @@ pub fn bleed_mcp_tools() -> Vec<mcp.Tool> fails { mcp.Error } {
         bleed_tool("bleed_stage_status", "Read the Stage mode and target.", r#"{"type":"object","properties":{},"additionalProperties":false}"#, true)?
         bleed_tool("bleed_world_freeze", "Freeze an Agent World.", r#"{"type":"object","properties":{"world_id":{"type":"integer","minimum":2}},"additionalProperties":false,"required":["world_id"]}"#, false)?
         bleed_tool("bleed_world_thaw", "Thaw an Agent World.", r#"{"type":"object","properties":{"world_id":{"type":"integer","minimum":2}},"additionalProperties":false,"required":["world_id"]}"#, false)?
+        bleed_tool("bleed_seats", "List seats visible to this World.", r#"{"type":"object","properties":{"world_id":{"type":"integer","minimum":1}},"required":[],"additionalProperties":false}"#, true)?
+        bleed_tool("bleed_input_lease_acquire", "Acquire scoped input by window id or handle.", r#"{"type":"object","properties":{"classes":{"type":"array","minItems":1,"items":{"enum":["focus","keys","text","motion","buttons","scroll","relative","gestures"]}},"seat":{"type":"integer","minimum":0},"ttl_ms":{"type":"integer","minimum":1,"maximum":60000},"region":{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"},"width":{"type":"integer","minimum":1},"height":{"type":"integer","minimum":1}},"required":["x","y","width","height"],"additionalProperties":false},"win_id":{"type":"integer","minimum":1},"handle":{"type":"string"}},"required":["classes"],"additionalProperties":false}"#, false)?
+        bleed_tool("bleed_input_lease_batch", "Deliver a validated batch. Check the applied prefix and refusal.", r#"{"type":"object","properties":{"grant_id":{"type":"integer","minimum":1},"events":{"type":"array","items":{"type":"object","required":["kind"],"properties":{"kind":{"enum":["focus","key","type","pointer","relative","gesture"]},"key":{"type":"string"},"action":{"enum":["down","up","tap"]},"mods":{"type":"array","items":{"type":"string"}},"text":{"type":"string"},"redact":{"type":"boolean"},"pointer_kind":{"enum":["move","click","drag","down","up","scroll"]},"x":{"type":"number"},"y":{"type":"number"},"button":{"enum":["left","middle","right"]},"clicks":{"type":"integer"},"to_x":{"type":"number"},"to_y":{"type":"number"},"dx":{"type":"number"},"dy":{"type":"number"},"gesture":{"type":"string"},"fingers":{"type":"integer"},"scale":{"type":"number"},"rotation":{"type":"number"},"cancelled":{"type":"boolean"}},"additionalProperties":false}},"expect_seq":{"type":"integer","minimum":0}},"required":["grant_id","events"],"additionalProperties":false}"#, false)?
+        bleed_tool("bleed_input_lease_renew", "Renew without losing holds.", r#"{"type":"object","properties":{"grant_id":{"type":"integer","minimum":1},"ttl_ms":{"type":"integer","minimum":1,"maximum":60000}},"required":["grant_id","ttl_ms"],"additionalProperties":false}"#, false)?
+        bleed_tool("bleed_input_lease_release", "Release this grant and all its holds.", r#"{"type":"object","properties":{"grant_id":{"type":"integer","minimum":1}},"required":["grant_id"],"additionalProperties":false}"#, false)?
+        bleed_tool("bleed_input_lease_events", "Read ends after a cursor.", r#"{"type":"object","properties":{"after":{"type":"integer","minimum":0}},"required":[],"additionalProperties":false}"#, true)?
+        bleed_tool("bleed_agent_revoke", "Human only: revoke a grant.", r#"{"type":"object","properties":{"grant_id":{"type":"integer","minimum":1}},"required":["grant_id"],"additionalProperties":false}"#, false)?
         bleed_tool("bleed_lease_acquire", "Bind one utterance to a window, by win_id or by handle, without moving the Human focus.", r#"{"type":"object","properties":{"win_id":{"type":"integer","minimum":1},"handle":{"type":"string"},"ttl_ms":{"type":"integer","minimum":1,"maximum":60000}},"additionalProperties":false}"#, false)?
         bleed_tool("bleed_lease_update", "Show what was heard so far, and renew the lease.", r#"{"type":"object","properties":{"lease_id":{"type":"integer","minimum":1},"partial":{"type":"string"}},"additionalProperties":false,"required":["lease_id","partial"]}"#, false)?
         bleed_tool("bleed_lease_commit", "Type the final text into the leased window and end the lease.", r#"{"type":"object","properties":{"lease_id":{"type":"integer","minimum":1},"text":{"type":"string"}},"additionalProperties":false,"required":["lease_id","text"]}"#, false)?
@@ -147,6 +154,15 @@ pub fn handle_bleed_mcp_call(name: str, args_json: str, mut state: ControlSimSta
         _ => (),
     }
     try {
+        let method = if name == "bleed_agent_revoke" { "agent.revoke" } else if name.starts_with("bleed_") { name[6..].clone() } else { "" }
+        if input_method(method) {
+            let .Some(path) = state.dvr_socket else { return mcp.Tool.Result.error("Input tools require a compositor socket") }
+            let reply = call_control_socket(path,method,.Some(args_json.clone()),true)?
+            if reply.error() is .Some(e) { return input_tool_error(e) }
+            let value = reply.decode_result<std.json.Value>() catch { _ => fail ControlError.BackendFailed { detail: "bad input reply" } }
+            if method == "agent.revoke" { return structured_result(McpDone { ok: true })? }
+            return structured_result(value)?
+        }
         match name {
             "bleed_stage_set" | "bleed_stage_add" | "bleed_stage_remove" | "bleed_stage_clear" | "bleed_stage_status" | "bleed_world_freeze" | "bleed_world_thaw" |
             "bleed_lease_acquire" | "bleed_lease_update" | "bleed_lease_commit" | "bleed_lease_abort" | "bleed_lease_events" |
@@ -401,3 +417,11 @@ priv fn semantic_tool(path: str, name: str, params: str) -> mcp.Tool.Result
 }
 @derive(Copy, std.Json)
 priv struct HelloStatus { priv changed: bool }
+
+priv fn input_tool_error(e: jsonrpc.RpcError) -> mcp.Tool.Result {
+    let raw = e.data ?? "null"
+    let text = "{\"code\":${e.code},\"message\":${std.json.encode(e.message)},\"data\":$raw}"
+    let result = mcp.Tool.Result.error(text.clone())
+    result.structured = try mcp.JsonObject.parse(text)
+    result
+}

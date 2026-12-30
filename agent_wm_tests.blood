@@ -2030,3 +2030,90 @@ test "M26 a prompt answers to Mod as the seat means it, and what is the Human's 
 priv fn assert_agent_crop(draws: OutputDrawList, buffer: u64) {
     assert draws.quads.any({ q => q.buffer_id == buffer && q.src_x == 5.5 && q.src_y == 6.25 && q.src_w == 200.0 && q.src_h == 240.0 })
 }
+
+@timeout(secs: 60)
+test "T09 agent seat live control grants, compensation, cursor and ends" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+            let dir = service_dir()?
+            defer { std.sys.Fs.remove_tree(dir) ?? () }
+            let rig = open_rig(handle,dir,"[agents]\nenabled=true\nworlds=['a','b']\nconcurrent_seats=true\n",false)?
+            defer close_rig(move rig)
+            let seats = jsonrpc.parse_response(rig.agent_request("a","seats",r#"{"world_id":1}"#)?)?.decode_result<SeatsReply>()?
+            assert seats.seats.len() == 1 && seats.seats[0].mine && seats.seats[0].seat == 1
+            let peer = wire_peer(dir,"""
+                seats = [b for w,e,b in log if (w,e)==(2,0) and b[8:16]==b'wl_seat'+bytes(1)]
+                assert len(seats)==3
+                send(2,0,seats[1][:4],text('wl_seat'),5,39)
+                send(39,0,33)
+                send(39,1,32)
+                window()
+                send(12,3,text('target'))
+                shm(13,14,0xff558899)
+                attach(10,14)
+                stage('ready')
+                """)?
+            defer std.sys.IoChild.abort(move peer)
+            rig.until_file("$dir/ready")?
+            let w = app_window(rig.r,"target")
+            let args = std.json.encode(InputLeaseAcquireParams { win_id: .Some(w.id.raw),classes: ["keys","motion","buttons"] })
+            rig.r.config.agents.policy_table.human_mutation = .Allow
+            let grant = jsonrpc.parse_response(rig.agent_request("a","input_lease_acquire",args)?)?.decode_result<InputLeaseAcquireReply>()?
+            assert grant.seat == 1 && grant.route == "real_seat"
+            let human = wire_peer(dir,"window()\nshm(20,21,0xff343434)\nattach(10,21)\nstage('human-ready')")?
+            defer std.sys.IoChild.abort(move human)
+            rig.until_file("$dir/human-ready")?
+            let focus = rig.r.focus
+            assert focus.is_some() && focus != .Some(w.id)
+            desktop_event(mut rig.r,.FullscreenRequested { surface: surface_of(w.id),enabled: true,output: .None },mut rig.poller,rig.raw)
+            desktop_event(mut rig.r,.MoveRequested { seat: bwl.SeatId { raw: 1 },surface: surface_of(w.id),serial: 1 },mut rig.poller,rig.raw)
+            assert rig.r.focus == focus && rig.r.drag.is_none()
+            let grant_id = grant.grant_id
+            let key = std.json.encode(InputLeaseReleaseParams { grant_id })
+            assert refusal_code(rig.agent_request("b","input_lease_release",key)?)? == -32009
+            assert refusal_code(rig.agent_request("a","agent.revoke",key)?)? == -32011
+            let batch = InputLeaseBatchParams { grant_id,events: [LeasedEvent { kind: "type",text: "ą" },LeasedEvent { kind: "key",key: "a",action: "down" },LeasedEvent { kind: "pointer",pointer_kind: "move",x: 4.0,y: 4.0 }] }
+            let result = jsonrpc.parse_response(rig.agent_request("a","input_lease_batch",std.json.encode(batch))?)?.decode_result<InputLeaseBatchReply>()?
+            assert result.applied == 3 && result.held.keys == [30] && rig.r.inputs.live[0].cursor.is_some()
+            let renew = std.json.encode(InputLeaseRenewParams { grant_id,ttl_ms: 5000 })
+            assert refusal_code(rig.agent_request("a","input_lease_renew",renew)?)? == 0
+            batch.events = [LeasedEvent { kind: "key",key: "b",action: "down" },LeasedEvent { kind: "key",key: "c",action: "up" }]
+            let partial = jsonrpc.parse_response(rig.agent_request("a","input_lease_batch",std.json.encode(batch))?)?.decode_result<InputLeaseBatchReply>()?
+            assert partial.applied == 1 && partial.released.keys == [48] && partial.held.keys == [30]
+            let released = jsonrpc.parse_response(rig.agent_request("a","input_lease_release",key)?)?.decode_result<InputLeaseReleaseReply>()?
+            assert released.released.keys == [30]
+            for reason in ["preempted","owner_world_frozen","session_locked","human_revoked","taken_over","target_gone","client_rehomed"] {
+                let live = jsonrpc.parse_response(rig.agent_request("a","input_lease_acquire",args)?)?.decode_result<InputLeaseAcquireReply>()?
+                match reason {
+                    "preempted" => preempt_button(mut rig.r,w.id,bwl.Fixed.from_f64(4.0),bwl.Fixed.from_f64(4.0))
+                    "owner_world_frozen" => suspend_leases(mut rig.r,2)
+                    "session_locked" => {
+                        desktop_event(mut rig.r,.SessionLockRequested { world: HUMAN,client: w.client },mut rig.poller,rig.raw)
+                        desktop_event(mut rig.r,.SessionUnlocked { world: HUMAN },mut rig.poller,rig.raw)
+                    }
+                    "human_revoked" => assert refusal_code(rig.ask("agent.revoke",std.json.encode(AgentRevokeParams { grant_id: live.grant_id }))?)? == 0
+                    "taken_over" => {
+                        let _ = rehome_transition(mut rig.r,w.id,.None,true)?
+                        let _ = rehome_transition(mut rig.r,w.id,.None,false)?
+                    }
+                    "client_rehomed" => {
+                        let _ = rehome_transition(mut rig.r,w.id,.Some(2),false)?
+                        let _ = rehome_transition(mut rig.r,w.id,.Some(1),false)?
+                    }
+                    _ => {
+                        let damaged: Map<bwl.SurfaceId,Vec<PixelRect>> = Map.new()
+                        client_events(mut rig.r,mut rig.k,[.WindowUnmapped { surface: surface_of(w.id),client: w.client },
+                            .WindowMapped { surface: surface_of(w.id),client: w.client,app_id: "target",title: "target" }],mut damaged)?
+                    }
+                }
+                assert rig.r.inputs.live.is_empty() && rig.r.c.input_grants(HUMAN).is_empty()
+                let events = jsonrpc.parse_response(rig.agent_request("a","input_lease_events","{}")?)?.decode_result<InputLeaseEventsReply>()?
+                assert events.events[events.cursor - 1].reason == reason
+            }
+            // Rehome retired the peer's old seat objects. Never fall back to seat0.
+            assert refusal_code(rig.agent_request("a","input_lease_acquire",args)?)? == -32012
+        }
+    } }
+}

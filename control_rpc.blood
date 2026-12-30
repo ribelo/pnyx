@@ -34,6 +34,7 @@ pub const ERR_PENDING_PERMISSION: i32 = -32001
 /// The stable JSON-RPC code of `e`.
 priv fn control_error_code(e: ControlError) -> i32 {
     match e {
+        .Input { error } => input_rpc_error(error).code
         .InvalidParams { .. } => jsonrpc.ERR_INVALID_PARAMS
         .PendingPermission { .. } => ERR_PENDING_PERMISSION
         .UnknownWorld { .. } => -32007
@@ -47,6 +48,7 @@ priv fn control_error_code(e: ControlError) -> i32 {
 
 priv fn control_error_message(e: ControlError) -> str {
     match e {
+        .Input { error } => input_rpc_error(error).message
         .InvalidParams { detail } => "invalid params: $detail"
         .PendingPermission { req_id } => "pending_req_id=$req_id"
         .UnknownWorld { world_id } => "unknown world $world_id"
@@ -60,6 +62,7 @@ priv fn control_error_message(e: ControlError) -> str {
 
 /// The error as sent: `data` holds the variant itself, for [[control_error_from_rpc]].
 priv fn control_error_to_rpc(e: ControlError) -> jsonrpc.RpcError {
+    if e is .Input { error } { return input_rpc_error(error) }
     jsonrpc.RpcError.with_data(control_error_code(e), control_error_message(e), e)
 }
 
@@ -266,7 +269,7 @@ priv fn exchange_control_line(socket_path: str, framed: str, max_bytes: u64) -> 
 }
 
 /// Calls `method` of the control socket and returns its successful response.
-priv fn call_control_socket(socket_path: str, method: str, params_json: Option<str>) -> jsonrpc.Response
+priv fn call_control_socket(socket_path: str, method: str, params_json: Option<str>, raw_error: bool = false) -> jsonrpc.Response
     needs { std.sys.Net, std.sys.Unix }
     fails { ControlError }
 {
@@ -281,7 +284,7 @@ priv fn call_control_socket(socket_path: str, method: str, params_json: Option<s
     } catch {
         jsonrpc.Error { message, .. } => fail .BackendFailed { detail: "malformed response to '$method': $message" }
     }
-    if response.error() is .Some(e) { fail control_error_from_rpc(e) }
+    if !raw_error && response.error() is .Some(e) { fail control_error_from_rpc(e) }
     if response.id != request.id { fail .BackendFailed { detail: "response to '$method' answers another request" } }
     response
 }
@@ -570,4 +573,65 @@ pub fn diff_msg_events(prev: MsgStateSnapshot, next: MsgStateSnapshot) -> Vec<st
     }
     if before != after { lines.push(msg_line(.WindowFocusChanged { id: after })) }
     lines
+}
+
+priv fn input_method(method: str) -> bool {
+    method is "seats" | "input_lease_acquire" | "input_lease_batch" | "input_lease_renew" | "input_lease_release" | "input_lease_events" | "agent.revoke"
+}
+
+priv fn input_rpc(mut r: BleedRuntime, req: jsonrpc.Request, mut out: std.bytes.Bytes) needs { bwl.SocketIo,bwl.ScmSys } {
+    check_live_inputs(mut r)
+    answer_input(mut r,req,mut out) catch {
+        e => jsonrpc.encode_error_into(req.id,control_error_to_rpc(e),mut out)
+    }
+}
+
+priv fn answer_input(mut r: BleedRuntime,req: jsonrpc.Request,mut out: std.bytes.Bytes) needs { bwl.SocketIo,bwl.ScmSys } fails { ControlError } {
+    let owner = r.agents.caller
+    match req.method {
+        "seats" => {
+            let p: SeatsParams = control_params(req)?
+            let world_id = p.world_id ?? owner
+            if owner != 1 && world_id != 1 && world_id != owner || !r.worlds.any({ w => w.world_id == world_id }) { fail .UnknownWorld { world_id } }
+            let seats: Vec<AgentSeat> = []
+            for s in r.c.world_seats(bwl.WorldId { raw: world_id }) {
+                let primary = s.id == bwl.PRIMARY_SEAT
+                let mine = if world_id == 1 && owner != 1 { r.input_seats.lookup(owner) == .Some(s.id) } else { owner == world_id && primary }
+                if owner != 1 && world_id == 1 && !mine { continue }
+                seats.push(AgentSeat { seat: s.id.raw,name: s.name.clone(),primary,mine })
+            }
+            let focus_policy = if world_id == 1 { "single_active" } else { "per_client_spoofed" }
+            jsonrpc.encode_result_into(req.id,SeatsReply { world_id,focus_policy,seats },mut out)
+        }
+        "input_lease_acquire" => jsonrpc.encode_result_into(req.id,acquire_input(mut r,owner,control_params(req)?)?,mut out)
+        "input_lease_batch" => {
+            let p: InputLeaseBatchParams = control_params(req)?
+            let reply = leased_batch(mut r,owner,p) catch { error => fail .Input { error } }
+            jsonrpc.encode_result_into(req.id,reply,mut out)
+        }
+        "input_lease_events" => {
+            let p: InputLeaseEventsParams = control_params(req)?
+            jsonrpc.encode_result_into(req.id,input_events(r.inputs,owner,p.after),mut out)
+        }
+        "input_lease_release" => {
+            let p: InputLeaseReleaseParams = control_params(req)?
+            let l = owned_input(r.inputs,owner,p.grant_id) catch { error => fail .Input { error } }
+            let released = input_holds(r.c,l.engine)
+            revoke_input(mut r,l,"released")
+            jsonrpc.encode_result_into(req.id,InputLeaseReleaseReply { released },mut out)
+        }
+        "input_lease_renew" => {
+            let p: InputLeaseRenewParams = control_params(req)?
+            let l = owned_input(r.inputs,owner,p.grant_id) catch { error => fail .Input { error } }
+            let ttl_ms = input_ttl(.Some(p.ttl_ms)) catch { error => fail .Input { error } }
+            if !r.c.renew_input_grant(l.engine,.Some(ttl_ms)) { fail .Input { error: .LeaseEnded { reason: "ended" } } }
+            jsonrpc.encode_result_into(req.id,InputLeaseRenewReply { grant_id: l.grant_id,ttl_ms },mut out)
+        }
+        _ => {
+            let p: AgentRevokeParams = control_params(req)?
+            if owner != 1 { fail .Input { error: .NotLeasable { reason: "human_only" } } }
+            if !revoke_by_human(mut r,p.grant_id) { fail .Input { error: .LeaseEnded { reason: "ended" } } }
+            jsonrpc.encode_result_null_into(req.id,mut out)
+        }
+    }
 }

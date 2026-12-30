@@ -191,6 +191,8 @@ pub linear struct BleedRuntime {
     priv agent_base: u64 = GPU_BASE
     priv pending_tokens: Vec<SpawnSlot> = []
     priv handles: HandlePool = HandlePool {}
+    priv inputs: InputLeaseTable = InputLeaseTable {}
+    priv input_seats: Map<u64,bwl.SeatId> = Map.new()
     priv leases: UtteranceLeaseTable = UtteranceLeaseTable {}
     priv last_ping: Map<u64,u64> = Map.new()
     priv anr_ping_interval_ns: u64 = 5_000_000_000
@@ -814,7 +816,8 @@ priv fn BleedRuntime.map_surface(mut r: BleedRuntime, surface: bwl.SurfaceId, cl
     let pins = lease_pinned_windows(r.leases)
     for ask in r.agents.queue.pending { if ask.request.win_id is .Some(pin) { pins.push(pin) } }
     let handle = allocate_handle(mut r.handles, id, pins)
-    let quiet = home == HUMAN && !(r.floats.scratchpads.any { p => p.win_id == id }) && (aside || rule.open_focused == .Some(false)) && before.is_some()
+    let leased_client = r.inputs.live.any({ l => l.client == client }) && !r.windows.any({ w => w.client == client && before == .Some(w.id) })
+    let quiet = home == HUMAN && !(r.floats.scratchpads.any { p => p.win_id == id }) && (leased_client || aside || rule.open_focused == .Some(false)) && before.is_some()
     r.windows.push(LiveWindow { id, natural, world: home.raw, rect, blocked: rule.blocked, tags: rule.tags, look: rule.look, info, handle, client, damage_at: r.now,
         rule_float: rule.floating, rule_pin: rule.pinned, quiet, xkb_group: r.seat_mods.group })
     lifecycle_mark(mut r,home.raw,.Map,id)
@@ -840,6 +843,7 @@ priv fn BleedRuntime.unmap_surface(mut r: BleedRuntime, surface: bwl.SurfaceId, 
     if r.resize.members.any({ m => m.id == id }) { release_resize(mut r) }
     if r.overview_drag is .Some(d) && d.win_id == id { cancel_overview_drag(mut r) }
     if r.drag is .Some(drag) && drag.id == id { end_drag(mut r) }
+    revoke_root(mut r,id,"target_gone")
     end_window_lease(mut r, id, .TargetGone)
     forget_stage_window(mut r,id)
     retire_handle(mut r.handles, id)
@@ -1377,6 +1381,7 @@ priv fn runtime_action(mut r: BleedRuntime, action: BleedAction, dry_run: bool, 
             .CloseWindow => if r.focus is .Some(id) { r.c.close_window(surface_of(id)) ?? () },
             .ResolvePermission { decision } => if !r.keys.locked { let _ = resolve_front(mut r.agents.queue, decision); r.dirty = true },
             .Release if r.agents.portal_takeover.is_some() => release_portal(mut r),
+            .AgentRevoke { grant_id } => { let _ = revoke_by_human(mut r,grant_id) }
             .Takeover | .Release => if !r.keys.locked && r.focus is .Some(id) {
                 let _ = rehome_transition(mut r, id, .None, step is .Takeover)?
             },
@@ -2041,6 +2046,7 @@ priv fn aim_pointer(mut r: BleedRuntime, event: bwl.ClientEvent) needs { bwl.Soc
     match event {
         .PointerButton { button, pressed, .. } => {
             if pressed {
+                preempt_button(mut r,id,x,y)
                 r.select_window(id) ?? ()
                 if r.overview { set_overview(mut r, false); return }
             }
@@ -2477,6 +2483,7 @@ priv fn dispatch_key(mut r: BleedRuntime, code: u32, phase: KeyPhase)
             // wl_keyboard clients repeat locally. Only compositor-owned chords
             // receive synthetic repeats, never duplicate physical down events.
             if phase != .Repeat && agent_keyboard(r) is .Some(id) {
+                if phase == .Press { revoke_root(mut r,id,"preempted") }
                 if phase == .Press && modifier_bit(key) == 0 { end_window_lease(mut r, id, .Preempted) }
                 let time = runtime_ms(r)
                 // Only the configured Human map applies the options itself. Other maps need the translated code.
@@ -2588,7 +2595,7 @@ priv fn desktop_event(mut r: BleedRuntime, event: bwl.DesktopEvent, mut poller: 
     if shell_event(mut r, event) { reflow(mut r) ?? () }
     if r.keys.locked { end_all_leases(mut r) }
     match event {
-        .CursorChanged { client, .. } => { if r.pointer_client == .Some(client) { r.dirty = true } }
+        .CursorChanged { client, seat, .. } => { if seat == bwl.PRIMARY_SEAT && r.pointer_client == .Some(client) { r.dirty = true } }
         .SyncAcquireWanted { surface, commit_seq, timeline, fd, point } => {
             let efd = BleedVk.syncobj_arm_eventfd(raw, fd, point)
             if efd == -2 { r.c.reject_timeline(mut poller, timeline) }
@@ -2601,9 +2608,10 @@ priv fn desktop_event(mut r: BleedRuntime, event: bwl.DesktopEvent, mut poller: 
         }
         .ScreencopyCopyRequested { request } => cast_queue(mut r.casts, request, r.now),
         .SyncReleaseDue { surface, timeline, fd, point } => r.releases.push((surface, timeline, fd, point)),
-        .ActivationRequested { surface, client, token } => activate_slot(mut r, surface, client, token),
+        .ActivationRequested { surface, client, token } => if !r.inputs.live.any({ l => l.client == client }) { activate_slot(mut r, surface, client, token) },
         .MaximizeRequested { surface, enabled } => shape_window(mut r, WinId { raw: surface.raw }, .Maximize { enabled }),
         .FullscreenRequested { surface, enabled, .. } => {
+            if leased_root(r,WinId { raw: surface.raw }) { return }
             let id = WinId { raw: surface.raw }
             if (try r.select_window(id)).is_err() { return }
             if r.is_float(id) && enabled { runtime_toggle_float(mut r, id) ?? () }
@@ -2615,7 +2623,8 @@ priv fn desktop_event(mut r: BleedRuntime, event: bwl.DesktopEvent, mut poller: 
                 }
             }
         }
-        .MoveRequested { surface, .. } | .ResizeRequested { surface, .. } => {
+        .MoveRequested { surface, seat, .. } | .ResizeRequested { surface, seat, .. } => {
+            if seat != bwl.PRIMARY_SEAT { return }
             let id = WinId { raw: surface.raw }
             if (try r.select_window(id)).is_err() { return }
             if event is .ResizeRequested { .. } && !r.is_float(id) { runtime_toggle_float(mut r, id) ?? () }
@@ -2635,7 +2644,7 @@ priv fn client_events(mut r: BleedRuntime, mut k: KmsRuntime, events: Vec<bwl.Co
                 r.map_surface(surface, client, app_id, title)?
                 damaged.insert(surface, [])
             }
-            .InputGrantEnded { .. } => (),
+            .InputGrantEnded { id,reason,.. } => if end_input(mut r.inputs,id,input_end_reason(reason)).is_some() { r.dirty = true },
             .WindowDamaged { surface, damage_seq, rects } => {
                 record_damage(mut r, surface, damage_seq, rects, mut damaged)
             }
@@ -2709,6 +2718,7 @@ priv fn pump_events(mut r: BleedRuntime, mut k: KmsRuntime, mut poller: std.sys.
     portal_ticks(mut r)
     sync_layer_keyboard(mut r)
     sync_rule_state(mut r)
+    check_live_inputs(mut r)
     tick_leases(mut r)
     tick_anr(mut r)
     tick_cursor(mut r)
@@ -3032,7 +3042,7 @@ priv fn desktop_render(mut r: BleedRuntime, mut poller: std.sys.Poller, raw: u64
         let .Some(output) = owner else { continue }
         if !presented.contains(output) { continue }
         let visible = r.hits.any({ h => h.0 == w.id && h.2 == output }) || (!r.keys.locked && portal_visible(r,w))
-        publish_visibility(mut r.c, mut r.windows[i], visible)
+        publish_visibility(mut r.c, mut r.windows[i], visible || !r.keys.locked && leased_root(r,w.id))
         if r.c.surface_commit(surface) is .Some(commit) {
             if visible {
                 r.c.present_commit(surface, commit, .Presented { tv_sec: r.now / 1_000_000_000, tv_nsec: (r.now % 1_000_000_000).to_u32(), refresh_ns: output_period(r,output).to_u32(), seq: r.seq, flags: 0 })
@@ -3278,6 +3288,7 @@ priv fn runtime_rpc(mut r: BleedRuntime, mut k: KmsRuntime, req: jsonrpc.Request
     needs { CgroupFreezer, Display, Renderer, BleedVk, bwl.SocketIo, bwl.ScmSys, std.sys.Env, std.sys.Process, BleedHw } fails { ControlError } {
     let caller = r.agents.caller
     if caller != 1 && (!r.config.agents.enabled || !(r.agents.visuals.any { v => v.world == caller })) { fail .UnknownWorld { world_id: caller } }
+    if input_method(req.method) { return input_rpc(mut r,req,mut out) }
     if decode_msg_query(req)? is .Some(query) {
         if query is .Stream { fail .InvalidParams { detail: "stream requires a dedicated connection" } }
         let state = msg_snapshot(mut r, caller, query is .Outputs || query is .FocusedOutput)?
@@ -3612,6 +3623,7 @@ priv fn start_runtime(cfg: RuntimeConfig, handle: RendererHandle, mut poller: st
     let r = BleedRuntime { guard: Vec.new_linear<std.sys.IoChild>(),gpu_raw: handle.raw(), c, watchers, agents, agent_base: cfg.outputs.to_u64() + 1, satellites, children: Vec.new_linear<std.sys.IoChild>(), worlds, config, renderer, layout, device_name,
         hud_state, text_shaper: TextShaperClient.new(), screenshot_worker: Vec.new_linear<ScreenshotWorker>(), screenshot_dir: cfg.screenshot_dir.clone(),
         zoom: CameraZoomTrack.at_rest(spring, 1.0), home: std.sys.Env.var("HOME") ?? "" }
+    add_input_seats(mut r)
     r.wall_last = r.config.wallpaper.clone()
     r.keys.nested = cfg.nested
     // A title comes in some 35 ms, fonts included. The desktop stands still for a helper that hangs, but no longer than this.
@@ -4554,6 +4566,7 @@ priv fn end_window_lease(mut r: BleedRuntime, id: WinId, reason: LeaseEndReason)
 }
 
 priv fn end_all_leases(mut r: BleedRuntime) needs { bwl.SocketIo } {
+    for l in r.inputs.live.clone() { revoke_input(mut r,l,"session_locked") }
     for l in lease_take_all(mut r.leases, .SessionLocked) { detach_lease(mut r, l.win_id) }
 }
 
@@ -4582,6 +4595,7 @@ priv fn pause_lease(mut r: BleedRuntime, id: WinId) needs { bwl.SocketIo } {
 /// A frozen client can be sent nothing, so its leases leave first. They end only once the World
 /// is frozen: the next tick enters them again after a freeze that failed.
 priv fn suspend_leases(mut r: BleedRuntime, world: u64) needs { bwl.SocketIo } {
+    for l in r.inputs.live.clone() { if l.owner == world { revoke_input(mut r,l,"owner_world_frozen") } }
     for id in lease_pinned_windows(r.leases) {
         if window_world(r, id) == .Some(world) { pause_lease(mut r, id) }
     }
@@ -4739,6 +4753,7 @@ priv fn leasable_window(r: BleedRuntime, t: UtteranceLeaseTable, p: LeaseAcquire
     let id = resolve_address(r, p.win_id, p.handle)?
     let .Some(w) = r.windows.find({ w => w.id == id }) else { fail .UnknownWindow { win_id: id.raw } }
     if r.c.world_suspended(bwl.WorldId { raw: w.world }) { fail .BackendFailed { detail: "WorldFrozen" } }
+    if r.inputs.live.any({ l => excludes_utterance(l.spec,l.client,surface_of(id),w.client) }) { fail .BackendFailed { detail: "Leased" } }
     if lease_for_window(t, id).is_some() { fail .BackendFailed { detail: "Busy" } }
     w
 }
