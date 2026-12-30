@@ -740,7 +740,15 @@ pub fn rebase_desk(snapshot: DeskSnapshot, live: DeskSnapshot) -> DeskSnapshot {
     d.layout.next_tile = std.num.max(snapshot.layout.next_tile, live.layout.next_tile)
     d.layout.next_workspace = std.num.max(snapshot.layout.next_workspace, live.layout.next_workspace)
     d.layout.next_column = std.num.max(snapshot.layout.next_column, live.layout.next_column)
-    for id in old.items_view() { if !ids.contains(id) { d.layout.unmap_window(id) ?? () } }
+    for id in old.items_view() {
+        if !ids.contains(id) {
+            d.layout.unmap_window(id) ?? ()
+            let _ = d.floats.remembered.remove(id)
+        }
+    }
+    for id in live.floats.remembered.keys_view() {
+        if !old.contains(id) && live.floats.remembered.lookup(id) is .Some(saved) { d.floats.remembered.insert(id, saved) }
+    }
     d.floats.windows.retain { w => ids.contains(w.win_id) }
     d.floats.scratchpads.retain { pad => ids.contains(pad.win_id) }
     for w in mut d.floats.windows { if w.parent_win is .Some(id) && !ids.contains(id) { w.parent_win = .None } }
@@ -800,21 +808,35 @@ pub fn rebase_desk(snapshot: DeskSnapshot, live: DeskSnapshot) -> DeskSnapshot {
 }
 
 priv fn desk_float(mut d: DeskSnapshot, id: WinId) fails { LayoutError } {
-    if d.floats.windows.find({ w => w.win_id == id }) is .Some(w) {
-        d.floats.remove_floating(d.layout, id)?
-        d.floats.scratchpads.retain { pad => pad.win_id != id }
-        d.layout.map_window(w.output_id, id, usual_width(d.layout, w.output_id))?
-        d.floats.set_focus_layer(d.layout, active_ws(d.layout), .Tiled)?
+    toggle_placement(mut d.layout, mut d.floats, id)?
+}
+
+priv fn toggle_placement(mut layout: LayoutState, mut floats: FloatingLayerState, id: WinId) fails { LayoutError } {
+    if floats.windows.find({ w => w.win_id == id }) is .Some(w) {
+        let scale = layout.outputs[output_index(layout, w.output_id)?].scale_x120
+        floats.remove_floating(layout, id)?
+        layout.map_window(w.output_id, id, usual_width(layout, w.output_id))?
+        floats.remembered.insert(id, (w.rect, scale))
+        floats.set_focus_layer(layout, output_workspace(layout, w.output_id), .Tiled)?
     } else {
-        let p = window_path(d.layout, id)?
-        let output = d.layout.outputs[p.output].id
-        let geometry = d.layout.compute_geometry(output, scaled_gap(d.layout, d.layout.outputs[p.output]))?
-        let w = rule_float(d.layout.outputs[p.output], id, false)
-        for (win, rect) in geometry { if win == id { w.rect = rect } }
-        d.layout.unmap_window(id)?
-        w.workspace_id = .Some(output_workspace(d.layout, output))
-        d.floats.sync_with_layout(d.layout)
-        d.floats.add_floating(d.layout, move w)?
+        let p = window_path(layout, id)?
+        let o: view OutputState = layout.outputs[p.output]
+        let output = o.id
+        let w = rule_float(o, id, false)
+        if floats.remembered.lookup(id) is .Some(saved) {
+            let rect = rescale_float(saved.0, saved.1.to_u64(), o.scale_x120.to_u64())
+            rect.w = std.num.min(rect.w, o.width)
+            rect.h = std.num.min(rect.h, o.height)
+            w.rect = slide_inside(rect, o)
+        } else {
+            let geometry = layout.compute_geometry(output, scaled_gap(layout, o))?
+            for (win, rect) in geometry { if win == id { w.rect = rect } }
+        }
+        layout.unmap_window(id)?
+        w.workspace_id = .Some(output_workspace(layout, output))
+        floats.sync_with_layout(layout)
+        floats.add_floating(layout, move w)?
+        let _ = floats.remembered.remove(id)
     }
 }
 

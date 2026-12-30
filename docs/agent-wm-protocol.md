@@ -204,10 +204,21 @@ Servers advertising any extension capability in `hello` MUST satisfy its normati
 ### 5.1 Canonical Actions, Dry-Run & Layout Undo (`actions.v1`, `dry_run.v1`, `undo.v1`)
 
 #### Tagged-Union `BleedAction` Wire Format
-Every action encodes as a JSON object with a single variant key:
-- Unit variants: `{ "LayoutUndo": null }`, `{ "LayoutRedo": null }`, `{ "ToggleOverview": null }`, `{ "DvrClose": null }`
-- Struct variants: `{ "SetWorkspaceLayout": { "layout": "Dwindle" } }`, `{ "DvrScrub": { "world_id": 2, "delta": -1 } }`, `{ "LeaseAcquire": { "win_id": 1, "ttl_ms": 5000 } }`, `{ "SetSpectaclePreset": { "preset": "Visceral" } }`
-- Composition: `{ "Chain": { "actions": [ <BleedAction>, ... ] } }`
+Unit variants are bare strings. Variants with fields use a single key whose value is an object. Each element below is one action; use `Chain` to send several as one action.
+
+```json
+[
+  "LayoutUndo",
+  "LayoutRedo",
+  "ToggleOverview",
+  "DvrClose",
+  { "SetWorkspaceLayout": { "layout": "Dwindle" } },
+  { "DvrScrub": { "world_id": 2, "delta": -1 } },
+  { "LeaseAcquire": { "win_id": 1, "ttl_ms": 5000 } },
+  { "SetSpectaclePreset": { "preset": "Visceral" } },
+  { "Chain": { "actions": ["FocusNext", { "AdjustColumnWidth": { "delta_pct": 10 } }] } }
+]
+```
 
 #### `actions`
 - **Params:** `{}` (unknown fields rejected with `-32602`).
@@ -229,7 +240,7 @@ Every action encodes as a JSON object with a single variant key:
   {
     "ops": [
       { "target_win_id": 1, "action": { "SetWorkspaceLayout": { "layout": "Dwindle" } } },
-      { "target_handle": "birch", "action": { "ResizeColumn": { "delta": 120 } } }
+      { "target_handle": "birch", "action": { "AdjustColumnWidth": { "delta_pct": 10 } } }
     ],
     "dry_run": false,
     "timeout_ms": 150

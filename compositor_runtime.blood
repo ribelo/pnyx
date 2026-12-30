@@ -692,7 +692,7 @@ priv fn refresh_rules(mut r: BleedRuntime, surface: bwl.SurfaceId, title: Option
     if !place { sync_block_out(mut r, id); return }
     let toggle = (was_float != floating || (token.is_some() && floating)) && floating != r.floats.windows.any({ f => f.win_id == id })
     if toggle {
-        r.toggle_float(id) ?? ()
+        runtime_toggle_float(mut r, id) ?? ()
     }
     if (pinned != was_pinned || (token.is_some() && pinned)) && r.floats.windows.find({ f => f.win_id == id && f.pinned != pinned }) is .Some(f) {
         r.floats.toggle_pinned(r.layout, id, output_workspace(r.layout, f.output_id)) ?? ()
@@ -957,19 +957,8 @@ priv fn start_programs(mut r: BleedRuntime) needs { DesktopServices, std.sys.Pro
     r.dirty = true
 }
 
-priv fn BleedRuntime.toggle_float(mut r: BleedRuntime, id: WinId) needs { bwl.SocketIo } fails { LayoutError } {
-    let .Some(output) = human_output(r, id) else { fail .UnknownWindow { win_id: id } }
-    if r.is_float(id) {
-        r.floats.remove_floating(r.layout, id)?
-        r.layout.map_window(output, id, usual_width(r.layout, output))?
-    } else {
-        let .Some(i) = r.windows.find_index({ w => w.id == id }) else { fail .UnknownWindow { win_id: id } }
-        r.layout.unmap_window(id)?
-        r.floats.sync_with_layout(r.layout)
-        r.floats.add_floating(r.layout, FloatingWindow {
-            win_id: id, output_id: output, workspace_id: .Some(output_workspace(r.layout, output)), rect: r.windows[i].rect,
-        })?
-    }
+priv fn runtime_toggle_float(mut r: BleedRuntime, id: WinId) needs { bwl.SocketIo } fails { LayoutError } {
+    toggle_placement(mut r.layout, mut r.floats, id)?
     if r.focus == .Some(id) { r.select_window(id)? } else { reflow(mut r)? }
 }
 
@@ -2408,7 +2397,7 @@ priv fn desktop_host_event(mut r: BleedRuntime, output_id: OutputId, event: bwl.
             if width > 0 { r.layout.outputs[i].width = width }
             if height > 0 { r.layout.outputs[i].height = height }
             r.pointer = clamp_pointer(r.layout, r.pointer)
-            let descriptors = desktop_outputs(r.layout)
+            let descriptors = published_outputs(r.layout, r.config.stage)
             for output in move descriptors { r.c.apply_output_change(HUMAN, .Updated { output }) ?? () }
             reflow(mut r) ?? ()
         }
@@ -2472,7 +2461,7 @@ priv fn desktop_event(mut r: BleedRuntime, event: bwl.DesktopEvent, mut poller: 
         .FullscreenRequested { surface, enabled, .. } => {
             let id = WinId { raw: surface.raw }
             if (try r.select_window(id)).is_err() { return }
-            if r.is_float(id) && enabled { r.toggle_float(id) ?? () }
+            if r.is_float(id) && enabled { runtime_toggle_float(mut r, id) ?? () }
             if (try window_path(r.layout, id)) is .Ok(p) {
                 let windowed = r.layout.outputs[p.output].workspaces[p.workspace].columns[p.column].windows[p.slot].tile.windowed_fullscreen
                 if windowed && !enabled { let _ = runtime_desk(mut r, .ToggleWindowedFullscreen, false) }
@@ -2484,7 +2473,7 @@ priv fn desktop_event(mut r: BleedRuntime, event: bwl.DesktopEvent, mut poller: 
         .MoveRequested { surface, .. } | .ResizeRequested { surface, .. } => {
             let id = WinId { raw: surface.raw }
             if (try r.select_window(id)).is_err() { return }
-            if event is .ResizeRequested { .. } && !r.is_float(id) { r.toggle_float(id) ?? () }
+            if event is .ResizeRequested { .. } && !r.is_float(id) { runtime_toggle_float(mut r, id) ?? () }
             let edges = if event is .ResizeRequested { edges: value, .. } { value } else { 0u32 }
             start_drag(mut r, id, edges, 0)
         }
@@ -3451,8 +3440,7 @@ priv fn start_runtime(cfg: RuntimeConfig, handle: RendererHandle, mut poller: st
         explicit_sync: BleedVk.render_node_rdev(handle.raw()) != 0 })?
     errdefer bwl.Compositor.close(move c, mut poller)
     let human = socket_path(dir, cfg.human_socket)
-    let outputs = desktop_outputs(layout)
-    if config.stage.enabled { outputs.push(stage_descriptor(config.stage)) }
+    let outputs = published_outputs(layout, config.stage)
     c.add_world(mut poller, bwl.WorldConfig { id: HUMAN, kind: .Human, socket_name: human.clone(),
         focus_policy: .SingleActive, hidden_pacing: .HiddenHuman {}, globals: bwl.GlobalScopePolicy.human(),
         initial_outputs: move outputs })?
