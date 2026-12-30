@@ -551,154 +551,532 @@ fn outputColor(c: vec4<f32>) -> vec4<f32> {
     return vec4<f32>(dot(rgb,vec3<f32>(0.627404,0.329283,0.043313)),
         dot(rgb,vec3<f32>(0.069097,0.919540,0.011362)),dot(rgb,vec3<f32>(0.016391,0.088013,0.895595)),c.a);
 }
-// Map only: impact.x selects the lens, impact.y holds the sampled spring scale.
-// Snapshots are premultiplied; filter in that space and unpremultiply once.
+// Window-open effects. impact.x selects one, impact.y is the sampled spring
+// scale and impact.z the margin in pixels: the quad reaches past the window,
+// so light, shadow and liquid may leave the pane. Every effect settles on
+// the untouched snapshot by t = 0.96, whatever the size of the window.
 fn straight(c: vec4<f32>) -> vec4<f32> {
     return vec4<f32>(min(c.rgb/max(c.a,0.00001),vec3<f32>(1.0)),c.a);
 }
-// A cold blade travels from lower left to upper right in 40 ms. Measure
-// perpendicular distance in pixels so the incision stays sharp on wide panes.
-fn razor_slash(uv: vec2<f32>, src: vec4<f32>, t: f32, wh: vec2<f32>) -> vec4<f32> {
-    let distancePx = 1.0/length(vec2<f32>(0.62,1.0)/wh);
-    let cut = abs(uv.y-0.81+0.62*uv.x)*distancePx;
-    let tip = 5.5*t-uv.x;
-    let spread = smoothstep(0.21,0.98,t);
-    let lip = cut-spread*distancePx*0.83;
-    let seep = noise(vec2<f32>(uv.x*86.0,p.effect.w));
-    let width = 1.2+smoothstep(0.07,0.33,t)*(3.0+9.0*seep);
-    let film = (1.0-smoothstep(width-0.6,width+0.6,abs(lip)))*(1.0-smoothstep(0.4,0.89,t));
-    let blade = (1.0-smoothstep(0.6,1.6,cut))*(1.0-smoothstep(0.0,0.82,tip));
-    let silver = vec3<f32>(0.71,0.79,0.86)*(0.65+0.35*bell(tip*14.0));
-    let stain = vec3<f32>(0.12,0.009,0.03)+vec3<f32>(0.24,0.019,0.055)*bell(lip/2.5);
-    let opened = (1.0-smoothstep(-0.5,0.5,lip))*smoothstep(0.21,0.23,t);
-    let rgb = mix(mix(src.rgb,stain,film),silver,blade);
-    return vec4<f32>(rgb,src.a*max(opened,max(blade,film))*smoothstep(-0.008,0.0,tip));
+fn over(a: vec4<f32>, b: vec4<f32>) -> vec4<f32> {
+    let alpha = a.a+b.a*(1.0-a.a);
+    return vec4<f32>((a.rgb*a.a+b.rgb*b.a*(1.0-a.a))/max(alpha,0.00001),alpha);
+}
+// Premultiplied, and empty outside the pane whatever the sampler clamps to.
+fn tap(q: vec2<f32>) -> vec4<f32> {
+    let e = min(q,1.0-q)*p.extent.xy;
+    return textureSampleLevel(image,filtering,q,0.0)*clamp(min(e.x,e.y)+0.5,0.0,1.0);
+}
+// Displaced sampling may land in a transparent corner; keep the pane there.
+fn bent(q: vec2<f32>, src: vec4<f32>) -> vec3<f32> {
+    let c = tap(clamp(q,0.5/p.extent.xy,1.0-0.5/p.extent.xy));
+    return mix(src.rgb,straight(c).rgb,smoothstep(0.5,1.0,c.a));
+}
+fn luma(c: vec3<f32>) -> f32 { return dot(c,vec3<f32>(0.2126,0.7152,0.0722)); }
+fn out3(t: f32) -> f32 { let u = 1.0-clamp(t,0.0,1.0); return 1.0-u*u*u; }
+fn grain(pt: vec2<f32>, t: f32) -> f32 {
+    let n = floor(pt.x)+floor(pt.y)*4099.0+floor(t*61.0)*977.0;
+    return hash(n)+hash(n+313.0)-1.0;
+}
+// A pane held above the desk: the further, the wider and softer its shadow.
+fn pane_shadow(pt: vec2<f32>, wh: vec2<f32>, lift: f32) -> vec4<f32> {
+    let reach = p.impact.z;
+    let q = abs(pt-wh*0.5-vec2<f32>(0.0,0.30*reach*lift))-wh*0.5+10.0;
+    let d = length(max(q,vec2<f32>(0.0)))+min(max(q.x,q.y),0.0)-10.0;
+    let blur = 3.0+0.62*reach*lift;
+    let s = 1.0-smoothstep(-blur,blur,d);
+    return vec4<f32>(0.004,0.006,0.010,0.62*s*s*smoothstep(0.0,0.25,lift));
 }
 
-// Develop the plate in a moving bath. Only the wet part bends the image;
-// the developer leaves the real colour and subpixel detail behind it.
-fn darkroom(uv: vec2<f32>, src: vec4<f32>, t: f32, wh: vec2<f32>) -> vec4<f32> {
-    let phase = 12.0*uv.x+6.0*uv.y-11.0*t;
-    let ripple = sin(phase)+0.4*sin(phase*2.7+uv.y*8.0);
-    let bath = 0.6*uv.y+0.4*uv.x+0.056*ripple;
-    let dry = smoothstep(0.25,0.75,1.70*t-0.61*bath);
-    let offset = vec2<f32>(cos(phase),ripple)*2.8*(1.0-dry);
-    let wetPlate = straight(textureSampleLevel(image,filtering,uv+offset/wh,0.0));
-    let density = dot(wetPlate.rgb,vec3<f32>(0.213,0.715,0.072));
-    let exposure = smoothstep(0.08,0.76,density+0.04*ripple);
-    let ruby = mix(vec3<f32>(0.23,0.006,0.039),vec3<f32>(0.82,0.235,0.32),exposure);
-    let develop = smoothstep(0.17,0.97,t)*dry;
-    return vec4<f32>(mix(ruby,src.rgb,develop),src.a*smoothstep(0.0,0.26,t));
+// A blood film of the given depth over whatever is beneath. Thin film stains
+// the light coming through it, a pool closes to venous black-red, and a large
+// softbox at upper left gives the surface its shape.
+fn coat(base: vec4<f32>, n: vec3<f32>, depth: f32, cover: f32) -> vec4<f32> {
+    let dense = 1.0-exp(-2.7*depth);
+    let r = 2.0*n.z*n.xy;
+    let box = abs(r-vec2<f32>(-0.50,-0.66))-vec2<f32>(0.17,0.11);
+    let key = 1.0-smoothstep(-0.05,0.14,length(max(box,vec2<f32>(0.0)))+min(max(box.x,box.y),0.0));
+    let kick = bell((r.x-0.74)*6.0)*bell((r.y-0.30)*2.2);
+    // A tall lamp at the left draws the long vertical lights of a sheet.
+    let strip = bell((r.x+0.42)*7.0)*bell((r.y+0.05)*2.4);
+    let edge = 1.0-n.z;
+    let shade = clamp(0.66-0.42*n.x-0.62*n.y,0.10,1.6);
+    let body = mix(vec3<f32>(0.40,0.010,0.018),vec3<f32>(0.115,0.003,0.011),smoothstep(0.25,1.25,depth))*shade;
+    let gloss = vec3<f32>(1.0,0.92,0.88)*key*0.62+vec3<f32>(0.42,0.47,0.60)*kick*0.24+vec3<f32>(0.92,0.72,0.68)*strip*0.19
+        +vec3<f32>(0.15,0.035,0.040)*edge*edge;
+    let shine = gloss*min(1.0,depth*5.0);
+    let through = base.rgb*exp(-depth*vec3<f32>(1.15,4.8,4.3))+body*dense+shine;
+    let bare = max(dense,max(shine.r,shine.g));
+    let rgb = mix((body*dense+shine)/max(bare,0.001),through,base.a);
+    return over(vec4<f32>(min(rgb,vec3<f32>(1.0)),cover*mix(bare,1.0,base.a)),base);
+}
+// A drop in flight, blunt at its head and tapering along the way it came.
+fn drop(pt: vec2<f32>, head: vec2<f32>, tail: vec2<f32>, radius: f32) -> f32 {
+    let axis = head-tail;
+    let k = clamp(dot(pt-tail,axis)/max(dot(axis,axis),0.0001),0.0,1.0);
+    let r = radius*mix(0.12,1.0,k*k);
+    let d = length(pt-tail-axis*k)/max(r,0.001);
+    return r*sqrt(max(0.0,1.0-d*d));
+}
+// The same drop at a pixel and its two neighbours, for the slope.
+fn drop3(pt: vec2<f32>, head: vec2<f32>, tail: vec2<f32>, radius: f32) -> vec3<f32> {
+    if length(pt-head) > length(head-tail)+radius+2.0 { return vec3<f32>(0.0); }
+    return vec3<f32>(drop(pt,head,tail,radius),drop(pt+vec2<f32>(1.0,0.0),head,tail,radius),drop(pt+vec2<f32>(0.0,1.0),head,tail,radius));
 }
 
-// One bead per strip along an edge. Launch into the pane, then let gravity
-// take over. Each drop leaves a narrower tail along its path down the glass.
-fn beads(pt: vec2<f32>, side: bool, pitch: f32, flight: f32, seed: f32) -> f32 {
-    // Scroll the side lanes with the falling drops, not through them.
-    let fall = flight*flight*1.35;
-    let lane = pt.x/pitch-select(0.0,fall,side);
-    let key = floor(lane)+seed;
-    let speed = hash(key);
-    let radius = (0.046+0.15*hash(key+817.0))*pitch;
-    let gravity = select(flight*flight*(0.6+1.3*speed),min(fall,0.22),side)*pitch;
-    let travel = (0.34+2.35*speed)*pitch*(1.0-exp(-6.0*flight));
-    let across = (fract(lane)-0.25-0.5*hash(key+163.0))*pitch;
-    let q = vec2<f32>(across+select(0.0,gravity,side),pt.y-travel);
-    let down = select(vec2<f32>(0.0,1.0),vec2<f32>(1.0,0.0),side);
-    let drop = length(q-down*gravity)-radius;
-    let tail = length(q-down*clamp(dot(q,down),0.0,gravity))-radius*0.32;
-    return 1.0-smoothstep(-0.8,0.8,min(drop,tail));
-}
-fn splatter(uv: vec2<f32>, t: f32, wh: vec2<f32>) -> vec4<f32> {
-    let flight = max(0.0,(t-0.17)/0.83);
-    let kick = exp(-6.0*flight)*(1.0-smoothstep(0.7,1.0,t));
-    let scale = 1.0-0.135*(1.0-smoothstep(0.0,0.18,t))+0.039*kick*sin(flight*19.0);
-    let shake = vec2<f32>(sin(flight*48.0),sin(flight*32.0))*kick*5.0;
-    let q = (uv-0.5)/scale+0.5+shake/wh;
-    let panel = straight(textureSampleLevel(image,filtering,q,0.0));
-    let edges = min(q,1.0-q)*wh;
-    let cover = smoothstep(-0.5,0.5,min(edges.x,edges.y))*smoothstep(0.0,0.12,t);
-    let pt = uv*wh;
-    let pitch = clamp(min(wh.x,wh.y)*0.084,12.0,88.0);
-    let seed = floor(p.effect.w*256.0);
-    let side = vec2<f32>(pt.y,min(pt.x,wh.x-pt.x));
-    let salt = seed+select(210.0,630.0,uv.x>0.5);
-    let large = max(beads(pt,false,pitch,flight,seed),beads(side,true,pitch,flight,salt));
-    let spray = max(beads(pt,false,pitch*0.39,flight,seed+941.0),beads(side,true,pitch*0.31,flight,salt+479.0));
-    let ink = max(large,0.87*spray)*smoothstep(0.15,0.23,t)*(1.0-smoothstep(0.57,0.96,t));
-    return vec4<f32>(mix(panel.rgb,vec3<f32>(0.39,0.008,0.058),ink),panel.a*cover);
+// SLIT. The gate of a projector. A filament of tungsten light runs out along
+// the middle, then the lips part like an eyelid upon an overexposed picture
+// that stops down as the gap widens. The type itself never moves.
+fn slit(pt: vec2<f32>, src: vec4<f32>, t: f32, wh: vec2<f32>) -> vec4<f32> {
+    let q = pt-wh*0.5;
+    let strike = out3(t/0.24);
+    let u = clamp((t-0.13)/0.87,0.0,1.0);
+    let left = pow(1.0-u,2.8);
+    let reach = wh.x*0.5*strike+1.0;
+    let x = clamp(abs(q.x)/reach,0.0,1.0);
+    let lid = pow(max(1.0-x*x,0.0),0.9*left*left*left+0.0001);
+    let gap = (1.0-left)*(wh.y*0.5+4.0)*lid;
+    let d = gap-abs(q.y);
+    let dusk = 1.0-0.72*left-0.40*exp(-max(d,0.0)/(7.0+0.05*wh.y))*(1.0-u);
+    let flare = left*left;
+    let bloom = vec3<f32>(1.0,0.80,0.56)*(0.46*flare*exp(-max(d,0.0)/(0.05*wh.y+4.0)));
+    var pane = vec4<f32>(src.rgb*(dusk+1.5*flare)+bloom,src.a*smoothstep(-0.5,0.5,d)*step(0.0001,u));
+    pane = vec4<f32>(min(pane.rgb,vec3<f32>(1.0)),pane.a);
+    // Energy falls as the filament is stretched over both lips.
+    let heat = smoothstep(0.0,0.05,t)*pow(1.0-u,2.2);
+    let end = 1.0-smoothstep(0.72,1.0,abs(q.x)/(reach+p.impact.z*0.9*strike));
+    let core = bell(d/(0.7+1.1*flare))*lid*heat;
+    let halo = exp(-abs(d)/(2.0+0.16*p.impact.z*(0.4+flare)))*heat*0.22;
+    let streak = exp(-abs(q.y)/1.6)*flare*flare*heat*0.55;
+    let light = clamp(max(core*0.92,max(halo,streak))*end,0.0,0.95);
+    return over(vec4<f32>(mix(vec3<f32>(0.94,0.60,0.33),vec3<f32>(1.0,0.95,0.86),core),light),pane);
 }
 
-// The leading and trailing surfaces move at different speeds. Rounded
-// fingers of thicker liquid keep their identity throughout the descent.
-fn drip(uv: vec2<f32>, src: vec4<f32>, t: f32, wh: vec2<f32>) -> vec4<f32> {
-    let lanes = clamp(wh.x/56.0,8.0,56.0);
-    let x = uv.x*lanes;
-    let key = floor(x)+floor(p.effect.w*256.0);
-    let u = 2.0*fract(x)-1.0;
-    let finger = (1.0-u*u)*(1.0-u*u);
-    let thickness = finger*(0.08+0.31*hash(key));
-    let folds = noise(vec2<f32>(x*0.41,p.effect.w));
-    let run = thickness+0.20*folds;
-    let leading = (2.12*t+run*smoothstep(0.0,0.35,t)-uv.y)*wh.y;
-    let trailing = (1.91*t-0.71-0.28*folds+0.18*thickness-uv.y)*wh.y;
-    let clear = smoothstep(-0.8,0.8,trailing+0.10*wh.y*smoothstep(0.78,1.0,t));
-    let edge = bell((leading-4.0)/3.2)+0.55*bell((trailing+2.5)/2.0);
-    let body = vec3<f32>(0.20,0.005,0.035)+vec3<f32>(0.25,0.017,0.042)*(0.28+0.65*folds+thickness);
-    let curtain = body+vec3<f32>(0.17,0.055,0.083)*edge;
-    return vec4<f32>(mix(curtain,src.rgb,clear),src.a*smoothstep(-0.7,0.7,leading));
-}
-fn reveal(uv: vec2<f32>, src: vec4<f32>, t: f32, wh: vec2<f32>) -> vec4<f32> {
-    let style = p.impact.x;
-    if style == 5.0 { return razor_slash(uv,src,t,wh); }
-    if style == 6.0 { return darkroom(uv,src,t,wh); }
-    if style == 7.0 { return splatter(uv,t,wh); }
-    if style == 8.0 { return drip(uv,src,t,wh); }
-    let ease = smoothstep(0.0,1.0,t);
-    if style == 1.0 {
-        // Two hard lips, one pixel of coverage each. No distortion of type.
-        let d = (0.5*ease-abs(uv.y-0.5))*wh.y;
-        return vec4<f32>(src.rgb,src.a*smoothstep(-0.5,0.5,d));
+// INK_BLEED. Sumi on washi. Drops land one after another and wick outward, fast
+// at first and ever slower. Damp paper runs ahead, pigment gathers at
+// the drying edge, a monochrome wash follows and colour is the last to arrive.
+fn ink_bleed(pt: vec2<f32>, src: vec4<f32>, t: f32, wh: vec2<f32>) -> vec4<f32> {
+    let span = min(wh.x,wh.y);
+    let q = (pt-wh*0.5)/span;
+    let far = length(wh)/span*0.5;
+    let seed = p.effect.w;
+    var near = 9.0;
+    for (var i = 0; i < 6; i = i+1) {
+        let k = f32(i);
+        let key = floor(seed*64.0)+k*17.0;
+        let site = vec2<f32>((k-2.5)/6.0+0.10*(hash(key)-0.5),0.62*(hash(key+5.0)-0.5))*wh/span;
+        let late = 0.05+0.17*hash(key+9.0)*step(0.5,k);
+        let d = length(q-site)+late;
+        let h = clamp(0.5+0.5*(near-d)/0.13,0.0,1.0);
+        near = mix(near,d,h)-0.13*h*(1.0-h);
     }
-    if style == 2.0 {
-        // Twin wet spots travelling along stationary paper fibres. Only the
-        // dark fringe changes the ink density; the interior is unfiltered.
-        let seed = p.effect.w;
-        let a = uv-vec2<f32>(0.31,0.48+0.12*sin(seed));
-        let b = uv-vec2<f32>(0.69,0.52-0.12*sin(seed));
-        let grain = uv*vec2<f32>(6.0,16.0)+seed;
-        let flow = fbm(grain);
-        let fibres = noise(grain*vec2<f32>(4.5,15.0)+flow*7.0);
-        let dist = min(length(a*vec2<f32>(1.22,0.85)),length(b*vec2<f32>(1.22,0.85)));
-        let d = 0.88*t-0.09-dist+0.14*(flow-0.5)+0.036*(fibres-0.5);
-        return vec4<f32>(src.rgb*mix(0.44,1.0,smoothstep(0.0,0.045,d)),src.a*smoothstep(-0.006,0.006,d));
-    }
-    if style == 3.0 {
-        // Equal-area spiral taps approximate a circular aperture in pixels.
-        let q = (uv-0.5)/p.impact.y+0.5;
-        let edges = min(q,1.0-q)*wh;
-        let cover = smoothstep(-0.5,0.5,min(edges.x,edges.y));
-        let radius = 6.0*(1.0-ease);
-        var sum = vec4<f32>(0.0);
-        for (var i = 0; i < 16; i = i+1) {
-            let phase = f32(i)*2.399963;
-            let tap = vec2<f32>(cos(phase),sin(phase))*sqrt((f32(i)+0.5)/16.0);
-            sum += textureSampleLevel(image,filtering,q+tap*radius/wh,0.0);
+    let spread = pow(clamp(t/0.84,0.0,1.0),0.70);
+    let lobes = fbm(q*3.4+seed)-0.5;
+    let grit = noise(q*vec2<f32>(41.0,58.0)+seed);
+    let warp = q+0.09*vec2<f32>(noise(q*9.0+seed),noise(q*9.0+31.0));
+    // Two crossed families of long fibres pull hairs out of the front.
+    let hair = max(noise(vec2<f32>(dot(warp,vec2<f32>(0.94,0.34))*9.0,dot(warp,vec2<f32>(-0.34,0.94))*170.0)),
+                   noise(vec2<f32>(dot(warp,vec2<f32>(0.50,-0.87))*9.0+7.0,dot(warp,vec2<f32>(0.87,0.50))*170.0)));
+    let ragged = smoothstep(0.0,0.35,spread);
+    let d = spread*(far*0.80+0.42)-near+ragged*(0.30*lobes+0.042*(hair-0.62)+0.024*(grit-0.5));
+    let age = d+0.9*smoothstep(0.62,1.0,t);
+    let px = d*span;
+    let rim = exp(-max(px,0.0)/(0.011*span+1.5));
+    let wash = smoothstep(0.0,0.13,age);
+    let tone = smoothstep(0.02,0.85,luma(src.rgb));
+    let pigment = 0.80+0.40*smoothstep(0.25,0.75,grit)*(1.0-wash)+0.16*lobes;
+    let sumi = mix(vec3<f32>(0.020,0.029,0.052),vec3<f32>(0.66,0.71,0.78),tone*(0.30+0.70*wash))*pigment;
+    let hue = smoothstep(0.09,0.34,age);
+    var rgb = mix(sumi,src.rgb,hue);
+    rgb = mix(rgb,vec3<f32>(0.010,0.016,0.034),0.86*rim*(1.0-smoothstep(0.55,0.95,t)));
+    let damp = exp(-max(-px,0.0)/(0.030*span))*(0.56+0.12*hair)*(1.0-smoothstep(0.55,0.9,t));
+    let halo = vec4<f32>(0.018,0.026,0.045,damp*src.a);
+    return over(vec4<f32>(rgb,src.a*smoothstep(-0.8,0.8,px)),halo);
+}
+
+// FOCUS_PULL. A fast prime racks onto the window: seven-bladed highlights
+// melt into type, the assistant slips just past the mark and eases back. The
+// colour fringes trade sides at that instant, as they do in real glass.
+fn focus_pull(pt: vec2<f32>, t: f32, wh: vec2<f32>) -> vec4<f32> {
+    let rest = 1.0-smoothstep(0.72,1.0,t);
+    let q = (pt/wh-0.5)/mix(1.0,max(p.impact.y,0.001),rest)+0.5;
+    let focus = exp(-3.3*t)*cos(3.9*t)*rest;
+    let size = clamp(min(wh.x,wh.y)*0.046,6.0,44.0);
+    let fringe = 0.055*exp(-3.0*t)*rest;
+    let circle = abs(vec3<f32>(focus+fringe,focus,focus-fringe))*size;
+    let wide = max(circle.x,max(circle.y,circle.z));
+    let lift = exp(-4.4*t)*rest;
+    let shadow = pane_shadow(pt,wh,lift);
+    var pane = tap(q);
+    if wide > 0.25 {
+        let turn = 6.283185*fract(52.9829189*fract(dot(floor(pt),vec2<f32>(0.06711056,0.00583715))));
+        var sum = vec3<f32>(0.0);
+        var weight = vec3<f32>(0.0);
+        var alpha = 0.0;
+        var count = 0.0;
+        for (var i = 0; i < 72; i = i+1) {
+            let r = sqrt((f32(i)+0.5)/72.0);
+            let a = f32(i)*2.399963+turn;
+            let blade = (fract(a*1.1140846+0.2)-0.5)*0.8975979;
+            let at = r*wide*0.9009689/cos(blade);
+            let c = tap(q+vec2<f32>(cos(a),sin(a))*at/wh);
+            let open = 1.0-smoothstep(circle-0.6,circle+0.6,vec3<f32>(r*wide));
+            // Bright points outweigh their surroundings and own their disc.
+            let y = luma(c.rgb);
+            let w = open*(1.0+9.0*y*y*min(1.0,wide/6.0))*(0.75+0.5*r*r);
+            sum += c.rgb*w;
+            weight += c.a*w;
+            alpha += c.a*open.y;
+            count += open.y;
         }
-        let focused = straight(sum/16.0);
-        return vec4<f32>(focused.rgb,focused.a*cover*smoothstep(0.0,0.42,t));
+        pane = vec4<f32>(sum/max(weight,vec3<f32>(0.0001)),alpha/max(count,0.0001));
+    } else { pane = straight(pane); }
+    let stop = 1.0+0.55*exp(-9.0*t)-0.10*lift;
+    let rgb = pane.rgb*stop+0.045*lift*grain(pt,t);
+    return over(vec4<f32>(clamp(rgb,vec3<f32>(0.0),vec3<f32>(1.0)),pane.a*smoothstep(0.0,0.17,t)),
+        vec4<f32>(shadow.rgb,shadow.a*smoothstep(0.0,0.17,t)));
+}
+
+// MENISCUS. The pane is lifted out of still, dark water. Below the line the
+// image sways under caustics and loses its reds with depth; the surface climbs
+// the glass in a bright lip; above it a few beads cling, slide and are gone.
+fn caustic(q: vec2<f32>, time: f32) -> f32 {
+    let far = q-250.0;
+    var v = far;
+    var c = 0.0;
+    for (var i = 1; i <= 4; i = i+1) {
+        let s = time*(1.0-0.28*f32(i));
+        v = far+vec2<f32>(cos(s-v.x)+sin(s+v.y),sin(s-v.y)+cos(s+v.x));
+        c += 1.0/length(vec2<f32>(far.x/(sin(v.x+s)*200.0),far.y/(cos(v.y+s)*200.0)));
     }
-    // A surface sinks down the pane. A narrow, curved lens refracts the
-    // submerged image; above the waterline it immediately becomes still.
-    let phase = 8.0*uv.x+5.0*t;
-    let wave = 0.028*sin(phase)+0.009*sin(2.7*phase);
-    let depth = (uv.y+0.06-1.12*ease+wave)*wh.y;
-    let lens = bell(depth/18.0);
-    let wetness = smoothstep(-12.0,12.0,depth);
-    let bend = vec2<f32>(1.8*cos(phase),5.0)*lens+vec2<f32>(sin(phase+uv.y*13.0),0.0)*wetness;
-    let refracted = straight(textureSampleLevel(image,filtering,uv+bend/wh,0.0));
-    let shade = 1.0-0.43*wetness-0.29*bell(depth/3.5);
-    return vec4<f32>(refracted.rgb*shade,refracted.a*(1.0-0.56*wetness)*smoothstep(0.0,0.27,t));
+    c = 1.17-pow(c*0.25,1.4);
+    return pow(abs(c),8.0);
+}
+fn meniscus(pt: vec2<f32>, src: vec4<f32>, t: f32, wh: vec2<f32>) -> vec4<f32> {
+    let u = clamp(t/0.94,0.0,1.0);
+    let calm = 1.0-u;
+    let level = -0.05+1.13*(1.0-pow(calm,2.1))*smoothstep(0.0,0.20,t+0.06);
+    let swell = clamp(0.030*wh.y,3.0,26.0)*(0.25+calm);
+    let x = pt.x/clamp(wh.y,300.0,1400.0);
+    let surf = level*wh.y+swell*(0.62*sin(5.1*x+9.0*t+p.effect.w)+0.28*sin(12.7*x-15.0*t)+0.12*sin(29.0*x+21.0*t));
+    let deep = pt.y-surf;
+    let down = max(deep,0.0)/wh.y;
+    // Under water: long lazy refraction, stronger with depth.
+    let q = pt/wh.y;
+    let sway = vec2<f32>(sin(17.0*q.y+13.0*t)+0.6*sin(31.0*q.y-7.0*q.x-17.0*t),0.7*sin(15.0*q.x-11.0*t))
+        *clamp(0.0052*wh.y,0.8,6.0)*smoothstep(0.0,0.10,down);
+    // The raised lip squeezes the picture against the line like a rod lens.
+    let lip = clamp(0.021*wh.y,4.0,18.0);
+    let squeeze = -1.5*deep*bell(deep/lip);
+    var offset = sway+vec2<f32>(0.0,squeeze);
+    var glint = 0.0;
+    var bead = 0.0;
+    if deep < 0.0 {
+        let pitch = clamp(0.055*wh.y,18.0,58.0);
+        let column = floor(pt.x/pitch);
+        let shift = vec2<f32>(0.0,hash(column*3.0+5.0)*pitch);
+        let cell = floor((pt-shift)/pitch);
+        let key = cell.x*71.0+cell.y*193.0+floor(p.effect.w*64.0);
+        let here = hash(key);
+        let age = -deep/(0.42*wh.y);
+        if here > 0.74 && age > 0.0 && age < 1.0 {
+            let r = pitch*(0.10+0.24*hash(key+3.0)*hash(key+4.0))*(1.0-age*age)*smoothstep(0.0,0.06,age);
+            let c = (cell+vec2<f32>(0.32+0.36*hash(key+7.0),0.24+0.30*hash(key+9.0)+0.22*age))*pitch+shift;
+            let e = (pt-c)/vec2<f32>(r,r*1.16+0.001);
+            let m = dot(e,e);
+            if m < 1.0 {
+                bead = 1.0-smoothstep(0.80,1.0,m);
+                offset = -(pt-c)*1.9*bead;
+                glint = bell(length(e-vec2<f32>(-0.36,-0.44))*4.2)*0.80-0.22*smoothstep(0.35,1.0,m)*bead+0.10*bell(length(e-vec2<f32>(0.3,0.5))*2.5);
+            }
+        }
+    }
+    let seen = bent((pt+offset)/wh,src);
+    let under = smoothstep(-0.6,0.6,deep);
+    let web = caustic(q*8.5+vec2<f32>(1.7*t,p.effect.w),9.0+4.6*t)*exp(-3.4*down)*smoothstep(0.0,0.05,down);
+    var water = seen*exp(-vec3<f32>(3.1,1.35,1.05)*(0.20+1.15*down));
+    water += vec3<f32>(0.006,0.028,0.040)*(1.0-exp(-4.0*down));
+    water += vec3<f32>(0.20,0.36,0.38)*min(web,1.4)*0.42;
+    var rgb = mix(seen+vec3<f32>(0.80,0.88,0.92)*glint,water,under);
+    // A hard glint above the line and the dark of total reflection below it.
+    let slope = 0.5+0.5*sin(5.1*x+9.0*t+p.effect.w+1.1)*sin(12.7*x-15.0*t);
+    rgb *= 1.0-0.58*bell((deep-0.30*lip)/(0.34*lip));
+    rgb += vec3<f32>(0.70,0.84,0.88)*(bell((deep+0.6)/1.15)*(0.28+0.62*slope)+0.13*bell((deep+0.4*lip)/(0.36*lip)));
+    let fade = smoothstep(0.0,0.14,t);
+    let body = mix(1.0,0.96-0.30*smoothstep(0.35,1.0,down),under);
+    return vec4<f32>(clamp(rgb,vec3<f32>(0.0),vec3<f32>(1.0)),src.a*fade*body);
+}
+
+// RAZOR_SLASH. One stroke of steel, a held breath, and only then the wound
+// opens. The halves slip along the cut before they agree, the lips well up,
+// and what the blade carried is thrown on past the far corner.
+fn razor_slash(pt: vec2<f32>, src: vec4<f32>, t: f32, wh: vec2<f32>) -> vec4<f32> {
+    let q = pt-wh*0.5;
+    let dir = normalize(vec2<f32>(wh.x,-0.56*wh.y));
+    let nrm = vec2<f32>(-dir.y,dir.x);
+    let s = dot(q,dir);
+    let c = dot(q,nrm);
+    let run = 0.5*(wh.x*dir.x-wh.y*dir.y);
+    let u = clamp((t-0.20)/0.80,0.0,1.0);
+    let left = pow(1.0-u,2.5);
+    let gap = (1.0-left)*(0.5*(wh.x*nrm.x+wh.y*nrm.y)+16.0);
+    let scale = clamp(min(wh.x,wh.y)/860.0,0.35,2.2);
+    let taper = sqrt(max(1.0-(s*s)/(run*run*1.02),0.0));
+    let open = gap*mix(1.0,taper,left*left*left);
+    let d = open-abs(c);
+    let slip = dir*sign(c)*left*step(0.0001,u)*26.0*scale;
+    let pane = vec4<f32>(bent((pt+slip)/wh,src),src.a);
+    let occlude = 1.0-0.62*exp(-max(d,0.0)/(20.0*scale))*pow(1.0-u,1.4)-0.30*left;
+    var result = vec4<f32>(pane.rgb*occlude,pane.a*smoothstep(-0.5,0.5,d)*step(0.0001,u));
+    // Everything wet shares one height field, so film, runs and spray fuse.
+    let wetness = smoothstep(0.13,0.30,t)*pow(1.0-smoothstep(0.42,0.96,t),1.3);
+    if wetness > 0.0 {
+        var hs = vec3<f32>(0.0);
+        for (var j = 0; j < 3; j = j+1) {
+            let at = pt+vec2<f32>(f32(j == 1),f32(j == 2));
+            let r = at-wh*0.5;
+            let sj = dot(r,dir);
+            let cj = dot(r,nrm);
+            let end = sqrt(max(1.0-(sj*sj)/(run*run*1.02),0.0));
+            let oj = gap*mix(1.0,end,left*left*left);
+            let pool = noise(vec2<f32>(sj/(34.0*scale),p.effect.w+step(0.0,cj)*9.0));
+            let e2 = min(at,wh-at);
+            let within = smoothstep(-7.0*scale,2.0*scale,min(e2.x,e2.y));
+            let w = (1.8+15.0*pool*pool)*scale*wetness*end*within;
+            let m = (abs(cj)-oj+0.35*w)/max(w,0.001);
+            var h = w*sqrt(max(0.0,1.0-m*m));
+            // Runs start at the upper lip and fall straight down the glass.
+            let lipY = (-oj-r.x*nrm.x)/nrm.y;
+            let pitch = 25.0*scale;
+            let lane = floor(at.x/pitch);
+            let key = lane+floor(p.effect.w*64.0);
+            let long = hash(key+77.0);
+            let cx = (lane+0.3+0.4*hash(key+5.0))*pitch;
+            let len = (10.0+150.0*long*long*long)*scale*smoothstep(0.20,0.62,t);
+            let fr = (1.1+2.6*hash(key+31.0))*scale*wetness*step(0.38,long)*step(abs(cx-wh.x*0.5),wh.x*0.46)*step(0.0,wh.y*0.5+lipY);
+            let v = vec2<f32>(at.x-cx,r.y-lipY);
+            let k = clamp(v.y/max(len,0.1),0.0,1.0);
+            let fat = fr*(0.55+0.75*bell((k-1.0)*4.0));
+            let e = length(v-vec2<f32>(0.0,k*len))/max(fat,0.001);
+            h = max(h,fat*sqrt(max(0.0,1.0-e*e)));
+            hs[j] = h;
+        }
+        for (var i = 0; i < 20; i = i+1) {
+            let id = f32(i)*13.0+floor(p.effect.w*64.0);
+            let fly = t-0.10-0.09*f32(i)/20.0;
+            if fly <= 0.0 { break; }
+            let aim = dir*(520.0+520.0*hash(id))+nrm*(hash(id+3.0)-0.5)*330.0;
+            let slow = exp(-5.0*fly);
+            let start = dir*run*(-0.75+1.65*f32(i)/20.0);
+            let pos = start+aim*scale*(1.0-slow)+vec2<f32>(0.0,430.0*scale*fly*fly);
+            let trail = (aim*slow*0.11+vec2<f32>(0.0,24.0*fly))*scale;
+            let size = (1.1+5.2*pow(hash(id+8.0),3.0))*scale*wetness;
+            hs = max(hs,drop3(q,pos,pos-trail,size));
+        }
+        if hs.x > 0.0 {
+            let n = normalize(vec3<f32>(hs.x-hs.y,hs.x-hs.z,1.25));
+            result = coat(result,n,hs.x/(5.5*scale)*0.85+0.12,smoothstep(0.0,0.9,hs.x));
+        }
+    }
+    // The held breath: one dark hair where the edge has been.
+    let tip = mix(-1.15,1.9,smoothstep(0.0,0.26,t+0.02))*run;
+    let behind = tip-s;
+    let hairline = 0.88*bell(c/max(0.85*scale,0.6))*smoothstep(0.0,0.25*run,behind)*step(abs(s),run)*(1.0-smoothstep(0.20,0.27,t));
+    result = over(vec4<f32>(0.055,0.008,0.012,hairline*src.a),result);
+    // Steel last: it is the only thing brighter than the room.
+    let blade = step(0.0,behind)*exp(-behind/(0.55*run))*(1.0-smoothstep(0.15,0.30,t));
+    let thick = (0.85+1.9*bell((behind-0.10*run)/(0.16*run)))*scale;
+    let steel = blade*bell(c/max(thick,0.6))*step(abs(s),run+p.impact.z);
+    let sheen = blade*exp(-abs(c)/(6.0*scale))*0.20;
+    let star = exp(-length(vec2<f32>(behind*0.10,c))/(2.2*scale))*(1.0-smoothstep(0.12,0.22,t))*0.9;
+    let light = clamp(max(steel,max(sheen,star)),0.0,0.96)*step(abs(s),run+p.impact.z);
+    return over(vec4<f32>(mix(vec3<f32>(0.52,0.62,0.72),vec3<f32>(0.97,0.99,1.0),steel),light),result);
+}
+
+// DARKROOM. A sheet in the tray under one safelight. Developer rolls across,
+// silver comes up grain by grain with the blacks first, and the lamp's skin
+// rides the liquid. Then somebody opens the door on a finished print.
+fn darkroom(pt: vec2<f32>, src: vec4<f32>, t: f32, wh: vec2<f32>) -> vec4<f32> {
+    let q = (pt-wh*0.5)/min(wh.x,wh.y);
+    let still = 1.0-smoothstep(0.42,0.92,t);
+    let a = vec2<f32>(0.80,0.60);
+    let along = dot(q,a);
+    let roll = along-(3.6*t-1.25)-0.10*sin(q.y*4.0-q.x*3.0+p.effect.w)-0.05*sin(q.x*9.0+5.0*t);
+    // Slope of the liquid: one travelling swell and the chop it leaves behind.
+    let swell = a*(-roll*7.0)*bell(roll*7.0)*1.1;
+    let f1 = vec2<f32>(7.0,11.0);
+    let f2 = vec2<f32>(-15.0,9.0);
+    let f3 = vec2<f32>(23.0,19.0);
+    let chop = f1*cos(dot(q,f1)-9.0*t+p.effect.w)*0.0085+f2*cos(dot(q,f2)-13.0*t+1.7)*0.0045
+        +f3*cos(dot(q,f3)+17.0*t)*0.0018;
+    let slope = (swell+chop*(1.0-smoothstep(-0.30,0.30,roll)))*still;
+    let seen = bent((pt+slope*0.022*min(wh.x,wh.y))/wh,src);
+    let y = luma(seen);
+    let dose = max(0.0,-roll-0.02);
+    let clump = noise(pt*0.55)*0.55+noise(pt*0.21+40.0)*0.45;
+    let density = smoothstep(0.02,0.70,1.0-y);
+    let silver = 1.0-exp(-pow(dose*(0.40+2.4*density*density)*(0.55+0.9*clump),1.5)*3.4);
+    let tooth = 0.05*(clump-0.5)*(1.0-silver*0.6);
+    let print = mix(0.66+tooth,pow(y,0.92)*1.62+0.004,silver);
+    // The lamp hangs above the upper left corner and falls off steeply.
+    let lamp = q-vec2<f32>(-0.44*wh.x/min(wh.x,wh.y),-0.52);
+    let pool = 0.40+0.84/(1.0+2.3*dot(lamp,lamp));
+    let lit = 1.0-exp(-1.35*print*pool);
+    let safe = mix(vec3<f32>(0.36,0.014,0.010),vec3<f32>(0.86,0.20,0.11),lit)*lit;
+    let facing = lamp*0.55+slope*0.62;
+    let skin = bell((facing.x+0.34*facing.y-0.52)*5.5)*bell((facing.y-0.40)*1.7);
+    let crest = pow(max(0.0,dot(slope,vec2<f32>(-0.62,-0.78))),2.4)*0.80;
+    let wetlight = vec3<f32>(0.80,0.20,0.12)*min(skin*0.26*(1.0-smoothstep(-0.2,0.1,roll))+crest,0.55)*still;
+    let red = safe+wetlight;
+    // The door: white light walks in from the right and ends the spell.
+    let door = smoothstep(0.0,0.36,(t-0.50)*1.9-0.40*(1.0-pt.x/wh.x)-0.03*q.y);
+    let threshold = door*(1.0-door)*4.0;
+    let true_print = mix(vec3<f32>(y),seen,smoothstep(0.35,1.0,door));
+    var rgb = mix(red,true_print,door)+vec3<f32>(0.30,0.20,0.12)*threshold*0.16;
+    rgb += 0.030*grain(pt,t)*(1.0-door);
+    let fade = smoothstep(0.0,0.10,t);
+    return over(vec4<f32>(clamp(rgb,vec3<f32>(0.0),vec3<f32>(1.0)),src.a*fade),
+        pane_shadow(pt,wh,0.55*(1.0-smoothstep(0.3,0.95,t))*fade));
+}
+
+// SPLATTER. It strikes invisible glass and makes the window visible: a crown
+// races outward from the wound, the picture is only there where it has been.
+// Heavy drops overshoot the frame, the film behind them thins and drains.
+fn gout(pt: vec2<f32>, hit: vec2<f32>, t: f32, wh: vec2<f32>, scale: f32) -> vec2<f32> {
+    let v = pt-hit;
+    let dist = length(v);
+    let axis = v/max(dist,0.001);
+    let seed = p.effect.w;
+    let far = length(wh)*0.62;
+    let blast = 1.0-exp(-6.6*t);
+    let ray = noise(axis*5.5+seed);
+    let fine = noise(axis*(12.0+1.2*noise(v/(70.0*scale)))+seed*1.7);
+    let reach = far*1.22*blast*(0.60+0.50*ray*ray+0.20*fine*fine*fine+0.42*smoothstep(0.25,0.62,t));
+    let front = reach-dist+9.0*scale*(noise(v/(23.0*scale)+seed)-0.5)*smoothstep(0.0,0.1,t);
+    let dry = 1.0-smoothstep(0.36,0.90,t);
+    let crown = (6.0+34.0*fine*fine+16.0*ray)*scale*exp(-3.2*t)*dry*(1.0-smoothstep(0.58,0.86,dist/far*(0.80+0.4*fine)));
+    let m = (front-crown*0.8)/max(crown,0.001);
+    var h = crown*sqrt(max(0.0,1.0-m*m))*0.72;
+    // Sheet left behind: torn into strands along the throw, then into nothing.
+    let strand = noise(vec2<f32>(ray*9.0+fine*5.0,dist/(150.0*scale)-2.2*t))*0.6+0.4*noise(v/(30.0*scale)+seed);
+    let sheet = max(0.0,strand*smoothstep(8.0*scale,85.0*scale,dist)-0.23-0.88*t-0.22*(1.0-dist/max(reach,1.0)))*step(0.0,front);
+    h = max(h,min(sheet*30.0,7.5)*scale*smoothstep(0.0,crown+1.0,front)*dry);
+    return vec2<f32>(h,front);
+}
+// The heavy drops, which outrun the sheet and then hang and run.
+fn volley(pt: vec2<f32>, hit: vec2<f32>, t: f32, wh: vec2<f32>, scale: f32) -> vec3<f32> {
+    let far = length(wh)*0.62;
+    let dry = 1.0-smoothstep(0.36,0.90,t);
+    var h = vec3<f32>(0.0);
+    for (var i = 0; i < 30; i = i+1) {
+        let id = f32(i)*11.0+floor(p.effect.w*64.0);
+        let turn = 6.283185*(f32(i)+0.8*hash(id))/30.0;
+        let aim = vec2<f32>(cos(turn),sin(turn)*0.80-0.10);
+        let speed = 0.42+0.86*hash(id+2.0);
+        let fly = 1.0-exp(-5.2*t);
+        let pos = hit+aim*far*speed*fly+vec2<f32>(0.0,(60.0+210.0*hash(id+4.0))*scale*t*t);
+        let tail = aim*far*speed*exp(-5.2*t)*0.20+vec2<f32>(0.0,(10.0+90.0*hash(id+6.0))*scale*t);
+        let big = pow(hash(id+7.0),2.5);
+        h = max(h,drop3(pt,pos,pos-tail,(2.4+13.0*big)*scale*dry*smoothstep(0.0,0.06,t)));
+    }
+    return h;
+}
+fn splatter(pt: vec2<f32>, t: f32, wh: vec2<f32>) -> vec4<f32> {
+    let scale = clamp(min(wh.x,wh.y)/860.0,0.30,2.2);
+    let key = floor(p.effect.w*64.0);
+    let hit = wh*vec2<f32>(0.40+0.20*hash(key+1.0),0.38+0.16*hash(key+2.0));
+    let ring = exp(-9.0*t)*(1.0-smoothstep(0.6,1.0,t));
+    let jolt = vec2<f32>(sin(61.0*t),cos(47.0*t))*ring*9.0*scale;
+    let zoom = 1.0+0.050*ring;
+    let at = pt+jolt;
+    let sheet = gout(at,hit,t,wh,scale);
+    let h = max(volley(at,hit,t,wh,scale),vec3<f32>(sheet.x,gout(at+vec2<f32>(1.0,0.0),hit,t,wh,scale).x,
+        gout(at+vec2<f32>(0.0,1.0),hit,t,wh,scale).x));
+    let g = vec2<f32>(h.x,sheet.y);
+    let n = normalize(vec3<f32>(h.x-h.y,h.x-h.z,0.80));
+    // The film is a lens as well as a stain.
+    let lens = (at-hit)/zoom+hit-n.xy*min(g.x,9.0*scale)*1.5;
+    let pane = straight(tap(lens/wh));
+    let shown = smoothstep(-0.6,0.6+9.0*scale*smoothstep(0.03,0.15,t),g.y);
+    let flush = exp(-7.0*t)*0.55;
+    let lit = pane.rgb*(1.0-flush)+vec3<f32>(0.16,0.006,0.012)*flush;
+    var result = vec4<f32>(lit,pane.a*shown);
+    if g.x > 0.0 { result = coat(result,n,g.x/(9.0*scale)+0.05,smoothstep(0.0,1.1,g.x)); }
+    return result;
+}
+
+// DRIP. A viscous curtain. Its hem gathers into beads that stretch and fall,
+// webs of surface tension hang between them, and the tail of the sheet thins
+// to stained glass before it lets the picture go.
+fn curtain(pt: vec2<f32>, t: f32, wh: vec2<f32>, scale: f32) -> vec3<f32> {
+    let seed = floor(p.effect.w*64.0);
+    let pitch = 58.0*scale;
+    let fold = noise(vec2<f32>(pt.x/(120.0*scale),p.effect.w));
+    let ripple = noise(vec2<f32>(pt.x/(19.0*scale)+3.0*fold,pt.y/(330.0*scale)-2.6*t+p.effect.w));
+    let hem = wh.y*(-0.05+1.70*pow(t,1.16)+0.11*(fold-0.5));
+    // At the sill the sheet stops and only its runs fall past the frame.
+    let sill = min(hem,wh.y+4.0*scale);
+    let top = wh.y*(-0.42+1.74*pow(t,1.36)-0.30*fold*(1.0-0.7*t)+0.10*(ripple-0.5));
+    var d = sill-pt.y;
+    let lane = floor(pt.x/pitch);
+    for (var i = -1; i <= 1; i = i+1) {
+        let key = lane+f32(i)+seed;
+        let x = (lane+f32(i)+0.5+0.55*(hash(key)-0.5))*pitch;
+        let pull = hash(key+19.0);
+        let tip = hem+wh.y*(0.04+0.34*pull*pull)*smoothstep(0.02,0.50,t);
+        let r = (5.0+10.0*hash(key+43.0))*scale;
+        let k = clamp((pt.y-sill)/max(tip-sill,0.1),0.0,1.0);
+        let neck = r*(0.50+0.62*bell((k-1.0)*3.2)+0.25*(1.0-k));
+        let e = neck-length(vec2<f32>(pt.x-x,pt.y-mix(sill,tip,k)));
+        let w = 17.0*scale;
+        let b = clamp(0.5+0.5*(e-d)/w,0.0,1.0);
+        d = mix(d,e,b)+w*b*(1.0-b);
+    }
+    let sheen = noise(vec2<f32>(pt.x/(47.0*scale)+2.0*fold,pt.y/(520.0*scale)-1.7*t))-0.5;
+    let round = 13.0*scale;
+    let m = clamp(d/round,0.0,1.0);
+    let dome = sqrt(max(0.0,m*(2.0-m)));
+    // Weight collects at the hem. Towards the tail only tinted film is left.
+    let body = smoothstep(0.0,0.62*wh.y,pt.y-top);
+    let film = clamp((pt.y-top)/(26.0*scale),0.0,1.0);
+    let thick = (0.10+0.95*body+(0.16*(ripple-0.5)+0.95*sheen)*(0.25+0.75*body))*film;
+    return vec3<f32>(max(thick,0.0)*dome*round,d,hem-pt.y);
+}
+fn drip(pt: vec2<f32>, t: f32, wh: vec2<f32>) -> vec4<f32> {
+    let scale = clamp(min(wh.x,wh.y)/860.0,0.30,2.2);
+    let g = curtain(pt,t,wh,scale);
+    let gx = curtain(pt+vec2<f32>(1.0,0.0),t,wh,scale).x;
+    let gy = curtain(pt+vec2<f32>(0.0,1.0),t,wh,scale).x;
+    let n = normalize(vec3<f32>(g.x-gx,g.x-gy,0.62));
+    let shown = smoothstep(-0.6,0.6,g.y);
+    let pane = straight(tap((pt-n.xy*g.x*1.1)/wh));
+    // The runs hang in front of the desk; only the sheet carries the picture.
+    var result = vec4<f32>(pane.rgb,pane.a*shown*smoothstep(-14.0*scale,10.0*scale,g.z));
+    let sides = smoothstep(-2.0,3.0*scale,min(pt.x,wh.x-pt.x))*smoothstep(-0.5,0.5,pt.y);
+    if g.x > 0.0 { result = coat(result,n,g.x/(11.0*scale),shown*sides); }
+    return result;
+}
+fn reveal(uv: vec2<f32>, t: f32, wh: vec2<f32>) -> vec4<f32> {
+    let style = p.impact.x;
+    let pt = uv*wh;
+    let pane = straight(tap(uv));
+    var c = vec4<f32>(0.0);
+    if t >= 0.96 { return pane; }
+    if style == 1.0 { c = slit(pt,pane,t,wh); }
+    if style == 2.0 { c = ink_bleed(pt,pane,t,wh); }
+    if style == 3.0 { c = focus_pull(pt,t,wh); }
+    if style == 4.0 { c = meniscus(pt,pane,t,wh); }
+    if style == 5.0 { c = razor_slash(pt,pane,t,wh); }
+    if style == 6.0 { c = darkroom(pt,pane,t,wh); }
+    if style == 7.0 { c = splatter(pt,t,wh); }
+    if style == 8.0 { c = drip(pt,t,wh); }
+    // Nothing may end on the straight border of the quad.
+    let beyond = max(-min(pt.x,pt.y),max(pt.x-wh.x,pt.y-wh.y));
+    let a = c.a*(1.0-smoothstep(0.45,1.0,beyond/max(p.impact.z,1.0)));
+    // Whatever its size, the pane is itself before the ghost leaves: no pop.
+    let own = smoothstep(0.88,0.96,t);
+    let alpha = mix(a,pane.a,own);
+    return vec4<f32>(mix(c.rgb*a,pane.rgb*pane.a,own)/max(alpha,0.00001),alpha);
 }
 @fragment fn fragment(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
     let t = p.effect.x;
@@ -709,10 +1087,10 @@ fn reveal(uv: vec2<f32>, src: vec4<f32>, t: f32, wh: vec2<f32>) -> vec4<f32> {
     let clear = vec4<f32>(0.0);
     let tex = textureSample(image,filtering,uv);
     var src = straight(tex);
-    if uv.y >= 1.0 || kind >= 2.0 { src = clear; }
+    if any(uv < vec2<f32>(0.0)) || any(uv >= vec2<f32>(1.0)) || kind >= 2.0 { src = clear; }
     if level == 0.0 || (kind == 0.0 && t <= 0.0) || (kind == 1.0 && t >= 1.0) { return outputColor(src); }
     if t >= 1.0 || (kind != 0.0 && t <= 0.0) { return clear; }
-    if kind == 1.0 && p.impact.x != 0.0 { return outputColor(reveal(uv,src,t,wh)); }
+    if kind == 1.0 && p.impact.x != 0.0 { return outputColor(reveal(uv,t,wh)); }
     if kind == 0.0 {
         let progress = t*p.extent.w/0.16;
         let delta = pt-p.impact.xy;

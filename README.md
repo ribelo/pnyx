@@ -33,9 +33,11 @@ preset = "crimson"
 open_effect = "slit"
 ```
 
-For a clean reveal choose `slit` (160 ms centered reveal), `ink_bleed` (210 ms two-point spread), `focus_pull` (140 ms defocus and spring), `meniscus` (170 ms refracted waterline).
+For a clean reveal choose `slit` (320 ms, a filament of light opens like a projector gate), `ink_bleed` (480 ms, sumi drops wick through washi before the colour arrives), `focus_pull` (380 ms, a fast lens racks past its mark and back) or `meniscus` (480 ms, the window is lifted out of dark water).
 
-For a crimson reveal choose `razor_slash` (220 ms diagonal incision), `darkroom` (250 ms safelight development), `splatter` (240 ms impact and droplets), or `drip` (260 ms viscous curtain).
+For a crimson reveal choose `razor_slash` (420 ms, one stroke of steel, a held breath, then the wound opens), `darkroom` (640 ms, a print develops under safelight until the door opens), `splatter` (460 ms, blood on invisible glass) or `drip` (560 ms, a viscous curtain).
+
+These eight draw light, shadow and drops past the edge of the window, by a ninth of its shorter side and at most 120 px. Each ends on the exact pixels of the window.
 
 Also available: `blood` (preset duration), or `off` (ordinary window-open motion). If omitted, only `visceral` uses a map shader, `blood`. The existing `map_surge = false` switch disables map shaders; `preset = "off"` disables the entire spectacle.
 

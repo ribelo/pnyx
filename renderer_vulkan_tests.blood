@@ -1614,35 +1614,93 @@ test "window-open effects have distinct GPU midpoints and hand off exact pixels"
             plan.spectacle_items = [SpectacleDraw { rect: vk_full(160,120),image: .Some(image),kind: .MapSurge,
                 open_effect: effect,z: 1,t: 0.0,preset: .Crimson,seed: 9281 }]
             assert graph_present(handle,plan,background)? == clear
+            plan.spectacle_items[0].t = 0.25
+            let early = graph_present(handle,plan,background)?
             plan.spectacle_items[0].t = 0.5
             let mid = graph_present(handle,plan,background)?
             assert mid != clear && mid != crisp && mid == graph_present(handle,plan,background)?
-            assert !midpoints.contains(mid)
+            assert early != mid && early != clear && !midpoints.contains(mid)
             let crimson: u64 = 0
-            for i in 0..19200u64 { if mid[4*i] > mid[4*i+2] { crimson += 1 } }
-            if effect is .Slit | .InkBleed | .FocusPull | .Meniscus { assert crimson == 0 }
+            let steeped: u64 = 0
+            // Lamplight is warm too. Blood and safelight leave no green.
+            for i in 0..19200u64 {
+                if mid[4*i] > mid[4*i+2] && mid[4*i].to_u64() > 2*mid[4*i+1].to_u64() { crimson += 1 }
+                if early[4*i] > early[4*i+2] && early[4*i].to_u64() > 2*early[4*i+1].to_u64() { steeped += 1 }
+            }
+            if effect is .Slit | .InkBleed | .FocusPull | .Meniscus { assert crimson == 0 && steeped == 0 }
             else { assert crimson > 0 }
             let center: u64 = 4*(60*160+80)
             let top: u64 = 4*(12*160+40)
             let base: u64 = 4*(108*160+40)
             match effect {
-                .Slit => assert mid[top] == clear[top] && mid[center] == crisp[center] && mid[base] == clear[base],
-                .InkBleed => assert mid[0] == clear[0] && mid[4*(60*160+50)] == crisp[4*(60*160+50)] && mid[4*160*60] != crisp[4*160*60],
+                .Slit => {
+                    assert early[top] == clear[top] && early[center] > crisp[center] && early[base] == clear[base]
+                    assert mid[top] > clear[top] && mid[top] < crisp[top] && mid[base] > clear[base]
+                }
+                // A dark wash where the drops fell comes first, the true colour takes its place.
+                .InkBleed => assert early[center] > clear[center] && early[center] < crisp[center] && early[base] < crisp[base] &&
+                    mid[center] == crisp[center] && mid[top] == crisp[top],
                 .FocusPull => assert mid[center] < crisp[center] && mid[center+4] > crisp[center+4],
-                .Meniscus => assert mid[top] == crisp[top] && mid[base] > clear[base] && mid[base] < crisp[base],
+                .Meniscus => assert early[top] == crisp[top] && mid[center] == crisp[center] && mid[base] > clear[base] && mid[base] < crisp[base],
                 .RazorSlash => {
                     let diagonal: u64 = 4*(79*160+40)
-                    assert mid[0] == clear[0] && mid[center] == crisp[center] && mid[diagonal] == crisp[diagonal]
-                    assert mid[base] > mid[base+2]
+                    // The wound runs along the diagonal and has not reached the corners.
+                    assert early[0] == clear[0] && early[base] == clear[base] && early[diagonal] > clear[diagonal]
+                    assert mid[0] == clear[0] && mid[base] > clear[base] && steeped > crimson
                 }
-                .Darkroom => assert crimson > 9600 && mid[base] > mid[base+2],
-                .Splatter => assert crimson < 4800 && mid[center+40] == crisp[center+40],
-                .Drip => assert mid[base] > mid[base+2] && crimson > 9600 && crimson < 19200,
+                .Darkroom => assert crimson == 19200 && steeped == 19200 && early[top] > early[base],
+                .Splatter => assert steeped > 960 && steeped < 9600 && crimson < steeped/4 && mid[center] > early[center],
+                .Drip => assert early[base] == clear[base] && early[center] == clear[center] && mid[center] > mid[center+2] && crimson > 9600 && crimson < 19200 && mid[0] == crisp[0],
                 _ => assert false,
             }
             midpoints.push(move mid)
-            plan.spectacle_items[0].t = 1.0
-            assert graph_present(handle,plan,background)? == crisp
+            for t in [0.98f32,1.0] {
+                plan.spectacle_items[0].t = t
+                assert graph_present(handle,plan,background)? == crisp
+            }
+        }
+        // The same on a tall window: the settling is a matter of time, not of height.
+        let tower = graph_solid(200,1440,0x7090b0ff)
+        for y in [1u32,719,1437] { tower.rects.push(DrawRect { x: 0,y: y.to_i32(),width: 200,height: 1,rgba8: 0xf0f0f0ff,z: 1 }) }
+        tower.header.rect_count = 4
+        let tall_layer = handle.execute_graph(plan_frame(FramePlanInput { layer: .Some(LayerTexKey { source: .Window(5),width: 200,height: 1440 }) }),tower)?
+        defer BleedVk.close_fd(tall_layer.sync_fd)
+        let tall_image = tall_layer.levels[0]
+        pin_target(handle,tall_image)?
+        let tall = FramePlanInput { layer: .Some(LayerTexKey { source: .Output(7),width: 200,height: 1440 }) }
+        let tall_back = graph_solid(200,1440,0x101820ff)
+        let tall_crisp = graph_present(handle,tall,tower)?
+        for effect in [OpenEffect.Slit,.InkBleed,.FocusPull,.Meniscus,.RazorSlash,.Darkroom,.Splatter,.Drip] {
+            for (t,settled) in [(0.4f32,false),(0.98,true),(1.0,true)] {
+                tall.spectacle_items = [SpectacleDraw { rect: vk_full(200,1440),image: .Some(tall_image),kind: .MapSurge,
+                    open_effect: effect,z: 1,t,preset: .Crimson,seed: 9281 }]
+                assert (graph_present(handle,tall,tall_back)? == tall_crisp) == settled
+            }
+        }
+        unpin_target(handle,tall_image)?
+        // A smaller window: the margin is drawn on, never past its own reach, and is given back whole.
+        let desk = graph_solid(260,220,0x101820ff)
+        let wide = FramePlanInput { layer: .Some(LayerTexKey { source: .Output(7),width: 260,height: 220 }) }
+        let bare = graph_present(handle,wide,desk)?
+        for effect in [OpenEffect.Slit,.FocusPull,.RazorSlash,.Splatter,.Drip] {
+            wide.spectacle_items = [SpectacleDraw { rect: PixelRect { x: 50,y: 50,w: 160,h: 120 },image: .Some(image),kind: .MapSurge,
+                open_effect: effect,z: 1,t: 0.0,preset: .Crimson,seed: 9281 }]
+            let spilled: u64 = 0
+            for t in [0.12f32,0.3,0.6,0.99,1.0] {
+                wide.spectacle_items[0].t = t
+                let shot = graph_present(handle,wide,desk)?
+                let around: u64 = 0
+                for y in 0..220u64 { for x in 0..260u64 {
+                    if x >= 50 && x < 210 && y >= 50 && y < 170 { continue }
+                    let at: u64 = 4*(y*260+x)
+                    if shot[at..at+4] == bare[at..at+4] { continue }
+                    assert x >= 26 && x < 234 && y >= 26 && y < 194
+                    around += 1
+                } }
+                spilled += around
+                if t >= 0.99 { assert around == 0 }
+            }
+            assert spilled > 0
         }
         unpin_target(handle,image)?
     } }
