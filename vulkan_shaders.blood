@@ -551,6 +551,59 @@ fn outputColor(c: vec4<f32>) -> vec4<f32> {
     return vec4<f32>(dot(rgb,vec3<f32>(0.627404,0.329283,0.043313)),
         dot(rgb,vec3<f32>(0.069097,0.919540,0.011362)),dot(rgb,vec3<f32>(0.016391,0.088013,0.895595)),c.a);
 }
+// Map only: impact.x selects the lens, impact.y holds the sampled spring scale.
+// Snapshots are premultiplied; filter in that space and unpremultiply once.
+fn straight(c: vec4<f32>) -> vec4<f32> {
+    return vec4<f32>(min(c.rgb/max(c.a,0.00001),vec3<f32>(1.0)),c.a);
+}
+fn reveal(uv: vec2<f32>, src: vec4<f32>, t: f32, wh: vec2<f32>) -> vec4<f32> {
+    let style = p.impact.x;
+    let ease = smoothstep(0.0,1.0,t);
+    if style == 1.0 {
+        // Two hard lips, one pixel of coverage each. No distortion of type.
+        let d = (0.5*ease-abs(uv.y-0.5))*wh.y;
+        return vec4<f32>(src.rgb,src.a*smoothstep(-0.5,0.5,d));
+    }
+    if style == 2.0 {
+        // Twin wet spots travelling along stationary paper fibres. Only the
+        // dark fringe changes the ink density; the interior is unfiltered.
+        let seed = p.effect.w;
+        let a = uv-vec2<f32>(0.31,0.48+0.12*sin(seed));
+        let b = uv-vec2<f32>(0.69,0.52-0.12*sin(seed));
+        let grain = uv*vec2<f32>(6.0,16.0)+seed;
+        let flow = fbm(grain);
+        let fibres = noise(grain*vec2<f32>(4.5,15.0)+flow*7.0);
+        let dist = min(length(a*vec2<f32>(1.22,0.85)),length(b*vec2<f32>(1.22,0.85)));
+        let d = 0.88*t-0.09-dist+0.14*(flow-0.5)+0.036*(fibres-0.5);
+        return vec4<f32>(src.rgb*mix(0.44,1.0,smoothstep(0.0,0.045,d)),src.a*smoothstep(-0.006,0.006,d));
+    }
+    if style == 3.0 {
+        // Equal-area spiral taps approximate a circular aperture in pixels.
+        let q = (uv-0.5)/p.impact.y+0.5;
+        let edges = min(q,1.0-q)*wh;
+        let cover = smoothstep(-0.5,0.5,min(edges.x,edges.y));
+        let radius = 6.0*(1.0-ease);
+        var sum = vec4<f32>(0.0);
+        for (var i = 0; i < 16; i = i+1) {
+            let phase = f32(i)*2.399963;
+            let tap = vec2<f32>(cos(phase),sin(phase))*sqrt((f32(i)+0.5)/16.0);
+            sum += textureSampleLevel(image,filtering,q+tap*radius/wh,0.0);
+        }
+        let focused = straight(sum/16.0);
+        return vec4<f32>(focused.rgb,focused.a*cover*smoothstep(0.0,0.42,t));
+    }
+    // A surface sinks down the pane. A narrow, curved lens refracts the
+    // submerged image; above the waterline it immediately becomes still.
+    let phase = 8.0*uv.x+5.0*t;
+    let wave = 0.028*sin(phase)+0.009*sin(2.7*phase);
+    let depth = (uv.y+0.06-1.12*ease+wave)*wh.y;
+    let lens = bell(depth/18.0);
+    let wetness = smoothstep(-12.0,12.0,depth);
+    let bend = vec2<f32>(1.8*cos(phase),5.0)*lens+vec2<f32>(sin(phase+uv.y*13.0),0.0)*wetness;
+    let refracted = straight(textureSampleLevel(image,filtering,uv+bend/wh,0.0));
+    let shade = 1.0-0.43*wetness-0.29*bell(depth/3.5);
+    return vec4<f32>(refracted.rgb*shade,refracted.a*(1.0-0.56*wetness)*smoothstep(0.0,0.27,t));
+}
 @fragment fn fragment(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
     let t = p.effect.x;
     let kind = p.effect.y;
@@ -559,10 +612,11 @@ fn outputColor(c: vec4<f32>) -> vec4<f32> {
     let pt = uv*wh;
     let clear = vec4<f32>(0.0);
     let tex = textureSample(image,filtering,uv);
-    var src = vec4<f32>(min(tex.rgb/max(tex.a,0.00001),vec3<f32>(1.0)),tex.a);
+    var src = straight(tex);
     if uv.y >= 1.0 || kind >= 2.0 { src = clear; }
     if level == 0.0 || (kind == 0.0 && t <= 0.0) || (kind == 1.0 && t >= 1.0) { return outputColor(src); }
     if t >= 1.0 || (kind != 0.0 && t <= 0.0) { return clear; }
+    if kind == 1.0 && p.impact.x != 0.0 { return outputColor(reveal(uv,src,t,wh)); }
     if kind == 0.0 {
         let progress = t*p.extent.w/0.16;
         let delta = pt-p.impact.xy;

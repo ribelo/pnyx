@@ -23,6 +23,18 @@ Wayland compositors were designed around one human seat, forcing AI desktop agen
 - **Native JSON-RPC, flat-schema `bleed mcp`, and embedded PsychoScript:** Control socket serves sealed `SCM_RIGHTS` memfd captures, `damage_seq`/`damage_rects`, rect-scoped `input_batch`, `wait`, clipboard gates, takeover/rehome, `scene_graph`, `UtteranceLease`, `Stage`, `World Freeze`, 2-tier Agent DVR, and bounded event subscriptions. `bleed mcp` exposes flat-schema stdio MCP tools (`pkg/mcp.stdio`) with socket-derived World principal; `bleed eval` runs confined in-process [PsychoScript](https://github.com/anomalyco/psychoscript) TypeScript automations with fuel budgets and structured journals.
 - **Native `skybleed` integration:** `skybleed --backend bleed --bleed-socket <agent.ctl>` connects directly to an Agent World's control socket with zero focus theft and zero host desktop interference.
 
+## Window-open shaders
+
+Set `[spectacle]` in `~/.config/bleed/config.toml`. The opening can differ from the close effect:
+
+```toml
+[spectacle]
+preset = "crimson"
+open_effect = "slit"
+```
+
+Choose `slit` (160 ms centered reveal), `ink_bleed` (210 ms two-point spread), `focus_pull` (140 ms defocus and spring), `meniscus` (170 ms refracted waterline), `blood` (preset duration), or `off` (ordinary window-open motion). If omitted, only `visceral` uses a map shader, `blood`. The existing `map_surge = false` switch disables map shaders; `preset = "off"` disables the entire spectacle.
+
 ## Architecture
 
 Every subsystem sits behind a narrow Blood `service` boundary with deterministic simulation and `pkg/verify` bounded state-space proofs:

@@ -1591,3 +1591,45 @@ test "Vulkan packed SHM patches match full RGBA through overlap device loss and 
         }
     } }
 }
+
+test "window-open effects have distinct matte GPU midpoints and hand off exact pixels" {
+    provide { std.Unsafe } { provide { std.sys.Host,bgpu_vk.Driver,BleedHw,std.sys.Threads.Live,BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        // A narrow stripe makes optical defocus observable even in the middle.
+        let scene = graph_solid(160,120,0x7090b0ff)
+        scene.rects.push(DrawRect { x: 80,y: 0,width: 1,height: 120,rgba8: 0xf0f0f0ff,z: 1 })
+        scene.header.rect_count = 2
+        let key = LayerTexKey { source: .Window(4),width: 160,height: 120 }
+        let layer = handle.execute_graph(plan_frame(FramePlanInput { layer: .Some(key) }),scene)?
+        defer BleedVk.close_fd(layer.sync_fd)
+        let image = layer.levels[0]
+        pin_target(handle,image)?
+        let background = graph_solid(160,120,0x101820ff)
+        let plan = FramePlanInput { layer: .Some(LayerTexKey { source: .Output(7),width: 160,height: 120 }) }
+        let crisp = graph_present(handle,plan,scene)?
+        let clear = graph_present(handle,plan,background)?
+        for effect in [OpenEffect.Slit,.InkBleed,.FocusPull,.Meniscus] {
+            plan.spectacle_items = [SpectacleDraw { rect: vk_full(160,120),image: .Some(image),kind: .MapSurge,
+                open_effect: effect,z: 1,t: 0.0,preset: .Crimson,seed: 9281 }]
+            assert graph_present(handle,plan,background)? == clear
+            plan.spectacle_items[0].t = 0.5
+            let mid = graph_present(handle,plan,background)?
+            assert mid != clear && mid != crisp && mid == graph_present(handle,plan,background)?
+            for i in 0..19200u64 { assert mid[4*i] <= mid[4*i+2] }
+            let center: u64 = 4*(60*160+80)
+            let top: u64 = 4*(12*160+40)
+            let base: u64 = 4*(108*160+40)
+            match effect {
+                .Slit => assert mid[top] == clear[top] && mid[center] == crisp[center] && mid[base] == clear[base],
+                .InkBleed => assert mid[0] == clear[0] && mid[4*(60*160+50)] == crisp[4*(60*160+50)] && mid[4*160*60] != crisp[4*160*60],
+                .FocusPull => assert mid[center] < crisp[center] && mid[center+4] > crisp[center+4],
+                .Meniscus => assert mid[top] == crisp[top] && mid[base] > clear[base] && mid[base] < crisp[base],
+                _ => assert false,
+            }
+            plan.spectacle_items[0].t = 1.0
+            assert graph_present(handle,plan,background)? == crisp
+        }
+        unpin_target(handle,image)?
+    } }
+}
