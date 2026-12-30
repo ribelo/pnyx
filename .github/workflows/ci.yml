@@ -24,11 +24,6 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install Lavapipe Vulkan ICD (headless CI GPU fallback)
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers
-
       - name: Install Nix
         uses: DeterminateSystems/nix-installer-action@v16
         with:
@@ -48,31 +43,27 @@ jobs:
           restore-keys: |
             blood-pkg-${{ runner.os }}-
 
-      - name: Blood version
-        run: nix develop --accept-flake-config -c bash -lc 'export TMPDIR=/tmp; blood --version'
-
-      - name: Fetch Blood packages
-        run: nix develop --accept-flake-config -c bash -lc 'export TMPDIR=/tmp; blood pkg fetch'
-
-      - name: Check
-        run: nix develop --accept-flake-config -c bash -lc 'export TMPDIR=/tmp; blood check'
-
-      - name: Test
-        run: nix develop --accept-flake-config -c bash -lc 'export TMPDIR=/tmp; blood test'
-
-      - name: Memory-scrubbed native tests
-        run: nix develop --accept-flake-config -c bash -lc 'export TMPDIR=/tmp; BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood test'
-
-      - name: Lint (pnyx)
-        run: nix develop --accept-flake-config -c bash -lc 'export TMPDIR=/tmp; blood lint pnyx'
+      - name: Check and test pnyx on Lavapipe
+        run: |
+          nix develop .#ci --accept-flake-config -c bash -euo pipefail -c '
+            export TMPDIR=/tmp
+            XDG_RUNTIME_DIR=$(mktemp -d)
+            export XDG_RUNTIME_DIR
+            test -r "$VK_DRIVER_FILES"
+            test -r "$__EGL_VENDOR_LIBRARY_FILENAMES"
+            blood --version
+            blood pkg fetch
+            blood check
+            blood lint pnyx
+            # Only physical KMS, GBM and DMA-BUF tests require a DRM node.
+            blood test pnyx --skip-tag drm
+            BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood test pnyx --skip-tag drm
+          '
 
       - name: Release build smoke check
         run: |
-          nix develop --accept-flake-config -c bash -lc '
-            export TMPDIR=/tmp
-            blood build --opt 3 -o ./pnyx
-            ./pnyx --version
-            ./pnyx --help
-            ./pnyx portals-conf >/dev/null
-            ls -lh ./pnyx
-          '
+          out=$(nix build --accept-flake-config --no-link --print-out-paths)
+          "$out/bin/pnyx" --version
+          "$out/bin/pnyx" --help
+          "$out/bin/pnyx" portals-conf >/dev/null
+          "$out/bin/pnyx" config check --config examples/heisenbug.toml

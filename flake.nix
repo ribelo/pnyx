@@ -182,14 +182,7 @@ DESKTOP
           mainProgram = "pnyx";
         };
       };
-    in
-    {
-      packages.${system} = {
-        pnyx = pnyxPkg;
-        default = pnyxPkg;
-      };
-
-      devShells.${system}.default = (pkgs.mkShell.override { stdenv = pkgs.clangStdenv; }) {
+      devShell = (pkgs.mkShell.override { stdenv = pkgs.clangStdenv; }) {
         hardeningDisable = [ "fortify" ];
 
         nativeBuildInputs = [
@@ -215,6 +208,29 @@ DESKTOP
         BWL_WAYLAND_XML = "${pkgs.wayland-scanner}/share/wayland/wayland.xml";
         BWL_WAYLAND_PROTOCOLS_DIR = "${pkgs.wayland-protocols}/share/wayland-protocols";
         BWL_WLR_PROTOCOLS_DIR = "${pkgs.wlr-protocols}/share/wlr-protocols";
+      };
+    in
+    {
+      packages.${system} = {
+        pnyx = pnyxPkg;
+        default = pnyxPkg;
+      };
+
+      devShells.${system} = {
+        default = devShell;
+        # Keep the normal shell on the user's GPU. CI has no render node.
+        ci = devShell.overrideAttrs (old: {
+          nativeBuildInputs = old.nativeBuildInputs ++ (with pkgs; [ ffmpeg fontconfig util-linux python3 ]);
+          FONTCONFIG_FILE = pkgs.makeFontsConf {
+            fontDirectories = with pkgs; [ dejavu_fonts unifont noto-fonts noto-fonts-cjk-sans noto-fonts-color-emoji ];
+          };
+          VK_DRIVER_FILES = "${pkgs.mesa}/share/vulkan/icd.d/lvp_icd.x86_64.json";
+          __EGL_VENDOR_LIBRARY_FILENAMES = "${pkgs.mesa}/share/glvnd/egl_vendor.d/50_mesa.json";
+          LIBGL_DRIVERS_PATH = "${pkgs.mesa}/lib/dri";
+          BLOOD_JOBS = "2";
+          # Resolve native cohort dependencies even without LD_LIBRARY_PATH.
+          NIX_LDFLAGS = "-rpath ${pkgs.lib.makeLibraryPath nativeDeps}";
+        });
       };
     };
 }
