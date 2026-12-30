@@ -4,7 +4,7 @@ Scrollable tiling Wayland compositor for Linux, written in [Blood](https://blood
 
 ![pnyx showcase](assets/pnyx.gif)
 
-<sub>Recorded live from headless <code>pnyx</code> at 1080p60 in real time (1x): window-open shaders, four agents drawing on their own Wayland seats while the human works on <code>seat0</code>, overview drag-and-drop, and a 64-window fork bomb.</sub>
+<sub>Recorded live from nested <code>pnyx</code> at 1080p60 in real time (1x): window-open shaders, four agents drawing on their own Wayland seats while the human works on <code>seat0</code>, overview drag-and-drop, and a 64-window fork bomb.</sub>
 
 ## What it is
 
@@ -13,7 +13,7 @@ Scrollable tiling Wayland compositor for Linux, written in [Blood](https://blood
 - **Wire and state:** Wayland transport, protocol bindings, and `bwl.World` (socket, seats, outputs, clipboard, focus) come from [`bwl`](https://github.com/ribelo/bwl). X11 apps run lazily per World via `xwayland-satellite`.
 - **Rendering:** Vulkan 1.3 dynamic rendering via [`bgpu-vk`](https://github.com/Joseluk/bgpu), WGSL shaders compiled through [`bnaga`](https://github.com/Joseluk/bgpu), `zwp_linux_dmabuf_v1`, and `wp_linux_drm_syncobj_v1` explicit sync, with Lavapipe as a CPU fallback. Bare-metal `--kms` uses atomic DRM/KMS, `libseat`, and `libinput`.
 - **Tiling:** Horizontal or vertical scrollable strips per monitor, dynamic workspaces, floating and scratchpad windows, modal dialogs, live Overview with drag-and-drop insertion hints, spring motion, `wlr-layer-shell`, `ext-session-lock-v1`, and live-reloaded TOML configuration (`~/.config/pnyx/config.toml`) with rollback on error.
-- **Agent Worlds (opt-in):** Disabled by default (`agents.enabled = false`). When enabled, each Agent World gets its own Wayland socket, synthetic output, focus, clipboard, and control socket. You can peek an Agent World on a monitor in read-only mode, take over or re-home a client live, or hide sensitive windows with `block-out-from = ["agent", "screencast"]`. Actions that touch the human desktop go through a compositor-native Vulkan HUD (`allow / ask / deny`).
+- **Agent Worlds (opt-in):** Disabled by default (`agents.enabled = false`). When enabled, each Agent World gets its own Wayland socket, synthetic output, focus, clipboard, and control socket. You can peek an Agent World on a monitor in read-only mode, take over or re-home a client live, or hide sensitive windows with `block_out = ["agent", "screencast"]`. Actions that touch the human desktop go through a compositor-native Vulkan HUD (`allow / ask / deny`).
 - **Control interfaces:** Unix JSON-RPC (`pnyx msg`, `SCM_RIGHTS` memfd captures, damage sequence tracking, input leases, DVR, event stream), stdio MCP (`pnyx mcp`), embedded [PsychoScript](https://github.com/anomalyco/psychoscript) (`pnyx eval`), and a protocol conformance check (`pnyx conformance`) shared with [`argos`](https://github.com/ribelo/argos). Full spec in [docs/agent-wm-protocol.md](docs/agent-wm-protocol.md).
 
 ## Concurrent seats
@@ -44,7 +44,7 @@ open_effect = "slit"
 Clean reveals: `slit` (320 ms), `ink_bleed` (480 ms), `focus_pull` (380 ms), `meniscus` (480 ms).
 Crimson reveals: `razor_slash` (420 ms), `darkroom` (640 ms), `splatter` (460 ms), `drip` (560 ms).
 
-All eight bleed past the window edge by up to a ninth of its shorter side (capped at 120 px) and settle onto the exact window pixels. `blood` uses the preset duration; `off` disables the map shader; `preset = "off"` disables spectacle effects altogether.
+All eight bleed past the window edge by a ninth of its shorter side (clamped to 24 to 120 px) and settle onto the exact window pixels. `blood` uses the preset duration; `off` disables the map shader; `preset = "off"` disables spectacle effects altogether.
 
 ## Build
 
