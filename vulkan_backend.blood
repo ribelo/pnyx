@@ -664,6 +664,7 @@ priv fn vk_retain(mut r: VkGpu, id: u64, desc: VkSpec, pixels: [u8]) needs { bgp
     errdefer BleedHw.fd_close(b.fd)
     let im = vk_rebuild(r, b, pixels)?
     if replace is .Some(i) {
+        vk_wait(r.device.d, mut r.upload.batch)?
         vk_drop_image(r.device,r.clients[i].gpu)
         let _ = r.clients.swap_remove(i) ?? fail VkFault { code: 4 }
         r.graveyard.retain { old => old != id }
@@ -686,6 +687,15 @@ priv fn vk_shadow(pixels: [u8]) -> Vec<u8> {
     move copy
 }
 
+priv const MAX_UPLOAD_STAGING: u64 = 32 * 1024 * 1024
+
+priv fn upload_staging_size(bytes: u64) -> u64 {
+    if bytes > MAX_UPLOAD_STAGING { return bytes }
+    let size = 65_536u64
+    while size < bytes && size < MAX_UPLOAD_STAGING { size *= 2 }
+    std.num.min(size, MAX_UPLOAD_STAGING)
+}
+
 // Pack just the clipped rows. The image remains allocated; never discard its
 // previous layout or overwrite the reset shadow outside the submitted regions.
 priv fn vk_patch(v: VkDevice, mut upload: VkUpload, mut client: VkClient, pixels: [u8], damage: [PixelRect]) -> u64
@@ -698,10 +708,11 @@ priv fn vk_patch(v: VkDevice, mut upload: VkUpload, mut client: VkClient, pixels
     errdefer vk_abandon(v, mut upload.batch)
     vk_begin(v, mut upload.batch)?
     if upload.capacity < bytes {
-        let next = vk_staging(v, bytes, false)?
+        let target = upload_staging_size(bytes)
+        let next = vk_staging(v, target, false)?
         vk_drop_staging(v.d, upload.staging)
         upload.staging = next
-        upload.capacity = bytes
+        upload.capacity = target
     }
     let s = upload.staging
     let cmd = upload.batch.cmd
@@ -724,14 +735,14 @@ priv fn vk_patch(v: VkDevice, mut upload: VkUpload, mut client: VkClient, pixels
     vk_transition(v.d, cmd, image, dst, sampled)
     // Sampling uses this same queue and the transfer -> sampled barrier above.
     let _ = vk_queue(v, mut upload.batch, false)?
-    if upload.capacity > 32 * 1024 * 1024 {
+    for rect in regions {
+        shm_rows(w, rect) { at, len => client.pixels.copy_from_slice(at, pixels, at, len) }
+    }
+    if upload.capacity > MAX_UPLOAD_STAGING {
         vk_wait(v.d, mut upload.batch)?
         vk_drop_staging(v.d, upload.staging)
         upload.staging = VkStaging {}
         upload.capacity = 0
-    }
-    for rect in regions {
-        shm_rows(w, rect) { at, len => client.pixels.copy_from_slice(at, pixels, at, len) }
     }
     offset
 }
@@ -746,7 +757,7 @@ priv fn vk_update_shm(mut r: VkGpu, id: u64, w: u32, h: u32, pixels: [u8], damag
     if old.w == w && old.h == h {
         r.last_shm_upload = vk_patch(r.device, mut r.upload, mut r.clients[i], pixels, damage)?
     } else {
-        // The synchronous upload also fences earlier draws on this queue.
+        vk_wait(r.device.d, mut r.upload.batch)?
         let gpu = vk_rebuild(r, spec, pixels)?
         vk_drop_image(r.device, r.clients[i].gpu)
         r.clients[i] = VkClient { id, spec, gpu, pixels: vk_shadow(pixels) }
