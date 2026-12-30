@@ -612,6 +612,7 @@ priv fn agent_pointer(mut r: BleedRuntime, event: bwl.ClientEvent) -> bool needs
             let surface = surface_of(win)
             match event {
                 .PointerButton { button, pressed, .. } => {
+                    if pressed { preempt_button(mut r,win,x,y) }
                     r.c.inject_pointer_button(surface, time, button, pressed, x, y)?
                     record_held(mut r.agents.controller, client, win, .PointerButton { world_id: world, button, pressed })
                 }
@@ -648,7 +649,7 @@ priv fn agent_input(mut r: BleedRuntime, world: u64, target: Option<WinId>, req:
     let .Some(meta) = agent_meta(r, window) else { fail .UnknownWindow { win_id: id.raw } }
     if window.world == 1 { fail .InvalidParams { detail: "Human windows require input_lease_acquire" } }
     let keyboard = req is .Text { .. } | .Key { .. }
-    guard_input(r.inputs,id,surface_of(id),window.client,bwl.InputClasses { keys: keyboard,motion: !keyboard }) catch { _ => fail .BackendFailed { detail: "Leased" } }
+    guard_input(r.inputs,id,surface_of(id),window.client,bwl.InputClasses { keys: keyboard,motion: !keyboard }) catch { error => fail .Input { error } }
     let client = meta.client_id
     let payload = std.json.encode(req)
     let operation = "input:${id.raw}:$payload"
@@ -931,7 +932,7 @@ priv fn gate_target(r: BleedRuntime, ctx: AgentWorldCtx, action: AgentActionKind
     (target, level)
 }
 
-priv fn gate_action(mut r: BleedRuntime, action: AgentActionKind, id: Option<WinId>, operation: str, dry_run: bool = false) fails { ControlError } {
+priv fn gate_action(mut r: BleedRuntime, action: AgentActionKind, id: Option<WinId>, operation: str, dry_run: bool = false, crop: Option<PixelRect> = .None) fails { ControlError } {
     let caller = r.agents.caller
     if caller == 1 { return }
     let ctx = agent_context(r.agents, r.config.agents, caller, operation)
@@ -945,7 +946,7 @@ priv fn gate_action(mut r: BleedRuntime, action: AgentActionKind, id: Option<Win
         let req_id = ctx.next_req_id
         ctx.next_req_id = req_id.checked_add(1) catch { std.Overflow { .. } => fail .BackendFailed { detail: "request IDs exhausted" } }
         let evidence: Option<EvidenceRect> = .None
-        if id is .Some(win) && r.windows.find({ w => w.id == win }) is .Some(window) { evidence = window_evidence(window,.None) }
+        if id is .Some(win) && r.windows.find({ w => w.id == win }) is .Some(window) { evidence = window_evidence(window,crop) }
         ctx.pending.push(PermissionRequest { req_id, world_id: ctx.caller_world, action, app_id: target.app_id, win_id: id, evidence })
         error = .Some(.PendingPermission { req_id })
         r.dirty = true

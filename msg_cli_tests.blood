@@ -107,3 +107,19 @@ test "T09 msg forwards seat methods and typed grant arguments" {
     }
     assert parse_msg(["msg","agent-revoke",r#"{"grant_id":12}"#])?.method == "agent.revoke"
 }
+
+test "T09 lease refusals survive RPC and CLI encoding without losing data" {
+    let errors: Vec<InputLeaseError> = [
+        .LeaseConflict { with: "input_lease",holder: "self",free_seats: [2] },.LeaseEnded { reason: "expired" },
+        .Stale { win_id: 7,expected_seq: 10,seq: 12 },.NotLeasable { reason: "unsupported_toolkit" },
+        .NotBound { seat: 1,missing: ["keyboard"] },.Leased { win_id: 7 }]
+    for error in errors {
+        let rpc = control_error_to_rpc(.Input { error: error.clone() })
+        let decoded = control_error_from_rpc(rpc)
+        assert decoded == ControlError.Input { error: error.clone() }
+        assert msg_failure(decoded).contains(std.json.encode(error))
+        if error is .Leased { .. } { assert rpc.code == -32013 }
+    }
+    let req = parse_msg(["msg","input-lease-events","{\n  \"after\": 2\n}"])?
+    assert req.params == .Some(r#"{"after":2}"#)
+}

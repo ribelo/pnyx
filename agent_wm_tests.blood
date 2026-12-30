@@ -2033,14 +2033,18 @@ priv fn assert_agent_crop(draws: OutputDrawList, buffer: u64) {
 
 @timeout(secs: 60)
 test "T09 agent seat live control grants, compensation, cursor and ends" {
-    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
         let handle = RendererHandle.open_vulkan(false)?
         defer RendererHandle.close_vulkan(move handle)
-        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
-            let dir = service_dir()?
+        let dir = service_dir()?
+        let root = "$dir/cg"
+        provide { CgroupFreezer.Test(root), Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
             defer { std.sys.Fs.remove_tree(dir) ?? () }
             let rig = open_rig(handle,dir,"[agents]\nenabled=true\nworlds=['a','b']\nconcurrent_seats=true\n",false)?
             defer close_rig(move rig)
+            rig.r.freezer_available = CgroupFreezer.probe_available()
+            let _ = fake_slice(root,std.os.current_pid(),2,"")?
+            assert rig.agent_request("a","hello","{}")?.contains(r#""lease_owner":"principal""#)
             let seats = jsonrpc.parse_response(rig.agent_request("a","seats",r#"{"world_id":1}"#)?)?.decode_result<SeatsReply>()?
             assert seats.seats.len() == 1 && seats.seats[0].mine && seats.seats[0].seat == 1
             let peer = wire_peer(dir,"""
@@ -2054,6 +2058,17 @@ test "T09 agent seat live control grants, compensation, cursor and ends" {
                 shm(13,14,0xff558899)
                 attach(10,14)
                 stage('ready')
+                sync()
+                log.clear()
+                for i in range(7):
+                    stage('holding'+str(i))
+                    sync()
+                    keys = [b[8:] for w,e,b in log if (w,e)==(32,3)]
+                    buttons = [b[8:] for w,e,b in log if (w,e)==(33,3)]
+                    assert keys==[words(30,1),words(30,0)],(i,keys)
+                    assert buttons==[words(272,1),words(272,0)],(i,buttons)
+                    log.clear()
+                stage('all-released')
                 """)?
             defer std.sys.IoChild.abort(move peer)
             rig.until_file("$dir/ready")?
@@ -2084,16 +2099,29 @@ test "T09 agent seat live control grants, compensation, cursor and ends" {
             assert partial.applied == 1 && partial.released.keys == [48] && partial.held.keys == [30]
             let released = jsonrpc.parse_response(rig.agent_request("a","input_lease_release",key)?)?.decode_result<InputLeaseReleaseReply>()?
             assert released.released.keys == [30]
+            std.sys.write_text("$dir/ready.ok","")?
+            let index: u64 = 0
             for reason in ["preempted","owner_world_frozen","session_locked","human_revoked","taken_over","target_gone","client_rehomed"] {
                 let live = jsonrpc.parse_response(rig.agent_request("a","input_lease_acquire",args)?)?.decode_result<InputLeaseAcquireReply>()?
+                rig.until_file("$dir/holding$index")?
+                let act = std.json.encode(ControlActionParams { action: .AgentRevoke { grant_id: live.grant_id } })
+                assert refusal_code(rig.agent_request("a","action",act)?)? != 0
+                let down = InputLeaseBatchParams { grant_id: live.grant_id,events: [LeasedEvent { kind: "key",key: "a",action: "down" },
+                    LeasedEvent { kind: "pointer",pointer_kind: "down",x: 4.0,y: 4.0 }] }
+                let held = jsonrpc.parse_response(rig.agent_request("a","input_lease_batch",std.json.encode(down))?)?.decode_result<InputLeaseBatchReply>()?
+                assert held.held.keys == [30] && held.held.buttons == [272]
                 match reason {
                     "preempted" => preempt_button(mut rig.r,w.id,bwl.Fixed.from_f64(4.0),bwl.Fixed.from_f64(4.0))
-                    "owner_world_frozen" => suspend_leases(mut rig.r,2)
+                    "owner_world_frozen" => {
+                        let freeze = std.json.encode(FreezeRequest { world_id: 2 })
+                        assert refusal_code(rig.ask("world_freeze",freeze)?)? == 0 && suspended(rig.r,2)
+                        assert refusal_code(rig.ask("world_thaw",freeze)?)? == 0
+                    }
                     "session_locked" => {
                         desktop_event(mut rig.r,.SessionLockRequested { world: HUMAN,client: w.client },mut rig.poller,rig.raw)
                         desktop_event(mut rig.r,.SessionUnlocked { world: HUMAN },mut rig.poller,rig.raw)
                     }
-                    "human_revoked" => assert refusal_code(rig.ask("agent.revoke",std.json.encode(AgentRevokeParams { grant_id: live.grant_id }))?)? == 0
+                    "human_revoked" => assert refusal_code(rig.ask("action",act)?)? == 0
                     "taken_over" => {
                         let _ = rehome_transition(mut rig.r,w.id,.None,true)?
                         let _ = rehome_transition(mut rig.r,w.id,.None,false)?
@@ -2110,8 +2138,12 @@ test "T09 agent seat live control grants, compensation, cursor and ends" {
                 }
                 assert rig.r.inputs.live.is_empty() && rig.r.c.input_grants(HUMAN).is_empty()
                 let events = jsonrpc.parse_response(rig.agent_request("a","input_lease_events","{}")?)?.decode_result<InputLeaseEventsReply>()?
-                assert events.events[events.cursor - 1].reason == reason
+                let last = events.events[events.cursor - 1]
+                assert last.reason == reason && last.grant_id == live.grant_id && last.win_id == w.id.raw && last.cursor == index + 2
+                std.sys.write_text("$dir/holding$index.ok","")?
+                index += 1
             }
+            rig.until_file("$dir/all-released")?
             // Rehome retired the peer's old seat objects. Never fall back to seat0.
             assert refusal_code(rig.agent_request("a","input_lease_acquire",args)?)? == -32012
         }

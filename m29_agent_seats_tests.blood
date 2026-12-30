@@ -73,9 +73,6 @@ test "M29 GPU two concurrent seat arrows and scopes are Presented only and gate 
             no_seat_pixels(rendered(mut rig.r,stage)?)
             let full = app_window(rig.r,"right")
             let hidden = app_window(rig.r,"left")
-            let connector = kms_test_monitor(true)
-            let mode = connector.modes[0]
-            let candidate = ScanoutCandidate { surfaces: 1,fullscreen: true,opaque: true,width: mode.width,height: mode.height,fourcc: connector.fourcc,modifier: connector.scanout_modifiers[0] }
             let box = PixelRect { x: 0,y: 0,w: 1280,h: 800 }
             for target in [false,true] {
                 let built = BuiltScene { draws: new_draws(DESKTOP,1280,800)? }
@@ -88,8 +85,7 @@ test "M29 GPU two concurrent seat arrows and scopes are Presented only and gate 
                 if !target { rig.r.inputs.live.retain({ l => l.win_id != full.id }) }
                 agent_seat_overlay(rig.r,mut built)
                 rig.r.inputs.live = move leases
-                candidate.agent_overlay = built.agent_overlay
-                assert can_direct_scanout(candidate,connector,mode) == !target
+                assert built.agent_overlay == target
                 let frame = rendered(mut rig.r,built.draws)?
                 if target { assert proof_pixel(frame,320,200) == seat_color(3) } else { no_seat_pixels(frame) }
             }
@@ -107,7 +103,7 @@ test "M29 default-off registry, support, human revoke and hidden workspace pacin
             defer { std.sys.Fs.remove_tree(dir) ?? () }
             for enabled in [false,true] {
                 let opt = if enabled { "concurrent_seats=true" } else { "" }
-                let rig = open_rig(handle,dir,"[agents]\nenabled=true\nworlds=['a','b']\n$opt\n",false)?
+                let rig = open_rig(handle,dir,"[agents]\nenabled=true\nworlds=['a','b']\n$opt\n",enabled)?
                 defer close_rig(move rig)
                 let registry = "seats = [b for w,e,b in log if (w,e)==(2,0) and b[8:16]==b'wl_seat'+bytes(1)]\n"
                 if !enabled {
@@ -144,9 +140,14 @@ test "M29 default-off registry, support, human revoke and hidden workspace pacin
                     assert refusal_code(rig.agent_request("a","agent.revoke",revoke)?)? == -32011
                     assert leased_root(rig.r,w.id)
                     if app == "foot" {
+                        rig.r.now += 2_000_000_000
+                        let head = rig.k.heads[0].clone()
+                        let shown = kms_build(mut rig.r,head)?
+                        assert shown.candidate.agent_overlay && shown.graph.tier != .Tier0DirectScanout
                         let action = std.json.encode(ControlActionParams { action: .FocusWorkspaceNamed { name: "empty" } })
                         assert refusal_code(rig.ask("action",action)?)? == 0
                         rig.r.now += 2_000_000_000
+                        assert !kms_build(mut rig.r,head)?.candidate.agent_overlay
                         rig.r.dirty = true
                         let _ = desktop_render(mut rig.r,mut rig.poller,rig.raw,false)?
                         assert rig.r.hits.is_empty()
@@ -156,6 +157,91 @@ test "M29 default-off registry, support, human revoke and hidden workspace pacin
                     assert refusal_code(rig.ask("agent.revoke",revoke)?)? == 0
                     assert !leased_root(rig.r,w.id)
                 }
+            }
+        }
+    } }
+}
+
+@timeout(secs: 90)
+test "M29 leased siblings, policy changes and refused routes preserve focus" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+            let dir = service_dir()?
+            defer { std.sys.Fs.remove_tree(dir) ?? () }
+            let rig = open_rig(handle,dir,"[agents]\nenabled=true\nworlds=['a','b']\nconcurrent_seats=true\n",false)?
+            defer close_rig(move rig)
+            rig.r.config.agents.policy_table.human_mutation = .Allow
+            let script = """
+                seats = [b for w,e,b in log if (w,e)==(2,0) and b[8:16]==b'wl_seat'+bytes(1)]
+                assert len(seats)==3
+                send(2,0,seats[INDEX][:4],text('wl_seat'),5,39)
+                send(39,0,33)
+                window()
+                send(12,3,text('APP'))
+                shm(13,14,0xff293949)
+                attach(10,14)
+                stage('APP')
+                """
+            let left = wire_peer(dir,script.replace("INDEX","1").replace("APP","left"))?
+            defer std.sys.IoChild.abort(move left)
+            rig.until_file("$dir/left")?
+            let w = app_window(rig.r,"left")
+            let args = std.json.encode(InputLeaseAcquireParams { win_id: .Some(w.id.raw),classes: ["motion"] })
+            let before = rig.r.focus
+            let .Some(snapshot) = rig.r.c.window_snapshot(surface_of(w.id)) else { assert false; return }
+            for reason in ["unsupported_toolkit","shared_connection","x11"] {
+                if reason == "unsupported_toolkit" { rig.r.windows[0].info.app_id = "chromium" }
+                if reason == "shared_connection" {
+                    let sibling = w.clone()
+                    sibling.id = WinId { raw: 997 }
+                    rig.r.focus = .Some(sibling.id)
+                    rig.r.windows.push(move sibling)
+                }
+                if reason == "x11" {
+                    let listener = control_listener("$dir/satellite")?
+                    let fake = XwaylandSupervisor { world: 1,socket: "$dir/satellite",wayland: "human",display: ":99",alias: "$dir/alias",listener,
+                        child: Vec.new_linear<std.sys.IoChild>(),state: SatelliteState { pid: .Some(snapshot.pid.to_u32()) } }
+                    rig.r.satellites.push_linear(move fake)
+                }
+                let expected = rig.r.focus
+                let reply = rig.agent_request("a","input_lease_acquire",args)?
+                assert refusal_code(reply)? == -32011 && reply.contains(reason)
+                assert rig.r.focus == expected && rig.r.c.input_grants(HUMAN).is_empty()
+                rig.r.windows[0].info.app_id = "left"
+                rig.r.windows.retain({ win => win.id == w.id })
+                rig.r.focus = before
+                if reason == "x11" {
+                    let fake = rig.r.satellites.pop_linear()?; close_x11(move fake,mut rig.poller)
+                }
+            }
+            for change in ["policy","app"] {
+                let grant = jsonrpc.parse_response(rig.agent_request("a","input_lease_acquire",args)?)?.decode_result<InputLeaseAcquireReply>()?
+                if change == "policy" { rig.r.config.agents.policy_table.human_mutation = .Ask }
+                else { rig.r.windows[0].info.app_id = "changed" }
+                let renewal = std.json.encode(InputLeaseRenewParams { grant_id: grant.grant_id,ttl_ms: 1000 })
+                let failed = rig.agent_request("a","input_lease_renew",renewal)?
+                assert refusal_code(failed)? == -32009 && failed.contains("policy_revoked")
+                rig.r.config.agents.policy_table.human_mutation = .Allow
+                rig.r.windows[0].info.app_id = "left"
+            }
+            let _ = jsonrpc.parse_response(rig.agent_request("a","input_lease_acquire",args)?)?.decode_result<InputLeaseAcquireReply>()?
+            let damaged: Map<bwl.SurfaceId,Vec<PixelRect>> = Map.new()
+            for raw in [998u64,999] {
+                let surface = bwl.SurfaceId { raw }
+                if raw == 999 { rig.r.focus = .None }
+                let old = rig.r.focus
+                client_events(mut rig.r,mut rig.k,[.WindowMapped { surface,client: w.client,app_id: "sibling",title: "sibling" }],mut damaged)?
+                assert rig.r.focus == old
+                desktop_event(mut rig.r,.FullscreenRequested { surface,enabled: true,output: .None },mut rig.poller,rig.raw)
+                desktop_event(mut rig.r,.MoveRequested { surface,serial: 1 },mut rig.poller,rig.raw)
+                desktop_event(mut rig.r,.ResizeRequested { surface,edges: 1,serial: 1 },mut rig.poller,rig.raw)
+                desk_event(mut rig.r,.ForeignToplevelAction { surface,client: w.client,action: .Activate })
+                assert rig.r.focus == old && rig.r.drag.is_none()
+                let layout = rig.r.layout.clone()
+                desk_event(mut rig.r,.WorkspacesRequested { world: HUMAN,client: w.client,actions: [.Activate { workspace: 2 }] })
+                assert rig.r.layout == layout && rig.r.focus == old
             }
         }
     } }

@@ -236,6 +236,7 @@ pub linear struct BleedRuntime {
     priv pointer: PointerPos = PointerPos {}
     priv pointer_host: Option<OutputId> = .None
     /// Client currently holding the Human pointer focus, for cursor resolution.
+    priv primary_press: Option<(WinId,u32)> = .None
     priv pointer_client: Option<bwl.ClientId> = .None
     /// Where the pointer was before the event at hand.
     priv pointer_last: PointerPos = PointerPos {}
@@ -816,15 +817,18 @@ priv fn BleedRuntime.map_surface(mut r: BleedRuntime, surface: bwl.SurfaceId, cl
     let pins = lease_pinned_windows(r.leases)
     for ask in r.agents.queue.pending { if ask.request.win_id is .Some(pin) { pins.push(pin) } }
     let handle = allocate_handle(mut r.handles, id, pins)
-    let leased_client = r.inputs.live.any({ l => l.client == client }) && !r.windows.any({ w => w.client == client && before == .Some(w.id) })
-    let quiet = home == HUMAN && !(r.floats.scratchpads.any { p => p.win_id == id }) && (leased_client || aside || rule.open_focused == .Some(false)) && before.is_some()
+    let quiet = home == HUMAN && (leased_client(r,client) || (!(r.floats.scratchpads.any { p => p.win_id == id }) && (aside || rule.open_focused == .Some(false)) && before.is_some()))
     r.windows.push(LiveWindow { id, natural, world: home.raw, rect, blocked: rule.blocked, tags: rule.tags, look: rule.look, info, handle, client, damage_at: r.now,
         rule_float: rule.floating, rule_pin: rule.pinned, quiet, xkb_group: r.seat_mods.group })
     lifecycle_mark(mut r,home.raw,.Map,id)
     record_event(mut r, .WindowMapped { win_id: id.raw, world_id: home.raw, app_id: app_id.clone() })
     // Already mapped surfaces at session adoption have no prior desktop to reveal.
     if home == HUMAN && (r.started || r.floats.scratchpads.any({ p => p.win_id == id })) { start_open(mut r, id, true) }
-    if home == HUMAN { r.select_window(if quiet { before ?? id } else { id })? }
+    if home == HUMAN {
+        if !quiet { r.select_window(id)? }
+        else if before is .Some(old) { r.select_window(old)? }
+        else { r.focus = .None }
+    }
     sync_rule_state(mut r)
 }
 
@@ -1998,6 +2002,7 @@ priv fn surface_point(r: BleedRuntime, id: WinId, rect: PixelRect) -> Option<(bw
 }
 
 priv fn pointer_event(mut r: BleedRuntime, event: bwl.ClientEvent) needs { bwl.SocketIo, bwl.ScmSys } fails { bwl.CompositorError } {
+    if event is .PointerButton { button,.. } && r.primary_press is .Some((_,held)) && held == button { r.primary_press = .None }
     defer { r.pointer_last = r.pointer }
     aim_pointer(mut r, event)?
     edge_frame(mut r)
@@ -2051,6 +2056,7 @@ priv fn aim_pointer(mut r: BleedRuntime, event: bwl.ClientEvent) needs { bwl.Soc
                 if r.overview { set_overview(mut r, false); return }
             }
             r.c.inject_pointer_button(surface, time, button, pressed, x, y)?
+            if pressed { r.primary_press = .Some((id,button)) }
         }
         .PointerScroll { dx, dy, .. } => r.c.inject_pointer_scroll(surface, time, dx, dy, x, y)?
         _ => {
@@ -2173,6 +2179,8 @@ priv fn human_target_input(mut r: BleedRuntime, id: WinId, rect: PixelRect, req:
     }
     let sx = bwl.Fixed.from_f64(std.num.clamp(r.pointer.x - left, -8_000_000.0, 8_000_000.0))
     let sy = bwl.Fixed.from_f64(std.num.clamp(r.pointer.y - top, -8_000_000.0, 8_000_000.0))
+    if req is .Key { pressed: true,.. } | .Text { .. } { revoke_root(mut r,id,"preempted") }
+    if req is .PointerButton { pressed: true,.. } { preempt_button(mut r,id,sx,sy) }
     try {
         // Axis and button events carry no coordinates on an already entered surface.
         if warp { r.c.inject_pointer_move(surface, time, sx, sy)? }
@@ -2611,7 +2619,7 @@ priv fn desktop_event(mut r: BleedRuntime, event: bwl.DesktopEvent, mut poller: 
         .ActivationRequested { surface, client, token } => if !r.inputs.live.any({ l => l.client == client }) { activate_slot(mut r, surface, client, token) },
         .MaximizeRequested { surface, enabled } => shape_window(mut r, WinId { raw: surface.raw }, .Maximize { enabled }),
         .FullscreenRequested { surface, enabled, .. } => {
-            if leased_root(r,WinId { raw: surface.raw }) { return }
+            if leased_surface(r,surface) { return }
             let id = WinId { raw: surface.raw }
             if (try r.select_window(id)).is_err() { return }
             if r.is_float(id) && enabled { runtime_toggle_float(mut r, id) ?? () }
@@ -2626,6 +2634,10 @@ priv fn desktop_event(mut r: BleedRuntime, event: bwl.DesktopEvent, mut poller: 
         .MoveRequested { surface, seat, .. } | .ResizeRequested { surface, seat, .. } => {
             if seat != bwl.PRIMARY_SEAT { return }
             let id = WinId { raw: surface.raw }
+            if leased_surface(r,surface) {
+                let .Some((owner,button)) = r.primary_press else { return }
+                if owner != id || !r.buttons.contains(button) { return }
+            }
             if (try r.select_window(id)).is_err() { return }
             if event is .ResizeRequested { .. } && !r.is_float(id) { runtime_toggle_float(mut r, id) ?? () }
             let edges = if event is .ResizeRequested { edges: value, .. } { value } else { 0u32 }
@@ -2880,9 +2892,9 @@ priv fn frame_scene(mut r: BleedRuntime, output: OutputId) -> BuiltScene fails {
             scene.hud = true
         }
     }
-    agent_seat_overlay(r,mut scene)
     filmstrip(r,mut scene)?
     lease_banner(r,mut scene)?
+    agent_seat_overlay(r,mut scene)
     r.hud.retain { h => h.output != output }
     for hit in scene.hud_hits {
         let ask: Option<u64> = if hit.banner_index == 0 { front_ask(r.agents.queue) } else { .None }

@@ -649,3 +649,59 @@ test "T09 MCP preserves grant error code and data in text and structured content
     let .Text { text } = result.content[0] else { assert false; return }
     assert text.contains("-32009") && text.contains("LeaseEnded") && text.contains("expired")
 }
+
+@timeout(secs: 90)
+test "M29 live input MCP tools share principal and preserve pending permission" {
+    provide { std.Unsafe } { provide { std.sys.Host, ControlFd, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+            let dir = service_dir()?
+            defer { std.sys.Fs.remove_tree(dir) ?? () }
+            let rig = open_rig(handle,dir,"[agents]\nenabled=true\nworlds=['a','b']\nconcurrent_seats=true\n",false)?
+            defer close_rig(move rig)
+            rig.r.config.agents.policy_table.human_mutation = .Allow
+            let script = """
+                seats = [b for w,e,b in log if (w,e)==(2,0) and b[8:16]==b'wl_seat'+bytes(1)]
+                assert len(seats)==3
+                send(2,0,seats[INDEX][:4],text('wl_seat'),5,39)
+                send(39,0,33)
+                window()
+                send(12,3,text('APP'))
+                shm(13,14,0xff293949)
+                attach(10,14)
+                stage('APP')
+                """
+            let left = wire_peer(dir,script.replace("INDEX","1").replace("APP","left"))?
+            defer std.sys.IoChild.abort(move left)
+            rig.until_file("$dir/left")?
+            let args = std.json.encode(InputLeaseAcquireParams { win_id: .Some(app_window(rig.r,"left").id.raw),classes: ["motion"] })
+            let steps: Vec<(str,str,str,str)> = [
+                ("a.ctl","bleed_seats","{}","per_client_spoofed"),
+                ("a.ctl","bleed_input_lease_acquire",args.clone(),"pending_req_id"),
+                ("a.ctl","bleed_input_lease_acquire",args.clone(),"real_seat"),
+                ("a.ctl","bleed_input_lease_renew",r#"{"grant_id":1,"ttl_ms":6000}"#,"6000"),
+                ("a.ctl","bleed_input_lease_batch",r#"{"grant_id":1,"events":[{"kind":"pointer","pointer_kind":"move","x":4,"y":5}]}"#,r#""applied":1"#),
+                ("a.ctl","bleed_input_lease_release",r#"{"grant_id":1}"#,"released"),
+                ("a.ctl","bleed_input_lease_acquire",args.clone(),"real_seat"),
+                ("ctl","bleed_agent_revoke",r#"{"grant_id":2}"#,r#""ok":true"#),
+                ("a.ctl","bleed_input_lease_events","{}","human_revoked")]
+            for (socket,name,params,want) in steps {
+                rig.r.config.agents.policy_table.human_mutation = if want == "pending_req_id" { .Ask } else { .Allow }
+                let done = std.sync.Atomic.new(false)
+                let said = scope {
+                    let worker = fork {
+                        defer done.store(true,std.sync.Ordering.Release)
+                        let state = control_fixture()
+                        state.dvr_socket = .Some("$dir/$socket")
+                        let result = provide { ControlBackend.Sim } { handle_bleed_mcp_call(name,params,mut state) }
+                        if result.structured is .Some(o) { o.as_str().to_owned() } else { "" }
+                    }
+                    while !done.load(std.sync.Ordering.Acquire) { let _: Option<()> = try rig.turn() }
+                    worker.join_ok()
+                }
+                assert said.contains(want)
+            }
+        }
+    } }
+}

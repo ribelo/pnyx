@@ -30,6 +30,14 @@ priv fn drop_input_seat(mut r: BleedRuntime, owner: u64) needs { bwl.SocketIo, b
     if r.input_seats.remove(owner) is .Some(id) { r.c.remove_seat(HUMAN,id) ?? () }
 }
 
+priv fn leased_client(r: BleedRuntime, client: bwl.ClientId) -> bool {
+    r.inputs.live.any { l => l.client == client }
+}
+
+priv fn leased_surface(r: BleedRuntime, surface: bwl.SurfaceId) -> bool {
+    r.windows.any { w => w.id.raw == surface.raw && leased_client(r,w.client) }
+}
+
 priv fn leased_root(r: BleedRuntime, id: WinId) -> bool { r.inputs.live.any { l => l.win_id == id } }
 
 priv fn revoke_input(mut r: BleedRuntime, l: InputLease, reason: str) needs { bwl.SocketIo } {
@@ -83,7 +91,8 @@ priv fn input_fault(r: BleedRuntime, l: InputLease) -> Option<str> {
     if facts.frozen { return .Some("owner_world_frozen") }
     if (try input_seat(l.owner,facts,.Some(l.spec.seat.raw))).is_err() { return .Some("policy_revoked") }
     let ctx = agent_context(r.agents,r.config.agents,l.owner,"input_lease")
-    if (try gate_target(r,ctx,.InputWindow,.Some(l.win_id))).is_err() { return .Some("policy_revoked") }
+    let .Ok((target,level)) = try gate_target(r,ctx,.InputWindow,.Some(l.win_id)) else { return .Some("policy_revoked") }
+    if target.app_id != l.app || w.info.app_id != l.app || level == .Ask && l.permission != .Ask { return .Some("policy_revoked") }
     .None
 }
 
@@ -103,7 +112,10 @@ priv fn acquire_input(mut r: BleedRuntime, owner: u64, p: InputLeaseAcquireParam
     let seq = w.damage_seq
     let handle = w.handle.clone()
     let support = support_name(input_support(w.info.app_id))
-    gate_action(mut r,.InputWindow,.Some(id),"input_lease:$owner:${id.raw}:${std.json.encode(p)}")?
+    let ctx = agent_context(r.agents,r.config.agents,owner,"input_lease")
+    let (target,permission) = gate_target(r,ctx,.InputWindow,.Some(id))?
+    let crop: Option<PixelRect> = if spec.r#region is .Some(b) { .Some(PixelRect { x: b.x,y: b.y,w: b.width.to_u32(),h: b.height.to_u32() }) } else { .None }
+    gate_action(mut r,.InputWindow,.Some(id),"input_lease:$owner:${id.raw}:${std.json.encode(p)}",false,crop)?
     let bound = check_input_bindings(spec,r.c.seat_bindings(spec.world,spec.seat,client)) catch { error => fail .Input { error } }
     for u in r.leases.leases {
         if r.windows.find({ item => item.id == u.win_id }) is .Some(other) && excludes_utterance(spec,client,surface_of(u.win_id),other.client) {
@@ -115,7 +127,7 @@ priv fn acquire_input(mut r: BleedRuntime, owner: u64, p: InputLeaseAcquireParam
         .Granted { id: granted, .. } => granted
         .Conflict { with } => fail .Input { error: input_conflict(r.inputs,owner,with) }
     }
-    let l = grant_input(mut r.inputs,mut r.leases,owner,engine,id,client,spec) catch {
+    let l = grant_input(mut r.inputs,mut r.leases,owner,engine,id,client,spec,target.app_id,permission) catch {
         e => { let _ = r.c.revoke_input_grant(engine); fail .Input { error: e } }
     }
     r.dirty = true
@@ -205,12 +217,25 @@ priv fn compensate_input(mut c: bwl.Compositor, l: InputLease, mut undo: Vec<bwl
 priv fn emit_input(mut c: bwl.Compositor, l: InputLease, batches: [Vec<InputPrimitive>], mut reply: InputLeaseBatchReply, mut cursor: Option<(bwl.Fixed,bwl.Fixed)>)
     needs { bwl.SocketIo, bwl.ScmSys }
 {
+    // Unicode maps belong to the dispatch, never to the next lease. Restore
+    // before returning even on a partial refusal, while the root still exists.
+    let temporary = false
+    let original: Option<bwl.SeatConfig> = if l.spec.world == HUMAN {
+        c.world_seats(HUMAN).find({ seat => seat.id == l.spec.seat })
+    } else { .None }
+    defer {
+        if temporary {
+            if original is .Some(seat) { c.set_seat_keymap(HUMAN,l.spec.seat,seat.keymap) ?? () }
+            else if l.spec.world != HUMAN { c.set_unicode_keymap(l.spec.root,[]) ?? () }
+        }
+    }
     let undo: Vec<bwl.SeatInput> = []
     for batch in batches {
         for index in 0..batch.len() {
             let step = batch[index]
             let reason = match step {
                 .UnicodeKeymap { codepoints } => {
+                    temporary = true
                     if (try install_grant_map(mut c,l,codepoints)).is_err() { "no_text_sink" } else { "" }
                 }
                 .Send { input } => {
