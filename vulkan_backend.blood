@@ -1506,10 +1506,12 @@ priv struct PoolTarget {
     priv mip: u64 = 0
     priv source: Option<(OutputDrawList,u32)> = .None
 }
+priv const DEFAULT_POOL_BYTES: u64 = 256*1024*1024 + BLOOD_MAX_BYTES
 priv struct ResourcePool {
     priv targets: Vec<PoolTarget> = []
     priv bytes: u64 = 0
-    priv budget: u64 = 268435456
+    // Pinned snapshots cannot be evicted to make room for the frame that draws them.
+    priv budget: u64 = DEFAULT_POOL_BYTES
     priv age: u64 = 0
     priv serial: u64 = 0
 }
@@ -2058,17 +2060,15 @@ priv fn vk_execute(mut r: VkGpu, graph: FrameGraph, draws: OutputDrawList, mut r
     let peak = if linear { vk_decode_scene(mut r,graph,mut items)? } else { 0.0f32 }
     if graph.blur.enabled { vk_blur(mut r,graph,h.width,h.height,mut items)? }
     let kind: TargetClass = if graph.layer.is_some() { .Layer } else { .Intermediate }
-    let glass: [u64;4] = [0;4]
-    let glass_count: u64 = 0
+    let glass: Vec<u64> = []
     for i in 0..graph.spectacle_items.len() {
         let .Some(fx) = graph.spectacle_items.get_view(i) else { continue }
         if fx.kind != .CloseDissolve || fx.preset == .Off || fx.rect.w == 0 || fx.rect.h == 0 || fx.t <= 0.0 || fx.t >= 1.0 { continue }
         if fx.image is .Some(id) && id.device_gen == r.generation {
-            if glass_count >= BLOOD_GHOST_CAP { fail VkFault { code: 4 } }
-            glass[glass_count] = i
-            glass_count += 1
+            glass.push(i)
         }
     }
+    let glass_count = glass.len()
     if glass_count > 0 { vk_glass_setup(mut r.device)? }
     let post = graph.user || linear || glass_count > 0
     // A glass pass has one consumer, the next pass. Blur storage is recycled within the graph, so any number

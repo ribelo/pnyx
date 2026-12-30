@@ -452,9 +452,14 @@ priv fn agent_slots(r: BleedRuntime, o: OutputState) -> Vec<(u64, PixelRect)> {
         for i in 0..n {
             let x = o.width.to_u64() * i / n
             let right = o.width.to_u64() * (i + 1) / n
-            if right > x && o.height >= 3 {
-                slots.push((r.agents.visuals[i].world, PixelRect { x: x.to_i32(), y: (o.height - o.height / 3).to_i32(), w: (right - x).to_u32(), h: o.height / 3 }))
-            }
+            // Leave room for the outside frame. Projection and pointer input use the content alone.
+            let row = o.height / 3
+            if right - x <= 4 || row <= 4 { continue }
+            let cell = StageConfig { width: (right - x - 4).to_u32(), height: row - 4 }
+            let slot = stage_box(cell, 1, 0, AGENT_WIDTH, AGENT_HEIGHT)
+            slot.x += x.to_i32() + 2
+            slot.y += (o.height - row).to_i32() + 2
+            slots.push((r.agents.visuals[i].world, slot))
         }
     } else if r.agents.peek is .Some(world) {
         slots.push((world, PixelRect { x: 0, y: 0, w: o.width, h: o.height }))
@@ -463,6 +468,7 @@ priv fn agent_slots(r: BleedRuntime, o: OutputState) -> Vec<(u64, PixelRect)> {
 }
 
 priv fn agent_scene(r: BleedRuntime, move input: SceneBuildInput) -> BuiltScene fails { LayoutError } {
+    input.card_active_color = r.config.overview.active_border_color
     if !r.config.agents.enabled || r.keys.locked { return desktop_scene(r, move input)? }
     let o: view OutputState = r.layout.outputs[holding_output(r.layout, input.output_id)?]
     let slots = agent_slots(r, o)
@@ -474,12 +480,12 @@ priv fn agent_scene(r: BleedRuntime, move input: SceneBuildInput) -> BuiltScene 
     }
     banners.append_move(std.mem.take(mut input.hud_banners))
     let scene = desktop_scene(r, input.clone())?
-    let z = (scene.draws.rects.len() + scene.draws.quads.len()).to_u32()
     for (world, slot) in slots {
         let .Some(v) = r.agents.visuals.find({ vis => vis.world == world }) else { continue }
         let locked = false
-        scene.draws.rects.push(DrawRect { x: slot.x, y: slot.y, width: slot.w, height: slot.h, rgba8: 0x171c22ff, z: z })
-        z += 1
+        if r.overview { scene.draws.solid(padded(slot, 2), AGENT_RGBA) }
+        scene.draws.solid(slot, 0x171c22ff)
+        let z = scene.draws.next_z()
         for w in r.windows {
             if w.world != world || w.buffer == 0 || v.focus != .Some(w.id) { continue }
             if agent_client(r, w.id) is .Some(client) { locked = peek_pointer_allowed(r.agents.controller, client) }
@@ -491,7 +497,6 @@ priv fn agent_scene(r: BleedRuntime, move input: SceneBuildInput) -> BuiltScene 
                 scene.draws.quads.push(DrawQuad { x: slot.x, y: slot.y, width: slot.w, height: slot.h, buffer_id: w.buffer, opacity: 255, z: z })
             }
         }
-        z += 1
         let badge = if locked { "TAKEOVER" } else { "PEEK (read-only)" }
         banners.push(HudBannerSpec { text: "World $world   $badge", bg_rgba8: 0x25383dff, fg_rgba8: 0xc6e2e4ff })
         if !locked {
