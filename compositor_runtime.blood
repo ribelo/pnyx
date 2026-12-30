@@ -54,6 +54,8 @@ priv struct LiveWindow {
     priv id: WinId
     priv world: u64
     priv buffer: u64 = 0
+    priv image: Option<WindowImage> = .None
+    /// Visible offscreen dimensions, not DMA-BUF allocation size.
     priv width: u32 = 0
     priv height: u32 = 0
     priv rect: PixelRect
@@ -835,6 +837,22 @@ priv fn BleedRuntime.unmap_surface(mut r: BleedRuntime, surface: bwl.SurfaceId, 
     }
 }
 
+priv fn window_source(w: LiveWindow) -> [f32; 4] {
+    if w.image is .Some(image) { image.source } else { [0.0; 4] }
+}
+
+/// The viewport is in post-transform, post-buffer-scale 24.8 coordinates.
+/// Rotated and flipped buffers take bwl's upright composition path instead.
+priv fn gpu_image(layer: bwl.RenderLayer, width: u32, height: u32) -> WindowImage {
+    let v = layer.viewport
+    let unit = layer.scale.to_f32() / 256.0f32
+    let extent = bwl.content_extent(layer.scale, v, width, height)
+    let source: [f32; 4] = if v.has_source {
+        [v.src_x.raw.to_f32() * unit, v.src_y.raw.to_f32() * unit, v.src_w.raw.to_f32() * unit, v.src_h.raw.to_f32() * unit]
+    } else { [0.0, 0.0, width.to_f32(), height.to_f32()] }
+    WindowImage { area: vk_full(extent.width, extent.height), source }
+}
+
 priv fn upload_damage(mut r: BleedRuntime, surface: bwl.SurfaceId, rects: [PixelRect])
     needs { Renderer, bwl.ScmSys, bwl.DmabufBackend } fails { RendererError } {
     let .Some(i) = r.windows.find_index({ w => w.id.raw == surface.raw }) else { return }
@@ -844,19 +862,25 @@ priv fn upload_damage(mut r: BleedRuntime, surface: bwl.SurfaceId, rects: [Pixel
     turn_buffer(mut r,i)
     r.windows[i].color = if r.c.surface_color_desc(surface) is .Some(desc) { surface_desc(desc) } else { ColorDesc {} }
     let old = r.windows[i].buffer
-    let snapshot = r.c.window_snapshot(surface)
-    let tree = snapshot is .Some(s) && (s.popup_count != 0 || s.subsurface_count != 0)
-    if !tree && r.c.surface_buffer(surface) is .Some(.Gpu { handle, width, height, .. }) {
+    let layers = r.c.surface_layers(surface)
+    let tree = layers.len() > 1
+    let .Some(root) = layers.find({ l => l.surface == surface }) else { return }
+    if !tree && root.transform == 0 && root.alpha == std.u32.MAX && r.c.surface_buffer(surface) is .Some(.Gpu { handle, width, height, .. }) {
         if old != 0 && old < GPU_BASE { retire_texture(mut r.renderer, old)? }
+        let image = gpu_image(root, width, height)
         r.windows[i].buffer = handle.raw
-        r.windows[i].width = width
-        r.windows[i].height = height
+        r.windows[i].image = .Some(image)
+        r.windows[i].width = std.num.max(1.0f32, image.source[2].round()).to_u32()
+        r.windows[i].height = std.num.max(1.0f32, image.source[3].round()).to_u32()
         return
     }
     let .Ok(shot) = try r.c.capture_window(surface, true) else { return }
     let width = shot.canvas.width
     let height = shot.canvas.height
-    if old == surface.raw && r.windows[i].width == width && r.windows[i].height == height && !tree && !rects.is_empty() {
+    let area = PixelRect { x: shot.origin_x, y: shot.origin_y, w: width, h: height }
+    let image = WindowImage { area, tree, source: [0.0, 0.0, width.to_f32(), height.to_f32()] }
+    let plain = !tree && root.scale == 1 && root.transform == 0 && !root.viewport.has_source && !root.viewport.has_dest
+    if plain && old == surface.raw && r.windows[i].width == width && r.windows[i].height == height && !rects.is_empty() && r.windows[i].image is .Some(prev) && !prev.tree {
         Renderer.update_shm(mut r.renderer, old, width, height, shot.canvas.rgba, rects) catch {
             RendererError.DeviceLost => {
                 release_resize(mut r)
@@ -871,6 +895,7 @@ priv fn upload_damage(mut r: BleedRuntime, surface: bwl.SurfaceId, rects: [Pixel
     r.windows[i].buffer = 0
     import_canvas(mut r.renderer, surface.raw, move shot.canvas)?
     r.windows[i].buffer = surface.raw
+    r.windows[i].image = .Some(image)
     r.windows[i].width = width
     r.windows[i].height = height
 }
@@ -2578,7 +2603,8 @@ priv fn virtual_scene(r: BleedRuntime, output_id: OutputId, redaction: Option<Bl
     for w in r.windows {
         if w.world != 1 || w.buffer == 0 { continue }
         let progress = if human && r.opening.get_view(w.id) is .Some(t) && t.is_active(r.now) { std.num.clamp(t.value(r.now), 0.0, 1.0) } else { 1.0f32 }
-        windows.push(WindowRenderMeta { win_id: w.id, progress, world_id: WorldId { raw: 1 }, buffer_id: w.buffer, block_out: if redaction.is_some() { ghost_policy(r,w) } else { w.blocked },
+        let target: Option<WindowSize> = if w.late_serial.is_none() { .Some(WindowSize { w: w.rect.w, h: w.rect.h }) } else { .None }
+        windows.push(WindowRenderMeta { win_id: w.id, image: w.image, target, progress, world_id: WorldId { raw: 1 }, buffer_id: w.buffer, block_out: if redaction.is_some() { ghost_policy(r,w) } else { w.blocked },
             urgent: urgent_window(w), is_cast_target: targets.contains(w.id), tab_active_color: w.look.tab_active_color, tab_inactive_color: w.look.tab_inactive_color,
             has_sdf: has_sdf(r.config.decoration) || has_look(w.look), backing: window_backing(r.config.decoration, w.look) })
     }
@@ -2768,7 +2794,6 @@ priv fn nested_pixels(mut r: BleedRuntime,output: OutputId,h: OutputDrawHeader) 
             poll_dvr(mut r,handle)
             tick_spectacle(mut r)
             let scene = frame_scene(mut r,output)?
-            crop_laggards(mut r,mut scene)?
             spectacle_frame(mut r,mut scene,output)
             let sub = execute_frame_graph(mut r,scene)?
             BleedVk.close_fd(sub.sync_fd)
@@ -2821,7 +2846,6 @@ priv fn desktop_render(mut r: BleedRuntime, mut poller: std.sys.Poller, raw: u64
     for output in outputs {
         if r.blocked_hosts.contains(output) || !r.pending_hosts.contains(output) { continue }
         let scene = frame_scene(mut r, output)?
-        crop_laggards(mut r, mut scene)?
         spectacle_frame(mut r,mut scene,output)
         let generation = BleedVk.generation(r.gpu_raw)
         let sub = execute_frame_graph(mut r,scene) catch {
@@ -2830,7 +2854,6 @@ priv fn desktop_render(mut r: BleedRuntime, mut poller: std.sys.Poller, raw: u64
                 if BleedVk.generation(r.gpu_raw) == generation { fail RendererError.InvalidDescriptor }
                 hud_forget_layers(mut r)
                 scene = frame_scene(mut r, output)?
-                crop_laggards(mut r, mut scene)?
                 spectacle_frame(mut r,mut scene,output)
                 execute_frame_graph(mut r,scene)?
             }
@@ -2957,7 +2980,7 @@ priv fn capture_draws(r: BleedRuntime, target: ControlShotTarget) -> OutputDrawL
             let w: view LiveWindow = r.windows[i]
             if w.buffer == 0 { fail .CaptureFailed { detail: "no content" } }
             let blocked = layer_hidden(r,w,redaction)
-            build_window_offscreen_scene(OutputId { raw: READBACK_OUTPUT }, w.id, w.width, w.height, w.buffer, blocked) catch {
+            build_window_offscreen_scene(OutputId { raw: READBACK_OUTPUT }, w.id, w.width, w.height, w.buffer, blocked, window_source(w)) catch {
                 _ => fail .CaptureFailed { detail: "invalid window scene" }
             }
         }

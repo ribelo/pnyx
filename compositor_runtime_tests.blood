@@ -2140,14 +2140,13 @@ test "M22 two live clients commit atomically, dry-run writes nothing, late commi
                     assert rig.r.windows[0].height < 800 && rig.r.windows[1].height == 800
                     assert rig.r.windows[1].late_serial.is_some()
                     let frame = frame_scene(mut rig.r,DESKTOP)?
-                    crop_laggards(mut rig.r,mut frame)?
-                    assert frame.film_views.len() == 1
+                    assert frame.film_views.is_empty()
                     rig.r.dirty = true
                     let _ = desktop_render(mut rig.r,mut rig.poller,rig.raw,false)?
                     assert !rig.r.dirty
-                    let cropped = frame.film_views[0]
-                    assert cropped.src_rect == .Some(PixelRect { x: 0,y: 0,..cropped.rect })
-                    assert cropped.rect.h < 800 && !(frame.draws.quads.any { q => q.buffer_id == rig.r.windows[1].buffer })
+                    let .Some(q) = frame.draws.quads.find({ q => q.buffer_id == rig.r.windows[1].buffer }) else { assert false; return }
+                    assert q.src_x == 0.0 && q.src_y == 0.0 && q.src_w == q.width.to_f32() && q.src_h == q.height.to_f32()
+                    assert q.height < 800
                 }
                 std.sys.write_text("$dir/b-dry.ok","")?
                 wire_stage(mut rig.r,mut rig.poller,rig.raw,"$dir/b-commit")?
@@ -5879,4 +5878,106 @@ priv fn check_cursor_deadlines(mut rig: LoopRig)
     rig.r.cursor_cache.clear()
     for t in mut rig.r.cursors { t.version = 0 }
     sync_cursors(mut rig.r)?
+}
+
+@timeout(secs: 60)
+test "Wave1 DMA-BUF viewport samples the rightmost source column, not allocation padding" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+            let dir = service_dir()?
+            defer { std.sys.Fs.remove_tree(dir) ?? () }
+            let rig = open_rig(handle,dir,"",false)?
+            defer close_rig(move rig)
+            let listener = control_listener("$dir/transfer")?
+            defer std.sys.Net.close_quiet(move listener)
+            let dma: i32 = -1
+            let stride: u32 = 0
+            let offset: u32 = 0
+            let modifier: u64 = 0
+            for f in bwl.DmabufBackend.supported_formats() {
+                if f.format != bwl.DRM_FORMAT_XRGB8888 { continue }
+                if BleedVk.scanout_fd(rig.raw,16,2560,2088,f.modifier,mut stride,mut offset,mut dma) == 0 { modifier = f.modifier; break }
+            }
+            assert dma >= 0
+            defer BleedVk.close_fd(dma)
+            let paint = OutputDrawList { header: OutputDrawHeader { output_id: 16,width: 2560,height: 2088,rect_count: 2,quad_count: 0,glyph_count: 0 },
+                rects: [DrawRect { x: 0,y: 0,width: 2560,height: 2088,rgba8: 0xff0000ff,z: 0 },
+                    DrawRect { x: 0,y: 0,width: 1866,height: 2088,rgba8: 0x00ff00ff,z: 1 }] }
+            BleedVk.close_fd(submit_frame(mut rig.r.renderer,paint)?.sync_fd)
+            std.sys.write_text("$dir/spec","$stride $offset $modifier")?
+            let base = vk_counts(handle)
+            rig.r.children.push_linear(wire_peer(dir,"""
+                stride,offset,mod=map(int,(root/'spec').read_text().split())
+                side=socket.socket(socket.AF_UNIX)
+                side.connect(str(root/'transfer'))
+                (root/'connected').touch()
+                _,fds,_,_=side.recvmsg(1,socket.CMSG_SPACE(4))
+                dma=struct.unpack('i',fds[0][2])[0]
+                window()
+                bind('zwp_linux_dmabuf_v1',30,3)
+                send(30,1,34)
+                send(34,1,0,offset,stride,mod>>32,mod&0xffffffff,fd=dma)
+                send(34,3,35,2560,2088,0x34325258,0)
+                bind('wp_viewporter',36)
+                send(36,1,37,10)
+                send(37,1,0,0,1866*256,2088*256)
+                send(37,2,933,1044)
+                attach(10,35,0,0,2560,2088)
+                stage('gpu',90)
+                """)?)
+            rig.until_file("$dir/connected")?
+            let peer = std.sys.Net.accept_nonblocking(listener)?
+            defer std.sys.Net.close_quiet(move peer)
+            let _ = bwl.scm_send_raw(peer.borrow().raw_fd(),[0u8],[dma])?
+            rig.until_file("$dir/gpu")?
+            assert rig.r.windows[0].buffer >= GPU_BASE && vk_counts(handle).live_fds > base.live_fds
+            let w = rig.r.windows[0].clone()
+            let draws = capture_draws(rig.r, .Window { win_id: w.id.raw })?
+            let key = LayerTexKey { source: .Window(w.id.raw), width: draws.header.width, height: draws.header.height }
+            let pixels = graph_present(handle, FramePlanInput { layer: .Some(key) }, draws)?
+            let edge = (draws.header.width.to_u64()-1)*4
+            assert pixels.slice(edge,edge+4) == [0,255,0,255]
+            assert draws.header.width == 1866 && draws.header.height == 2088
+            let q = draws.quads[0]
+            assert q.src_x == 0.0 && q.src_y == 0.0 && q.src_w == 1866.0 && q.src_h == 2088.0
+        }
+    } }
+}
+
+@timeout(secs: 60)
+test "Wave1 protruding subsurface keeps the canvas origin relative to its root" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+            let dir = service_dir()?
+            defer { std.sys.Fs.remove_tree(dir) ?? () }
+            let rig = open_rig(handle,dir,"",false)?
+            defer close_rig(move rig)
+            rig.r.children.push_linear(wire_peer(dir,"""
+                window()
+                bind('wl_subcompositor',30)
+                send(4,0,31)
+                send(30,1,32,31,10)
+                send(32,1,struct.pack('<ii',-17,-9))
+                shm(20,21,0xffeeeeee)
+                shm(22,23,0xff0000ff,40,40)
+                attach(31,23,0,0,40,40)
+                attach(10,21)
+                stage('tree')
+                """)?)
+            rig.until_file("$dir/tree")?
+            let scene = desktop_scene_for_runtime(rig.r, .None)?
+            let slot = scene.windows[0].rect
+            let q = scene.draws.quads[0]
+            assert q.x == slot.x-17 && q.y == slot.y-9 && q.width == 145 && q.height == 105
+            rig.r.layout.outputs[0].scale_x120 = 240
+            let scaled = desktop_scene_for_runtime(rig.r, .None)?
+            let root = scaled.windows[0].rect
+            let twice = scaled.draws.quads[0]
+            assert twice.x == root.x-34 && twice.y == root.y-18 && twice.width == 290 && twice.height == 210
+        }
+    } }
 }

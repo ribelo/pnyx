@@ -1,7 +1,18 @@
 /// Output-local, physical pixel draw lists. All buffer ownership stays in Renderer.
 namespace bleed
 
+/// Committed logical bounds relative to the root, and the texels they cover.
+@derive(Copy)
+priv struct WindowImage {
+    priv area: PixelRect
+    priv source: [f32; 4]
+    priv tree: bool = false
+}
+
 pub struct WindowRenderMeta {
+    priv image: Option<WindowImage> = .None
+    /// The size a settled client may fill. Absent while awaiting a late commit.
+    priv target: Option<WindowSize> = .None
     pub progress: f32 = 1.0
     pub urgent: bool = false
     pub tab_active_color: Option<u32> = .None
@@ -168,23 +179,24 @@ priv fn OutputDrawList.outline(mut d: OutputDrawList, r: PixelRect, thickness: u
     d.solid(PixelRect { x: xr, y: r.y, w: thickness, h: r.h }, rgba8)
 }
 
-pub fn OutputDrawList.content(mut d: OutputDrawList, r: PixelRect, buffer_id: u64, opacity: u32, redacted: bool) {
+pub fn OutputDrawList.content(mut d: OutputDrawList, r: PixelRect, buffer_id: u64, opacity: u32, redacted: bool, source: [f32; 4] = [0.0; 4]) {
     if redacted {
         d.solid(r, BLOCKED_RGBA)
         return
     }
     let z = d.next_z()
-    d.quads.push(DrawQuad { buffer_id, x: r.x, y: r.y, width: r.w, height: r.h, opacity: std.num.min(opacity, 255), z })
+    d.quads.push(DrawQuad { buffer_id, x: r.x, y: r.y, width: r.w, height: r.h, opacity: std.num.min(opacity, 255), z,
+        src_x: source[0], src_y: source[1], src_w: source[2], src_h: source[3] })
 }
 
 /// Capture uses the selected window's retained buffer and native extent, never its
 /// screen rectangle. The caller resolves the window and its redaction policy first.
 pub fn build_window_offscreen_scene(
-    output_id: OutputId, win_id: WinId, width: u32, height: u32, buffer_id: u64, redacted: bool,
+    output_id: OutputId, win_id: WinId, width: u32, height: u32, buffer_id: u64, redacted: bool, source: [f32; 4] = [0.0; 4],
 ) -> OutputDrawList fails { LayoutError } {
     let _ = win_id
     let draws = new_draws(output_id, width, height)?
-    draws.content(PixelRect { x: 0, y: 0, w: width, h: height }, buffer_id, 255, redacted)
+    draws.content(PixelRect { x: 0, y: 0, w: width, h: height }, buffer_id, 255, redacted, source)
     draws.finish()?
     draws
 }
@@ -309,11 +321,30 @@ priv fn scene_buffers(layout: LayoutState, input: SceneBuildInput) -> SceneBuffe
     buffers
 }
 
+/// Keep the root anchored to the slot. Clip before applying overview zoom, so a resize
+/// spring changes how many texels are visible, never the apparent size of each one.
+/// A composed tree includes popups beyond the root; those must not be clipped to it.
+priv fn window_content(image: WindowImage, slot: PixelRect, scale: u32, zoom: f64) -> (PixelRect, [f32; 4]) {
+    let area = image.area
+    let width = std.num.max(1u32, scale_len(scale, area.w))
+    let height = std.num.max(1u32, scale_len(scale, area.h))
+    let w = if image.tree { width } else { std.num.min(slot.w, width) }
+    let h = if image.tree { height } else { std.num.min(slot.h, height) }
+    let source = image.source
+    source[2] *= w.to_f32() / width.to_f32()
+    source[3] *= h.to_f32() / height.to_f32()
+    let rect = PixelRect {
+        x: slot.x.saturating_add(scene_edge(scale_coord(area.x, scale), 0.0, 0.0, zoom))
+        y: slot.y.saturating_add(scene_edge(scale_coord(area.y, scale), 0.0, 0.0, zoom))
+        w: scene_extent(w, zoom), h: scene_extent(h, zoom)
+    }
+    (rect, source)
+}
+
 priv fn draw_window(
-    mut scene: BuiltScene, input: SceneBuildInput, buffers: SceneBuffers, id: WinId, slot: PixelRect, focused: bool, fullscreen: bool,
+    mut scene: BuiltScene, input: SceneBuildInput, buffers: SceneBuffers, id: WinId, tile: PixelRect, t: SceneTransform, focused: bool, fullscreen: bool,
 ) {
-    // Unmapped buffers have no content yet. Cull only completely invisible quads:
-    // clipping a partial one here would rescale its texture rather than crop it.
+    let slot = t.apply(tile)
     let .Some(index) = buffers.indices.lookup(id) else { return }
     if slot.x.to_i64() >= scene.draws.header.width.to_i64() || slot.y.to_i64() >= scene.draws.header.height.to_i64()
         || slot.x.to_i64() + slot.w.to_i64() <= 0 || slot.y.to_i64() + slot.h.to_i64() <= 0 { return }
@@ -328,7 +359,17 @@ priv fn draw_window(
         scene.draws.solid(r, if focused { with } else { without })
     }
     scene.windows.push(WindowBand { z: scene.draws.next_z(), win_id: id, focused, fullscreen, redacted, rect: r, opacity })
-    scene.draws.content(r, meta.buffer_id, opacity, redacted)
+    if !redacted && meta.image is .Some(image) {
+        // Fixed-size clients can keep a buffer smaller than the final configure.
+        // Their settled quad is also the hit target and the decoration boundary.
+        if !image.tree && meta.target is .Some(size) && tile.w == size.w && tile.h == size.h {
+            scene.draws.content(r, meta.buffer_id, opacity, false, image.source)
+            return
+        }
+        let factor = if meta.progress >= 1.0 { 1.0 } else { 0.94 + 0.06 * meta.progress.to_f64() }
+        let (content, source) = window_content(image, PixelRect { x: r.x, y: r.y, ..tile }, scene.scale_x120, t.scale * factor)
+        scene.draws.content(content, meta.buffer_id, opacity, false, source)
+    } else { scene.draws.content(r, meta.buffer_id, opacity, redacted) }
 }
 
 priv fn scene_fullscreen(ws: WorkspaceState, policy: FullscreenFloatPolicy) -> Option<FullscreenContext> {
@@ -437,13 +478,13 @@ priv fn draw_workspace(
             }
         }
     }
-    for (id, rect) in tiles { draw_window(mut scene, input, buffers, id, t.apply(rect), focus == .Some(id), fullscreen is .Some(f) && f.win_id == id) }
+    for (id, rect) in tiles { draw_window(mut scene, input, buffers, id, rect, t, focus == .Some(id), fullscreen is .Some(f) && f.win_id == id) }
     draw_tab_marks(mut scene, first)
     if active && decorate && input.insert_hint is .Some((target, color)) && tiles.find({ item => item.0 == target }) is .Some(item) {
         scene.draws.solid(t.apply(item.1), color)
         scene.hud = true
     }
-    for w in visible { draw_window(mut scene, input, buffers, w.win_id, t.apply(input.tile_rects.lookup(w.win_id) ?? w.rect), focus == .Some(w.win_id), false) }
+    for w in visible { draw_window(mut scene, input, buffers, w.win_id, input.tile_rects.lookup(w.win_id) ?? w.rect, t, focus == .Some(w.win_id), false) }
 }
 
 /// Fixed-step HUD labels keep their grid. Unsupported scalars consume one cell.
@@ -622,36 +663,6 @@ priv fn lease_banner(r: BleedRuntime, mut scene: BuiltScene) fails { LayoutError
     scene.draws.solid(PixelRect { x: 0,y,w: h.width,h: 40 },0x25383dff)
     let _ = scene.draws.label(text,8,y+12,0xc6e2e4ff,(h.width-16)/16)
     scene.draws.finish()?
-}
-
-// A flat quad always samples the full texture. Present a late client through
-// the existing LayerView source rectangle so a smaller slot clips, and a
-// larger slot exposes background instead of scaling up the old buffer.
-priv fn crop_laggards(mut r: BleedRuntime, mut scene: BuiltScene) needs { BleedVk } fails { RendererError } {
-    if r.keys.locked { return }
-    for w in r.windows {
-        if w.late_serial.is_none() || w.buffer == 0 || w.world != 1 { continue }
-        let .Some(band) = scene.windows.find({ b => b.win_id == w.id && !b.redacted }) else { continue }
-        // What bwl drew has a pixel for a logical unit. A client's own buffer has those of its output.
-        let unit: u64 = if w.buffer < GPU_BASE { w.scale_x120.to_u64() } else { 120 }
-        let src_w = std.num.min((w.rect.w.to_u64()*120/unit).to_u32(),w.width)
-        let src_h = std.num.min((w.rect.h.to_u64()*120/unit).to_u32(),w.height)
-        let width = (src_w.to_u64()*unit/120).to_u32()
-        let height = (src_h.to_u64()*unit/120).to_u32()
-        if width == 0 || height == 0 || band.rect.w == 0 || band.rect.h == 0 { continue }
-        let layer = layer_source(mut r,w,.Window(w.id.raw),.None,0,0,scene.film_views) catch {
-            RendererError.OutOfMemory => continue,
-            e => fail e,
-        }
-        let .Some(image) = layer.levels.get_cloned(0) else { fail .SubmitFailed }
-        let src = PixelRect { x: 0,y: 0,w: src_w,h: src_h }
-        let rect = PixelRect { x: band.rect.x, y: band.rect.y,
-            w: std.num.max(1,(band.rect.w.to_u64()*width.to_u64()/w.rect.w.to_u64()).to_u32()),
-            h: std.num.max(1,(band.rect.h.to_u64()*height.to_u64()/w.rect.h.to_u64()).to_u32()) }
-        scene.film_views.push(LayerView { image,z: band.z,rect,src_rect: .Some(src) })
-        scene.draws.quads.retain { q => q.z != band.z || q.buffer_id != w.buffer }
-        scene.draws.header.quad_count = scene.draws.quads.len().to_u32()
-    }
 }
 
 priv fn reveal_rect(rect: PixelRect, progress: f32) -> PixelRect {
