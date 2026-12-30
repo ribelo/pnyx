@@ -175,12 +175,41 @@ pub struct RenderSubmission {
     pub device_gen: u64
 }
 
+/// A tightly packed RGBA8 rectangle in the retained texture's coordinates.
+pub struct ShmPatch {
+    pub rect: PixelRect
+    pub pixels: Vec<u8>
+}
+
+// Validate the whole batch before the first copy. No clipping here: changing
+// the rectangle would also change the row stride of the tightly packed input.
+priv fn valid_shm_patches(w: u32, h: u32, patches: [ShmPatch]) -> bool {
+    if patches.is_empty() { return false }
+    for patch in patches {
+        let r = patch.rect
+        if r.x < 0 || r.y < 0 || r.w == 0 || r.h == 0 || r.x.to_u64() + r.w.to_u64() > w.to_u64() ||
+            r.y.to_u64() + r.h.to_u64() > h.to_u64() || r.w.to_u64() * r.h.to_u64() > std.u64.MAX / 4 ||
+            r.w.to_u64() * r.h.to_u64() * 4 != patch.pixels.len() { return false }
+    }
+    true
+}
+
+priv fn apply_shm_patch(mut pixels: Vec<u8>, width: u32, patch: ShmPatch) {
+    let from = 0u64
+    shm_rows(width, patch.rect) { at, len =>
+        pixels.copy_from_slice(at, patch.pixels, from, len)
+        from += len
+    }
+}
+
 /// The live layer borrows a RendererHandle. HIGH queue priority is optional:
 /// retry at default priority on VK_ERROR_NOT_PERMITTED_KHR (heisenbug).
 pub service Renderer {
     fn import_buffer(mut state: RendererState, id: u64, desc: ImportedBufferDesc) fails { RendererError }
     /// Upsert tight RGBA8. Empty damage, new IDs and resizes upload all pixels.
     fn update_shm(mut state: RendererState, id: u64, width: u32, height: u32, pixels: [u8], damage: [PixelRect]) fails { RendererError }
+    /// Update an existing SHM texture in order, preserving all other texels.
+    fn patch_shm(mut state: RendererState, id: u64, patches: [ShmPatch]) fails { RendererError }
     fn close_fd(mut state: RendererState, fd: i32)
     fn retire_buffer(mut state: RendererState, id: u64) fails { RendererError }
     fn submit_output(mut state: RendererState, draws: OutputDrawList) -> RenderSubmission fails { RendererError }
@@ -375,6 +404,21 @@ pub layer Renderer.Sim: Renderer {
             sim_retire(mut state, id)?
         }
         if data.is_empty() { data = [x for x in pixels] }
+        sim_import(mut state, id, .Shm { width, height, pixels: move data })?
+        state.cache.counts.last_shm_upload_bytes = bytes
+    }
+
+    fn patch_shm(mut state: RendererState, id: u64, patches: [ShmPatch]) fails { RendererError } {
+        if state.sim.device_lost { fail .DeviceLost }
+        let .Some(.Shm { width, height, pixels }) = state.retained.get_view(id) else { fail .InvalidDescriptor }
+        if !valid_shm_patches(width, height, patches) { fail .InvalidDescriptor }
+        let data = pixels.clone()
+        let bytes = 0u64
+        for patch in patches {
+            apply_shm_patch(mut data, width, patch)
+            bytes += patch.pixels.len()
+        }
+        sim_retire(mut state, id)?
         sim_import(mut state, id, .Shm { width, height, pixels: move data })?
         state.cache.counts.last_shm_upload_bytes = bytes
     }

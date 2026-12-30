@@ -698,10 +698,10 @@ priv fn upload_staging_size(bytes: u64) -> u64 {
 
 // Pack just the clipped rows. The image remains allocated; never discard its
 // previous layout or overwrite the reset shadow outside the submitted regions.
-priv fn vk_patch(v: VkDevice, mut upload: VkUpload, mut client: VkClient, pixels: [u8], damage: [PixelRect]) -> u64
+priv fn vk_patch(v: VkDevice, mut upload: VkUpload, mut client: VkClient, pixels: [u8], damage: [PixelRect], patches: [ShmPatch] = []) -> u64
     needs { bgpu_vk.Driver } fails { bgpu_vk.Error, VkFault } {
     let w = client.spec.w
-    let regions = shm_regions(w, client.spec.h, damage)
+    let regions = if patches.is_empty() { shm_regions(w, client.spec.h, damage) } else { [p.rect for p in patches] }
     let bytes = 0u64
     for rect in regions { bytes += rect.w.to_u64() * rect.h.to_u64() * 4 }
     if bytes == 0 { return 0 }
@@ -721,22 +721,32 @@ priv fn vk_patch(v: VkDevice, mut upload: VkUpload, mut client: VkClient, pixels
     let dst = bgpu_vk.ImageLayout.TRANSFER_DST_OPTIMAL
     vk_transition(v.d, cmd, image, sampled, dst)
     let offset = 0u64
-    for rect in regions {
+    for i in 0..regions.len() {
+        let rect = regions[i]
         // Consecutive rectangles may overlap. Order transfer writes in that case.
         if offset != 0 { vk_transition(v.d, cmd, image, dst, dst) }
         let copy = vk_copy(rect.x.to_u32(), rect.y.to_u32(), rect.w, rect.h)
         copy.buffer_offset = offset
-        shm_rows(w, rect) { at, len =>
-            s.mapped.add(offset).upload_u8(pixels[at..at + len])
-            offset += len
+        if patches.is_empty() {
+            shm_rows(w, rect) { at, len =>
+                s.mapped.add(offset).upload_u8(pixels[at..at + len])
+                offset += len
+            }
+        } else {
+            s.mapped.add(offset).upload_u8(patches[i].pixels)
+            offset += patches[i].pixels.len()
         }
         v.d.cmd_copy_buffer_to_image(cmd, s.buffer, image, dst, [copy])
     }
     vk_transition(v.d, cmd, image, dst, sampled)
     // Sampling uses this same queue and the transfer -> sampled barrier above.
     let _ = vk_queue(v, mut upload.batch, false)?
-    for rect in regions {
-        shm_rows(w, rect) { at, len => client.pixels.copy_from_slice(at, pixels, at, len) }
+    if patches.is_empty() {
+        for rect in regions {
+            shm_rows(w, rect) { at, len => client.pixels.copy_from_slice(at, pixels, at, len) }
+        }
+    } else {
+        for patch in patches { apply_shm_patch(mut client.pixels, w, patch) }
     }
     if upload.capacity > MAX_UPLOAD_STAGING {
         vk_wait(v.d, mut upload.batch)?
@@ -745,6 +755,15 @@ priv fn vk_patch(v: VkDevice, mut upload: VkUpload, mut client: VkClient, pixels
         upload.capacity = 0
     }
     offset
+}
+
+priv fn vk_patch_region(mut r: VkGpu, id: u64, patches: [ShmPatch])
+    needs { bgpu_vk.Driver } fails { bgpu_vk.Error, VkFault } {
+    if r.lost { fail VkFault { code: VK_LOST } }
+    let .Some(i) = vk_lookup(r, id) else { fail VkFault { code: 4 } }
+    let spec = r.clients[i].spec
+    if spec.fd >= 0 || !valid_shm_patches(spec.w, spec.h, patches) { fail VkFault { code: 4 } }
+    r.last_shm_upload = vk_patch(r.device, mut r.upload, mut r.clients[i], [], [], patches)?
 }
 
 priv fn vk_update_shm(mut r: VkGpu, id: u64, w: u32, h: u32, pixels: [u8], damage: [PixelRect])

@@ -1522,3 +1522,55 @@ priv fn wallpaper_readback() needs { BleedVk,std.sys.Host } fails { RendererErro
         std.sys.Fs.write("$folder/presets.png", image.png_encode(image.Image { w: 2*w,h: 2*h,pixels: std.bytes.Bytes.into_vec(move sheet) })?)?
     }
 }
+
+test "packed SHM batches validate all rectangles before replacing shadow pixels" {
+    let patch = ShmPatch { rect: PixelRect { x: 2, y: 1, w: 2, h: 2 }, pixels: Vec.filled(16, 51u8) }
+    let invalid = ShmPatch { rect: PixelRect { x: 3, y: 2, w: 2, h: 1 }, pixels: Vec.filled(8, 77u8) }
+    let short = ShmPatch { rect: vk_full(1, 1), pixels: [1, 2, 3] }
+    let negative = ShmPatch { rect: PixelRect { x: -1, y: 0, w: 1, h: 1 }, pixels: [1, 2, 3, 4] }
+    assert !valid_shm_patches(4, 3, [move short])
+    assert !valid_shm_patches(4, 3, [move negative])
+    let state = RendererState.new([])?
+    provide { Renderer.Sim } {
+        let plain: Vec<u8> = Vec.filled(48, 0)
+        Renderer.update_shm(mut state, 9, 4, 3, plain, [])?
+        let batch = [move patch, move invalid]
+        assert (try Renderer.patch_shm(mut state, 9, batch)) is .Err(.InvalidDescriptor)
+        assert state.retained.get_view(9) is .Some(.Shm { pixels, .. }) && pixels == plain
+        Renderer.patch_shm(mut state, 9, batch[0..1])?
+        assert state.retained.get_view(9) is .Some(.Shm { pixels, .. }) && pixels[23] == 0 && pixels[24] == 51 && pixels[39] == 0 && pixels[47] == 51
+        Renderer.retire_buffer(mut state, 9)?
+    }
+}
+
+test "Vulkan packed SHM patches match full RGBA through overlap device loss and resize" {
+    provide { std.Unsafe } { provide { std.sys.SystemStdio, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let state = RendererState.new([])?
+        provide { Renderer.Vulkan(handle) } {
+            let base = bwl.PixelCanvas.new_solid(65, 64, 1, 2, 3, 255)
+            let red = bwl.PixelCanvas.new_solid(8, 4, 255, 0, 0, 255)
+            let blue = bwl.PixelCanvas.new_solid(4, 3, 0, 0, 255, 255)
+            let patches = [
+                ShmPatch { rect: PixelRect { x: 57, y: 60, w: 8, h: 4 }, pixels: red.rgba.clone() }
+                ShmPatch { rect: PixelRect { x: 56, y: 59, w: 4, h: 3 }, pixels: blue.rgba.clone() }
+            ]
+            assert (try Renderer.patch_shm(mut state, 9, patches)) is .Err(.InvalidDescriptor)
+            Renderer.update_shm(mut state, 9, 65, 64, base.rgba, [])?
+            for row in 0..4u64 { base.rgba.copy_from_slice(((60+row)*65+57)*4, red.rgba, row*32, 32) }
+            for row in 0..3u64 { base.rgba.copy_from_slice(((59+row)*65+56)*4, blue.rgba, row*16, 16) }
+            Renderer.patch_shm(mut state, 9, patches)?
+            verify_texture(mut state, 65, 64, base.rgba, 176)?
+            handle.inject_device_lost()
+            assert (try Renderer.patch_shm(mut state, 9, patches)) is .Err(.DeviceLost)
+            Renderer.reset_device(mut state)?
+            verify_texture(mut state, 65, 64, base.rgba, 176)?
+            let resized = bwl.PixelCanvas.new_solid(64, 64, 9, 77, 5, 255)
+            Renderer.update_shm(mut state, 9, 64, 64, resized.rgba, [])?
+            assert (try Renderer.patch_shm(mut state, 9, patches)) is .Err(.InvalidDescriptor)
+            verify_texture(mut state, 64, 64, resized.rgba, 16384)?
+            Renderer.retire_buffer(mut state, 9)?
+        }
+    } }
+}

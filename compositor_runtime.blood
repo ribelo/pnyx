@@ -36,6 +36,15 @@ priv struct WindowSize { priv w: u32 = 0, priv h: u32 = 0 }
 @derive(std.Eq)
 priv struct DeskPager { priv groups: Vec<bwl.WorkspaceGroup> = [], priv rows: Vec<bwl.Workspace> = [] }
 
+// A buffer swap alone does not move the sampled pixels. Everything else
+// about the composition, including the order of popup layers, must agree.
+@derive(std.Eq)
+priv struct ShmMapping {
+    priv layer: bwl.RenderLayer
+    priv width: u32
+    priv height: u32
+}
+
 priv struct LiveWindow {
     priv handle: str = ""
     priv urgent: bool = false
@@ -55,6 +64,7 @@ priv struct LiveWindow {
     priv world: u64
     priv buffer: u64 = 0
     priv image: Option<WindowImage> = .None
+    priv shm_mapping: Vec<ShmMapping> = []
     /// Visible offscreen dimensions, not DMA-BUF allocation size.
     priv width: u32 = 0
     priv height: u32 = 0
@@ -868,6 +878,40 @@ priv fn gpu_image(layer: bwl.RenderLayer, width: u32, height: u32) -> WindowImag
     WindowImage { area: vk_full(extent.width, extent.height), source, whole_buffer: !v.has_source && !v.has_dest }
 }
 
+priv fn shm_mapping(c: bwl.Compositor, layers: [bwl.RenderLayer]) -> Vec<ShmMapping> {
+    let mapping: Vec<ShmMapping> = Vec.with_capacity(layers.len())
+    for layer in layers {
+        let .Some(.Shm { width, height, .. }) = c.surface_buffer(layer.surface) else { return [] }
+        // Ignore the identity of the attached wl_buffer, not its dimensions.
+        let shape = bwl.RenderLayer { buffer: bwl.BufferRef { raw: 0 }, ..layer }
+        mapping.push(ShmMapping { layer: shape, width, height })
+    }
+    move mapping
+}
+
+// Translate root-relative coordinates, including negative popup origins, to
+// the retained texture. Capture the entire batch before changing any texels.
+// A fragmented update must never cost more pixel storage than a full frame.
+priv fn capture_patches(c: bwl.Compositor, surface: bwl.SurfaceId, area: PixelRect, rects: [PixelRect]) -> Option<Vec<ShmPatch>>
+    needs { bwl.ScmSys } {
+    let patches: Vec<ShmPatch> = []
+    let remaining = area.w.to_u64() * area.h.to_u64()
+    for rect in rects {
+        let count = rect.w.to_u64() * rect.h.to_u64()
+        if count >= remaining || rect.w > std.i32.MAX.to_u32() || rect.h > std.i32.MAX.to_u32() { return .None }
+        remaining -= count
+        let damage = bwl.Rect { x: rect.x, y: rect.y, width: rect.w.to_i32(), height: rect.h.to_i32() }
+        let .Ok(part) = try c.capture_shm_region(surface, true, damage) else { return .None }
+        let .Some(shot) = move part else { continue }
+        let x = shot.origin_x.to_i64() - area.x.to_i64()
+        let y = shot.origin_y.to_i64() - area.y.to_i64()
+        if x < 0 || y < 0 || x + shot.canvas.width.to_i64() > area.w.to_i64() || y + shot.canvas.height.to_i64() > area.h.to_i64() { return .None }
+        let dst = PixelRect { x: x.to_i32(), y: y.to_i32(), w: shot.canvas.width, h: shot.canvas.height }
+        patches.push(ShmPatch { rect: dst, pixels: move shot.canvas.rgba })
+    }
+    .Some(move patches)
+}
+
 priv fn upload_damage(mut r: BleedRuntime, surface: bwl.SurfaceId, rects: [PixelRect])
     needs { Renderer, bwl.ScmSys, bwl.DmabufBackend } fails { RendererError } {
     let .Some(i) = r.windows.find_index({ w => w.id.raw == surface.raw }) else { return }
@@ -883,29 +927,47 @@ priv fn upload_damage(mut r: BleedRuntime, surface: bwl.SurfaceId, rects: [Pixel
     if !tree && root.transform == 0 && root.alpha == std.u32.MAX && r.c.surface_buffer(surface) is .Some(.Gpu { handle, width, height, .. }) {
         if old != 0 && old < GPU_BASE { retire_texture(mut r.renderer, old)? }
         let image = gpu_image(root, width, height)
+        r.windows[i].shm_mapping.clear()
         r.windows[i].buffer = handle.raw
         r.windows[i].image = .Some(image)
         r.windows[i].width = std.num.max(1.0f32, image.source[2].round()).to_u32()
         r.windows[i].height = std.num.max(1.0f32, image.source[3].round()).to_u32()
         return
     }
+    let mapping = shm_mapping(r.c, layers)
+    let retained = old == surface.raw && r.windows[i].image.is_some()
+    if retained && !rects.is_empty() && !mapping.is_empty() && mapping == r.windows[i].shm_mapping &&
+        r.windows[i].image is .Some(prev) && capture_patches(r.c, surface, prev.area, rects) is .Some(patches) {
+        if patches.is_empty() { return }
+        Renderer.patch_shm(mut r.renderer, old, patches) catch {
+            RendererError.DeviceLost => {
+                release_resize(mut r)
+                Renderer.reset_device(mut r.renderer)?
+                Renderer.patch_shm(mut r.renderer, old, patches)?
+            }
+            e => fail e
+        }
+        return
+    }
+    // First upload, resize, changed sampling, or a full/ambiguous repaint.
+    // A failed read must also invalidate the basis of the next sparse update.
+    r.windows[i].shm_mapping.clear()
     let .Ok(shot) = try r.c.capture_window(surface, true) else { return }
     let width = shot.canvas.width
     let height = shot.canvas.height
     let area = PixelRect { x: shot.origin_x, y: shot.origin_y, w: width, h: height }
     let image = WindowImage { area, tree, source: [0.0, 0.0, width.to_f32(), height.to_f32()] }
-    // bwl.take_damage projects damage_buffer through buffer_scale into the
-    // same surface coordinates used by capture_window, including HiDPI.
-    let plain = !tree && root.transform == 0 && !root.viewport.has_source && !root.viewport.has_dest
-    if plain && old == surface.raw && r.windows[i].width == width && r.windows[i].height == height && !rects.is_empty() && r.windows[i].image is .Some(prev) && !prev.tree {
-        Renderer.update_shm(mut r.renderer, old, width, height, shot.canvas.rgba, rects) catch {
+    r.windows[i].shm_mapping = move mapping
+    if retained && r.windows[i].width == width && r.windows[i].height == height {
+        Renderer.update_shm(mut r.renderer, old, width, height, shot.canvas.rgba, []) catch {
             RendererError.DeviceLost => {
                 release_resize(mut r)
                 Renderer.reset_device(mut r.renderer)?
-                Renderer.update_shm(mut r.renderer, old, width, height, shot.canvas.rgba, rects)?
+                Renderer.update_shm(mut r.renderer, old, width, height, shot.canvas.rgba, [])?
             }
             e => fail e
         }
+        r.windows[i].image = .Some(image)
         return
     }
     if old != 0 && old < GPU_BASE { retire_texture(mut r.renderer, old)? }
@@ -2560,6 +2622,7 @@ priv fn client_events(mut r: BleedRuntime, mut k: KmsRuntime, events: Vec<bwl.Co
                 r.map_surface(surface, client, app_id, title)?
                 damaged.insert(surface, [])
             }
+            .InputGrantEnded { .. } => (),
             .WindowDamaged { surface, damage_seq, rects } => {
                 record_damage(mut r, surface, damage_seq, rects, mut damaged)
             }
