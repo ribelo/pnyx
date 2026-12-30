@@ -69,6 +69,7 @@ pub struct SceneBuildInput {
     pub shift: i32 = 0
     pub zoom_factor: f32 = 1.0
     pub overview_active: bool = false
+    priv overview_drop_hint: Option<PixelRect> = .None
     pub fullscreen_policy: FullscreenFloatPolicy = .KeepPinned
     pub windows: Vec<WindowRenderMeta> = []
     pub hud_banners: Vec<HudBannerSpec> = []
@@ -118,6 +119,7 @@ priv fn theme_focus(d: DecorationConfig, override: Option<u32>) -> u32 {
 }
 
 pub struct BuiltScene {
+    priv overview_cards: Vec<OverviewCardHit> = []
     priv focus_color: u32 = theme_focus(DecorationConfig {}, .None)
     pub tab_marks: Vec<TabIndicatorMark> = []
     priv agent_bands: Vec<(WinId,u32)> = []
@@ -388,6 +390,32 @@ priv fn scene_fullscreen(ws: WorkspaceState, policy: FullscreenFloatPolicy) -> O
     if win.fullscreen { .Some(FullscreenContext { win_id: win.win_id, policy }) } else { .None }
 }
 
+/// Last displayed geometry, including the shell's usable-area translation.
+priv struct OverviewCardHit {
+    priv output_id: OutputId
+    priv workspace_id: WorkspaceId
+    priv workspace_index: u64
+    priv card_rect: PixelRect
+    priv transform: SceneTransform
+    priv columns: Vec<(u64, PixelRect)> = []
+}
+
+priv fn overview_card(o: OutputState, index: u64, tiles: [(WinId, PixelRect)], input: SceneBuildInput, t: SceneTransform) -> OverviewCardHit {
+    let frame = input.frame ?? PixelRect { x: 0, y: 0, w: o.width, h: o.height }
+    let transform = SceneTransform { center: t.center.sub(math.Vec2.new(frame.x.to_f32(), frame.y.to_f32())), ..t }
+    let ws: view WorkspaceState = o.workspaces[index]
+    let hit = OverviewCardHit { output_id: o.id, workspace_id: ws.id, workspace_index: index, card_rect: transform.apply(frame), transform }
+    let by_window: Map<WinId,u64> = Map.new()
+    for i in 0..ws.columns.len() {
+        for w in ws.columns[i].windows { by_window.insert(w.win_id, i) }
+    }
+    let seen: Set<u64> = Set.new()
+    for (id, rect) in tiles {
+        if by_window.lookup(id) is .Some(i) && seen.insert(i) { hit.columns.push((i, transform.apply(rect))) }
+    }
+    move hit
+}
+
 /// The ground of a workspace in the overview: its shadow, edge and background, and the wallpaper that belongs to it.
 priv fn draw_card(mut scene: BuiltScene, input: SceneBuildInput, o: OutputState, t: SceneTransform, edge: u32) {
     let frame = t.apply(input.frame ?? PixelRect { x: 0, y: 0, w: o.width, h: o.height })
@@ -465,6 +493,7 @@ priv fn draw_workspace(
     let offset: i32 = if active { 0 } else if index < o.active_workspace { -1 } else { 1 }
     let t = scene_transform(o, tiles, offset, input)
     if input.overview_active {
+        scene.overview_cards.push(overview_card(o, index, tiles, input, t))
         draw_card(mut scene, input, o, t, if active { scene.focus_color } else { 0x404853ff })
     }
     let visible = floats.visible_on(o.id, ws.id, fullscreen)
@@ -599,6 +628,15 @@ pub fn build_output_scene(layout: LayoutState, floats: FloatingLayerState, input
         if o.active_workspace + 1 < o.workspaces.len() { draw_workspace(mut scene, layout, floats, input, buffers, o, o.active_workspace + 1)? }
     }
     draw_workspace(mut scene, layout, floats, input, buffers, o, o.active_workspace)?
+    if input.overview_active && input.human && input.tap == .Presented && input.redaction.is_none() && input.redactions.is_empty() && input.overview_drop_hint is .Some(bar) {
+        let local = bar
+        if input.frame is .Some(frame) {
+            local.x = local.x.saturating_add(frame.x)
+            local.y = local.y.saturating_add(frame.y)
+        }
+        scene.draws.solid(local, scene.focus_color)
+        scene.hud = true
+    }
     for ghost in input.ghost_cursors { draw_ghost(mut scene.draws, ghost) }
     draw_hud(mut scene, input.hud_banners)
     scene.draws.finish()?
@@ -684,4 +722,61 @@ priv fn reveal_rect(rect: PixelRect, progress: f32) -> PixelRect {
     let w = std.num.max(1u32, (rect.w.to_f32() * factor).round().to_u32())
     let h = std.num.max(1u32, (rect.h.to_f32() * factor).round().to_u32())
     PixelRect { x: rect.x.saturating_add(((rect.w - w) / 2).to_i32()), y: rect.y.saturating_add(((rect.h - h) / 2).to_i32()), w, h }
+}
+
+priv fn inverse_card_edge(value: f64, center: f32, origin: f32, scale: f64, size: u32) -> i32 {
+    let edge = (value - center.to_f64()) / scale + origin.to_f64() - size.to_f64() / 2.0
+    std.num.clamp(edge.round(), std.i32.MIN.to_f64(), std.i32.MAX.to_f64()).to_i32()
+}
+
+priv fn overview_target(r: BleedRuntime, id: WinId) -> Option<(OverviewDropTarget, PixelRect)> {
+    let .Some(output_id) = pointer_output(r.layout, r.pointer) else { return .None }
+    let .Ok(at) = try output_index(r.layout, output_id) else { return .None }
+    let o: view OutputState = r.layout.outputs[at]
+    let point = local_point(output_space(r.layout, output_id), r.pointer)
+    if hud_at(r, r.pointer).is_some() || shell_target(r, true).is_some() { return .None }
+    if r.config.agents.enabled && agent_slots(r, o).any({ slot => contains_point(slot.1, point) }) { return .None }
+    let horizontal = o.axis is .Horizontal
+    let main = if horizontal { point.x } else { point.y }
+    let cross = if horizontal { point.y } else { point.x }
+    // Reverse paint order. A long strip can extend beyond its wallpaper.
+    let n = r.overview_cards.len()
+    for i in 0..n {
+        let c: view OverviewCardHit = r.overview_cards[n - 1 - i]
+        if c.output_id != output_id { continue }
+        let frame = c.card_rect
+        if !contains_point(frame, point) && !c.columns.any({ col => contains_point(col.1, point) }) { continue }
+        let workspace_id = c.workspace_id
+        let index = c.workspace_index
+        if index >= o.workspaces.len() || o.workspaces[index].id != workspace_id { return .None }
+        if floating_index(r.floats, id) is .Some(f) {
+            let t = c.transform
+            let size = r.floats.windows[f].rect
+            let rect = slide_inside(PixelRect {
+                x: inverse_card_edge(point.x, t.center.x, t.origin.x, t.scale, size.w)
+                y: inverse_card_edge(point.y, t.center.y, t.origin.y, t.scale, size.h)
+                ..size
+            }, o)
+            return .Some((.FloatingSpot { output_id, workspace_id, rect }, axis_slice(t.apply(rect), !horizontal, 0, 4)))
+        }
+        // Only the header moves a whole workspace. The body accepts one column, even on a neighbor.
+        if contains_point(frame, point) && cross - axis_start(frame, !horizontal).to_f64() < std.num.min(10.0, axis_len(frame, !horizontal).to_f64() / 5.0) {
+            return .Some((.WorkspaceSlot { output_id, index }, axis_slice(frame, !horizontal, 0, 4)))
+        }
+        let .Some(src) = find_window(r.layout, id) else { return .None }
+        let slot: u64 = 0
+        let edge = axis_start(frame, horizontal)
+        for (column, rect) in c.columns {
+            let start = axis_start(rect, horizontal)
+            let end = start + axis_len(rect, horizontal)
+            if main < (start + end).to_f64() / 2.0 { slot = column; edge = start; break }
+            slot = column + 1
+            edge = end
+        }
+        // The reducer takes the final index after removal, not a pre-removal gap.
+        if src.output == at && src.workspace == index && slot > src.column { slot -= 1 }
+        let bar = axis_slice(frame, horizontal, edge - axis_start(frame, horizontal) - 2, 4)
+        return .Some((.ColumnSlot { output_id, workspace_id, index: slot }, bar))
+    }
+    .None
 }

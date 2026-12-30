@@ -202,6 +202,8 @@ pub linear struct BleedRuntime {
     priv zoom: CameraZoomTrack
     priv factor: f32 = 1.0
     priv overview: bool = false
+    priv overview_cards: Vec<OverviewCardHit> = []
+    priv overview_drag: Option<OverviewDrag> = .None
     priv windows: Vec<LiveWindow> = []
     priv focus: Option<WinId> = .None
     /// The desk at the last reflow, to notice what the Human left.
@@ -815,6 +817,7 @@ priv fn BleedRuntime.unmap_surface(mut r: BleedRuntime, surface: bwl.SurfaceId, 
     let retained = world == 1 && !dissolving && start_close(mut r, id, true)
     if !retained && buffer != 0 && buffer < GPU_BASE { retire_texture(mut r.renderer, buffer) ?? () }
     if r.resize.members.any({ m => m.id == id }) { release_resize(mut r) }
+    if r.overview_drag is .Some(d) && d.win_id == id { cancel_overview_drag(mut r) }
     if r.drag is .Some(drag) && drag.id == id { end_drag(mut r) }
     end_window_lease(mut r, id, .TargetGone)
     forget_stage_window(mut r,id)
@@ -970,6 +973,7 @@ priv fn flush_router(mut r: BleedRuntime) {
 }
 
 priv fn set_overview(mut r: BleedRuntime, active: bool) {
+    if !active { cancel_overview_drag(mut r); r.overview_cards.clear() }
     r.overview = active
     r.dirty = true
     record_event(mut r, .OverviewToggled { active })
@@ -1666,8 +1670,57 @@ priv fn start_drag(mut r: BleedRuntime, id: WinId, edges: u32, button: u32) {
     r.drag = .Some(Drag { id, output, initial, pos: r.pointer, edges, button })
 }
 
+priv struct OverviewDrag {
+    priv win_id: WinId
+    priv button: u32
+    priv start: PointerPos
+    priv active: bool = false
+    priv target: Option<OverviewDropTarget> = .None
+    priv hint: Option<PixelRect> = .None
+}
+
+priv fn cancel_overview_drag(mut r: BleedRuntime) {
+    let .Some(d) = std.mem.replace(mut r.overview_drag, .None) else { return }
+    r.buttons.retain { b => b != d.button }
+    r.dirty = true
+}
+
+priv fn overview_pointer(mut r: BleedRuntime, event: bwl.ClientEvent, drag: OverviewDrag) needs { bwl.SocketIo } {
+    if r.keys.locked || !r.overview { cancel_overview_drag(mut r); return }
+    if event is .PointerButton { button, pressed, .. } {
+        cancel_overview_drag(mut r)
+        if pressed || button != drag.button { return }
+        if !drag.active {
+            r.select_window(drag.win_id) ?? ()
+            set_overview(mut r, false)
+            return
+        }
+        let .Some((target, _)) = overview_target(r, drag.win_id) else { return }
+        if drag.target != .Some(target) { return }
+        let start = DeskSnapshot { layout: r.layout.clone(), floats: r.floats.clone(), focus: r.focus }
+        let desk = start.clone()
+        if (try overview_apply_drop(mut desk.layout, mut desk.floats, drag.win_id, target)).is_err() { return }
+        desk.focus = desk_focus(desk)
+        record_desk_group(mut r.undo, start, desk)
+        commit_desk(mut r, move desk)
+        return
+    }
+    if !(event is .PointerMotion { .. } | .PointerEnter { .. }) { return }
+    let dx = r.pointer.x - drag.start.x
+    let dy = r.pointer.y - drag.start.y
+    if !drag.active && dx * dx + dy * dy < 36.0 { return }
+    let next = OverviewDrag { win_id: drag.win_id, start: drag.start, button: drag.button, active: true }
+    if overview_target(r, drag.win_id) is .Some((target, hint)) {
+        next.target = .Some(target)
+        next.hint = .Some(hint)
+    }
+    r.overview_drag = .Some(next)
+    r.dirty = true
+}
+
 /// However it ends, one undo takes all of it back.
 priv fn end_drag(mut r: BleedRuntime) {
+    cancel_overview_drag(mut r)
     r.drag = .None
     r.insertion = .None
     reset_edge(mut r)
@@ -1722,6 +1775,7 @@ priv fn run_outcome(mut r: BleedRuntime, outcome: KeyMatchOutcome) needs { bwl.S
 /// Matches a button of the Human's mouse. Whether it goes on to what is under the pointer.
 priv fn pointer_button(mut r: BleedRuntime, button: u32, pressed: bool) -> bool
     needs { bwl.SocketIo, bwl.ScmSys, std.sys.Env, std.sys.Process, BleedHw } {
+    if pressed && r.overview_drag.is_some() { cancel_overview_drag(mut r); return false }
     if pressed && r.drag.is_some() { return false }
     // A prompt hears every click, whatever is bound.
     if pressed && hud_at(r, r.pointer).is_some() { r.buttons.push(button); return true }
@@ -1863,6 +1917,7 @@ priv fn pointer_event(mut r: BleedRuntime, event: bwl.ClientEvent) needs { bwl.S
 
 priv fn aim_pointer(mut r: BleedRuntime, event: bwl.ClientEvent) needs { bwl.SocketIo, bwl.ScmSys } fails { bwl.CompositorError } {
     let pos = r.pointer
+    if r.overview_drag is .Some(d) { overview_pointer(mut r, event, d); return }
     if r.drag is .Some(drag) {
         match event {
             .PointerButton { pressed: false, button, .. } => if drag.button == 0 || drag.button == button {
@@ -1893,6 +1948,10 @@ priv fn aim_pointer(mut r: BleedRuntime, event: bwl.ClientEvent) needs { bwl.Soc
         return r.c.leave_pointer(HUMAN)?
     }
     if r.config.agents.enabled && r.windows.any({ w => w.id == id && w.world != 1 }) { return }
+    if r.overview && !r.keys.locked && event is .PointerButton { button: 272, pressed: true, .. } && r.windows.any({ w => w.id == id && w.world == 1 }) {
+        r.overview_drag = .Some(OverviewDrag { win_id: id, button: 272, start: pos })
+        return
+    }
     let surface = surface_of(id)
     let .Some((x, y)) = surface_point(r, id, rect) else { return }
     let owner = r.windows.find({ w => w.id == id }).map({ move w => w.client })
@@ -2620,7 +2679,8 @@ priv fn virtual_scene(r: BleedRuntime, output_id: OutputId, redaction: Option<Bl
         r.insertion == .Some(d.id) && pointer_output(r.layout, r.pointer) == .Some(output_id) && r.config.layout.insert_hint_color is .Some(color) {
         .Some((d.id, color))
     } else { .None }
-    let scene = agent_scene(r, SceneBuildInput { shift, insert_hint,
+    let overview_drop_hint: Option<PixelRect> = if human && r.overview_drag is .Some(d) && pointer_output(r.layout, r.pointer) == .Some(output_id) { d.hint } else { .None }
+    let scene = agent_scene(r, SceneBuildInput { shift, insert_hint, overview_drop_hint,
         output_id, windows, hud_banners, human, tap: if human { .Presented } else { .Canonical }, decoration: r.config.decoration.clone(), tile_rects: sample_tile_rects(r, output_id, camera)?, sdf: has_sdf(r.config.decoration), camera_main_px: camera,
         zoom_factor: r.zoom.sample(r.now), overview_active: r.overview, fullscreen_policy: r.config.fullscreen_float_policy, redaction,
         bg_rgba8: r.config.layout.background_color ?? DESK_RGBA, backdrop_rgba8: r.config.overview.backdrop_color | 255, card_shadow: r.config.overview.workspace_shadow,
@@ -2733,6 +2793,8 @@ priv fn frame_scene(mut r: BleedRuntime, output: OutputId) -> BuiltScene fails {
         let ask: Option<u64> = if hit.banner_index == 0 { front_ask(r.agents.queue) } else { .None }
         r.hud.push(DesktopHudHit { output, rect: hit.rect, button: hit.button_index, ask })
     }
+    r.overview_cards.retain { card => card.output_id != output }
+    r.overview_cards.append_move(std.mem.take(mut scene.overview_cards))
     r.hits.retain { hit => hit.2 != output }
     for q in scene.draws.quads {
         for w in r.windows {

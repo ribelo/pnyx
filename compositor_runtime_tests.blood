@@ -6069,3 +6069,94 @@ test "Stage follows the rightmost logical edge of mixed scale monitors" {
     let stage = checked_stage(published_outputs(l, StageConfig {}))
     assert stage.logical_x == 2120 && stage.name == "BLEED-STAGE"
 }
+
+priv fn press_card(mut r: BleedRuntime, id: WinId) needs { bwl.ScmSys, BleedHw, bwl.SocketIo, std.sys.Env, std.sys.Process } {
+    let i = r.hits.find_index({ h => h.0 == id }) ?? r.hits.len()
+    assert i < r.hits.len()
+    let rect = r.hits[i].1
+    glide(mut r, rect.x.to_f64() + rect.w.to_f64() / 2.0, rect.y.to_f64() + rect.h.to_f64() / 2.0)
+    mouse(mut r, 272, true)
+    assert r.overview_drag is .Some(d) && !d.active && d.win_id == id
+}
+
+@timeout(secs: 90)
+test "overview drop via pointer reorders, moves, undoes and cancels" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        let dir = service_dir()?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
+            let rig = open_rig(handle, dir, "", false)?
+            defer close_rig(move rig)
+            rig.add_client("alpha", "0xffd32535", 320, 240)?
+            rig.add_client("beta", "0xff449922", 320, 240)?
+            let a = app_window(rig.r, "alpha").id
+            let b = app_window(rig.r, "beta").id
+            rig.r.config.overview.zoom = 0.3
+            set_overview(mut rig.r, true)
+            rig.r.now += 3_000_000_000
+            let _ = frame_scene(mut rig.r, DESKTOP)?
+            press_card(mut rig.r, a)
+            glide(mut rig.r, rig.r.pointer.x + 5.0, rig.r.pointer.y)
+            mouse(mut rig.r, 272, false)
+            assert !rig.r.overview && rig.r.focus == .Some(a)
+            set_overview(mut rig.r, true)
+            rig.r.now += 3_000_000_000
+            let _ = frame_scene(mut rig.r, DESKTOP)?
+            assert strip(rig.r) == [a.raw, b.raw]
+            press_card(mut rig.r, b)
+            let first = rig.r.hits[0].1
+            glide(mut rig.r, first.x.to_f64() + 5.0, 400.0)
+            assert rig.r.overview_drag is .Some(d) && d.active && d.hint.is_some()
+            let shown = virtual_scene(rig.r, DESKTOP, .None, true)?
+            assert shown.draws.rects.len() == virtual_scene(rig.r, DESKTOP, .None)?.draws.rects.len() + 1
+            mouse(mut rig.r, 272, false)
+            assert rig.r.overview && strip(rig.r) == [b.raw, a.raw]
+            let _ = rig.act(.LayoutUndo, false)?
+            assert strip(rig.r) == [a.raw, b.raw]
+            rig.r.now += 3_000_000_000
+            let _ = frame_scene(mut rig.r, DESKTOP)?
+            let neighbor = rig.r.overview_cards[0].card_rect
+            let y = neighbor.y.to_f64() + neighbor.h.to_f64() / 2.0
+            press_card(mut rig.r, b)
+            glide(mut rig.r, 640.0, y)
+            mouse(mut rig.r, 272, false)
+            assert find_window(rig.r.layout, b) is .Some(p) && p.workspace == 1
+            assert find_window(rig.r.layout, a) is .Some(p) && p.workspace == 0
+            let _ = rig.act(.LayoutUndo, false)?
+            assert strip(rig.r) == [a.raw, b.raw]
+            select_human(mut rig.r, b)?
+            let _ = rig.act(.ToggleFloating, false)?
+            rig.r.now += 3_000_000_000
+            let _ = frame_scene(mut rig.r, DESKTOP)?
+            press_card(mut rig.r, b)
+            glide(mut rig.r, 710.0, y)
+            assert rig.r.overview_drag is .Some(d) && d.target is .Some(.FloatingSpot { .. })
+            mouse(mut rig.r, 272, false)
+            assert rig.r.floats.windows[0].workspace_id == .Some(rig.r.layout.outputs[0].workspaces[1].id)
+            let _ = rig.act(.LayoutUndo, false)?
+            rig.r.now += 3_000_000_000
+            let _ = frame_scene(mut rig.r, DESKTOP)?
+            let before = rig.r.floats.clone()
+            press_card(mut rig.r, b)
+            glide(mut rig.r, 710.0, y)
+            mouse(mut rig.r, 273, true)
+            mouse(mut rig.r, 273, false)
+            mouse(mut rig.r, 272, false)
+            assert rig.r.overview_drag.is_none() && rig.r.floats == before
+            press_card(mut rig.r, b)
+            glide(mut rig.r, 710.0, y)
+            let _ = rig.act(.ToggleOverview, false)?
+            mouse(mut rig.r, 272, false)
+            assert rig.r.overview_drag.is_none() && rig.r.floats == before
+            set_overview(mut rig.r, true)
+            rig.r.now += 3_000_000_000
+            let _ = frame_scene(mut rig.r, DESKTOP)?
+            press_card(mut rig.r, b)
+            glide(mut rig.r, 710.0, y)
+            rig.kill_client()?
+            assert rig.r.overview_drag.is_none() && strip(rig.r) == [a.raw]
+        }
+    } }
+}
