@@ -746,13 +746,68 @@ priv fn check_handoff_socket(handle: RendererHandle, kms: bool)
     while !rig.peers.is_empty() { assert std.sys.Clock.now() < deadline; rig.turn()? }
 }
 
+priv fn check_primary_seat(handle: RendererHandle)
+    needs { CgroupFreezer, DesktopServices, Session, Display, KmsIo, Renderer, BleedVk, BleedHw, bwl.SocketIo, bwl.ScmSys, bwl.DmabufBackend, std.sys.Random,
+        std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process }
+    fails { ConfigError, RendererError, std.sys.IoError, std.Malformed, bwl.CompositorError, LayoutError, SessionError, InputError, DisplayError } {
+    let dir = service_dir()?
+    defer { std.sys.Fs.remove_tree(dir) ?? () }
+    let rig = open_rig(handle, dir, "", false)?
+    defer close_rig(move rig)
+    let seat = bwl.SeatId { raw: 1 }
+    rig.r.c.add_seat(HUMAN, bwl.SeatConfig { id: seat, name: "agent" })?
+    let peer = wire_peer(dir, """
+        # Bind the extra global explicitly, not the primary seat.
+        seats = [b for w,e,b in log if (w,e)==(2,0) and b[8:16]==b'wl_seat'+bytes(1)]
+        assert len(seats)==2
+        send(2,0,seats[1][:4],text('wl_seat'),5,39)
+        send(39,0,33)
+        send(39,1,32)
+        bind('wl_data_device_manager',40)
+        send(40,1,41,39)
+        window()
+        send(12,3,text('target'))
+        shm(13,14,0xff558899)
+        attach(10,14)
+        stage('ready')
+        sync()
+        assert last(32,3)[12:16]==words(1)
+        assert not any((w,e) in ((33,1),(32,2)) for w,e,_ in log)
+        send(41,0,0,10,0,last(33,3)[:4])
+        stage('drag')
+        """)?
+    defer std.sys.IoChild.abort(move peer)
+    rig.until_file("$dir/ready")?
+    let w = app_window(rig.r, "target")
+    let spec = bwl.InputGrantSpec { world: HUMAN, seat, root: surface_of(w.id), classes: bwl.InputClasses { keys: true, motion: true, buttons: true } }
+    let .Granted { id, .. } = rig.r.c.grant_input(spec)? else { assert false; return }
+    let point = bwl.Fixed.from_f64(4.0)
+    assert rig.r.c.inject_granted(id, .Key { time_ms: 1, key: 30, pressed: true })? == .Delivered
+    assert rig.r.c.inject_granted(id, .PointerButton { time_ms: 2, button: 272, pressed: true, sx: point, sy: point })? == .Delivered
+    rig.r.focus = .None
+    focus_keyboard(mut rig.r)
+    reset_pointer_owner(mut rig.r)
+    assert rig.r.c.input_grant(id) is .Some(g) && g.held_keys == [30] && g.held_buttons == [272]
+    std.sys.write_text("$dir/ready.ok", "")?
+    rig.until_file("$dir/drag")?
+    // While the data-device drag owns seat1, even the granting stream is Busy.
+    let motion = bwl.SeatInput.PointerMove { time_ms: 3, sx: point, sy: point }
+    assert rig.r.c.inject_granted(id, motion)? == .Busy
+    let held: Option<HeldInput> = .Some(HeldInput { surface: w.id, client: app_client(rig.r, "target"), buttons: [272] })
+    release_batch(mut rig.r, mut held)
+    assert held.is_none() && rig.r.c.inject_granted(id, motion)? == .Busy
+    assert rig.r.c.inject_granted(id, .Key { time_ms: 4, key: 30, pressed: false })? == .Delivered
+    assert rig.r.c.revoke_input_grant(id)
+}
+
 @timeout(secs: 60)
-test "Live wait_handoff over the desktop control socket wakes on release, timeout, last window, client death and hangup" {
+test "Live wait_handoff over the desktop control socket and T09 Human leaves preserve seat1 keys, pointer and data-device drag" {
     provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, BleedHw, std.sys.Threads.Live, BleedVk.Pure } {
         let handle = RendererHandle.open_vulkan(false)?
         defer RendererHandle.close_vulkan(move handle)
         provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted } {
             check_handoff_socket(handle, false)?
+            check_primary_seat(handle)?
         }
     } }
 }

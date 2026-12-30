@@ -30,7 +30,7 @@ This specification defines a vendor-neutral, capability-negotiated control proto
 
 | Code | Name | Meaning |
 |---:|---|---|
-| `-32602` | `InvalidParams` | Malformed JSON, unknown fields, unsupported `hello` capability, invalid range/TTL, unknown or expired lease, bad enum/mode |
+| `-32602` | `InvalidParams` | Malformed JSON, unknown fields, unsupported `hello` capability, invalid range/TTL, unknown or expired utterance lease, bad enum/mode |
 | `-32001` | `PendingPermission` | Action requires Human approval; returns `req_id` without blocking the compositor loop |
 | `-32002` | `UnknownOutput` | Output ID does not exist |
 | `-32003` | `UnknownWindow` | Window ID or phonetic handle does not exist or is invisible to the caller principal |
@@ -38,6 +38,12 @@ This specification defines a vendor-neutral, capability-negotiated control proto
 | `-32005` | `CaptureFailed` | Pixel capture or frame export failed |
 | `-32006` | `BackendFailed` | Runtime/principal/state constraint: `Busy`, `SessionLocked`, `WorldFrozen`, `permission denied`, `human control required`, or disabled subsystem |
 | `-32007` | `UnknownWorld` | World ID does not exist or is outside the caller's principal boundary |
+| `-32008` | `LeaseConflict` | `{with: input_lease or utterance_lease, holder: self or other, free_seats: [u32]}` |
+| `-32009` | `LeaseEnded` | `{reason}`; unknown, foreign or evicted grants all say `ended` |
+| `-32010` | `Stale` | `{win_id, expected_seq, seq}` |
+| `-32011` | `NotLeasable` | `{reason}`; never fall back to another seat |
+| `-32012` | `NotBound` | `{seat, missing: [str]}` lists missing client devices |
+| `-32013` | `Leased` | `{win_id}`; legacy input conflicts with a lease |
 
 ### 2.3 MCP Surface
 
@@ -84,6 +90,8 @@ Every conforming server MUST implement `hello`.
 | `scene_graph.v1` | **Core** | `scene_graph` semantic window graph + `set_window_status` |
 | `handles.phonetic.v1` | **Core** | 2,352-word spoken phonetic handles with 8-allocation quarantine |
 | `utterance_lease.v1` | **Core** | Zero-focus-steal `lease_acquire`/`update`/`commit`/`abort`/`events` |
+| `seats.v1` | Extension | World-scoped seat discovery |
+| `input_lease.v1` | Extension | Scoped input grants, renewal, batches and end events |
 | `actions.v1` | Extension | Canonical `actions` catalog + `action` reducer |
 | `dry_run.v1` | Extension | Non-mutating action/batch preview (`dry_run: true`) |
 | `undo.v1` | Extension | Bounded desk/layout undo & redo ring (`LayoutUndo` / `LayoutRedo`) |
@@ -304,6 +312,46 @@ Unit variants are bare strings. Variants with fields use a single key whose valu
 - **`spectacle_demo` (Human-only):** `{ "win_id"?: u64, "handle"?: str, "preset"?: "subtle"|"crimson"|"visceral" }` -> `SpectacleStatus` (non-destructive explosion demo leaving the window alive).
 - **`spectacle_status` (Human-only):** `{}` -> `{ "preset": str, "close_explosion": bool, "map_surge": bool, "overview_veil": bool, "permission_pulse": bool, "active": bool, "ghosts": u64 }`.
 - **Rules:** Strictly confined to `Presented` Human frames; zero cost and automatic return to `Tier0DirectScanout`/`Tier1Flat` once animations settle; zero leakage into `Canonical`, DVR, Stage, or redacted recordings. Agent calls MUST fail with `-32006` (`human control required`).
+
+---
+
+### 5.8 Concurrent seats and scoped input (`seats.v1`, `input_lease.v1`)
+
+Negotiate both capabilities before use. This section defines the contract, not an assertion that a build advertises it. `hello.lease_owner` is `"principal"` in bleed (the control socket's World, never a request field) and `"connection"` in argos. Closing a one-shot bleed connection does not end a grant. Closing an argos connection does.
+
+```toml
+[agents]
+enabled = true
+worlds = ["research", "build"]
+concurrent_seats = true  # default false
+```
+
+With both switches enabled, each Agent World has one additional real seat in Human World 1. They are static Wayland globals visible to all Human clients, not created per lease. Otherwise no extra seats appear. This is separate from the isolated Agent Worlds. Layout, repeat, pointer, selections, focus and drags on the primary seat belong to the Human.
+
+#### Discovery and ownership
+
+- `seats {world_id?}` defaults to the caller's World and returns `{world_id, focus_policy, seats: [{seat, name, primary, mine}]}`. Seat numbers are local to a World. In World 1 (`single_active`), an Agent sees only its assigned seat through this RPC. A foreign Agent World is not addressable.
+- `input_lease_acquire {win_id?, handle?, seat?, classes, region?, ttl_ms?}` names exactly one window by id or handle. It returns `{grant_id, win_id, handle, seat, route, classes, region, ttl_ms, bound: {keyboard, pointer, text_input}, seq}`. Bleed also returns `support: "measured" | "unverified"`. The grant id is opaque, unique across the session's input and utterance leases.
+- In World 1 an omitted seat means the caller's own agent seat. Only `real_seat` is valid. Explicit seat 0 fails with `primary_seat`, any other agent's with `foreign_seat`. `LeaseConflict.free_seats` is empty here. On the caller's isolated `per_client_spoofed` World, seat 0 defaults to `spoofed`; additional seats are `real_seat`. The reply always identifies the effective route.
+- Bleed grants last 15,000 ms by default, range 1–60,000 ms. `input_lease_renew {grant_id, ttl_ms}` replaces the deadline from now and returns `{grant_id, ttl_ms}` without dropping holds. It cannot revive a grant. Argos can also issue an unlimited grant when TTL is omitted.
+
+#### Admission and delivery
+
+World 1 uses the `InputWindow` permission gate (default Ask, `PendingPermission` before delivery). Revalidate policy, takeover, lock, owner freeze and scope before dispatch. `NotLeasable` reasons include `concurrent_seats_off`, `session_locked`, `blocked`, `owner_world_frozen`, `shared_connection`, `x11` and `unsupported_toolkit`. Use isolated Worlds for Chrome and Electron. A missing required keyboard, pointer, text input, relative pointer or gesture binding returns `NotBound`. A binding does not prove that a toolkit routes input correctly. The measured app-id rows are foot, Mousepad and FeatherPad in independent processes; unknown apps are labelled unverified. Never redirect a refusal to the Human seat.
+
+- `classes` is nonempty. `focus`, `keys` (including modifiers) and `text` share a keyboard domain. `motion`, `buttons`, `scroll`, `relative` and `gestures` share a pointer domain. The last two require an absolute pointer class. A single-active seat can hold only one grant per family. Across seats, one root permits only one keyboard grant; pointer regions must be disjoint. Each child toplevel needs its own grant.
+- `region` is an optional half-open `{x,y,width,height}` in logical root coordinates with positive extents and signed 32-bit endpoints. No region means the entire root. Pointer event coordinates are relative to the shot origin; translate to the root and check every generated point, including drag steps, before sending anything.
+- `input_lease_batch {grant_id, expect_seq?, events}` accepts 1–256 events and at most 4,096 UTF-8 bytes of typed text, no NUL. Each event has `kind`: `focus`, `key` (`key`, `action` tap/down/up, `mods`), `type` (`text`, `redact`), `pointer` (`pointer_kind` move/click/down/up/drag/scroll, `x,y`, `button`, `clicks` 1–3, `to_x,to_y`, `dx,dy`, click `mods`), `relative` (`dx,dy`), or `gesture` (`gesture`, `fingers`, `dx,dy`, `scale`, `rotation`, `cancelled`). No per-event routing or freshness. With `keys`, republish the grant's held modifiers before the first key/type/pointer. Text never uses a clipboard fallback.
+- Check `expect_seq` once at admission. A future sequence, missing history, unknown damage or intersecting change is stale. An older sequence is valid only with a region and complete evidence that intervening damage missed it. Touching edges do not intersect.
+- A JSON-RPC error means **zero input emitted**. Once delivery starts, including across yields, report `{applied, total, refused: null | {index, reason}, released, held, seq}`. Indices and complete applied prefixes count source events, not primitives. A refusal can occur within the indexed event; do not retry the whole batch. Both hold sets use `{keys: [u32], buttons: [u32]}`.
+
+#### End, preemption and presentation
+
+`input_lease_release {grant_id}` returns `{released}`. Human-only `agent.revoke {grant_id}` returns `null` and ends that grant as `human_revoked`, as does the matching bind. Human key or button presses inside the leased scope preempt before delivery (`preempted`); motion alone does not. Lock, takeover, policy withdrawal, disabling concurrent seats, owner freeze or closure, target loss, rehome and seat removal terminate affected grants and release holds exactly once. No automatic resume.
+
+`input_lease_events {after?}` defaults to zero and returns `{cursor, events: [{cursor, grant_id, win_id, reason}]}`. Each owner retains the last 64 ends, first reason wins, with cursors strictly greater than `after`. Closing a World discards its history before id reuse. Reasons include `released`, `revoked`, `expired`, `target_gone`, `client_gone`, `client_rehomed`, `seat_removed`, `world_removed`, `owner_world_frozen`, `owner_world_closed`, `taken_over`, `session_locked` and `policy_revoked`.
+
+The Human's Presented frame alone shows a muted World-labelled cursor and non-interactive scope outline, clipped to the target, hidden while locked and suppressed over unrelated direct-scanout fullscreen content. No capture, Stage or DVR frame includes them; same-World activity adds DVR bookmarks only. Hidden leased targets keep normal frame pacing. Agent move/resize requests cannot start Human drags; newly mapped unfocused sibling windows, fullscreen and activation requests must not take Human focus.
 
 ---
 
