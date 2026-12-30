@@ -400,18 +400,28 @@ priv struct OverviewCardHit {
     priv columns: Vec<(u64, PixelRect)> = []
 }
 
+priv fn column_bounds(a: PixelRect, b: PixelRect) -> PixelRect {
+    let x = std.num.min(a.x, b.x)
+    let y = std.num.min(a.y, b.y)
+    let right = std.num.max(a.x.to_i64() + a.w.to_i64(), b.x.to_i64() + b.w.to_i64())
+    let bottom = std.num.max(a.y.to_i64() + a.h.to_i64(), b.y.to_i64() + b.h.to_i64())
+    PixelRect { x, y, w: std.num.min(right - x.to_i64(), std.u32.MAX.to_i64()).to_u32(), h: std.num.min(bottom - y.to_i64(), std.u32.MAX.to_i64()).to_u32() }
+}
+
 priv fn overview_card(o: OutputState, index: u64, tiles: [(WinId, PixelRect)], input: SceneBuildInput, t: SceneTransform) -> OverviewCardHit {
     let frame = input.frame ?? PixelRect { x: 0, y: 0, w: o.width, h: o.height }
     let transform = SceneTransform { center: t.center.sub(math.Vec2.new(frame.x.to_f32(), frame.y.to_f32())), ..t }
     let ws: view WorkspaceState = o.workspaces[index]
     let hit = OverviewCardHit { output_id: o.id, workspace_id: ws.id, workspace_index: index, card_rect: transform.apply(frame), transform }
-    let by_window: Map<WinId,u64> = Map.new()
+    let projected: Map<WinId, PixelRect> = Map.new()
+    for (id, rect) in tiles { projected.insert(id, transform.apply(rect)) }
     for i in 0..ws.columns.len() {
-        for w in ws.columns[i].windows { by_window.insert(w.win_id, i) }
-    }
-    let seen: Set<u64> = Set.new()
-    for (id, rect) in tiles {
-        if by_window.lookup(id) is .Some(i) && seen.insert(i) { hit.columns.push((i, transform.apply(rect))) }
+        let bounds: Option<PixelRect> = .None
+        for w in ws.columns[i].windows {
+            let .Some(tile) = projected.lookup(w.win_id) else { continue }
+            bounds = .Some(if bounds is .Some(prev) { column_bounds(prev, tile) } else { tile })
+        }
+        if bounds is .Some(rect) { hit.columns.push((i, rect)) }
     }
     move hit
 }
@@ -748,20 +758,24 @@ priv fn overview_target(r: BleedRuntime, id: WinId) -> Option<(OverviewDropTarge
         if !contains_point(frame, point) && !c.columns.any({ col => contains_point(col.1, point) }) { continue }
         let workspace_id = c.workspace_id
         let index = c.workspace_index
-        if index >= o.workspaces.len() || o.workspaces[index].id != workspace_id { return .None }
+        if index >= o.workspaces.len() || o.workspaces[index].id != workspace_id { continue }
+        // Only the header moves a whole workspace. The body accepts one column, even on a neighbor.
+        if contains_point(frame, point) && cross - axis_start(frame, !horizontal).to_f64() < std.num.min(10.0, axis_len(frame, !horizontal).to_f64() / 5.0) {
+            return .Some((.WorkspaceSlot { output_id, index }, axis_slice(frame, !horizontal, 0, 4)))
+        }
         if floating_index(r.floats, id) is .Some(f) {
             let t = c.transform
+            let source = output_space(r.layout, r.floats.windows[f].output_id)
+            let ratio = output_space(r.layout, output_id).scale / source.scale
             let size = r.floats.windows[f].rect
+            size.w = scene_extent(size.w, ratio)
+            size.h = scene_extent(size.h, ratio)
             let rect = slide_inside(PixelRect {
                 x: inverse_card_edge(point.x, t.center.x, t.origin.x, t.scale, size.w)
                 y: inverse_card_edge(point.y, t.center.y, t.origin.y, t.scale, size.h)
                 ..size
             }, o)
             return .Some((.FloatingSpot { output_id, workspace_id, rect }, axis_slice(t.apply(rect), !horizontal, 0, 4)))
-        }
-        // Only the header moves a whole workspace. The body accepts one column, even on a neighbor.
-        if contains_point(frame, point) && cross - axis_start(frame, !horizontal).to_f64() < std.num.min(10.0, axis_len(frame, !horizontal).to_f64() / 5.0) {
-            return .Some((.WorkspaceSlot { output_id, index }, axis_slice(frame, !horizontal, 0, 4)))
         }
         let .Some(src) = find_window(r.layout, id) else { return .None }
         let slot: u64 = 0
