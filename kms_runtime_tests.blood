@@ -350,7 +350,9 @@ test "KMS adoption preserves unchanged hits and unsupported reload keeps config 
             kms_adopt(mut r, k.heads)?
             assert r.connectors.len() == 2 && r.c.world_outputs(HUMAN).len() == 3
             let stage = checked_stage(r.c.world_outputs(HUMAN))
-            assert r.c.world_outputs(HUMAN).contains(stage)
+            let cfg = r.config.stage.clone()
+            assert stage == bwl.OutputDescriptor { id: STAGE_OUTPUT, name: cfg.name, width: cfg.width, height: cfg.height,
+                refresh_mhz: cfg.refresh_mhz, logical_x: 5760, synthetic: true, capture_only: true }
             let first = k.heads[0].id
             let second = k.heads[1].id
             let rect = PixelRect { x: 10, y: 10, w: 40, h: 40 }
@@ -359,11 +361,15 @@ test "KMS adoption preserves unchanged hits and unsupported reload keeps config 
                 r.hud.push(DesktopHudHit { output: id, rect, button: 0, ask: .None })
             }
             // Losing the other head must not break same-tick pointer input.
+            let both = r.layout.clone()
+            r.layout.disconnect_output(second)?
             kms_adopt(mut r, [k.heads[0].clone()])?
             assert r.hits.len() == 1 && r.hits[0].2 == first
             // The same Stage follows the remaining desktop edge.
             let after = checked_stage(r.c.world_outputs(HUMAN))
-            assert after == bwl.OutputDescriptor { logical_x: after.logical_x, ..stage }
+            assert after == bwl.OutputDescriptor { logical_x: k.heads[0].mode.width.to_i32(), ..stage }
+            assert after.logical_x < stage.logical_x
+            r.layout = move both
             assert r.hud.len() == 1 && r.hud[0].output == first
             kms_adopt(mut r, k.heads)?
 
@@ -900,6 +906,8 @@ test "M22 KMS scales late crops, preserves the frame on layer OOM and releases g
             let head = rig.k.heads[0]
             let built = kms_build(mut rig.r,head)?
             assert built.graph.views.is_empty() && built.draws.quads.len() == 1
+            let .Some((_, frame)) = built.draws.frames.find({ f => f.0 == built.draws.quads[0].z }) else { assert false; return }
+            assert rig.r.hits.contains((id, frame, head.id))
             let q = built.draws.quads[0]
             let rect = rig.r.windows[0].rect
             assert q.src_w == std.num.min(128u32,rect.w).to_f32() && q.src_h == std.num.min(96u32,rect.h).to_f32()
@@ -907,9 +915,9 @@ test "M22 KMS scales late crops, preserves the frame on layer OOM and releases g
             let (scaled, source) = window_content(image, PixelRect { x: 7, y: 9, ..rect }, 120, 2.0)
             assert source[2] == q.src_w && source[3] == q.src_h
             assert scaled == PixelRect { x: 7, y: 9, w: 2*q.width, h: 2*q.height }
-            // Above the real 256 MiB LayerTex budget, rejected before allocation.
-            rig.r.windows[0].width = 8193
-            rig.r.windows[0].height = 8193
+            // One row beyond the live RGBA8 pool ceiling, rejected before allocation.
+            rig.r.windows[0].width = 12288
+            rig.r.windows[0].height = (DEFAULT_POOL_BYTES / (4*12288) + 1).to_u32()
             let w = rig.r.windows[0].clone()
             assert (try layer_source(mut rig.r,w,.Window(id.raw),.None,0,0,[])) is .Err(.OutOfMemory)
             let degraded = kms_build(mut rig.r,head)?

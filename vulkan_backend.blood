@@ -578,10 +578,12 @@ priv fn vk_setup(mut v: VkDevice) needs { bgpu_vk.Driver, BleedHw } fails { bgpu
     let sets = bgpu_vk.DescriptorSetLayoutCreateInfo {}
     sets.set_bindings(bindings)
     v.sets = v.d.create_descriptor_set_layout(sets)?
-    let sizes = [bgpu_vk.DescriptorPoolSize { ty: bgpu_vk.DescriptorType.SAMPLED_IMAGE, descriptor_count: 1035 },
-        bgpu_vk.DescriptorPoolSize { ty: bgpu_vk.DescriptorType.SAMPLER, descriptor_count: 1031 }]
+    // Each glass set binds two sampled images and one sampler.
+    let capacity = 1027u32 + BLOOD_GHOST_CAP.to_u32()
+    let sizes = [bgpu_vk.DescriptorPoolSize { ty: bgpu_vk.DescriptorType.SAMPLED_IMAGE, descriptor_count: capacity + BLOOD_GHOST_CAP.to_u32() },
+        bgpu_vk.DescriptorPoolSize { ty: bgpu_vk.DescriptorType.SAMPLER, descriptor_count: capacity }]
     defer bgpu_vk.keep(sizes)
-    let pool = bgpu_vk.DescriptorPoolCreateInfo { flags: bgpu_vk.DescriptorPoolCreateFlags.FREE_DESCRIPTOR_SET, max_sets: 1031 }
+    let pool = bgpu_vk.DescriptorPoolCreateInfo { flags: bgpu_vk.DescriptorPoolCreateFlags.FREE_DESCRIPTOR_SET, max_sets: capacity }
     pool.set_pool_sizes(sizes)
     v.descriptors = v.d.create_descriptor_pool(pool)?
     let push = [bgpu_vk.PushConstantRange { stage_flags: vk_stages(), size: 128 }]
@@ -815,6 +817,7 @@ priv struct VkDraw {
     priv params: [f32; 20] = [0.0; 20]
     priv crop_uv: bool = false
     priv uv_override: Option<[f32; 4]> = .None
+    priv sdf_content: Option<[f32; 4]> = .None
 }
 priv fn vk_record(v: VkDevice, cmd: bgpu_vk.CommandBuffer, out: VkOutput, items: [VkDraw]) needs { bgpu_vk.Driver } {
     let colors = [bgpu_vk.RenderingAttachmentInfo { image_view: out.gpu.iv, image_layout: bgpu_vk.ImageLayout.COLOR_ATTACHMENT_OPTIMAL,
@@ -868,6 +871,7 @@ priv fn vk_record(v: VkDevice, cmd: bgpu_vk.CommandBuffer, out: VkOutput, items:
             push[7] = 1.0
         }
         for k in 0..4u32 { push[8 + k.to_u64()] = ((rect.rgba8 >> (24 - k * 8)) & 255).to_f32() / 255.0 }
+        if item.sdf_content is .Some(content) { for i in 0..4u64 { push[8+i] = content[i] } }
         if item.crop_uv {
             push[4] = rect.x.to_f32() / vp.width
             push[5] = rect.y.to_f32() / vp.height
@@ -1588,26 +1592,33 @@ priv fn vk_texture(src: VkOutput, rect: PixelRect, z: u32) -> VkDraw {
         set: src.gpu.set, order: 0, mode: 1 }
 }
 priv fn vk_full(w: u32, h: u32) -> PixelRect { PixelRect { x: 0, y: 0, w, h } }
-priv fn vk_decor(v: VkDevice, item: VkDraw, style: SdfDecorStyle, shadow: bool) -> VkDraw {
+priv fn vk_decor(v: VkDevice, item: VkDraw, slot: PixelRect, style: SdfDecorStyle, shadow: bool) -> VkDraw {
     let draw = item.clone()
     let rect = item.rect
     draw.pipeline = v.sdf
     let pad = if shadow { 2.0f32 * (style.shadow_radius_px + style.shadow_offset_x.abs() + style.shadow_offset_y.abs()) }
         else { style.focus_ring_width_px }
-    let n = std.num.clamp(pad,0.0,4096.0).to_u32()
-    if rect.x >= std.i32.MIN + n.to_i32() && rect.y >= std.i32.MIN + n.to_i32() && rect.width <= std.u32.MAX-2*n && rect.height <= std.u32.MAX-2*n {
-        draw.rect.x -= n.to_i32()
-        draw.rect.y -= n.to_i32()
-        draw.rect.width += 2*n
-        draw.rect.height += 2*n
+    let bounds = padded(slot, std.num.clamp(pad,0.0,4096.0).to_u32())
+    if item.mode == 1 {
+        // Relative coordinates survive the linear pass's temporary render target.
+        draw.sdf_content = .Some([rect.x.to_f32()-slot.x.to_f32(), rect.y.to_f32()-slot.y.to_f32(), rect.width.to_f32(), rect.height.to_f32()])
+        if !shadow {
+            let right = std.num.max(bounds.x.to_i64()+bounds.w.to_i64(), rect.x.to_i64()+rect.width.to_i64())
+            let bottom = std.num.max(bounds.y.to_i64()+bounds.h.to_i64(), rect.y.to_i64()+rect.height.to_i64())
+            bounds.x = std.num.min(bounds.x, rect.x)
+            bounds.y = std.num.min(bounds.y, rect.y)
+            bounds.w = std.num.min(std.u32.MAX.to_i64(), right-bounds.x.to_i64()).to_u32()
+            bounds.h = std.num.min(std.u32.MAX.to_i64(), bottom-bounds.y.to_i64()).to_u32()
+        }
     }
+    draw.rect = DrawRect { x: bounds.x, y: bounds.y, width: bounds.w, height: bounds.h, ..rect }
     draw.params = [style.corner_radius_px,style.squircle_power,style.border_width_px,style.focus_ring_width_px,
-        rect.x.to_f32(),rect.y.to_f32(),rect.width.to_f32(),rect.height.to_f32(),
+        slot.x.to_f32(),slot.y.to_f32(),slot.w.to_f32(),slot.h.to_f32(),
         style.shadow_offset_x,style.shadow_offset_y,style.shadow_radius_px,style.border_angle_deg*0.017453293,
         std.f32.from_bits(style.border_color_a), std.f32.from_bits(style.border_color_b),
         std.f32.from_bits(style.focus_ring_color), std.f32.from_bits(style.shadow_color),
         if style.desaturate > 0.0 { -style.desaturate } else { style.dim_alpha },
-        if style.clip_to_geometry { 1.0 } else { 0.0 }, if item.mode == 1 { 1.0 } else { 0.0 }, if shadow { 1.0 } else { 0.0 }]
+        if style.clip_to_geometry { 1.0 } else { 0.0 }, if item.mode == 1 { (rect.rgba8 & 255).to_f32()/255.0 } else { -1.0 }, if shadow { 1.0 } else { 0.0 }]
     draw
 }
 priv fn vk_filter(mut r: VkGpu, src: VkOutput, w: u32, h: u32, params: KawaseBlurParams, up: bool, finish: bool,
@@ -1658,8 +1669,11 @@ priv fn vk_graph_scene(mut r: VkGpu, graph: FrameGraph, draws: OutputDrawList, m
             let rect = DrawRect { rgba8: if item.mode == 0 && item.rect.rgba8 == BLOCKED_RGBA { BLOCKED_RGBA } else { 0x000000ff }, ..item.rect }
             items.push(VkDraw { rect, set: r.device.atlas.set, order: item.order })
         } else if decor_at(graph,item.rect.z) is .Some(style) && item.mode != 2 {
-            if style.shadow_radius_px > 0.0 { items.push(vk_decor(r.device,item,style,true)) }
-            let panel = vk_decor(r.device,item,style,false)
+            let a = item.rect
+            let slot = if draws.frames.find({ f => f.0 == a.z }) is .Some(f) { f.1 }
+                else { PixelRect { x: a.x, y: a.y, w: a.width, h: a.height } }
+            if style.shadow_radius_px > 0.0 { items.push(vk_decor(r.device,item,slot,style,true)) }
+            let panel = vk_decor(r.device,item,slot,style,false)
             if graph.blend == .Linear {
                 panel.params[19] = 2.0
                 items.push(panel.clone())

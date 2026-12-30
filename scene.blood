@@ -7,6 +7,8 @@ priv struct WindowImage {
     priv area: PixelRect
     priv source: [f32; 4]
     priv tree: bool = false
+    /// A plain DMA-BUF needs no source override once it fills the slot.
+    priv whole_buffer: bool = false
 }
 
 pub struct WindowRenderMeta {
@@ -110,7 +112,13 @@ pub struct TabIndicatorMark {
     pub corner_radius: f32
 }
 
+priv fn theme_focus(d: DecorationConfig, override: Option<u32>) -> u32 {
+    let ring = d.focus_ring_enabled != .Some(false) && d.focus_ring_width_px > 0.0
+    override ?? (if ring { d.focus_ring_color } else { d.active_border_color_a })
+}
+
 pub struct BuiltScene {
+    priv focus_color: u32 = theme_focus(DecorationConfig {}, .None)
     pub tab_marks: Vec<TabIndicatorMark> = []
     priv agent_bands: Vec<(WinId,u32)> = []
     priv film_views: Vec<LayerView> = []
@@ -136,7 +144,6 @@ pub struct BuiltScene {
 /// The gap between tiles unless [layout] says otherwise.
 priv const SCENE_GAP: u32 = 8
 priv const DESK_RGBA: u32 = 0x11151cff
-priv const FOCUS_RGBA: u32 = 0x98b5caff
 priv const AGENT_RGBA: u32 = 0xad7786ff
 priv const BLOCKED_RGBA: u32 = 0x242931ff
 
@@ -353,7 +360,7 @@ priv fn draw_window(
     let r = reveal_rect(slot, meta.progress)
     let opacity = (meta.opacity.to_f32() * meta.progress).round().to_u32()
     if meta.is_agent_world { scene.draws.outline(r, 4, AGENT_RGBA) }
-    if focused && (!meta.has_sdf && !input.sdf || fullscreen) { scene.draws.outline(r, 2, FOCUS_RGBA) }
+    if focused && (!meta.has_sdf && !input.sdf || fullscreen) { scene.draws.outline(r, 2, scene.focus_color) }
     let redacted = buffers.blocked.contains(meta.buffer_id)
     if meta.backing is .Some((with, without)) && !fullscreen && !redacted {
         scene.backings.push((scene.draws.next_z(), id))
@@ -364,7 +371,8 @@ priv fn draw_window(
         // Fixed-size clients can keep a buffer smaller than the final configure.
         // Their settled quad is also the hit target and the decoration boundary.
         if !image.tree && meta.target is .Some(size) && tile.w == size.w && tile.h == size.h {
-            scene.draws.content(r, meta.buffer_id, opacity, false, image.source)
+            let source = if image.whole_buffer { [0.0f32; 4] } else { image.source }
+            scene.draws.content(r, meta.buffer_id, opacity, false, source)
             return
         }
         let factor = if meta.progress >= 1.0 { 1.0 } else { 0.94 + 0.06 * meta.progress.to_f64() }
@@ -457,9 +465,7 @@ priv fn draw_workspace(
     let offset: i32 = if active { 0 } else if index < o.active_workspace { -1 } else { 1 }
     let t = scene_transform(o, tiles, offset, input)
     if input.overview_active {
-        let d: view DecorationConfig = input.decoration
-        let focus = if d.focus_ring_enabled != .Some(false) && d.focus_ring_width_px > 0.0 { d.focus_ring_color } else { d.active_border_color_a }
-        draw_card(mut scene, input, o, t, if active { input.card_active_color ?? focus } else { 0x404853ff })
+        draw_card(mut scene, input, o, t, if active { scene.focus_color } else { 0x404853ff })
     }
     let visible = floats.visible_on(o.id, ws.id, fullscreen)
     let focus: Option<WinId> = .None
@@ -555,12 +561,12 @@ priv fn draw_hud(mut scene: BuiltScene, banners: Vec<HudBannerSpec>) {
         if b.evidence is .Some(ev) && room >= 8 {
             let slot = PixelRect { x: margin.to_i32(), y: y.saturating_add(6), w: std.num.min(160, room), h: 96 }
             scene.draws.solid(PixelRect { h: 110, y, ..row }, b.bg_rgba8)
-            scene.draws.solid(padded(slot,2),FOCUS_RGBA)
+            scene.draws.solid(padded(slot,2),scene.focus_color)
             let z = scene.draws.next_z()
             scene.draws.solid(slot,BLOCKED_RGBA)
             scene.evidence_slot = .Some((ev,slot,z+1))
             let id = ev.win_id
-            let _ = scene.draws.label("Evidence W$id",slot.x+172,y.saturating_add(44),FOCUS_RGBA,room.saturating_sub(172)/16)
+            let _ = scene.draws.label("Evidence W$id",slot.x+172,y.saturating_add(44),scene.focus_color,room.saturating_sub(172)/16)
             y = y.saturating_add(110)
         }
     }
@@ -583,7 +589,8 @@ pub fn build_output_scene(layout: LayoutState, floats: FloatingLayerState, input
     let o: view OutputState = layout.outputs[holding_output(layout, input.output_id)?]
     if !o.connected { fail .OutputDisconnected { output_id: o.id } }
     if !(input.zoom_factor > 0.0 && input.zoom_factor <= std.f32.MAX) { fail .InvalidMode }
-    let scene = BuiltScene { draws: new_draws(o.id, o.width, o.height)?, scale_x120: o.scale_x120 }
+    let focus_color = theme_focus(input.decoration, input.card_active_color)
+    let scene = BuiltScene { draws: new_draws(o.id, o.width, o.height)?, scale_x120: o.scale_x120, focus_color }
     scene.draws.solid(PixelRect { x: 0, y: 0, w: o.width, h: o.height }, if input.overview_active { input.backdrop_rgba8 } else { over(input.bg_rgba8, input.backdrop_rgba8) })
     let buffers = scene_buffers(layout, input)?
     if o.active_workspace >= o.workspaces.len() { fail .InvalidMode }
@@ -595,11 +602,12 @@ pub fn build_output_scene(layout: LayoutState, floats: FloatingLayerState, input
     for ghost in input.ghost_cursors { draw_ghost(mut scene.draws, ghost) }
     draw_hud(mut scene, input.hud_banners)
     scene.draws.finish()?
+    scene.draws.frames = [(w.z, w.rect) for w in scene.windows]
     scene
 }
 
 priv fn portal_frame(mut scene: BuiltScene, world: u64, rect: PixelRect, active: bool) {
-    let color: u32 = if active { FOCUS_RGBA } else { AGENT_RGBA }
+    let color: u32 = if active { scene.focus_color } else { AGENT_RGBA }
     let strip = PixelRect { y: rect.y - 20, h: 20, ..rect }
     scene.draws.solid(padded(PixelRect { y: strip.y, h: rect.h+20, ..rect },2),color)
     scene.draws.solid(strip,0x1b262eff)

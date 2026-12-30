@@ -302,7 +302,12 @@ fn distance_to_edge(pt: vec2<f32>) -> f32 {
 @fragment fn fragment(@location(0) uv: vec2<f32>, @builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let pt = pos.xy - p.geometry.xy;
     let local = pt / p.geometry.zw;
-    let tex = textureSample(image,filtering,local);
+    // Textured panels reuse tint for content origin (relative to the slot)
+    // and size. Opacity lives in settings.z; a negative value means solid.
+    let textured = p.settings.z >= 0.0;
+    let sample_pos = (pt - p.tint.xy) / max(p.tint.zw, vec2<f32>(1.0));
+    let inside = all(sample_pos >= vec2<f32>(0.0)) && all(sample_pos < vec2<f32>(1.0));
+    let tex = textureSample(image, filtering, p.uv.xy + sample_pos * p.uv.zw);
     let d = distance_to_edge(pt);
     if p.settings.w == 1.0 {
         let s = rgba(p.colors.w);
@@ -310,14 +315,19 @@ fn distance_to_edge(pt: vec2<f32>) -> f32 {
         return vec4<f32>(s.rgb, s.a * exp(-4.0 * dist * dist));
     }
     let mask = clamp(0.5 - d, 0.0, 1.0);
-    let base = select(p.tint,tex * p.tint,p.settings.z > 0.5);
+    let sampled = vec4<f32>(tex.rgb, select(0.0, tex.a * p.settings.z, inside));
+    let base = select(p.tint, sampled, textured);
     var rgb = base.rgb * (1.0 - p.settings.x);
     if p.settings.x < 0.0 {
         let amt = clamp(-p.settings.x, 0.0, 1.0);
         let luma = dot(base.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
         rgb = mix(base.rgb, vec3<f32>(luma * 0.76), amt);
     }
-    let unclipped = p.settings.y < 0.5 && all(pt >= vec2<f32>(0.0)) && all(pt < p.geometry.zw);
+    let in_slot = all(pt >= vec2<f32>(0.0)) && all(pt < p.geometry.zw);
+    // A composed tree can protrude past its root. Keep its nonempty pixels,
+    // but do not mistake transparent canvas padding for part of the window.
+    let overhang = !in_slot && textured && inside && base.a > 0.0;
+    let unclipped = (p.settings.y < 0.5 && in_slot) || overhang;
     // Linear passes keep the client and sRGB decoration in separate draws.
     let content = (d > 0.0 && unclipped) || (d <= 0.0 && (p.shape.z <= 0.0 || d < -p.shape.z));
     if (p.settings.w == 2.0 && !content) || (p.settings.w == 3.0 && content) { return vec4<f32>(0.0); }

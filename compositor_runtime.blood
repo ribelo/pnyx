@@ -824,6 +824,7 @@ priv fn BleedRuntime.unmap_surface(mut r: BleedRuntime, surface: bwl.SurfaceId, 
     if !(r.windows.any { w => w.client == client && w.id != id }) { let _ = r.last_ping.remove(client.raw); r.c.reset_client_ping(client) }
     lifecycle_mark(mut r,world,.Unmap,id)
     r.windows.retain { w => w.id != id }
+    let _ = r.floats.remembered.remove(id)
     agent_window_closed(mut r, ClientId { raw: client.raw }, id)
     record_event(mut r, .WindowUnmapped { win_id: id.raw, world_id: world })
     if world == 1 {
@@ -850,7 +851,7 @@ priv fn gpu_image(layer: bwl.RenderLayer, width: u32, height: u32) -> WindowImag
     let source: [f32; 4] = if v.has_source {
         [v.src_x.raw.to_f32() * unit, v.src_y.raw.to_f32() * unit, v.src_w.raw.to_f32() * unit, v.src_h.raw.to_f32() * unit]
     } else { [0.0, 0.0, width.to_f32(), height.to_f32()] }
-    WindowImage { area: vk_full(extent.width, extent.height), source }
+    WindowImage { area: vk_full(extent.width, extent.height), source, whole_buffer: !v.has_source && !v.has_dest }
 }
 
 priv fn upload_damage(mut r: BleedRuntime, surface: bwl.SurfaceId, rects: [PixelRect])
@@ -879,7 +880,9 @@ priv fn upload_damage(mut r: BleedRuntime, surface: bwl.SurfaceId, rects: [Pixel
     let height = shot.canvas.height
     let area = PixelRect { x: shot.origin_x, y: shot.origin_y, w: width, h: height }
     let image = WindowImage { area, tree, source: [0.0, 0.0, width.to_f32(), height.to_f32()] }
-    let plain = !tree && root.scale == 1 && root.transform == 0 && !root.viewport.has_source && !root.viewport.has_dest
+    // bwl.take_damage projects damage_buffer through buffer_scale into the
+    // same surface coordinates used by capture_window, including HiDPI.
+    let plain = !tree && root.transform == 0 && !root.viewport.has_source && !root.viewport.has_dest
     if plain && old == surface.raw && r.windows[i].width == width && r.windows[i].height == height && !rects.is_empty() && r.windows[i].image is .Some(prev) && !prev.tree {
         Renderer.update_shm(mut r.renderer, old, width, height, shot.canvas.rgba, rects) catch {
             RendererError.DeviceLost => {
@@ -2622,6 +2625,8 @@ priv fn virtual_scene(r: BleedRuntime, output_id: OutputId, redaction: Option<Bl
         zoom_factor: r.zoom.sample(r.now), overview_active: r.overview, fullscreen_policy: r.config.fullscreen_float_policy, redaction,
         bg_rgba8: r.config.layout.background_color ?? DESK_RGBA, backdrop_rgba8: r.config.overview.backdrop_color | 255, card_shadow: r.config.overview.workspace_shadow,
     })?
+    // Layer-shell insertion can shift both the z order and usable origin.
+    scene.draws.frames = [(w.z, w.rect) for w in scene.windows]
     if !r.keys.locked && r.wall_fade is .Some((old,start)) && wallpaper_matches(r,r.config.wallpaper,output_id) {
         let progress = std.num.min(r.now.saturating_sub(start),WALL_FADE_NS).to_f32()/WALL_FADE_NS.to_f32()
         scene.draws.wall_mix = progress*progress*(3.0-2.0*progress)
@@ -2732,7 +2737,10 @@ priv fn frame_scene(mut r: BleedRuntime, output: OutputId) -> BuiltScene fails {
     for q in scene.draws.quads {
         for w in r.windows {
             if w.buffer == q.buffer_id && !(r.closing.any { c => c.id == w.id && !c.owned }) {
-                r.hits.push((w.id, PixelRect { x: q.x, y: q.y, w: q.width, h: q.height }, output))
+                let rect = if !(w.image is .Some(image) && image.tree) && scene.windows.find({ b => b.z == q.z && b.win_id == w.id }) is .Some(band) {
+                    band.rect
+                } else { PixelRect { x: q.x, y: q.y, w: q.width, h: q.height } }
+                r.hits.push((w.id, rect, output))
             }
         }
     }
@@ -2989,7 +2997,7 @@ priv fn capture_draws(r: BleedRuntime, target: ControlShotTarget) -> OutputDrawL
                     d.rects.push(DrawRect { x: 0, y: 0, width: 1280, height: 800, rgba8: BLOCKED_RGBA, z: d.header.rect_count + d.header.quad_count })
                     d.header.rect_count += 1
                 } else {
-                    d.quads.push(DrawQuad { x: 0, y: 0, width: 1280, height: 800, buffer_id: w.buffer, opacity: 255, z: d.header.rect_count + d.header.quad_count })
+                    d.content(vk_full(AGENT_WIDTH, AGENT_HEIGHT), w.buffer, 255, false, window_source(w))
                     d.header.quad_count += 1
                 }
             }

@@ -654,6 +654,16 @@ test "Live SHM partial damage preserves exact pixels and renaming updates redact
                 send(12,2,text('public'))
                 send(12,3,text('private'))
                 stage('renamed')
+                send(10,8,2)
+                scaled=shm(24,25,0xffd32535,256,192)
+                attach(10,25,0,0,256,192)
+                stage('hidpi')
+                changed=shm(26,27,0xffd32535,256,192)
+                for y in (24,25): os.pwrite(changed,words(0xff1cc628)*4,(256*y+20)*4)
+                send(10,1,27,0,0)
+                send(10,9,20,24,4,2)
+                send(10,6)
+                stage('scaled')
                 """)?
             defer std.sys.IoChild.abort(move child)
             wire_stage(mut r, mut poller, handle.raw(), "$dir/mapped")?
@@ -678,6 +688,14 @@ test "Live SHM partial damage preserves exact pixels and renaming updates redact
             wire_stage(mut r, mut poller, handle.raw(), "$dir/renamed")?
             assert r.windows[0].blocked == [.Screencast] && r.floats.windows.is_empty()
             assert capture_draws(r, .Window { win_id: id, redaction: .Some(.Screencast) })?.quads.is_empty()
+            std.sys.write_text("$dir/renamed.ok", "")?
+            wire_stage(mut r, mut poller, handle.raw(), "$dir/hidpi")?
+            std.sys.write_text("$dir/hidpi.ok", "")?
+            wire_stage(mut r, mut poller, handle.raw(), "$dir/scaled")?
+            let upload = Renderer.counters(r.renderer).last_shm_upload_bytes
+            assert upload > 0 && upload < 128 * 96 * 4
+            let scaled = capture_draws(r, .Window { win_id: id })?
+            assert rendered(mut r, scaled)? == expected.rgba
         }
     } }
 }
@@ -5950,6 +5968,42 @@ test "Wave1 DMA-BUF viewport samples the rightmost source column, not allocation
             assert draws.header.width == 1866 && draws.header.height == 2088
             let q = draws.quads[0]
             assert q.src_x == 0.0 && q.src_y == 0.0 && q.src_w == 1866.0 && q.src_h == 2088.0
+            // Exercise the desktop SDF path, not just the undecorated capture.
+            let layout = scene_layout()?
+            let floats = FloatingLayerState.new()
+            let meta = scene_meta(1)
+            meta.buffer_id = w.buffer
+            meta.image = w.image
+            meta.target = .Some(WindowSize { w: 600, h: 400 })
+            let input = SceneBuildInput { output_id: SCENE_OUT, sdf: true, windows: [move meta] }
+            let style = SdfDecorStyle { border_width_px: 2.0, border_color_a: 0x0000ffff, border_color_b: 0x0000ffff }
+            for width in [600u32, 300] {
+                input.tile_rects.insert(wid(1), PixelRect { x: 20, y: 30, w: width, h: 400 })
+                let scene = build_output_scene(layout, floats, input)?
+                let band = scene.windows[0]
+                let q = scene.draws.quads[0]
+                assert q.src_w == (if width == 600 { 1866.0 } else { 600.0 })
+                let frame = graph_present(handle, FramePlanInput { decor_items: [(band.z, style)] }, scene.draws)?
+                let right = (100*800 + 20 + width.to_u64())*4
+                assert frame.slice(right-20, right-16) == [0,255,0,255]
+                assert frame[right-2] > 245
+            }
+            // A smaller late frame leaves the uncovered slot transparent. Its
+            // border belongs to the slot, not the last column of the buffer.
+            input.windows[0].image = .Some(WindowImage { area: vk_full(100, 100), source: [5.0, 7.0, 100.0, 100.0] })
+            let small = build_output_scene(layout, floats, input)?
+            let plan = FramePlanInput { decor_items: [(small.windows[0].z, style)] }
+            let frame = graph_present(handle, plan, small.draws)?
+            let edge = (100*800 + 120)*4u64
+            assert frame.slice(edge-4,edge) == [0,255,0,255]
+            assert frame.slice(edge,edge+4) == [17,21,28,255]
+            assert frame[edge+200*4-2] > 245
+            // A popup can extend past the left frame without moving it.
+            input.windows[0].image = .Some(WindowImage { area: PixelRect { x: -10, y: 0, w: 110, h: 100 }, tree: true, source: [0.0, 0.0, 110.0, 100.0] })
+            let popup = build_output_scene(layout, floats, input)?
+            let tree = graph_present(handle, plan, popup.draws)?
+            let left = (100*800 + 20)*4u64
+            assert tree.slice(left-40,left-36) == [0,255,0,255] && tree[left+2] > 245
         }
     } }
 }
@@ -5993,7 +6047,7 @@ test "Wave1 protruding subsurface keeps the canvas origin relative to its root" 
 priv fn checked_stage(rows: Vec<bwl.OutputDescriptor>) -> bwl.OutputDescriptor {
     let captures = [o.clone() for o in rows if o.capture_only]
     assert captures.len() == 1
-let stage = captures[0].clone()
+    let stage = captures[0].clone()
     assert stage.id == STAGE_OUTPUT && stage.logical_y == 0
     let edge = std.i32.MIN
     for o in rows {
