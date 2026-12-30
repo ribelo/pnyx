@@ -93,3 +93,22 @@ Part of the Blood Wayland stack alongside [`bwl`](https://github.com/ribelo/bwl)
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+### Live worker upgrade (experimental)
+
+Use the Human control socket to start an upgrade and watch it finish:
+
+    pnyx msg upgrade /absolute/path/to/pnyx
+    pnyx msg upgrade-status
+
+The JSON-RPC methods are `upgrade` with `{"path":"/absolute/path/to/pnyx"}` and
+`upgrade_status`. Only give the hub trusted native executables. The initial
+reply acknowledges a request, not a successful promotion. Poll until the new
+build and epoch are serving, or inspect `fault`. A second upgrade is refused
+while one is pending. Closing the requesting socket does not cancel the job.
+
+The desktop hub retains client connections, window state, input holds and the
+seat. Worker artifacts are sealed copies, including the rollback target. The
+worker projects workspace geometry and renders detached nested frames. The hub
+still produces the source scene, executes key actions and owns KMS submission.
+An upgrade replaces the worker, not the hub. A hub crash still ends the session.

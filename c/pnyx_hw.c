@@ -1739,3 +1739,73 @@ bool pnyx_hw_worker_adopt(int fd) {
     return !getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &len) && type == SOCK_SEQPACKET &&
         !fcntl(fd, F_SETFD, FD_CLOEXEC);
 }
+
+// Snapshot the executable in a *child*, never on the display thread. The
+// loader only runs on a private launch channel; enforce executable permission
+// before copying, since memfd execution would otherwise bypass it.
+#include <sys/sendfile.h>
+#include <sys/prctl.h>
+int pnyx_hw_worker_load(const uint8_t *path, size_t n, uint64_t epoch) {
+    if (!n || n >= PATH_MAX || path[0] != '/' || memchr(path, 0, n)) return -EINVAL;
+    char exe[PATH_MAX], number[32];
+    memcpy(exe, path, n);
+    exe[n] = 0;
+    int src = open(exe, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOCTTY);
+    if (src < 0) return -errno;
+    struct stat st;
+    int dst = -1;
+    unsigned char magic[4];
+    if (fstat(src, &st) || !S_ISREG(st.st_mode) || st.st_size < 64 || st.st_size > 512*1024*1024 ||
+        faccessat(src, "", X_OK, AT_EMPTY_PATH | AT_EACCESS) || pread(src, magic, 4, 0) != 4 || memcmp(magic, "\177ELF", 4)) goto failed;
+    dst = memfd_create("pnyx-worker", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    if (dst < 0) goto failed;
+    for (off_t pos = 0; pos < st.st_size;) {
+        ssize_t sent = sendfile(dst, src, NULL, (size_t)(st.st_size-pos));
+        if (sent < 0 && errno == EINTR) continue;
+        if (sent <= 0) goto failed;
+        pos += sent;
+    }
+    if (fcntl(dst, F_ADD_SEALS, F_SEAL_SHRINK|F_SEAL_GROW|F_SEAL_WRITE|F_SEAL_SEAL)) goto failed;
+    snprintf(number, sizeof(number), "%llu", (unsigned long long)epoch);
+    char *args[] = {exe, "--worker", number, NULL};
+    fexecve(dst, args, environ);
+failed:
+    close(src);
+    if (dst >= 0) close(dst);
+    return -ENOEXEC;
+}
+int pnyx_hw_worker_pin(int pid) {
+    if (pid <= 0) return -EINVAL;
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%d/exe", pid);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -errno;
+    if (pnyx_hw_worker_sealed(fd)) return fd;
+    close(fd);
+    return -EPERM;
+}
+int pnyx_hw_worker_start(const uint8_t *path, size_t n, int fd, uint64_t epoch, int pin) {
+    if (!n || n >= PATH_MAX || path[0] != '/' || memchr(path, 0, n)) return -EINVAL;
+    char exe[PATH_MAX], number[32];
+    memcpy(exe, path, n);
+    exe[n] = 0;
+    snprintf(number, sizeof(number), "%llu", (unsigned long long)epoch);
+    char *args[] = {"pnyx", "--worker-load", number, exe, NULL};
+    posix_spawn_file_actions_t actions;
+    int err = posix_spawn_file_actions_init(&actions);
+    if (err) return -err;
+    pid_t pid = 0;
+    int saved = pin < 0 ? -1 : fcntl(pin, F_DUPFD_CLOEXEC, 5);
+    if (pin >= 0 && saved < 0) err = errno;
+    if (!err) err = posix_spawn_file_actions_adddup2(&actions, fd, 3);
+    if (!err && saved >= 0) {
+        err = posix_spawn_file_actions_adddup2(&actions, saved, 4);
+        args[1] = "--worker-pinned";
+        args[3] = NULL;
+    }
+    if (!err) err = posix_spawn_file_actions_addclosefrom_np(&actions, saved >= 0 ? 5 : 4);
+    if (!err) err = posix_spawn(&pid, saved >= 0 ? "/proc/self/fd/4" : "/proc/self/exe", &actions, NULL, args, environ);
+    if (saved >= 0) close(saved);
+    posix_spawn_file_actions_destroy(&actions);
+    return err ? -err : pid;
+}

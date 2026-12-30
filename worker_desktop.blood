@@ -1,0 +1,152 @@
+/// The hub lends values, never compositor pointers, client rights or seat state.
+namespace pnyx
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct DesktopSeed {
+    priv layout: LayoutState
+    priv heads: Vec<HeadArea>
+    priv locked: bool
+    priv software: bool
+    priv background: Option<u32>
+    priv remaps: Vec<CodeMap>
+}
+@derive(std.Json,std.Eq)
+@std.Json(deny_unknown_fields)
+priv struct DesktopPatch {
+    priv tiles: Vec<HeadPlan> = []
+    priv background: u32 = DESK_RGBA
+    priv remaps: Vec<CodeMap> = []
+    priv direct: bool = false
+}
+priv struct UpgradeState {
+    priv enabled: bool = false
+    priv completed: Vec<(OutputId,bwl.PixelCanvas)> = []
+    priv frames: Vec<(OutputId,bwl.PixelCanvas)> = []
+    priv next: str = ""
+    priv h: Supervisor = Supervisor { phase: .Stranded,live: "",active: 0,epoch: 0 }
+    priv pid: i32 = 0
+    priv candidate: i32 = 0
+    priv patch: Option<DesktopPatch> = .None
+    priv stamp: Option<Stamp> = .None
+    priv invalid: bool = true
+    priv applying: bool = false
+}
+priv fn worker_projection(seed: DesktopSeed) -> DesktopPatch fails { LayoutError } {
+    let patch = DesktopPatch { direct: !seed.locked,background: seed.background ?? DESK_RGBA,remaps: seed.remaps.clone() }
+    for h in seed.heads {
+        let geometry = desktop_geometry(seed.layout,h.output,h.area)?
+        patch.tiles.push(HeadPlan { output: h.output,windows: [WorkerTile { id,rect } for (id,rect) in geometry] })
+    }
+    patch
+}
+priv fn seed_desktop(r: PnyxRuntime,software: bool) -> Vec<Section> {
+    let heads = [HeadArea { output: o.id,area: usable(r.c,o) } for o in r.layout.outputs if o.connected]
+    let seed = DesktopSeed { layout: r.layout.clone(), heads,locked: r.keys.locked,software,
+        background: r.config.layout.background_color,remaps: [CodeMap { code,key } for (code,key) in r.remaps] }
+    let sections: Vec<Section> = [.Config { generation: r.upgrade.h.topology,resolved: std.json.encode(seed) }]
+    provide { bwl.SceneSource.Live } {
+        for w in r.windows {
+            let .Some(tree) = bwl.SceneSource.tree(r.c,surface_of(w.id)) else { continue }
+            sections.push(.World { id: tree.key.world.raw,incarnation: tree.key.client.raw })
+            for (surface,commit) in tree.commits {
+                sections.push(.Surface { root: surface.raw,mapping: tree.key.mapping,commit })
+            }
+        }
+    }
+    sections
+}
+priv fn worker_seed(sections: Vec<Section>) -> DesktopSeed fails { Fault } {
+    let .Some(.Config { resolved, .. }) = sections.get_view(0) else { fail .Decode }
+    std.json.decode<DesktopSeed>(resolved) catch { _ => fail .Decode }
+}
+
+@derive(Copy,std.Json,std.Eq)
+priv struct HeadArea { priv output: OutputId, priv area: PixelRect }
+@derive(std.Json,std.Eq)
+priv struct HeadPlan { priv output: OutputId, priv windows: Vec<WorkerTile> }
+@derive(Copy,std.Json,std.Eq)
+priv struct WorkerTile { priv id: WinId, priv rect: PixelRect }
+@derive(Copy,std.Json,std.Eq)
+priv struct CodeMap { priv code: u32, priv key: u32 }
+@derive(Copy,std.Json)
+priv struct SizeHint { priv width: u32, priv height: u32 }
+@derive(std.Json)
+priv struct TileWire {
+    priv id: TileId
+    priv members: Vec<WinId>
+    priv active: u64
+    priv fullscreen: bool
+    priv minimized: bool
+    priv pseudo: Option<SizeHint>
+    priv swallowed: Vec<SwallowPair>
+    priv width_spec: ColumnWidthSpec
+    priv restore_width: Option<ColumnWidthSpec>
+    priv height: Option<ColumnWidthSpec>
+    priv to_edges: bool
+    priv windowed_fullscreen: bool
+    priv block_out: Vec<BlockOut>
+}
+impl std.Json for Tile {
+    fn to_json(t: Self,mut out: [u8],mut at: u64) {
+        let pseudo: Option<SizeHint> = if t.pseudotile is .Some((width,height)) { .Some(SizeHint { width,height }) } else { .None }
+        std.Json.to_json(TileWire { id: t.id,members: t.members.clone(),active: t.active,fullscreen: t.fullscreen,minimized: t.minimized,
+            pseudo,swallowed: t.swallowed.clone(),width_spec: t.width_spec,restore_width: t.restore_width,height: t.height,
+            to_edges: t.to_edges,windowed_fullscreen: t.windowed_fullscreen,block_out: t.block_out.clone() },mut out,mut at)
+    }
+    fn from_json(b: [u8],mut at: u64) -> Self fails { std.json.Bad } { std.Json.from_json_at(b,mut at,0)? }
+    fn from_json_at(b: [u8],mut at: u64,depth: u64) -> Self fails { std.json.Bad } {
+        let t: TileWire = std.Json.from_json_at(b,mut at,depth)?
+        tile_from_wire(move t)
+    }
+    fn absent() -> Self fails { std.json.Bad } { tile_from_wire(std.Json.absent()?) }
+}
+priv fn tile_from_wire(move t: TileWire) -> Tile {
+        Tile { id: t.id,members: t.members,active: t.active,fullscreen: t.fullscreen,minimized: t.minimized,
+            pseudotile: if t.pseudo is .Some(p) { .Some((p.width,p.height)) } else { .None },swallowed: t.swallowed,width_spec: t.width_spec,
+            restore_width: t.restore_width,height: t.height,to_edges: t.to_edges,windowed_fullscreen: t.windowed_fullscreen,block_out: t.block_out }
+    }
+
+priv fn desktop_worker(mut link: Link,at: Stamp,seed: Seed)
+    needs { WorkerIo,PnyxHw,PnyxVk,bwl.ScmSys,std.sys.Fs } fails { Fault,RendererError,LayoutError } {
+    let init = worker_seed(seed.state)?
+    let digest = std.enc.hex_str(std.hash.blake3(std.sys.Fs.read("/proc/self/exe") catch { _ => fail .Launch }))
+    let hello = Build { id: digest }
+    if !WorkerIo.send(mut link,Envelope { at,payload: .Worker(.Hello(move hello)) },[])? { fail .Capacity }
+    let handle = RendererHandle.open_vulkan(init.software)?
+    defer RendererHandle.close_vulkan(move handle)
+    provide { Renderer.Vulkan(handle) } {
+        let state = RendererState.new([])?
+        if !WorkerIo.send(mut link,Envelope { at,payload: .Worker(.Ready) },[])? { fail .Capacity }
+        while true {
+            let rights = Rights {}
+            defer close_rights(move rights)
+            if !PnyxHw.fd_poll(link.fd,-1) { fail .Gone { status: 1 } }
+            let .Some(msg) = WorkerIo.recv(mut link,mut rights)? else { continue }
+            match msg.payload {
+                .Hub(.Retire) => return
+                .Hub(.Activate) | .Hub(.Applied) => continue
+                .Hub(.Tick(t)) => {
+                    let input = worker_seed(t.changes)?
+                    let decision = worker_projection(input)?
+                    let plan = Plan { through: t.last,patch: [.Config { generation: msg.at.topology,resolved: std.json.encode(decision) }] }
+                    if !WorkerIo.send(mut link,Envelope { at: msg.at,payload: .Worker(.Plan(move plan)) },[])? { fail .Capacity }
+                }
+                .Hub(.Resources(r)) => {
+                    if r.fourcc != 0 || r.offset != 0 || r.stride != r.width*4 || rights.files.len() != 1 || r.generation != link.epoch { fail .Decode }
+                    let source = read_sealed(rights.files[0],r.stride.to_u64()*r.height.to_u64())?
+                    let image = r.slot
+                    Renderer.update_shm(mut state,image,r.width,r.height,source,[])?
+                    let scene = build_window_offscreen_scene(OutputId { raw: r.slot },WinId { raw: 1 },r.width,r.height,image,false)?
+                    let sent = submit_frame(mut state,scene)?
+                    defer PnyxVk.close_fd(sent.sync_fd)
+                    let pixels = read_frame(mut state,scene)?
+                    let fd = bwl.memfd_from_bytes(c"pnyx-frame",pixels,true) catch { _ => fail .Capacity }
+                    defer PnyxHw.fd_close(std.os.into_raw(move fd))
+                    if !WorkerIo.send(mut link,Envelope { at: msg.at,payload: .Worker(.Released(r)) },[fd.borrow().raw_fd()])? { fail .Capacity }
+                }
+                _ => fail .Decode
+            }
+        }
+    }
+}

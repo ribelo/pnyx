@@ -639,3 +639,22 @@ priv fn answer_input(mut r: PnyxRuntime,req: jsonrpc.Request,mut out: std.bytes.
         }
     }
 }
+
+/// Only a request from the Human listener may enqueue a binary. The queue is
+/// session state, so losing the requesting peer never cancels a launch.
+priv fn request_upgrade(mut u: UpgradeState,req: jsonrpc.Request,world: u64) fails { ControlError } {
+    if world != 1 || !u.enabled { fail .BackendFailed { detail: "upgrade requires the human desktop" } }
+    if req.method == "upgrade_status" { return }
+    let input: UpgradeRequest = control_params(req)?
+    if !input.path.starts_with("/") || input.path.len() >= 4096 || input.path.contains("\0") {
+        fail .InvalidParams { detail: "upgrade expects an absolute executable path" }
+    }
+    if !u.next.is_empty() || !(u.h.phase is .Serving | .Stranded) { fail .BackendFailed { detail: "upgrade busy" } }
+    u.next = input.path.clone()
+    u.h.cause = .None
+}
+priv fn upgrade_status(u: UpgradeState) -> UpgradeStatus {
+    UpgradeStatus { phase: std.text.show(u.h.phase),build: u.h.live.clone(),previous: u.h.previous.clone(),
+        epoch: u.h.active,pid: u.pid,candidate: u.candidate,revision: u.h.revision,
+        fault: if u.h.cause is .Some(reason) { std.text.show(reason) } else { "" },queued: !u.next.is_empty() }
+}

@@ -1,0 +1,32 @@
+namespace pnyx
+
+test "worker: Human-only upgrade queue survives peer loss and rejects concurrency" {
+    let u = UpgradeState { enabled: true }
+    let request = parse_msg(["msg","upgrade","/opt/next pnyx"])?
+    assert request.method == "upgrade"
+    assert (try parse_msg(["msg","upgrade","./relative"])).is_err()
+    assert (try request_upgrade(mut u,request,2)).is_err() && u.next.is_empty()
+    request_upgrade(mut u,request,1)?
+    assert u.next == "/opt/next pnyx" && upgrade_status(u).queued
+    assert (try request_upgrade(mut u,request,1)).is_err()
+    let status = parse_msg(["msg","upgrade-status"])?
+    assert status.method == "upgrade_status"
+    assert (try request_upgrade(mut u,status,2)).is_err()
+    request_upgrade(mut u,status,1)?
+    assert u.next == "/opt/next pnyx"
+}
+
+test "worker: KMS pending flip from retired epoch cannot promote two-head candidate" {
+    let h = Supervisor { phase: .Probation,live: "B",previous: "A",active: 2,epoch: 2,topology: 7,revision: 4,
+        first_revision: 2,waiting: [1,2],healthy: 100,due: 2000 }
+    hub_presented(mut h,Stamp { epoch: 1,revision: 2,topology: 7 },1)
+    hub_presented(mut h,Stamp { epoch: 2,revision: 3,topology: 6 },2)
+    hub_clock(mut h,101)
+    assert h.phase == .Probation && h.waiting.len() == 2
+    hub_presented(mut h,Stamp { epoch: 2,revision: 2,topology: 7 },2)
+    hub_clock(mut h,102)
+    assert h.phase == .Probation && h.waiting == [1]
+    hub_presented(mut h,Stamp { epoch: 2,revision: 3,topology: 7 },1)
+    hub_clock(mut h,103)
+    assert h.phase == .Serving
+}

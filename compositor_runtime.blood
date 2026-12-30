@@ -3,6 +3,7 @@
 namespace pnyx
 
 pub struct RuntimeConfig {
+    priv workers: bool = false
     pub outputs: u32 = 1
     pub parent_socket: Option<str> = .None
     pub nested: bool = true
@@ -143,6 +144,7 @@ priv struct DesktopHudHit {
 }
 
 pub linear struct PnyxRuntime {
+    priv upgrade: UpgradeState = UpgradeState {}
     priv freeze_jobs: Vec<(u64,bool)> = []
     priv spectacle: BloodSpectacleState = BloodSpectacleState {}
     priv surges: Vec<BloodSurge> = []
@@ -512,6 +514,10 @@ priv fn sample_tile_rects(r: PnyxRuntime, output: OutputId, camera: i32 = 0) -> 
 priv fn reflow(mut r: PnyxRuntime, batch_ms: Option<u32> = .None) needs { bwl.SocketIo } fails { LayoutError } {
     r.dirty = true
     r.desk_moved = true
+    if r.upgrade.enabled && !r.upgrade.applying {
+        r.upgrade.invalid = true
+        r.upgrade.h.topology = r.upgrade.h.topology.saturating_add(1)
+    }
     r.floats.sync_with_layout(r.layout)
     sync_window_outputs(mut r)
     let next = ResizeTransaction { deadline: resize_deadline(r.now, batch_ms ?? 250, r.resize) }
@@ -555,7 +561,9 @@ priv fn reflow(mut r: PnyxRuntime, batch_ms: Option<u32> = .None) needs { bwl.So
                 slide: SpringTrack.at_rest(motion.Spring { duration: 0.26, bounce: 0.0 }, 0.0) })
         }
         r.cameras[track ?? (r.cameras.len() - 1)].1.drive(r.now, ws.camera_main_px.to_f32(), a, a.horizontal_view_movement)
-        let geometry = desktop_geometry(r.layout, output, usable(r.c, o))?
+        let geometry = if r.upgrade.applying && r.upgrade.patch is .Some(p) && p.tiles.find({ t => t.output == output }) is .Some(t) {
+            [(v.id,v.rect) for v in t.windows]
+        } else { desktop_geometry(r.layout, output, usable(r.c, o))? }
         let full = scene_fullscreen(ws, r.config.fullscreen_float_policy)
         let visible = r.floats.visible_on(output, ws.id, full)
         for w in visible { geometry.push((w.win_id, w.rect)) }
@@ -2464,7 +2472,7 @@ priv fn trace_key(r: PnyxRuntime, code: u32, key: u32, outcome: str) needs { Pny
 
 priv fn dispatch_key(mut r: PnyxRuntime, code: u32, phase: KeyPhase)
     needs { PnyxHw, bwl.SocketIo, bwl.ScmSys, std.sys.Env, std.sys.Process } {
-    let key = remapped(r.remaps, code)
+    let key = if !r.upgrade.invalid && r.upgrade.patch is .Some(p) && p.remaps.find({ m => m.code == code }) is .Some(m) { m.key } else { remapped(r.remaps, code) }
     if phase == .Press {
         r.leases.last_human_key_ns = r.now
         r.monitors_wake = true
@@ -2797,7 +2805,7 @@ priv fn virtual_scene(r: PnyxRuntime, output_id: OutputId, redaction: Option<Blo
     let scene = agent_scene(r, SceneBuildInput { shift, insert_hint, overview_drop_hint,
         output_id, windows, hud_banners, human, tap: if human { .Presented } else { .Canonical }, decoration: r.config.decoration.clone(), tile_rects: sample_tile_rects(r, output_id, camera)?, sdf: has_sdf(r.config.decoration), camera_main_px: camera,
         zoom_factor: r.zoom.sample(r.now), overview_active: r.overview, fullscreen_policy: r.config.fullscreen_float_policy, redaction,
-        bg_rgba8: r.config.layout.background_color ?? DESK_RGBA, backdrop_rgba8: r.config.overview.backdrop_color | 255, card_shadow: r.config.overview.workspace_shadow,
+        bg_rgba8: if r.upgrade.patch is .Some(p) && !r.upgrade.invalid { p.background } else { r.config.layout.background_color ?? DESK_RGBA }, backdrop_rgba8: r.config.overview.backdrop_color | 255, card_shadow: r.config.overview.workspace_shadow,
     })?
     // Layer-shell insertion can shift both the z order and usable origin.
     scene.draws.frames = [(w.z, w.rect) for w in scene.windows]
@@ -3704,9 +3712,25 @@ priv layer VirtualDriver: DisplayDriver needs { Renderer, PnyxHw, PnyxVk, bwl.So
         let before = r.seq
         let frames = desktop_render(mut r, mut poller, raw, !hosts.is_empty())?
         for host in mut hosts {
-            for (id, canvas) in frames { if id == host.id { host.window.present_rgba(canvas)? } }
+            for (id, canvas) in frames {
+                if id != host.id { continue }
+                if r.upgrade.enabled && r.upgrade.pid > 0 && !r.keys.locked && !r.upgrade.invalid && canvas.rgba.len() <= BODY_LIMIT {
+                    r.upgrade.frames.push((id,canvas.clone()))
+                } else { host.window.present_rgba(canvas)? }
+            }
+            for (id,canvas) in r.upgrade.completed {
+                if id != host.id { continue }
+                host.window.present_rgba(canvas)?
+                if r.upgrade.stamp is .Some(at) { hub_presented(mut r.upgrade.h,at,id.raw) }
+            }
         }
-        if before != r.seq { confirm_blank(mut r) }
+        r.upgrade.completed.clear()
+        if before != r.seq {
+            if hosts.is_empty() && r.upgrade.stamp is .Some(at) {
+                for o in r.layout.outputs { if o.connected { hub_presented(mut r.upgrade.h,at,o.id.raw) } }
+            }
+            confirm_blank(mut r)
+        }
     }
     fn release(k: KmsRuntime, mut r: PnyxRuntime, raw: u64, mut poller: std.sys.Poller, mut releases: Vec<KmsRelease>) {}
     fn close(mut k: KmsRuntime) {}
@@ -3769,6 +3793,9 @@ priv fn drive_desktop(cfg: RuntimeConfig, handle: RendererHandle, signals: std.s
     if r.config.agents.enabled { agent_listeners(r, mut agent_sockets)? }
     let peers = Vec.new_linear<ControlPeer>()
     defer Vec.drain_with(move peers) { move peer => close_peer(move peer, mut r) }
+    let fleet = Fleet { serving: idle_link(),staging: idle_link() }
+    defer fleet_close(move fleet)
+    if cfg.workers { r.upgrade.enabled = true; r.upgrade.next = "/proc/self/exe" }
     let k = KmsRuntime { drm_events }
     defer DisplayDriver.close(mut k)
     defer kms_unwatch(k, mut poller)
@@ -3793,6 +3820,10 @@ priv fn drive_desktop(cfg: RuntimeConfig, handle: RendererHandle, signals: std.s
         if std.sys.Signals.try_recv(signals)?.is_some() { break }
         r.now = std.sys.Clock.now()
         let wait_ns = DisplayDriver.prepare_polled(mut k, mut r, mut poller)?
+        if cfg.workers {
+            let busy = !r.upgrade.frames.is_empty() || fleet.submitted.is_some() || r.upgrade.h.pending.is_some() || r.upgrade.candidate > 0
+            wait_ns = std.num.min(wait_ns, if busy { 2_000_000 } else { 40_000_000 })
+        }
         if !r.retry_releases.is_empty() { wait_ns = std.num.min(wait_ns, 5_000_000) }
         if !r.kms_mode { edge_frame(mut r) }
         begin_frame_graveyard(handle)?
@@ -3821,6 +3852,7 @@ priv fn drive_desktop(cfg: RuntimeConfig, handle: RendererHandle, signals: std.s
         open_encoder(mut r)
         hud_work(mut r, mut poller)
         DisplayDriver.configure(mut k, mut r, cfg.nested)
+        if cfg.workers { pump_workers(mut fleet,mut r,cfg.prefer_software) }
         sync_cursors(mut r)?
         if cfg.max_frames.is_some() { r.dirty = true }
         DisplayDriver.present(mut k, mut r, handle.raw(), mut poller, mut releases, mut hosts)?
@@ -4038,6 +4070,7 @@ priv fn live_control(mut r: PnyxRuntime, req: jsonrpc.Request, mut out: std.byte
 priv struct HandoffRequest { priv win_id: u64, priv timeout_ms: Option<u64> = .None }
 
 priv enum PeerJob {
+    Upgrade { req: jsonrpc.Request }
     Handoff { req: jsonrpc.Request, client: ClientId, start: u64, timeout: Option<u64> }
     Batch { req: jsonrpc.Request, batch: ControlBatchRequest, target: WinId, client: ClientId, result: ControlBatchResult, mark: Option<DvrBookmark> }
     Wait { req: jsonrpc.Request, wait: ControlWaitRequest, start: u64 }
@@ -4047,6 +4080,10 @@ priv enum PeerJob {
 priv fn start_job(mut r: PnyxRuntime, req: jsonrpc.Request) -> Option<PeerJob>
     needs { Renderer, PnyxVk } fails { ControlError } {
     match req.method {
+        "upgrade" | "upgrade_status" => {
+            request_upgrade(mut r.upgrade,req,r.agents.caller)?
+            .Some(.Upgrade { req: req.clone() })
+        }
         "wait_handoff" => {
             if !r.config.agents.enabled { fail .BackendFailed { detail: "agents disabled" } }
             let p: HandoffRequest = control_params(req)?
@@ -4146,6 +4183,7 @@ priv fn step_batch(mut r: PnyxRuntime, mut peer: ControlPeer, batch: ControlBatc
 priv fn advance_job(mut peer: ControlPeer, mut r: PnyxRuntime) -> bool needs { bwl.SocketIo, PnyxVk } {
     let .Some(job) = std.mem.replace(mut peer.pending, .None) else { return false }
     match move job {
+        .Upgrade { req } => jsonrpc.encode_result_into(req.id,upgrade_status(r.upgrade),mut peer.tx)
         .Batch { req, batch, target, client, result, mark } => {
             step_batch(mut r, mut peer, batch, target, client, mut result) catch {
                 e => {

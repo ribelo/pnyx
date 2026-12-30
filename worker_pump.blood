@@ -1,0 +1,248 @@
+/// No worker wait or renderer fence wait on the desktop thread. Only the pump
+/// owns process handles, pinned artifacts and detached in-flight frames.
+namespace pnyx
+
+priv linear struct Fleet {
+    priv serving: Link
+    priv staging: Link
+    priv active_pin: i32 = -1
+    priv previous_pin: i32 = -1
+    priv next_pin: i32 = -1
+    priv zombies: Vec<i32> = []
+    priv tick_ms: u64 = 0
+    priv shadow: Option<Stamp> = .None
+    priv submitted: Option<Resource> = .None
+    priv frame_due: u64 = 0
+    priv candidate_dead: u64 = 0
+    priv worker_dead: u64 = 0
+}
+priv fn idle_link() -> Link { Link { fd: -1,pid: 0,epoch: 0 } }
+priv fn stop_worker(mut link: Link,mut zombies: Vec<i32>) needs { PnyxHw,std.sys.Process } {
+    if link.pid > 0 && link.status.is_none() {
+        std.sys.Process.kill(link.pid.to_u64(),std.sys.SIGKILL) ?? ()
+        zombies.push(link.pid)
+    }
+    if link.fd >= 0 { PnyxHw.fd_close(link.fd) }
+    link.pid = 0
+    link.fd = -1
+    link.epoch = 0
+    link.status = .None
+}
+priv fn discard_pin(mut fd: i32) needs { PnyxHw } {
+    if fd >= 0 { PnyxHw.fd_close(fd); fd = -1 }
+}
+priv fn fleet_close(move f: Fleet) needs { PnyxHw,std.sys.Process } {
+    let Fleet { serving,staging,active_pin,previous_pin,next_pin,zombies,.. } = move f
+    stop_worker(mut serving,mut zombies)
+    stop_worker(mut staging,mut zombies)
+    let Link { .. } = move serving
+    let Link { .. } = move staging
+    for fd in [active_pin,previous_pin,next_pin] { if fd >= 0 { PnyxHw.fd_close(fd) } }
+    for pid in zombies { let _ = PnyxHw.worker_status(pid,false) }
+}
+priv fn start_worker(mut link: Link,path: str,pin: i32,epoch: u64,seed: Envelope)
+    needs { PnyxHw,WorkerIo } fails { Fault } {
+    let child: i32 = -1
+    if PnyxHw.worker_pair(mut link.fd,mut child) != 0 { fail .Launch }
+    defer PnyxHw.fd_close(child)
+    link.pid = PnyxHw.worker_start(path,child,epoch,pin)
+    link.epoch = epoch
+    if link.pid <= 0 { fail .Launch }
+    if !WorkerIo.send(mut link,seed,[])? { fail .Capacity }
+}
+priv fn check_worker(mut link: Link) needs { WorkerIo } fails { Fault } {
+    if link.pid > 0 && WorkerIo.exited(mut link)? is .Some(status) { fail .Gone { status } }
+}
+priv fn turn_msg(at: Stamp,through: u64,now: u64,move data: Vec<Section>) -> Envelope {
+    Envelope { at,payload: .Hub(.Tick(Tick { first: through,last: through,now_ns: now,changes: move data })) }
+}
+priv fn decode_patch(p: Plan,at: Stamp) -> DesktopPatch fails { Fault } {
+    if !p.effects.is_empty() || !p.frames.is_empty() || p.patch.len() != 1 { fail .Decode }
+    let .Config { generation,resolved } = p.patch[0] else { fail .Decode }
+    if generation != at.topology { fail .Stale }
+    std.json.decode<DesktopPatch>(resolved) catch { _ => fail .Decode }
+}
+priv fn stage_worker(mut f: Fleet,mut r: PnyxRuntime,software: bool,now: u64)
+    needs { PnyxHw,WorkerIo,std.sys.Process } fails { Fault } {
+    let h = r.upgrade.h.clone()
+    if f.staging.pid <= 0 { return }
+    check_worker(mut f.staging)?
+    let rights = Rights {}
+    defer close_rights(move rights)
+    let .Some(reply) = WorkerIo.recv(mut f.staging,mut rights)? else { return }
+    match reply.payload {
+        .Worker(.Hello(build)) => {
+            if f.next_pin >= 0 || !(h.phase is .Starting | .Recovering) { fail .Decode }
+            if build.id.len() != 64 || h.quarantined.contains(build.id) && h.attempts == 0 { fail .Abi }
+            if h.attempts == 0 { r.upgrade.h.staged = build.id.clone() }
+            f.next_pin = PnyxHw.worker_pin(f.staging.pid)
+            if f.next_pin < 0 { fail .Launch }
+            hub_hello(mut r.upgrade.h,reply.at.epoch,build,now)?
+        }
+        .Worker(.Ready) => {
+            let at = hub_stamp(h,h.epoch)
+            hub_checkpoint(mut r.upgrade.h,at,h.through)?
+            if !WorkerIo.send(mut f.staging,turn_msg(at,h.through,r.now,seed_desktop(r,software)),[])? { fail .Capacity }
+            f.shadow = .Some(at)
+        }
+        .Worker(.Plan(plan)) => {
+            if h.phase != .Shadow || f.shadow != .Some(reply.at) { fail .Stale }
+            let at = hub_stamp(h,h.epoch)
+            if reply.at != at || h.pending.is_some() || f.submitted.is_some() {
+                if !WorkerIo.send(mut f.staging,turn_msg(at,h.through,r.now,seed_desktop(r,software)),[])? { fail .Capacity }
+                f.shadow = .Some(at)
+                return
+            }
+            let patch = decode_patch(plan,at)?
+            let ids = [o.id.raw for o in r.layout.outputs if o.connected]
+            if patch.tiles.len() != ids.len() { fail .Decode }
+            hub_checkpoint(mut r.upgrade.h,at,plan.through)?
+            if !WorkerIo.send(mut f.staging,Envelope { at,payload: .Hub(.Activate) },[])? { fail .Capacity }
+            hub_activate(mut r.upgrade.h,at,ids,now)?
+            if f.serving.pid > 0 {
+                discard_pin(mut f.previous_pin)
+                f.previous_pin = std.mem.replace(mut f.active_pin,-1)
+                stop_worker(mut f.serving,mut f.zombies)
+            }
+            std.mem.swap(mut f.serving,mut f.staging)
+            f.active_pin = std.mem.replace(mut f.next_pin,-1)
+            f.shadow = .None
+            f.tick_ms = 0
+            r.upgrade.invalid = true
+            r.upgrade.patch = .None
+            r.upgrade.stamp = .None
+            r.dirty = true
+        }
+        _ => fail .Decode
+    }
+}
+priv fn active_worker(mut f: Fleet,mut r: PnyxRuntime,software: bool,now: u64)
+    needs { WorkerIo,PnyxHw,bwl.ScmSys,bwl.SocketIo } fails { Fault } {
+    if f.serving.pid <= 0 { return }
+    check_worker(mut f.serving)?
+    let rights = Rights {}
+    defer close_rights(move rights)
+    if WorkerIo.recv(mut f.serving,mut rights)? is .Some(reply) {
+        match reply.payload {
+            .Worker(.Plan(p)) => {
+                let patch = decode_patch(p,reply.at)?
+                if r.upgrade.h.pending != .Some(reply.at) { fail .Stale }
+                if reply.at.topology != r.upgrade.h.topology { r.upgrade.h.pending = .None; return }
+                let _ = hub_commit(mut r.upgrade.h,reply.at,p.clone())?
+                let changed = r.upgrade.patch != .Some(patch.clone())
+                r.upgrade.stamp = .Some(reply.at)
+                r.upgrade.patch = .Some(move patch)
+                r.upgrade.invalid = false
+                if changed {
+                    r.upgrade.applying = true
+                    reflow(mut r) catch { _ => { r.upgrade.applying = false; fail .Decode } }
+                    r.upgrade.applying = false
+                }
+                if r.upgrade.h.phase == .Probation { r.dirty = true }
+                if !WorkerIo.send(mut f.serving,Envelope { at: reply.at,payload: .Hub(.Applied) },[])? { fail .Capacity }
+            }
+            .Worker(.Released(image)) => {
+                if f.submitted != .Some(image) || rights.files.len() != 1 { fail .Stale }
+                f.submitted = .None
+                if reply.at.topology != r.upgrade.h.topology || r.keys.locked || r.upgrade.invalid {
+                    r.blocked_hosts.retain { v => v.raw != image.slot }
+                    r.dirty = true
+                    return
+                }
+                let rgba = read_sealed(rights.files[0],image.stride.to_u64()*image.height.to_u64())?
+                r.upgrade.completed.push((OutputId { raw: image.slot },bwl.PixelCanvas { width: image.width,height: image.height,rgba }))
+            }
+            _ => fail .Decode
+        }
+    }
+    if f.submitted.is_some() {
+        if now >= f.frame_due { fail .Timeout }
+        return
+    }
+    if r.upgrade.h.pending.is_some() || r.upgrade.h.phase == .Shadow { return }
+    if r.upgrade.invalid || now >= f.tick_ms {
+        let at = hub_turn(mut r.upgrade.h,now)?
+        if !WorkerIo.send(mut f.serving,turn_msg(at,r.upgrade.h.through,r.now,seed_desktop(r,software)),[])? {
+            r.upgrade.h.pending = .None
+            return
+        }
+        f.tick_ms = now.saturating_add(if r.upgrade.h.phase == .Probation { 100 } else { 500 })
+    } else if !r.upgrade.frames.is_empty() && !r.keys.locked {
+        let (id,canvas) = r.upgrade.frames[0]
+        let at = hub_stamp(r.upgrade.h,f.serving.epoch)
+        let resource = Resource { slot: id.raw,generation: at.epoch,commit: r.seq,width: canvas.width,height: canvas.height,
+            fourcc: 0,stride: canvas.width*4,offset: 0,modifier: 0 }
+        let fd = bwl.memfd_from_bytes(c"pnyx-source",canvas.rgba,true) catch { _ => fail .Capacity }
+        defer PnyxHw.fd_close(std.os.into_raw(move fd))
+        if WorkerIo.send(mut f.serving,Envelope { at,payload: .Hub(.Resources(resource)) },[fd.borrow().raw_fd()])? {
+            r.upgrade.frames.drop_front(1)
+            f.submitted = .Some(resource)
+            f.frame_due = now.saturating_add(1500)
+        }
+    }
+}
+priv fn pump_workers(mut f: Fleet,mut r: PnyxRuntime,software: bool)
+    needs { PnyxHw,std.sys.Process,bwl.ScmSys,bwl.SocketIo } {
+    let now = r.now/1_000_000
+    for pid in std.mem.take(mut f.zombies) { if PnyxHw.worker_status(pid,false) == 256 { f.zombies.push(pid) } }
+    provide { WorkerIoLive } {
+        hub_clock(mut r.upgrade.h,now)
+        if f.serving.epoch == r.upgrade.h.active {
+            active_worker(mut f,mut r,software,now) catch { reason =>
+                report_loss(mut f.serving,mut f.worker_dead,mut r.upgrade.h,reason,now)
+            }
+        }
+        if !r.upgrade.next.is_empty() || r.upgrade.h.phase == .Recovering && f.staging.pid == 0 {
+            let recovery = r.upgrade.h.phase == .Recovering
+            let path = if recovery { "/proc/self/exe" } else { std.mem.take(mut r.upgrade.next) }
+            if !recovery { hub_stage(mut r.upgrade.h,path,now) catch { reason => { r.upgrade.h.cause = .Some(reason); return } } }
+            let at = hub_stamp(r.upgrade.h,r.upgrade.h.epoch)
+            let seed = Seed { through: r.upgrade.h.through,state: seed_desktop(r,software) }
+            let pin = if recovery && f.previous_pin >= 0 { f.previous_pin } else if recovery { f.active_pin } else { -1i32 }
+            start_worker(mut f.staging,path,pin,at.epoch,Envelope { at,payload: .Hub(.Seed(move seed)) }) catch {
+                e => hub_lost(mut r.upgrade.h,at.epoch,e,now)
+            }
+        }
+        if f.staging.epoch == r.upgrade.h.epoch && !r.upgrade.h.staged.is_empty() {
+            stage_worker(mut f,mut r,software,now) catch { reason =>
+                report_loss(mut f.staging,mut f.candidate_dead,mut r.upgrade.h,reason,now)
+            }
+        }
+    }
+    if f.staging.epoch != r.upgrade.h.epoch || r.upgrade.h.staged.is_empty() {
+        f.candidate_dead = 0
+        stop_worker(mut f.staging,mut f.zombies)
+        discard_pin(mut f.next_pin)
+    }
+    if f.serving.epoch != r.upgrade.h.active {
+        stop_worker(mut f.serving,mut f.zombies)
+        f.worker_dead = 0
+        if f.previous_pin < 0 { f.previous_pin = std.mem.replace(mut f.active_pin,-1) } else { discard_pin(mut f.active_pin) }
+        if f.submitted is .Some(image) { r.blocked_hosts.retain { v => v.raw != image.slot } }
+        f.submitted = .None
+        r.upgrade.patch = .None
+        r.upgrade.stamp = .None
+        r.upgrade.invalid = true
+        r.dirty = true
+    }
+    if r.keys.locked || r.upgrade.invalid {
+        for (id,_) in r.upgrade.frames { r.blocked_hosts.retain { v => v != id } }
+        for (id,_) in r.upgrade.completed { r.blocked_hosts.retain { v => v != id } }
+        r.upgrade.frames.clear()
+        r.upgrade.completed.clear()
+    }
+    r.upgrade.pid = f.serving.pid
+    r.upgrade.candidate = f.staging.pid
+}
+
+/// The kernel may close the socket a scheduling quantum before waitpid is
+/// ready. Fence the endpoint immediately, but do not report a made-up status.
+priv fn report_loss(mut link: Link,mut deadline: u64,mut h: Supervisor,reason: Fault,now: u64) needs { WorkerIo } {
+    if link.pid <= 0 || reason is .Abi | .Timeout | .Stale { hub_lost(mut h,link.epoch,reason,now); return }
+    if (WorkerIo.exited(mut link) ?? .None) is .Some(status) {
+        hub_lost(mut h,link.epoch,.Gone { status },now)
+        return
+    }
+    if deadline == 0 { deadline = now.saturating_add(100) }
+    if now >= deadline { hub_lost(mut h,link.epoch,reason,now) }
+}
