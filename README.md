@@ -33,7 +33,11 @@ preset = "crimson"
 open_effect = "slit"
 ```
 
-Choose `slit` (160 ms centered reveal), `ink_bleed` (210 ms two-point spread), `focus_pull` (140 ms defocus and spring), `meniscus` (170 ms refracted waterline), `blood` (preset duration), or `off` (ordinary window-open motion). If omitted, only `visceral` uses a map shader, `blood`. The existing `map_surge = false` switch disables map shaders; `preset = "off"` disables the entire spectacle.
+For a clean reveal choose `slit` (160 ms centered reveal), `ink_bleed` (210 ms two-point spread), `focus_pull` (140 ms defocus and spring), `meniscus` (170 ms refracted waterline).
+
+For a crimson reveal choose `razor_slash` (220 ms diagonal incision), `darkroom` (250 ms safelight development), `splatter` (240 ms impact and droplets), or `drip` (260 ms viscous curtain).
+
+Also available: `blood` (preset duration), or `off` (ordinary window-open motion). If omitted, only `visceral` uses a map shader, `blood`. The existing `map_surge = false` switch disables map shaders; `preset = "off"` disables the entire spectacle.
 
 ## Architecture
 

@@ -1592,7 +1592,7 @@ test "Vulkan packed SHM patches match full RGBA through overlap device loss and 
     } }
 }
 
-test "window-open effects have distinct matte GPU midpoints and hand off exact pixels" {
+test "window-open effects have distinct GPU midpoints and hand off exact pixels" {
     provide { std.Unsafe } { provide { std.sys.Host,bgpu_vk.Driver,BleedHw,std.sys.Threads.Live,BleedVk.Pure } {
         let handle = RendererHandle.open_vulkan(false)?
         defer RendererHandle.close_vulkan(move handle)
@@ -1609,14 +1609,19 @@ test "window-open effects have distinct matte GPU midpoints and hand off exact p
         let plan = FramePlanInput { layer: .Some(LayerTexKey { source: .Output(7),width: 160,height: 120 }) }
         let crisp = graph_present(handle,plan,scene)?
         let clear = graph_present(handle,plan,background)?
-        for effect in [OpenEffect.Slit,.InkBleed,.FocusPull,.Meniscus] {
+        let midpoints: Vec<Vec<u8>> = []
+        for effect in [OpenEffect.Slit,.InkBleed,.FocusPull,.Meniscus,.RazorSlash,.Darkroom,.Splatter,.Drip] {
             plan.spectacle_items = [SpectacleDraw { rect: vk_full(160,120),image: .Some(image),kind: .MapSurge,
                 open_effect: effect,z: 1,t: 0.0,preset: .Crimson,seed: 9281 }]
             assert graph_present(handle,plan,background)? == clear
             plan.spectacle_items[0].t = 0.5
             let mid = graph_present(handle,plan,background)?
             assert mid != clear && mid != crisp && mid == graph_present(handle,plan,background)?
-            for i in 0..19200u64 { assert mid[4*i] <= mid[4*i+2] }
+            assert !midpoints.contains(mid)
+            let crimson: u64 = 0
+            for i in 0..19200u64 { if mid[4*i] > mid[4*i+2] { crimson += 1 } }
+            if effect is .Slit | .InkBleed | .FocusPull | .Meniscus { assert crimson == 0 }
+            else { assert crimson > 0 }
             let center: u64 = 4*(60*160+80)
             let top: u64 = 4*(12*160+40)
             let base: u64 = 4*(108*160+40)
@@ -1625,8 +1630,17 @@ test "window-open effects have distinct matte GPU midpoints and hand off exact p
                 .InkBleed => assert mid[0] == clear[0] && mid[4*(60*160+50)] == crisp[4*(60*160+50)] && mid[4*160*60] != crisp[4*160*60],
                 .FocusPull => assert mid[center] < crisp[center] && mid[center+4] > crisp[center+4],
                 .Meniscus => assert mid[top] == crisp[top] && mid[base] > clear[base] && mid[base] < crisp[base],
+                .RazorSlash => {
+                    let diagonal: u64 = 4*(79*160+40)
+                    assert mid[0] == clear[0] && mid[center] == crisp[center] && mid[diagonal] == crisp[diagonal]
+                    assert mid[base] > mid[base+2]
+                }
+                .Darkroom => assert crimson > 9600 && mid[base] > mid[base+2],
+                .Splatter => assert crimson < 4800 && mid[center+40] == crisp[center+40],
+                .Drip => assert mid[base] > mid[base+2] && crimson > 9600 && crimson < 19200,
                 _ => assert false,
             }
+            midpoints.push(move mid)
             plan.spectacle_items[0].t = 1.0
             assert graph_present(handle,plan,background)? == crisp
         }
