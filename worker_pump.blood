@@ -234,10 +234,15 @@ priv fn pump_workers(mut f: Fleet,mut r: PnyxRuntime,software: bool)
             }
         }
         hub_clock(mut r.upgrade.h,now)
-        if (!r.upgrade.next.is_empty() || r.upgrade.h.phase == .Recovering) && f.staging.pid == 0 {
-            let recovery = r.upgrade.h.phase == .Recovering
+        let recovery = r.upgrade.h.phase == .Recovering
+        let requested = !r.upgrade.next.is_empty() && (r.upgrade.h.phase is .Serving | .Stranded)
+        // Recovery borrows the pinned image, never the queued Human request.
+        // Only take that request after admission. Always run retirement below.
+        if f.staging.pid == 0 && requested {
+            hub_stage(mut r.upgrade.h,UNIDENTIFIED,now) catch { reason => r.upgrade.h.cause = .Some(reason) }
+        }
+        if f.staging.pid == 0 && (recovery || (requested && r.upgrade.h.phase == .Starting)) {
             let path = if recovery { "/proc/self/exe" } else { std.mem.take(mut r.upgrade.next) }
-            if !recovery { hub_stage(mut r.upgrade.h,UNIDENTIFIED,now) catch { reason => { r.upgrade.h.cause = .Some(reason); return } } }
             let at = hub_stamp(r.upgrade.h,r.upgrade.h.epoch)
             let seed = Seed { through: r.upgrade.h.through,state: seed_desktop(r,software) }
             let pin = if recovery && f.previous_pin >= 0 { f.previous_pin } else if recovery { f.active_pin } else { -1i32 }

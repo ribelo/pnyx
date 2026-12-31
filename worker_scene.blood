@@ -122,12 +122,8 @@ priv fn worker_graph(mut state: RendererState,raw: u64,r: Resource,bytes: [u8]) 
     if batch.cursor is .Some(c) {
         append_cursor(mut scene.draws,DrawQuad { buffer_id: CURSOR_TEX_BASE,x: c.x,y: c.y,width: c.w,height: c.h,opacity: 255,z: std.u32.MAX })
     }
-    let graph = FramePlanInput { surfaces: scene.draws.header.quad_count,blur: batch.decoration.blur }
-    for w in scene.windows {
-        if w.redacted { graph.block_out.push(w.z); continue }
-        if has_sdf(batch.decoration) { graph.decor_items.push((w.z,window_style(batch.decoration,w.focused,WindowLook {},scene.scale_x120))) }
-    }
-    let sent = submit_graph(mut state,raw,plan_frame(graph),scene.draws)?
+    let graph = detached_graph(scene,batch.decoration)
+    let sent = submit_graph(mut state,raw,graph,scene.draws)?
     defer PnyxVk.close_fd(sent.sync_fd)
     read_frame(mut state,scene.draws)?
 }
@@ -167,17 +163,27 @@ priv struct PointerPlane {
     priv height: u32
 }
 
+/// Eligibility excludes active blur. Copying the configured blur switch
+/// without its regions would instead request a full-screen blur.
+priv fn detached_graph(scene: BuiltScene,decoration: DecorationConfig) -> FrameGraph {
+    let graph = FramePlanInput { surfaces: scene.draws.header.quad_count }
+    for w in scene.windows {
+        if w.redacted { graph.block_out.push(w.z); continue }
+        if has_sdf(decoration) { graph.decor_items.push((w.z,window_style(decoration,w.focused,WindowLook {},scene.scale_x120))) }
+    }
+    plan_frame(graph)
+}
+
 priv fn detached_eligible(r: PnyxRuntime,scene: BuiltScene) -> bool {
-    if animating(r) || r.overview || !r.closing.is_empty() || !scene.draws.strokes.is_empty() ||
+    if !r.resize.members.is_empty() || r.wall_fade.is_some() || animating(r) || r.overview || !r.closing.is_empty() || !scene.draws.strokes.is_empty() ||
         !scene.backings.is_empty() || !scene.tab_marks.is_empty() || !scene.cards.is_empty() ||
         !cast_windows(r,r.stage).is_empty() || r.drag.is_some() { return false }
     for w in r.windows {
         if w.world != 1 { continue }
+        if w.status.is_some() || r.hud_state.anr.is_unresponsive(w.id) { return false }
         if w.look != (WindowLook {}) || urgent_window(w) || !w.blocked.is_empty() || window_backing(r.config.decoration,w.look).is_some() { return false }
     }
     let plan = build_frame_plan(r,scene,.Presented,.None,[])
     !plan.opaque_fullscreen && !plan.blur.enabled && plan.block_out.is_empty() && plan.surface_colors.is_empty() &&
-        plan.sink_color.primaries == .Srgb && plan.sink_color.transfer == .Srgb && plan.sink_color.bit_depth == 8 &&
-        plan.sink_color.night_light_kelvin == 6500 && plan.sink_color.icc_matrix == IDENTITY_RGB &&
-        plan.sink_color.icc_gamma == 0.0 && plan.blend == .Legacy
+        plan.desaturate_z.is_empty() && plan.sink_color == ColorDesc {} && plan.blend == .Legacy
 }

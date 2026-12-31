@@ -122,3 +122,84 @@ test "worker: EOF has one bounded grace interval, malformed messages have none" 
         assert h.phase == .Recovering && deadline == 0 && h.cause == .Some(.Decode)
     }
 }
+
+test "worker: configured blur without requested regions does not blur the entire detached output" {
+    let decoration = DecorationConfig {}
+    decoration.blur.enabled = true
+    let draws = build_window_offscreen_scene(OutputId { raw: 1 },WinId { raw: 1 },64,64,1,false)?
+    let graph = detached_graph(BuiltScene { draws },decoration)
+    assert !graph.blur.enabled && graph.blur_rects.is_empty() && graph.blur_rect.is_none()
+}
+
+test "worker: queued Human upgrade survives loss and probation, malformed Released frees the head" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, PnyxHw, std.sys.Threads.Live, PnyxVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted, WorkerIoLive } {
+            let dir = service_dir()?
+            defer { std.sys.Fs.remove_tree(dir) ?? () }
+            let rig = open_rig(handle,dir,"",false)?
+            defer close_rig(move rig)
+            let f = Fleet { serving: idle_link(),staging: idle_link() }
+            defer fleet_close(move f)
+            let id = OutputId { raw: 7 }
+            let h = Supervisor { live: "B",previous: "A" }
+            let at = hub_stamp(h,1)
+            let path = "$dir/queued"
+            rig.r.upgrade = UpgradeState { enabled: true,next: path.clone(),h,invalid: false,stamp: .Some(at),feedback: [(id,at,[])] }
+            rig.r.blocked_hosts = [id]
+            let image = Resource { slot: id.raw,generation: 1,commit: 1,width: 1,height: 1,fourcc: 0,stride: 4,offset: 0,modifier: 0 }
+            f.submitted = .Some(image)
+            // Supply a matching packet over seqpacket but a three-byte sealed
+            // image where read_sealed requires four. No client FD is borrowed.
+            let peer = -1i32
+            assert PnyxHw.worker_pair(mut f.serving.fd,mut peer) == 0
+            defer PnyxHw.fd_close(peer)
+            let bad = bwl.memfd_from_bytes(c"short-frame",[1,2,3],true)?
+            defer std.sys.Net.close_quiet(move bad)
+            assert send_packet(peer,Envelope { at,payload: .Worker(.Released(image)) },[bad.borrow().raw_fd()])?
+            // Use a live child for the liveness probe, not a synthetic PID.
+            let child = std.sys.spawn_io(std.sys.argv_command(["sleep","30"]),std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Inherit, own_group: true, reset_sigpipe: true })?
+            defer std.sys.IoChild.abort(move child)
+            f.serving.pid = child.pid().to_i32()
+            defer { f.serving.pid = 0 }
+            f.serving.epoch = 1
+            assert (try active_worker(mut f,mut rig.r,true,0)) is .Err(.Decode)
+            f.serving.pid = 0
+            assert f.submitted == .Some(image) && rig.r.upgrade.completed.is_empty()
+            hub_lost(mut rig.r.upgrade.h,1,.Decode,0)
+            assert rig.r.upgrade.h.phase == .Recovering
+            // Model a recovery already being seeded. Do not start a child
+            // from the test runner executable.
+            rig.r.now = 0
+            {
+                f.staging.pid = child.pid().to_i32()
+                defer { f.staging.pid = 0 }
+                f.staging.epoch = 2
+                f.candidate_dead = 1
+                pump_workers(mut f,mut rig.r,true)
+            }
+            assert rig.r.upgrade.next == path && rig.r.blocked_hosts.is_empty() && f.submitted.is_none()
+            assert rig.r.upgrade.feedback.is_empty() && rig.r.upgrade.h.phase == .Recovering
+            f.candidate_dead = 0
+            let seed = hub_stamp(rig.r.upgrade.h,2)
+            hub_hello(mut rig.r.upgrade.h,2,Build { id: "A" },0)?
+            hub_checkpoint(mut rig.r.upgrade.h,seed,0)?
+            hub_checkpoint(mut rig.r.upgrade.h,seed,0)?
+            hub_activate(mut rig.r.upgrade.h,seed,[7],0)?
+            f.serving.epoch = 2
+            pump_workers(mut f,mut rig.r,true)
+            assert rig.r.upgrade.h.phase == .Probation && rig.r.upgrade.next == path
+            for _ in 0..2 {
+                let tick = hub_turn(mut rig.r.upgrade.h,1)?
+                let _ = hub_commit(mut rig.r.upgrade.h,tick,Plan { through: 0 })?
+                hub_presented(mut rig.r.upgrade.h,tick,7)
+            }
+            rig.r.now = 600_000_000
+            hub_clock(mut rig.r.upgrade.h,600)
+            assert rig.r.upgrade.h.phase == .Serving && rig.r.upgrade.next == path
+            pump_workers(mut f,mut rig.r,true)
+            assert rig.r.upgrade.next.is_empty() && rig.r.upgrade.h.epoch == 3
+        }
+    } }
+}
