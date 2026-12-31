@@ -40,7 +40,7 @@ priv struct UpgradeState {
     priv applying: bool = false
 }
 priv fn worker_projection(seed: DesktopSeed) -> DesktopPatch fails { LayoutError } {
-    let patch = DesktopPatch { planes: [propose_plane(f) for f in seed.planes],actions: action_program(seed.binds),direct: !seed.locked,background: seed.background ?? DESK_RGBA,remaps: seed.remaps.clone() }
+    let patch = DesktopPatch { planes: [propose_plane(f) for f in seed.planes],actions: action_program(seed.binds),direct: !seed.locked,background: seed.background ?? DESK_RGBA,remaps: if seed.locked { [] } else { seed.remaps.clone() } }
     for h in seed.heads {
         let geometry = desktop_geometry(seed.layout,h.output,h.area)?
         patch.tiles.push(HeadPlan { output: h.output,windows: [WorkerTile { id,rect } for (id,rect) in geometry] })
@@ -114,17 +114,25 @@ priv fn tile_from_wire(move t: TileWire) -> Tile {
             restore_width: t.restore_width,height: t.height,to_edges: t.to_edges,windowed_fullscreen: t.windowed_fullscreen,block_out: t.block_out }
     }
 
+/// Only the replaceable child can wait. A blocked send retains its sealed
+/// frame descriptor and does not repeat the preceding renderer submission.
+priv fn worker_reply(mut link: Link,msg: Envelope,files: [i32]) needs { WorkerIo,PnyxHw } fails { Fault } {
+    while !WorkerIo.send(mut link,msg,files)? {
+        if !PnyxHw.worker_writable(link.fd) { fail .Gone { status: 1 } }
+    }
+}
+
 priv fn desktop_worker(mut link: Link,at: Stamp,seed: Seed)
     needs { WorkerIo,PnyxHw,PnyxVk,bwl.ScmSys,std.sys.Fs } fails { Fault,RendererError,LayoutError } {
     let init = worker_seed(seed.state)?
     let digest = std.enc.hex_str(std.hash.blake3(std.sys.Fs.read("/proc/self/exe") catch { _ => fail .Launch }))
     let hello = Build { id: digest }
-    if !WorkerIo.send(mut link,Envelope { at,payload: .Worker(.Hello(move hello)) },[])? { fail .Capacity }
+    worker_reply(mut link,Envelope { at,payload: .Worker(.Hello(move hello)) },[])?
     let handle = RendererHandle.open_vulkan(init.software)?
     defer RendererHandle.close_vulkan(move handle)
     provide { Renderer.Vulkan(handle) } {
         let state = RendererState.new([])?
-        if !WorkerIo.send(mut link,Envelope { at,payload: .Worker(.Ready) },[])? { fail .Capacity }
+        worker_reply(mut link,Envelope { at,payload: .Worker(.Ready) },[])?
         while true {
             let rights = Rights {}
             defer close_rights(move rights)
@@ -137,7 +145,7 @@ priv fn desktop_worker(mut link: Link,at: Stamp,seed: Seed)
                     let input = worker_seed(t.changes)?
                     let decision = worker_projection(input)?
                     let plan = Plan { through: t.last,patch: [.Config { generation: msg.at.topology,resolved: std.json.encode(decision) }] }
-                    if !WorkerIo.send(mut link,Envelope { at: msg.at,payload: .Worker(.Plan(move plan)) },[])? { fail .Capacity }
+                    worker_reply(mut link,Envelope { at: msg.at,payload: .Worker(.Plan(move plan)) },[])?
                 }
                 .Hub(.Resources(r)) => {
                     if r.fourcc != SCENE_BATCH || r.offset != 0 || r.stride != r.width*4 || rights.files.len() != 1 || r.generation != link.epoch { fail .Decode }
@@ -145,7 +153,7 @@ priv fn desktop_worker(mut link: Link,at: Stamp,seed: Seed)
                     let pixels = worker_graph(mut state,handle.raw(),r,source)?
                     let fd = bwl.memfd_from_bytes(c"pnyx-frame",pixels,true) catch { _ => fail .Capacity }
                     defer PnyxHw.fd_close(std.os.into_raw(move fd))
-                    if !WorkerIo.send(mut link,Envelope { at: msg.at,payload: .Worker(.Released(r)) },[fd.borrow().raw_fd()])? { fail .Capacity }
+                    worker_reply(mut link,Envelope { at: msg.at,payload: .Worker(.Released(r)) },[fd.borrow().raw_fd()])?
                 }
                 _ => fail .Decode
             }

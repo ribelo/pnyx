@@ -3,7 +3,10 @@ namespace pnyx
 
 @derive(Copy, std.Eq, std.Show)
 priv enum Phase { Serving, Starting, Seeding, Shadow, Switching, Probation, Recovering, Stranded }
+// Do not quarantine a mutable path or an unidentified loader failure.
+priv const UNIDENTIFIED: str = "pending-hello"
 priv struct Supervisor {
+    priv stable_after: u64 = 0
     priv phase: Phase = .Serving
     priv live: str
     priv previous: str = ""
@@ -66,7 +69,7 @@ priv fn hub_lost(mut h: Supervisor,epoch: u64,reason: Fault,now: u64) {
     } else if epoch == h.epoch && !h.staged.is_empty() {
         h.cause = .Some(reason)
         if h.active == 0 && h.attempts > 0 { hub_recover(mut h,now); return }
-        h.quarantined.push(h.staged.clone())
+        if h.staged != UNIDENTIFIED && !h.quarantined.contains(h.staged) { h.quarantined.push(h.staged.clone()) }
         h.staged = ""
         h.phase = if h.active == 0 { .Stranded } else { .Serving }
     }
@@ -90,7 +93,7 @@ priv fn hub_checkpoint(mut h: Supervisor,at: Stamp,through: u64) fails { Fault }
 }
 priv fn hub_activate(mut h: Supervisor,at: Stamp,heads: Vec<u64>,now: u64) fails { Fault } {
     if h.phase != .Switching || at != hub_stamp(h,h.epoch) || h.pending.is_some() { fail .Stale }
-    if heads.is_empty() { fail .Device }
+    h.stable_after = now.saturating_add(30000)
     if h.active != 0 { h.previous = h.live.clone() }
     h.live = std.mem.take(mut h.staged)
     h.active = h.epoch
@@ -100,6 +103,8 @@ priv fn hub_activate(mut h: Supervisor,at: Stamp,heads: Vec<u64>,now: u64) fails
     h.healthy = now.saturating_add(500)
     h.due = now.saturating_add(5000)
 }
+/// Model-only event ledger. The live desktop protocol accepts a checked
+/// DesktopPatch, never arbitrary Plan.effects (see decode_patch).
 priv fn hub_issue(mut h: Supervisor) -> u64 fails { Fault } {
     if h.issued == std.u64.MAX { fail .Capacity }
     h.issued += 1
@@ -136,10 +141,11 @@ priv fn hub_presented(mut h: Supervisor,at: Stamp,head: u64) {
 }
 priv fn hub_clock(mut h: Supervisor,now: u64) {
     if h.pending.is_some() && now >= h.turn_due { hub_lost(mut h,h.active,.Timeout,now); return }
+    if h.phase == .Serving && now >= h.stable_after { h.attempts = 0 }
     if h.phase is .Serving | .Stranded { return }
     if now >= h.due { hub_lost(mut h,h.epoch,.Timeout,now); return }
     if h.phase == .Probation && h.waiting.is_empty() && now >= h.healthy && h.revision.saturating_sub(h.first_revision) >= 2 {
         h.phase = .Serving
-        h.attempts = 0
+        h.cause = .None
     }
 }

@@ -15,6 +15,7 @@ priv linear struct Fleet {
     priv frame_due: u64 = 0
     priv candidate_dead: u64 = 0
     priv worker_dead: u64 = 0
+    priv send_due: u64 = 0
 }
 priv fn idle_link() -> Link { Link { fd: -1,pid: 0,epoch: 0 } }
 priv fn stop_worker(mut link: Link,mut zombies: Vec<i32>) needs { PnyxHw,std.sys.Process } {
@@ -27,6 +28,7 @@ priv fn stop_worker(mut link: Link,mut zombies: Vec<i32>) needs { PnyxHw,std.sys
     link.fd = -1
     link.epoch = 0
     link.status = .None
+    link.retry = .None
 }
 priv fn discard_pin(mut fd: i32) needs { PnyxHw } {
     if fd >= 0 { PnyxHw.fd_close(fd); fd = -1 }
@@ -40,15 +42,29 @@ priv fn fleet_close(move f: Fleet) needs { PnyxHw,std.sys.Process } {
     for fd in [active_pin,previous_pin,next_pin] { if fd >= 0 { PnyxHw.fd_close(fd) } }
     for pid in zombies { let _ = PnyxHw.worker_status(pid,false) }
 }
+/// Keep exactly one blocked control packet, including its original stamp.
+/// No subsequent state transition can overtake the retry.
+priv fn queue_control(mut link: Link,move msg: Envelope) needs { WorkerIo } fails { Fault } {
+    if link.retry.is_some() { fail .Busy }
+    if !WorkerIo.send(mut link,msg,[])? { link.retry = .Some(move msg) }
+}
+priv fn flush_control(mut link: Link) -> bool needs { WorkerIo } fails { Fault } {
+    if link.retry.clone() is .Some(msg) {
+        if !WorkerIo.send(mut link,msg,[])? { return false }
+        link.retry = .None
+    }
+    true
+}
 priv fn start_worker(mut link: Link,path: str,pin: i32,epoch: u64,seed: Envelope)
     needs { PnyxHw,WorkerIo } fails { Fault } {
+    if link.pid != 0 || link.fd >= 0 { fail .Busy }
     let child: i32 = -1
     if PnyxHw.worker_pair(mut link.fd,mut child) != 0 { fail .Launch }
     defer PnyxHw.fd_close(child)
     link.pid = PnyxHw.worker_start(path,child,epoch,pin)
     link.epoch = epoch
     if link.pid <= 0 { fail .Launch }
-    if !WorkerIo.send(mut link,seed,[])? { fail .Capacity }
+    queue_control(mut link,seed.clone())?
 }
 priv fn check_worker(mut link: Link) needs { WorkerIo } fails { Fault } {
     if link.pid > 0 && WorkerIo.exited(mut link)? is .Some(status) { fail .Gone { status } }
@@ -67,38 +83,46 @@ priv fn stage_worker(mut f: Fleet,mut r: PnyxRuntime,software: bool,now: u64)
     let h = r.upgrade.h.clone()
     if f.staging.pid <= 0 { return }
     check_worker(mut f.staging)?
+    if !flush_control(mut f.staging)? { return }
     let rights = Rights {}
     defer close_rights(move rights)
     let .Some(reply) = WorkerIo.recv(mut f.staging,mut rights)? else { return }
     match reply.payload {
         .Worker(.Hello(build)) => {
             if f.next_pin >= 0 || !(h.phase is .Starting | .Recovering) { fail .Decode }
-            if build.id.len() != 64 || h.quarantined.contains(build.id) && h.attempts == 0 { fail .Abi }
+            if build.id.len() != 64 || build.id == h.live || (h.quarantined.contains(build.id) && h.attempts == 0) { fail .Abi }
             if h.attempts == 0 { r.upgrade.h.staged = build.id.clone() }
             f.next_pin = PnyxHw.worker_pin(f.staging.pid)
             if f.next_pin < 0 { fail .Launch }
             hub_hello(mut r.upgrade.h,reply.at.epoch,build,now)?
         }
         .Worker(.Ready) => {
+            if h.phase != .Seeding || f.shadow.is_some() { fail .Decode }
             let at = hub_stamp(h,h.epoch)
             hub_checkpoint(mut r.upgrade.h,at,h.through)?
-            if !WorkerIo.send(mut f.staging,turn_msg(at,h.through,r.now,seed_desktop(r,software)),[])? { fail .Capacity }
+            queue_control(mut f.staging,turn_msg(at,h.through,r.now,seed_desktop(r,software)))?
             f.shadow = .Some(at)
         }
         .Worker(.Plan(plan)) => {
             if h.phase != .Shadow || f.shadow != .Some(reply.at) { fail .Stale }
             let at = hub_stamp(h,h.epoch)
             if reply.at != at || h.pending.is_some() || f.submitted.is_some() {
-                if !WorkerIo.send(mut f.staging,turn_msg(at,h.through,r.now,seed_desktop(r,software)),[])? { fail .Capacity }
+                queue_control(mut f.staging,turn_msg(at,h.through,r.now,seed_desktop(r,software)))?
                 f.shadow = .Some(at)
                 return
             }
             let patch = decode_patch(plan,at)?
-            let ids = [o.id.raw for o in r.layout.outputs if o.connected]
-            if patch.tiles.len() != ids.len() { fail .Decode }
-            hub_checkpoint(mut r.upgrade.h,at,plan.through)?
-            if !WorkerIo.send(mut f.staging,Envelope { at,payload: .Hub(.Activate) },[])? { fail .Capacity }
-            hub_activate(mut r.upgrade.h,at,ids,now)?
+            check_desktop(r,patch)?
+            // Validate both transitions on a copy. Until Activate is sent,
+            // the old authority stays live, including on EAGAIN or failure.
+            let next = h.clone()
+            hub_checkpoint(mut next,at,plan.through)?
+            hub_activate(mut next,at,[o.id.raw for o in r.layout.outputs if o.connected],now)?
+            if !WorkerIo.send(mut f.staging,Envelope { at,payload: .Hub(.Activate) },[])? {
+                queue_control(mut f.staging,turn_msg(at,h.through,r.now,seed_desktop(r,software)))?
+                return
+            }
+            r.upgrade.h = move next
             if f.serving.pid > 0 {
                 discard_pin(mut f.previous_pin)
                 f.previous_pin = std.mem.replace(mut f.active_pin,-1)
@@ -120,6 +144,12 @@ priv fn active_worker(mut f: Fleet,mut r: PnyxRuntime,software: bool,now: u64)
     needs { WorkerIo,PnyxHw,bwl.ScmSys,bwl.SocketIo } fails { Fault } {
     if f.serving.pid <= 0 { return }
     check_worker(mut f.serving)?
+    if !flush_control(mut f.serving)? {
+        if f.send_due == 0 { f.send_due = now.saturating_add(1000) }
+        if now >= f.send_due { fail .Timeout }
+        return
+    }
+    f.send_due = 0
     let rights = Rights {}
     defer close_rights(move rights)
     if WorkerIo.recv(mut f.serving,mut rights)? is .Some(reply) {
@@ -140,18 +170,20 @@ priv fn active_worker(mut f: Fleet,mut r: PnyxRuntime,software: bool,now: u64)
                     r.upgrade.applying = false
                 }
                 if r.upgrade.h.phase == .Probation { r.dirty = true }
-                if !WorkerIo.send(mut f.serving,Envelope { at: reply.at,payload: .Hub(.Applied) },[])? { fail .Capacity }
+                queue_control(mut f.serving,Envelope { at: reply.at,payload: .Hub(.Applied) })?
+                if f.serving.retry.is_some() { return }
             }
             .Worker(.Released(image)) => {
                 if f.submitted != .Some(image) || rights.files.len() != 1 { fail .Stale }
-                f.submitted = .None
                 if !current_frame(r.upgrade,reply.at,r.keys.locked) || !r.upgrade.feedback.any({ item => item.0.raw == image.slot && item.1 == reply.at }) {
+                    f.submitted = .None
                     r.upgrade.feedback.retain { item => item.0.raw != image.slot }
                     r.blocked_hosts.retain { v => v.raw != image.slot }
                     r.dirty = true
                     return
                 }
                 let rgba = read_sealed(rights.files[0],image.stride.to_u64()*image.height.to_u64())?
+                f.submitted = .None
                 r.upgrade.completed.push((OutputId { raw: image.slot },bwl.PixelCanvas { width: image.width,height: image.height,rgba }))
             }
             _ => fail .Decode
@@ -161,17 +193,14 @@ priv fn active_worker(mut f: Fleet,mut r: PnyxRuntime,software: bool,now: u64)
         if now >= f.frame_due { fail .Timeout }
         return
     }
-    if r.upgrade.h.pending.is_some() || r.upgrade.h.phase == .Shadow { return }
+    if r.upgrade.h.pending.is_some() || r.upgrade.h.phase is .Shadow | .Switching { return }
     if r.upgrade.invalid || r.upgrade.plan_due || now >= f.tick_ms {
-        r.upgrade.plan_due = false
         let at = hub_turn(mut r.upgrade.h,now)?
-        if !WorkerIo.send(mut f.serving,turn_msg(at,r.upgrade.h.through,r.now,seed_desktop(r,software)),[])? {
-            r.upgrade.h.pending = .None
-            return
-        }
+        queue_control(mut f.serving,turn_msg(at,r.upgrade.h.through,r.now,seed_desktop(r,software)))?
+        r.upgrade.plan_due = false
         f.tick_ms = now.saturating_add(if r.upgrade.h.phase == .Probation { 100 } else { 500 })
     } else if !r.upgrade.frames.is_empty() && !r.keys.locked {
-        let batch: view PendingScene = r.upgrade.frames[0]
+        let .Some(batch) = r.upgrade.frames.get_view(0) else { return }
         if !current_frame(r.upgrade,batch.stamp,r.keys.locked) {
             let id = batch.output
             r.blocked_hosts.retain { v => v != id }
@@ -197,16 +226,18 @@ priv fn pump_workers(mut f: Fleet,mut r: PnyxRuntime,software: bool)
     let now = r.now/1_000_000
     for pid in std.mem.take(mut f.zombies) { if PnyxHw.worker_status(pid,false) == 256 { f.zombies.push(pid) } }
     provide { WorkerIoLive } {
-        hub_clock(mut r.upgrade.h,now)
-        if f.serving.epoch == r.upgrade.h.active {
+        poll_dead(mut f.staging,mut f.candidate_dead,mut r.upgrade.h,now)
+        poll_dead(mut f.serving,mut f.worker_dead,mut r.upgrade.h,now)
+        if f.worker_dead == 0 && f.serving.epoch == r.upgrade.h.active {
             active_worker(mut f,mut r,software,now) catch { reason =>
                 report_loss(mut f.serving,mut f.worker_dead,mut r.upgrade.h,reason,now)
             }
         }
-        if !r.upgrade.next.is_empty() || r.upgrade.h.phase == .Recovering && f.staging.pid == 0 {
+        hub_clock(mut r.upgrade.h,now)
+        if (!r.upgrade.next.is_empty() || r.upgrade.h.phase == .Recovering) && f.staging.pid == 0 {
             let recovery = r.upgrade.h.phase == .Recovering
             let path = if recovery { "/proc/self/exe" } else { std.mem.take(mut r.upgrade.next) }
-            if !recovery { hub_stage(mut r.upgrade.h,path,now) catch { reason => { r.upgrade.h.cause = .Some(reason); return } } }
+            if !recovery { hub_stage(mut r.upgrade.h,UNIDENTIFIED,now) catch { reason => { r.upgrade.h.cause = .Some(reason); return } } }
             let at = hub_stamp(r.upgrade.h,r.upgrade.h.epoch)
             let seed = Seed { through: r.upgrade.h.through,state: seed_desktop(r,software) }
             let pin = if recovery && f.previous_pin >= 0 { f.previous_pin } else if recovery { f.active_pin } else { -1i32 }
@@ -214,7 +245,7 @@ priv fn pump_workers(mut f: Fleet,mut r: PnyxRuntime,software: bool)
                 e => hub_lost(mut r.upgrade.h,at.epoch,e,now)
             }
         }
-        if f.staging.epoch == r.upgrade.h.epoch && !r.upgrade.h.staged.is_empty() {
+        if f.candidate_dead == 0 && f.staging.epoch == r.upgrade.h.epoch && !r.upgrade.h.staged.is_empty() {
             stage_worker(mut f,mut r,software,now) catch { reason =>
                 report_loss(mut f.staging,mut f.candidate_dead,mut r.upgrade.h,reason,now)
             }
@@ -222,12 +253,14 @@ priv fn pump_workers(mut f: Fleet,mut r: PnyxRuntime,software: bool)
     }
     if f.staging.epoch != r.upgrade.h.epoch || r.upgrade.h.staged.is_empty() {
         f.candidate_dead = 0
+        f.shadow = .None
         stop_worker(mut f.staging,mut f.zombies)
         discard_pin(mut f.next_pin)
     }
     if f.serving.epoch != r.upgrade.h.active {
         stop_worker(mut f.serving,mut f.zombies)
         f.worker_dead = 0
+        f.send_due = 0
         if f.previous_pin < 0 { f.previous_pin = std.mem.replace(mut f.active_pin,-1) } else { discard_pin(mut f.active_pin) }
         if f.submitted is .Some(image) { r.blocked_hosts.retain { v => v.raw != image.slot } }
         f.submitted = .None
@@ -238,6 +271,8 @@ priv fn pump_workers(mut f: Fleet,mut r: PnyxRuntime,software: bool)
     }
     if r.keys.locked || r.upgrade.invalid {
         for batch in r.upgrade.frames { r.blocked_hosts.retain { v => v != batch.output } }
+        for (id,_,_) in r.upgrade.feedback { r.blocked_hosts.retain { v => v != id } }
+        if f.submitted is .Some(image) { r.blocked_hosts.retain { v => v.raw != image.slot } }
         r.upgrade.feedback.clear()
         for (id,_) in r.upgrade.completed { r.blocked_hosts.retain { v => v != id } }
         r.upgrade.frames.clear()
@@ -250,11 +285,17 @@ priv fn pump_workers(mut f: Fleet,mut r: PnyxRuntime,software: bool)
 /// The kernel may close the socket a scheduling quantum before waitpid is
 /// ready. Fence the endpoint immediately, but do not report a made-up status.
 priv fn report_loss(mut link: Link,mut deadline: u64,mut h: Supervisor,reason: Fault,now: u64) needs { WorkerIo } {
-    if link.pid <= 0 || reason is .Abi | .Timeout | .Stale { hub_lost(mut h,link.epoch,reason,now); return }
+    if link.pid <= 0 || !(reason is .Gone { .. }) { hub_lost(mut h,link.epoch,reason,now); return }
     if (WorkerIo.exited(mut link) ?? .None) is .Some(status) {
         hub_lost(mut h,link.epoch,.Gone { status },now)
         return
     }
     if deadline == 0 { deadline = now.saturating_add(100) }
     if now >= deadline { hub_lost(mut h,link.epoch,reason,now) }
+}
+
+priv fn poll_dead(mut link: Link,mut deadline: u64,mut h: Supervisor,now: u64) needs { WorkerIo } {
+    if deadline == 0 { return }
+    if (WorkerIo.exited(mut link) ?? .None) is .Some(status) { hub_lost(mut h,link.epoch,.Gone { status },now) }
+    else if now >= deadline { hub_lost(mut h,link.epoch,.Timeout,now) }
 }

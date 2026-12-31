@@ -2475,7 +2475,7 @@ priv fn trace_key(r: PnyxRuntime, code: u32, key: u32, outcome: str) needs { Pny
 
 priv fn dispatch_key(mut r: PnyxRuntime, code: u32, phase: KeyPhase)
     needs { PnyxHw, bwl.SocketIo, bwl.ScmSys, std.sys.Env, std.sys.Process } {
-    let key = if !r.upgrade.invalid && r.upgrade.patch is .Some(p) && p.remaps.find({ m => m.code == code }) is .Some(m) { m.key } else { remapped(r.remaps, code) }
+    let key = if !r.keys.locked && !r.upgrade.invalid && r.upgrade.patch is .Some(p) && p.remaps.find({ m => m.code == code }) is .Some(m) { m.key } else { remapped(r.remaps, code) }
     if phase == .Press {
         r.leases.last_human_key_ns = r.now
         r.monitors_wake = true
@@ -3040,7 +3040,7 @@ priv fn render_outputs(mut r: PnyxRuntime, mut poller: std.sys.Poller, raw: u64,
         // Do not omit a hub-only surface or retained-image effect. The
         // detached graph may only replace a complete representable scene.
         if nested && r.upgrade.enabled && !r.keys.locked && !r.upgrade.invalid && r.upgrade.stamp is .Some(at) &&
-            scene.hud_hits.is_empty() && scene.hud_decor.is_empty() && scene.draws.glyphs.is_empty() && scene.shells.is_empty() && scene.portals.is_empty() && scene.spectacle.is_empty() &&
+            detached_eligible(r,scene) && scene.hud_hits.is_empty() && scene.hud_decor.is_empty() && scene.draws.glyphs.is_empty() && scene.shells.is_empty() && scene.portals.is_empty() && scene.spectacle.is_empty() &&
             scene.film_views.is_empty() && !scene.agent_overlay && r.shader_gen.is_none() {
             if SceneExchange.enqueue(mut r,output,at) {
                 r.blocked_hosts.push(output)
@@ -3081,7 +3081,10 @@ priv fn render_outputs(mut r: PnyxRuntime, mut poller: std.sys.Poller, raw: u64,
             release_point(mut r, mut poller, raw, timeline, fd, point, sub.sync_fd)
         }
     }
-    if presented.is_empty() { return frames }
+    if presented.is_empty() {
+        if nested { step_spectacle(mut r,outputs) }
+        return frames
+    }
     r.seq += 1
     for i in 0..r.windows.len() {
         let w: view LiveWindow = r.windows[i]
@@ -3734,6 +3737,7 @@ priv layer VirtualDriver: DisplayDriver needs { bwl.DmabufBackend, Renderer, Pny
             for (id, canvas) in frames {
                 if id != host.id { continue }
                 host.window.present_rgba(canvas)?
+                if r.upgrade.stamp is .Some(at) { hub_presented(mut r.upgrade.h,at,id.raw) }
             }
             for (id,canvas) in r.upgrade.completed {
                 if id != host.id { continue }
@@ -3853,7 +3857,7 @@ priv fn drive_desktop(cfg: RuntimeConfig, handle: RendererHandle, signals: std.s
         r.now = std.sys.Clock.now()
         let wait_ns = DisplayDriver.prepare_polled(mut k, mut r, mut poller)?
         if cfg.workers {
-            let busy = !r.upgrade.frames.is_empty() || fleet.submitted.is_some() || r.upgrade.h.pending.is_some() || r.upgrade.candidate > 0
+            let busy = !r.upgrade.completed.is_empty() || !r.upgrade.frames.is_empty() || fleet.submitted.is_some() || r.upgrade.h.pending.is_some() || r.upgrade.candidate > 0
             wait_ns = std.num.min(wait_ns, if busy { 2_000_000 } else { 40_000_000 })
         }
         if !r.retry_releases.is_empty() { wait_ns = std.num.min(wait_ns, 5_000_000) }

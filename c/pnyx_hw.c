@@ -1809,3 +1809,11 @@ int pnyx_hw_worker_start(const uint8_t *path, size_t n, int fd, uint64_t epoch, 
     posix_spawn_file_actions_destroy(&actions);
     return err ? -err : pid;
 }
+
+/* Worker process only: retain the packet and borrowed rights until writable. */
+bool pnyx_hw_worker_writable(int fd) {
+    struct pollfd p = { .fd = fd, .events = POLLOUT };
+    int n;
+    do { n = poll(&p, 1, -1); } while (n < 0 && errno == EINTR);
+    return n == 1 && (p.revents & POLLOUT) != 0;
+}

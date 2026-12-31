@@ -30,3 +30,95 @@ test "worker: KMS pending flip from retired epoch cannot promote two-head candid
     hub_clock(mut h,103)
     assert h.phase == .Serving
 }
+
+test "worker: pump preserves staging link, rejects duplicate Ready and unblocks all invalidated hosts" {
+    provide { std.Unsafe } { provide { std.sys.Host, CgroupFreezer.Test(""), std.tasks.PoolTasks, bwl.ScmSys, bwl.SocketIo.Live, bgpu_vk.Driver, PnyxHw, std.sys.Threads.Live, PnyxVk.Pure } {
+        let handle = RendererHandle.open_vulkan(false)?
+        defer RendererHandle.close_vulkan(move handle)
+        provide { Renderer.Vulkan(handle), DmabufBackend.Vulkan(handle), LiveDesktop, Session.Mock, Display.KmsTest(true), KmsIo.Scripted, WorkerIoTest } {
+            let dir = service_dir()?
+            defer { std.sys.Fs.remove_tree(dir) ?? () }
+            let rig = open_rig(handle,dir,"[agents]\nenabled = true\nworlds = ['a']\n",false)?
+            defer close_rig(move rig)
+            rig.r.upgrade.enabled = true
+            let params = std.json.encode(UpgradeRequest { path: "/tmp/replacement" })
+            assert rig.agent_request("a","upgrade",params)?.contains("error") && rig.r.upgrade.next.is_empty()
+            let fd = control_send("$dir/ctl","upgrade",params)?
+            std.sys.Net.close_quiet(move fd)
+            for _ in 0..4 { rig.turn()? }
+            assert rig.r.upgrade.next == "/tmp/replacement"
+            let f = Fleet { serving: idle_link(),staging: idle_link() }
+            defer fleet_close(move f)
+            let id = OutputId { raw: 7 }
+            let other = OutputId { raw: 9 }
+            let h = Supervisor { phase: .Shadow,live: "A",staged: "B",epoch: 2,due: std.u64.MAX }
+            let at = hub_stamp(h,2)
+            rig.r.upgrade = UpgradeState { enabled: true,next: "/new",h,feedback: [(id,at,[])] }
+            rig.r.blocked_hosts = [id,other]
+            f.submitted = .Some(Resource { slot: other.raw,generation: 1,commit: 1,width: 1,height: 1,fourcc: 0,stride: 4,offset: 0,modifier: 0 })
+            f.staging.epoch = 2
+            f.staging.pid = 1
+            f.staging.status = .Some(101)
+            let ready = Envelope { at,payload: .Worker(.Ready) }
+            assert (try start_worker(mut f.staging,"/bad",-1,2,ready)) is .Err(.Busy)
+            pump_workers(mut f,mut rig.r,true)
+            assert rig.r.upgrade.next == "/new" && rig.r.blocked_hosts.is_empty() && f.submitted.is_none()
+            assert rig.r.upgrade.h.live == "A" && rig.r.upgrade.h.phase == .Serving
+            assert rig.r.upgrade.h.quarantined == ["B"]
+            assert (try check_desktop(rig.r,DesktopPatch { direct: false })) is .Err(.Decode)
+            rig.r.upgrade.h = Supervisor { phase: .Shadow,live: "A",staged: "C",epoch: 3 }
+            f.staging.epoch = 3
+            f.staging.pid = 1
+            defer { f.staging.pid = 0 }
+            f.staging.queued.push(ready)
+            assert (try stage_worker(mut f,mut rig.r,true,0)) is .Err(.Decode)
+            assert rig.r.upgrade.h.phase == .Shadow && rig.r.upgrade.h.active == 1
+        }
+    } }
+}
+
+test "worker: failed unidentified launch never poisons path and late probation crashes exhaust recovery" {
+    let h = Supervisor { live: "A" }
+    hub_stage(mut h,UNIDENTIFIED,0)?
+    hub_lost(mut h,2,.Launch,1)
+    assert h.quarantined.is_empty()
+    hub_stage(mut h,UNIDENTIFIED,2)?
+    h.staged = "digest-B"
+    hub_lost(mut h,3,.Decode,3)
+    assert h.quarantined == ["digest-B"]
+    hub_lost(mut h,1,.Timeout,4)
+    for t in [10u64,1010] {
+        hub_hello(mut h,h.epoch,Build { id: "A" },t)?
+        let at = hub_stamp(h,h.epoch)
+        hub_checkpoint(mut h,at,0)?
+        hub_checkpoint(mut h,at,0)?
+        hub_activate(mut h,at,[1],t)?
+        for _ in 0..2 {
+            let tick = hub_turn(mut h,t)?
+            let _ = hub_commit(mut h,tick,Plan { through: 0 })?
+            hub_presented(mut h,tick,1)
+        }
+        hub_clock(mut h,t+600)
+        assert h.phase == .Serving && h.cause.is_none()
+        hub_lost(mut h,h.active,.Timeout,t+700)
+    }
+    assert h.phase == .Stranded && h.attempts == 2
+}
+
+test "worker: EOF has one bounded grace interval, malformed messages have none" {
+    provide { WorkerIoTest } {
+        let h = Supervisor { live: "A",staged: "B",epoch: 2,phase: .Seeding }
+        let link = Link { fd: -1,pid: 1,epoch: 2 }
+        defer WorkerIo.retire(move link)
+        let deadline = 0u64
+        report_loss(mut link,mut deadline,mut h,.Gone { status: 1 },5)
+        poll_dead(mut link,mut deadline,mut h,104)
+        assert deadline == 105 && h.phase == .Seeding
+        poll_dead(mut link,mut deadline,mut h,105)
+        assert h.phase == .Serving && h.active == 1 && h.cause == .Some(.Timeout)
+        deadline = 0
+        link.epoch = 1
+        report_loss(mut link,mut deadline,mut h,.Decode,106)
+        assert h.phase == .Recovering && deadline == 0 && h.cause == .Some(.Decode)
+    }
+}

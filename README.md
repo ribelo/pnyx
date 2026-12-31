@@ -94,7 +94,7 @@ Part of the Blood Wayland stack alongside [`bwl`](https://github.com/ribelo/bwl)
 
 MIT. See [LICENSE](LICENSE).
 
-### Live worker upgrade (experimental)
+## Live worker upgrade (experimental)
 
 Use the Human control socket to start an upgrade and watch it finish:
 
@@ -116,3 +116,12 @@ input holds, effect application, KMS validation and submission. It renders
 locked frames, retained effects, shell and Agent overlays locally. Worker
 and hub must agree on the wire schema; older workers are refused.
 An upgrade replaces the worker, not the hub. A hub crash still ends the session.
+
+KMS rendering, including fallback composition, stays in the hub. Nested scenes
+also stay local when they need per-window effects, HDR, blur, privacy filters,
+active layout animations, or other layers the detached renderer cannot draw.
+A failed candidate leaves the old worker serving. If the active worker dies,
+the hub replays current desktop state into the pinned rollback image under a
+fresh epoch. Repeated recovery failures leave the hub in Stranded: the session
+and local rendering remain available, but automatic retries stop. Request a
+new, trusted build to resume. Quarantine follows the build, not its pathname.
