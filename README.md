@@ -109,6 +109,10 @@ while one is pending. Closing the requesting socket does not cancel the job.
 
 The desktop hub retains client connections, window state, input holds and the
 seat. Worker artifacts are sealed copies, including the rollback target. The
-worker projects workspace geometry and renders detached nested frames. The hub
-still produces the source scene, executes key actions and owns KMS submission.
+worker projects workspace geometry, links configured key actions, and proposes
+plane and flip choices. For plain nested windows it builds the scene graph and
+renders detached window images on its own Vulkan device. The hub still owns
+input holds, effect application, KMS validation and submission. It renders
+locked frames, retained effects, shell and Agent overlays locally. Worker
+and hub must agree on the wire schema; older workers are refused.
 An upgrade replaces the worker, not the hub. A hub crash still ends the session.

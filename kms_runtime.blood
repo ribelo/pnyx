@@ -395,6 +395,7 @@ priv fn kms_repeat(mut k: KmsRuntime, focus: Option<WinId>, now_ms: u64) -> Opti
 }
 
 priv struct KmsScene {
+    priv planned: Option<FlipPlan> = .None
     priv graph: FrameGraph = plan_frame(FramePlanInput { opaque_fullscreen: true,surfaces: 1 })
     priv draws: OutputDrawList
     priv candidate: ScanoutCandidate = ScanoutCandidate { surfaces: 0, fullscreen: false, opaque: false,
@@ -454,7 +455,7 @@ priv fn kms_frame(mut h: KmsHead, card: SeatDevice, mut renderer: RendererState,
     if h.sleeping || !h.dirty || !h.clock.due(now) { return .None }
     let device = DrmDevice.from_raw(card.fd.to_u64())
     defer DrmDevice.close_noop(move device)
-    let plan = resolve_flip_plan(FlipRequest { tearing: scene.tearing && !h.modeset,
+    let plan = scene.planned ?? resolve_flip_plan(FlipRequest { tearing: scene.tearing && !h.modeset,
         async_capable: h.async_capable, hardware_cursor_active: h.hardware_cursor }, scene.cursor)
     scene.candidate.capture = scene.candidate.capture || h.capture
     scene.candidate.screencast = scene.candidate.screencast || h.screencast
@@ -1264,6 +1265,7 @@ priv fn kms_redraw_heads(mut k: KmsRuntime, mut r: PnyxRuntime, raw: u64)
             if ready.is_some() { scene.cursor = ready }
             else if !h.cursor_disabled && h.cursor_caps is .Some((w, height)) && q.width <= w && q.height <= height { scene.retry_cursor = true }
         }
+        request_plane(mut r.upgrade,h,mut scene)
         kms_human_visibility(mut r, h.id, true)
         let shown: Vec<(bwl.SurfaceId, u64)> = []
         for w in r.windows {
@@ -1382,7 +1384,7 @@ priv layer SeatDriver(node: DrmNode): DisplayDriver needs { Display, Session, In
                 r.keys.clear_transient()
                 flush_router(mut r)
                 r.keys = KeyMachine.new()
-                r.keys.set_locked(!(r.c.session_lock(HUMAN) is .Unlocked))
+                invalidate_worker(mut r.upgrade); r.keys.set_locked(!(r.c.session_lock(HUMAN) is .Unlocked))
                 hud_seat_lost(mut r)
                 kms_lift_keys(mut k)
                 kms_modifiers(k, mut r)

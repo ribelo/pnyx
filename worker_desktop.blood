@@ -4,6 +4,8 @@ namespace pnyx
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
 priv struct DesktopSeed {
+    priv binds: Vec<KeybindEntry>
+    priv planes: Vec<PlaneFacts>
     priv layout: LayoutState
     priv heads: Vec<HeadArea>
     priv locked: bool
@@ -14,15 +16,20 @@ priv struct DesktopSeed {
 @derive(std.Json,std.Eq)
 @std.Json(deny_unknown_fields)
 priv struct DesktopPatch {
+    priv actions: Vec<u64> = []
+    priv planes: Vec<PlaneChoice> = []
     priv tiles: Vec<HeadPlan> = []
     priv background: u32 = DESK_RGBA
     priv remaps: Vec<CodeMap> = []
     priv direct: bool = false
 }
 priv struct UpgradeState {
+    priv plan_due: bool = false
+    priv planes: Vec<PlaneFacts> = []
     priv enabled: bool = false
     priv completed: Vec<(OutputId,bwl.PixelCanvas)> = []
-    priv frames: Vec<(OutputId,bwl.PixelCanvas)> = []
+    priv frames: Vec<PendingScene> = []
+    priv feedback: Vec<(OutputId,Stamp,Vec<(bwl.SurfaceId,u64,bool)>)> = []
     priv next: str = ""
     priv h: Supervisor = Supervisor { phase: .Stranded,live: "",active: 0,epoch: 0 }
     priv pid: i32 = 0
@@ -33,7 +40,7 @@ priv struct UpgradeState {
     priv applying: bool = false
 }
 priv fn worker_projection(seed: DesktopSeed) -> DesktopPatch fails { LayoutError } {
-    let patch = DesktopPatch { direct: !seed.locked,background: seed.background ?? DESK_RGBA,remaps: seed.remaps.clone() }
+    let patch = DesktopPatch { planes: [propose_plane(f) for f in seed.planes],actions: action_program(seed.binds),direct: !seed.locked,background: seed.background ?? DESK_RGBA,remaps: seed.remaps.clone() }
     for h in seed.heads {
         let geometry = desktop_geometry(seed.layout,h.output,h.area)?
         patch.tiles.push(HeadPlan { output: h.output,windows: [WorkerTile { id,rect } for (id,rect) in geometry] })
@@ -42,7 +49,7 @@ priv fn worker_projection(seed: DesktopSeed) -> DesktopPatch fails { LayoutError
 }
 priv fn seed_desktop(r: PnyxRuntime,software: bool) -> Vec<Section> {
     let heads = [HeadArea { output: o.id,area: usable(r.c,o) } for o in r.layout.outputs if o.connected]
-    let seed = DesktopSeed { layout: r.layout.clone(), heads,locked: r.keys.locked,software,
+    let seed = DesktopSeed { planes: r.upgrade.planes.clone(),binds: r.config.binds.clone(),layout: r.layout.clone(), heads,locked: r.keys.locked,software,
         background: r.config.layout.background_color,remaps: [CodeMap { code,key } for (code,key) in r.remaps] }
     let sections: Vec<Section> = [.Config { generation: r.upgrade.h.topology,resolved: std.json.encode(seed) }]
     provide { bwl.SceneSource.Live } {
@@ -133,14 +140,9 @@ priv fn desktop_worker(mut link: Link,at: Stamp,seed: Seed)
                     if !WorkerIo.send(mut link,Envelope { at: msg.at,payload: .Worker(.Plan(move plan)) },[])? { fail .Capacity }
                 }
                 .Hub(.Resources(r)) => {
-                    if r.fourcc != 0 || r.offset != 0 || r.stride != r.width*4 || rights.files.len() != 1 || r.generation != link.epoch { fail .Decode }
-                    let source = read_sealed(rights.files[0],r.stride.to_u64()*r.height.to_u64())?
-                    let image = r.slot
-                    Renderer.update_shm(mut state,image,r.width,r.height,source,[])?
-                    let scene = build_window_offscreen_scene(OutputId { raw: r.slot },WinId { raw: 1 },r.width,r.height,image,false)?
-                    let sent = submit_frame(mut state,scene)?
-                    defer PnyxVk.close_fd(sent.sync_fd)
-                    let pixels = read_frame(mut state,scene)?
+                    if r.fourcc != SCENE_BATCH || r.offset != 0 || r.stride != r.width*4 || rights.files.len() != 1 || r.generation != link.epoch { fail .Decode }
+                    let source = read_sealed(rights.files[0],r.modifier)?
+                    let pixels = worker_graph(mut state,handle.raw(),r,source)?
                     let fd = bwl.memfd_from_bytes(c"pnyx-frame",pixels,true) catch { _ => fail .Capacity }
                     defer PnyxHw.fd_close(std.os.into_raw(move fd))
                     if !WorkerIo.send(mut link,Envelope { at: msg.at,payload: .Worker(.Released(r)) },[fd.borrow().raw_fd()])? { fail .Capacity }

@@ -30,7 +30,7 @@ priv const WHEEL_NOTCH: f64 = 15.0
 priv const HUMAN: bwl.WorldId = bwl.WorldId { raw: 1 }
 
 /// 0 where it has no content.
-@derive(Copy)
+@derive(Copy, std.Json)
 priv struct WindowSize { priv w: u32 = 0, priv h: u32 = 0 }
 
 /// The workspaces of the Human as pagers have them.
@@ -1451,6 +1451,7 @@ priv fn evdev_name(code: u32) -> str {
 /// One retained texture per output, not per motion event or animation frame.
 /// DMA-BUF textures belong to bwl and are never retired by the cursor cache.
 priv struct CursorTexture {
+    priv detached: Option<bwl.PixelCanvas> = .None
     priv output: OutputId
     priv source: bwl.CursorImageState
     priv scale: u32
@@ -1501,6 +1502,7 @@ priv fn resolve_texture(mut r: PnyxRuntime, mut t: CursorTexture) needs { std.sy
             t.height = frame.height
             t.hx = frame.hotspot_x
             t.hy = frame.hotspot_y
+            if r.upgrade.enabled { t.detached = .Some(bwl.PixelCanvas { width: frame.width,height: frame.height,rgba: frame.rgba.clone() }) }
             import_canvas(mut r.renderer, id, bwl.PixelCanvas { width: frame.width, height: frame.height, rgba: frame.rgba })?
             t.buffer = id
         }
@@ -1519,6 +1521,7 @@ priv fn resolve_texture(mut r: PnyxRuntime, mut t: CursorTexture) needs { std.sy
             let .Ok(shot) = try r.c.capture_surface(surface_id, false) else { return }
             t.width = std.num.clamp(shot.canvas.width.to_u64() * t.scale.to_u64() / 120, 1, 65535).to_u32()
             t.height = std.num.clamp(shot.canvas.height.to_u64() * t.scale.to_u64() / 120, 1, 65535).to_u32()
+            if r.upgrade.enabled { t.detached = .Some(shot.canvas.clone()) }
             import_canvas(mut r.renderer, id, move shot.canvas)?
             t.buffer = id
         }
@@ -3015,7 +3018,12 @@ priv fn retry_points(mut r: PnyxRuntime, mut poller: std.sys.Poller, raw: u64)
 }
 
 priv fn desktop_render(mut r: PnyxRuntime, mut poller: std.sys.Poller, raw: u64, nested: bool) -> Vec<(OutputId, bwl.PixelCanvas)>
-    needs { Renderer, PnyxVk, bwl.SocketIo, std.sys.Poll } fails { LayoutError, RendererError } {
+    needs { Renderer,PnyxVk,bwl.SocketIo,std.sys.Poll } fails { LayoutError,RendererError } {
+    provide { LocalFrames } { render_outputs(mut r,mut poller,raw,nested)? }
+}
+
+priv fn render_outputs(mut r: PnyxRuntime, mut poller: std.sys.Poller, raw: u64, nested: bool) -> Vec<(OutputId, bwl.PixelCanvas)>
+    needs { Renderer, PnyxVk, bwl.SocketIo, std.sys.Poll, SceneExchange } fails { LayoutError, RendererError } {
     let frames: Vec<(OutputId, bwl.PixelCanvas)> = []
     let outputs = [o.id for o in r.layout.outputs if o.connected]
     tick_wallpaper(mut r)
@@ -3029,6 +3037,17 @@ priv fn desktop_render(mut r: PnyxRuntime, mut poller: std.sys.Poller, raw: u64,
         if r.blocked_hosts.contains(output) || !r.pending_hosts.contains(output) { continue }
         let scene = frame_scene(mut r, output)?
         spectacle_frame(mut r,mut scene,output)
+        // Do not omit a hub-only surface or retained-image effect. The
+        // detached graph may only replace a complete representable scene.
+        if nested && r.upgrade.enabled && !r.keys.locked && !r.upgrade.invalid && r.upgrade.stamp is .Some(at) &&
+            scene.hud_hits.is_empty() && scene.hud_decor.is_empty() && scene.draws.glyphs.is_empty() && scene.shells.is_empty() && scene.portals.is_empty() && scene.spectacle.is_empty() &&
+            scene.film_views.is_empty() && !scene.agent_overlay && r.shader_gen.is_none() {
+            if SceneExchange.enqueue(mut r,output,at) {
+                r.blocked_hosts.push(output)
+                r.pending_hosts.retain { id => id != output }
+                continue
+            }
+        }
         let generation = PnyxVk.generation(r.gpu_raw)
         let sub = execute_frame_graph(mut r,scene) catch {
             // The device was lost with the pictures of Alt-Tab in the frame.
@@ -3687,7 +3706,7 @@ priv fn close_host(move host: NestedHost, mut poller: std.sys.Poller) needs { st
     bwl.WaylandWindow.close(move window, mut poller)
 }
 
-priv layer VirtualDriver: DisplayDriver needs { Renderer, PnyxHw, PnyxVk, bwl.SocketIo, bwl.ScmSys, std.sys.Poll, std.sys.Net } {
+priv layer VirtualDriver: DisplayDriver needs { bwl.DmabufBackend, Renderer, PnyxHw, PnyxVk, bwl.SocketIo, bwl.ScmSys, std.sys.Poll, std.sys.Net } {
     fn open(mut k: KmsRuntime, mut r: PnyxRuntime, mut poller: std.sys.Poller) { sync_keyboard(mut r, false) }
     fn prepare_polled(mut k: KmsRuntime, mut r: PnyxRuntime, mut poller: std.sys.Poller) -> u64 {
         for o in r.layout.outputs {
@@ -3710,18 +3729,31 @@ priv layer VirtualDriver: DisplayDriver needs { Renderer, PnyxHw, PnyxVk, bwl.So
     }
     fn present(mut k: KmsRuntime, mut r: PnyxRuntime, raw: u64, mut poller: std.sys.Poller, mut releases: Vec<KmsRelease>, mut hosts: Vec<NestedHost>) fails { RendererError, LayoutError, DisplayError, bwl.ClientError } {
         let before = r.seq
-        let frames = desktop_render(mut r, mut poller, raw, !hosts.is_empty())?
+        let frames = provide { DetachedFrames } { render_outputs(mut r, mut poller, raw, !hosts.is_empty())? }
         for host in mut hosts {
             for (id, canvas) in frames {
                 if id != host.id { continue }
-                if r.upgrade.enabled && r.upgrade.pid > 0 && !r.keys.locked && !r.upgrade.invalid && canvas.rgba.len() <= BODY_LIMIT {
-                    r.upgrade.frames.push((id,canvas.clone()))
-                } else { host.window.present_rgba(canvas)? }
+                host.window.present_rgba(canvas)?
             }
             for (id,canvas) in r.upgrade.completed {
                 if id != host.id { continue }
+                let .Some((_,at,items)) = r.upgrade.feedback.find({ v => v.0 == id }) else { continue }
+                if !current_frame(r.upgrade,at,r.keys.locked) { r.blocked_hosts.retain { v => v != id }; r.dirty = true; continue }
                 host.window.present_rgba(canvas)?
-                if r.upgrade.stamp is .Some(at) { hub_presented(mut r.upgrade.h,at,id.raw) }
+                r.seq += 1
+                for (root,commit,visible) in items {
+                    if r.windows.find_index({ w => w.id.raw == root.raw }) is .Some(i) {
+                        publish_visibility(mut r.c,mut r.windows[i],visible)
+                    }
+                    if visible {
+                        r.c.present_commit(root,commit,.Presented { tv_sec: r.now/1_000_000_000,tv_nsec: (r.now%1_000_000_000).to_u32(),refresh_ns: output_period(r,id).to_u32(),seq: r.seq,flags: 0 })
+                    } else { r.c.present_commit(root,commit,.Discarded) }
+                }
+                frame_rendered(mut r,id,r.seq)
+                cast_touch(mut r.casts,id.raw)
+                hub_presented(mut r.upgrade.h,at,id.raw)
+                r.upgrade.feedback.retain { item => item.0 != id }
+                r.dirty = r.dirty || animating(r)
             }
         }
         r.upgrade.completed.clear()
@@ -3829,7 +3861,7 @@ priv fn drive_desktop(cfg: RuntimeConfig, handle: RendererHandle, signals: std.s
         begin_frame_graveyard(handle)?
         errdefer { flush_graveyard(handle) ?? () }
         let generation = Renderer.counters(r.renderer).device_gen
-        if pump_events(mut r, mut k, mut poller, handle.raw(), wait_ns)? { DisplayDriver.reload(mut k, mut r)?; load_user_shader(mut r,handle) }
+        if pump_events(mut r, mut k, mut poller, handle.raw(), wait_ns)? { invalidate_worker(mut r.upgrade); DisplayDriver.reload(mut k, mut r)?; load_user_shader(mut r,handle) }
         for host in mut hosts {
             let ready = bwl.ClientPollReady {}
             for (token, value) in r.ready { if token == HOST_TOKEN_BASE + host.id.raw { ready = value } }

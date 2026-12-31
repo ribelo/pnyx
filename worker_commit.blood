@@ -1,0 +1,89 @@
+/// KMS capabilities are facts, not permission to submit. The plan carries no
+/// client descriptors and cannot manufacture a new cursor framebuffer.
+namespace pnyx
+
+@derive(std.Json)
+priv struct PlaneFacts {
+    priv output: OutputId
+    priv candidate: ScanoutCandidate
+    priv connector: ConnectorState
+    priv mode: DisplayMode
+    priv request: FlipRequest
+    priv cursor: Option<CursorCommit>
+    priv composed: bool
+}
+@derive(std.Json,std.Eq)
+priv struct PlaneChoice {
+    priv output: OutputId
+    priv facts: str
+    priv direct: bool
+    priv flip: FlipPlan
+}
+priv fn plane_digest(f: PlaneFacts) -> str { std.enc.hex_str(std.hash.blake3(std.json.encode(f))) }
+priv fn propose_plane(f: PlaneFacts) -> PlaneChoice {
+    let flip = resolve_flip_plan(f.request,f.cursor)
+    let direct = !f.composed && !flip.software_cursor && can_direct_scanout(f.candidate,f.connector,f.mode)
+    PlaneChoice { output: f.output,facts: plane_digest(f),direct,flip }
+}
+priv fn safe_plane(f: PlaneFacts,p: PlaneChoice) -> bool {
+    if f.output != p.output || plane_digest(f) != p.facts { return false }
+    let flip = p.flip
+    if flip.async_flip && (!f.request.tearing || !f.request.async_capable || f.request.hardware_cursor_active) { return false }
+    if flip.hardware_cursor.is_some() && (flip.hardware_cursor != f.cursor || flip.software_cursor || flip.async_flip) { return false }
+    if f.cursor.is_some() && flip.hardware_cursor.is_none() && !flip.software_cursor { return false }
+    !p.direct || (!f.composed && !flip.software_cursor && can_direct_scanout(f.candidate,f.connector,f.mode))
+}
+priv fn request_plane(mut u: UpgradeState,h: KmsHead,mut scene: KmsScene) {
+    if !u.enabled { return }
+    let candidate = scene.candidate
+    candidate.capture = candidate.capture || h.capture
+    candidate.screencast = candidate.screencast || h.screencast
+    let f = PlaneFacts { output: h.id,candidate,connector: h.connector.clone(),mode: h.mode,
+        composed: h.fallback || h.color.bit_depth != 8 || scene.graph.tier != .Tier0DirectScanout || scene.window.is_none(),
+        request: FlipRequest { tearing: scene.tearing && !h.modeset,async_capable: h.async_capable,hardware_cursor_active: h.hardware_cursor },cursor: scene.cursor }
+    if !u.invalid && u.patch is .Some(p) && p.planes.find({ v => v.output == h.id }) is .Some(choice) && safe_plane(f,choice) {
+        scene.planned = .Some(choice.flip)
+        if !choice.direct { scene.candidate.overlays = true }
+        return
+    }
+    u.planes.retain { v => v.output != h.id }
+    u.planes.push(move f)
+    u.plan_due = true
+    // Until the current head has a checked plan, stay composed and synchronous.
+    scene.candidate.overlays = true
+    scene.tearing = false
+}
+
+/// The hub validates every output and action against its own current state
+/// before advancing the durable event watermark. No unchecked effect crosses it.
+priv fn check_desktop(r: PnyxRuntime,p: DesktopPatch) fails { Fault } {
+    if p.tiles.len() != r.layout.outputs.filter({ o => o.connected }).len() || p.remaps.len() > 768 || p.planes.len() > 256 { fail .Decode }
+    let seen: Vec<OutputId> = []
+    let windows: Vec<WinId> = []
+    for t in p.tiles {
+        if seen.contains(t.output) || !r.layout.outputs.any({ o => o.connected && o.id == t.output }) { fail .Decode }
+        seen.push(t.output)
+        for w in t.windows {
+            if windows.contains(w.id) || !r.windows.any({ live => live.id == w.id && live.world == 1 }) { fail .Decode }
+            if w.rect.w == 0 || w.rect.h == 0 || w.rect.w > 65536 || w.rect.h > 65536 ||
+                w.rect.x < -16777216 || w.rect.x > 16777216 || w.rect.y < -16777216 || w.rect.y > 16777216 { fail .Decode }
+            windows.push(w.id)
+        }
+    }
+    for m in p.remaps { if m.key > 767 || m.code > 767 { fail .Decode } }
+    for choice in p.planes {
+        let .Some(f) = r.upgrade.planes.find({ item => item.output == choice.output }) else { fail .Stale }
+        if plane_digest(f) == choice.facts && !safe_plane(f,choice) { fail .Decode }
+    }
+    if p.actions.len() != r.config.binds.len() { fail .Decode }
+    for i in p.actions { if i >= r.config.binds.len() { fail .Decode } }
+}
+
+/// Bind program links refer only to actions already authorised in this config.
+/// The hub owns release bookkeeping and cannot be instructed to spawn an
+/// arbitrary argv from a Plan. Emergency bindings always bypass the program.
+priv fn action_program(binds: Vec<KeybindEntry>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..binds.len() { out.push(i) }
+    out
+}

@@ -1,0 +1,114 @@
+namespace pnyx
+
+priv fn plane_fixture(id: u64) -> PlaneFacts {
+    let mode = DisplayMode { width: 1280,height: 800,refresh_mhz: 60000,preferred: true }
+    let fourcc = bwl.DRM_FORMAT_XRGB8888
+    PlaneFacts { output: OutputId { raw: id },mode,composed: false,cursor: .None,
+        connector: ConnectorState { connector_id: 1,name: "DP-1",edid_key: "fixture",connected: true,crtc_id: 5,primary_plane_id: 2,
+            cursor_plane_id: 3,modes: [mode],fourcc,scanout_modifiers: [0] },
+        candidate: ScanoutCandidate { surfaces: 1,fullscreen: true,opaque: true,width: mode.width,height: mode.height,fourcc,modifier: 0 },
+        request: FlipRequest { tearing: false,async_capable: true } }
+}
+
+test "worker: KMS head, direct to composed, cursor, capture and unplug fence stale choices" {
+    let f = plane_fixture(1)
+    let direct = propose_plane(f)
+    assert direct.direct && safe_plane(f,direct) && !safe_plane(plane_fixture(2),direct)
+    f.candidate.capture = true
+    assert !safe_plane(f,direct) && !propose_plane(f).direct
+    f.candidate.capture = false
+    f.request.tearing = true
+    f.request.hardware_cursor_active = true
+    f.cursor = .Some(CursorCommit { fb_id: 9,x: 4,y: 5,width: 32,height: 32 })
+    let clear = propose_plane(f)
+    assert !clear.direct && clear.flip.software_cursor && !clear.flip.async_flip && safe_plane(f,clear)
+    f.request.hardware_cursor_active = false
+    assert !safe_plane(f,clear) && propose_plane(f).flip.async_flip
+    f.connector.connected = false
+    assert !propose_plane(f).direct
+    f.connector.connected = true
+    f.composed = true
+    assert !safe_plane(f,direct) && !propose_plane(f).direct
+}
+
+test "worker: lock, reload and rollback invalidate both staged and released frames" {
+    let u = UpgradeState { enabled: true,invalid: false,h: Supervisor { live: "B",previous: "A",active: 2,epoch: 2,topology: 7 } }
+    let at = hub_stamp(u.h,2)
+    u.stamp = .Some(at)
+    assert current_frame(u,at,false) && !current_frame(u,at,true)
+    invalidate_worker(mut u)
+    assert !current_frame(u,at,false)
+    u.invalid = false
+    u.stamp = .Some(hub_stamp(u.h,2))
+    assert !current_frame(u,at,false)
+    let fresh = hub_stamp(u.h,2)
+    assert current_frame(u,fresh,false)
+    hub_lost(mut u.h,2,.Gone { status: 137 },25)
+    assert !current_frame(u,fresh,false) && u.h.phase == .Recovering
+}
+
+test "worker: KMS watchdog timeout leaves pending flip and release fence with hub until matching CRTC" {
+    provide { Session.Mock, Display.KmsTest(false), Renderer.Sim, KmsIo.Scripted } {
+        let k = KmsRuntime { drm_events: true,seat: SessionState { poll_descriptor: 4,events: [.Enable] } }
+        let renderer = RendererState.new([])?
+        let layout = LayoutState.new()
+        let floats = FloatingLayerState.new()
+        assert kms_dispatch(mut k,kms_test_node(),mut layout,mut floats,[],mut renderer,0)?
+        let .Some(card) = k.card else { assert false; return }
+        assert !k.heads.is_empty()
+        for h in mut k.heads {
+            let u = UpgradeState { enabled: true,invalid: false,h: Supervisor { live: "B",previous: "A",active: 2,epoch: 2 } }
+            let initial = kms_test_scene(h.mode)
+            request_plane(mut u,h,mut initial)
+            assert u.plan_due && initial.candidate.overlays
+            assert kms_frame(mut h,card,mut renderer,move initial,0)?.is_some()
+            h.dirty = true
+            let next = kms_test_scene(h.mode)
+            request_plane(mut u,h,mut next)
+            assert kms_frame(mut h,card,mut renderer,move next,20_000_000)?.is_some() && h.clock.pending
+            h.fence = 98
+            let at = hub_turn(mut u.h,1)?
+            h.worker_stamp = .Some(at)
+            hub_clock(mut u.h,1001)
+            assert u.h.phase == .Recovering && h.fence == 98 && h.clock.pending
+            assert !kms_complete(mut h,card.fd,40_000_000)
+            assert !kms_flip(mut h,card.fd,HwPageFlipC { crtc_id: 64 }) && h.fence == 98
+            assert kms_flip(mut h,card.fd,HwPageFlipC { crtc_id: h.clock.crtc_id,seq: 314,tv_sec: 1,tv_nsec: 123000 })
+            assert !h.clock.pending && h.fence == -1 && h.worker_stamp == .Some(at)
+        }
+        kms_pause(mut k)?
+    }
+}
+
+test "worker: two KMS heads drop stale plans across VT disable and modeset recovery" {
+    provide { Session.Mock, Display.KmsTest(true), Renderer.Sim, KmsIo.Scripted } {
+        let k = KmsRuntime { seat: SessionState { poll_descriptor: 4,events: [.Enable] } }
+        let renderer = RendererState.new([])?
+        let layout = LayoutState.new()
+        let floats = FloatingLayerState.new()
+        assert kms_dispatch(mut k,kms_test_node(),mut layout,mut floats,[],mut renderer,0)?
+        assert k.heads.len() == 2
+        let u = UpgradeState { enabled: true,invalid: false,h: Supervisor { live: "B",previous: "A",active: 2,epoch: 2 } }
+        let at = hub_stamp(u.h,2)
+        u.stamp = .Some(at)
+        for h in k.heads {
+            let scene = kms_test_scene(h.mode)
+            request_plane(mut u,h,mut scene)
+        }
+        assert u.planes.len() == 2
+        u.patch = .Some(DesktopPatch { planes: [propose_plane(f) for f in u.planes] })
+        k.seat.events = [.Disable]
+        let _ = kms_dispatch(mut k,kms_test_node(),mut layout,mut floats,[],mut renderer,1)?
+        invalidate_worker(mut u)
+        assert k.paused && u.planes.is_empty() && !current_frame(u,at,false)
+        k.seat.events = [.Enable]
+        let _ = kms_dispatch(mut k,kms_test_node(),mut layout,mut floats,[],mut renderer,2)?
+        assert !k.paused && k.heads.len() == 2
+        for h in k.heads {
+            let scene = kms_test_scene(h.mode)
+            request_plane(mut u,h,mut scene)
+            assert scene.candidate.overlays && scene.planned.is_none() && !scene.tearing
+        }
+        kms_pause(mut k)?
+    }
+}

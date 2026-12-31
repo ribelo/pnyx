@@ -1,0 +1,168 @@
+/// A scene batch is one immutable memfd. Its prefix is checked policy data,
+/// followed by tightly packed RGBA planes. The renderer never imports a
+/// Wayland buffer or participates in client release accounting.
+namespace pnyx
+
+priv const SCENE_BATCH: u32 = 0x31425350
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SceneBatch {
+    priv cursor: Option<PointerPlane> = .None
+    priv output: OutputId
+    priv layout: LayoutState
+    priv area: PixelRect
+    priv floats: Vec<FloatingWindow>
+    priv focus: Option<WinId>
+    priv overview: bool
+    priv decoration: DecorationConfig
+    priv background: u32
+    priv backdrop: u32
+    priv camera: i32
+    priv wallpaper: WallpaperConfig
+    priv clock: f32
+    priv planes: Vec<ScenePlane> = []
+}
+@derive(Copy,std.Json)
+priv struct ScenePlane {
+    priv id: WinId
+    priv mapping: u64
+    priv commit: u64
+    priv area: PixelRect
+    priv target: Option<WindowSize>
+    priv tree: bool
+    priv urgent: bool
+    priv progress: f32
+}
+priv struct PendingScene {
+    priv output: OutputId
+    priv stamp: Stamp
+    priv width: u32
+    priv height: u32
+    priv payload: Vec<u8>
+    priv commits: Vec<(bwl.SurfaceId,u64,bool)> = []
+}
+priv fn detached_scene(r: PnyxRuntime,id: OutputId,at: Stamp) -> PendingScene
+    needs { bwl.ScmSys,bwl.DmabufBackend } fails { Fault } {
+    let .Some(o) = r.layout.outputs.find({ item => item.id == id && item.connected }) else { fail .Stale }
+    if r.keys.locked || o.width.to_u64()*o.height.to_u64() > BODY_LIMIT/4 { fail .Capacity }
+    let batch = SceneBatch { output: id,layout: r.layout.clone(),area: usable(r.c,o),floats: r.floats.windows.clone(),
+        focus: r.floats.focused_floating,overview: r.overview,decoration: r.config.decoration.clone(),
+        background: r.config.layout.background_color ?? DESK_RGBA,backdrop: r.config.overview.backdrop_color | 255,
+        camera: o.workspaces[o.active_workspace].camera_main_px,wallpaper: if wallpaper_on(r,id) { r.config.wallpaper.clone() } else { WallpaperConfig {} },
+        clock: wall_time(r.config.wallpaper,r.wall_epoch ?? r.now,r.now) }
+    let pending = PendingScene { output: id,stamp: at,width: o.width,height: o.height,payload: [] }
+    let pixels = std.bytes.Bytes.new()
+    provide { bwl.SceneSource.Live } {
+        for w in r.windows {
+            if w.world != 1 || w.buffer == 0 || human_output(r,w.id) != .Some(id) { continue }
+            let root = surface_of(w.id)
+            let .Some(tree) = bwl.SceneSource.tree(r.c,root) else { continue }
+            let .Some(commit) = r.c.surface_commit(root) else { continue }
+            let visible = r.hits.any { h => h.0 == w.id && h.2 == id }
+            pending.commits.push((root,commit,visible))
+            if !visible && !r.overview { continue }
+            if batch.planes.len() >= 256 { fail .Capacity }
+            let shot = r.c.capture_window(root,true) catch { _ => fail .Render }
+            if shot.canvas.rgba.len() > BODY_LIMIT-pixels.len() { fail .Capacity }
+            pixels.push_bytes(shot.canvas.rgba)
+            let progress = if r.opening.get_view(w.id) is .Some(t) && t.is_active(r.now) { std.num.clamp(t.value(r.now),0.0,1.0) } else { 1.0f32 }
+            batch.planes.push(ScenePlane { id: w.id,mapping: tree.key.mapping,commit,progress,urgent: urgent_window(w),tree: tree.layers.len()>1,
+                target: if w.late_serial.is_none() { .Some(WindowSize { w: w.rect.w,h: w.rect.h }) } else { .None },
+                area: PixelRect { x: shot.origin_x,y: shot.origin_y,w: shot.canvas.width,h: shot.canvas.height } })
+        }
+    }
+    let header = OutputDrawHeader { output_id: id.raw,width: o.width,height: o.height,rect_count: 0,quad_count: 0,glyph_count: 0 }
+    if output_cursor(r,id,header) is .Some(q) {
+        let .Some(texture) = r.cursors.find({ t => t.output == id }) else { fail .Stale }
+        let .Some(image) = texture.detached else { fail .Render }
+        if image.rgba.len() > BODY_LIMIT-pixels.len() { fail .Capacity }
+        batch.cursor = .Some(PointerPlane { x: q.x,y: q.y,w: q.width,h: q.height,width: image.width,height: image.height })
+        pixels.push_bytes(image.rgba)
+    }
+    let text = std.json.encode(batch)
+    if text.len()+4 > BODY_LIMIT-pixels.len() { fail .Capacity }
+    let bytes = std.bytes.Bytes.new()
+    wire_text(mut bytes,text)?
+    bytes.push_bytes(pixels)
+    pending.payload = std.bytes.Bytes.into_vec(move bytes)
+    move pending
+}
+priv fn worker_graph(mut state: RendererState,raw: u64,r: Resource,bytes: [u8]) -> Vec<u8>
+    needs { Renderer,PnyxVk } fails { Fault,RendererError,LayoutError } {
+    let d = Decoder {}
+    let batch: SceneBatch = std.json.decode(batch_text(mut d,bytes)?) catch { _ => fail .Decode }
+    if batch.output.raw != r.slot || batch.planes.len() > 256 { fail .Decode }
+    let floats = FloatingLayerState { windows: batch.floats,focused_floating: batch.focus }
+    let input = SceneBuildInput { output_id: batch.output,overview_active: batch.overview,decoration: batch.decoration.clone(),
+        camera_main_px: batch.camera,sdf: has_sdf(batch.decoration),bg_rgba8: batch.background,backdrop_rgba8: batch.backdrop }
+    for i in 0..batch.planes.len() {
+        let p = batch.planes[i]
+        if p.area.w == 0 || p.area.h == 0 || p.area.w > 32768 || p.area.h > 32768 { fail .Decode }
+        let n = p.area.w.to_u64()*p.area.h.to_u64()*4
+        let offset = batch_plane(mut d,bytes,n)?
+        let image = i+1
+        Renderer.update_shm(mut state,image,p.area.w,p.area.h,bytes[offset..offset+n],[])?
+        input.windows.push(WindowRenderMeta { win_id: p.id,buffer_id: image,world_id: WorldId { raw: 1 },urgent: p.urgent,
+            target: p.target,progress: p.progress,has_sdf: input.sdf,image: .Some(WindowImage { area: p.area,tree: p.tree,
+                source: [0.0,0.0,p.area.w.to_f32(),p.area.h.to_f32()] }) })
+    }
+    if batch.cursor is .Some(cursor) {
+        if cursor.width == 0 || cursor.height == 0 || cursor.width > 4096 || cursor.height > 4096 { fail .Decode }
+        let n = cursor.width.to_u64()*cursor.height.to_u64()*4
+        let offset = batch_plane(mut d,bytes,n)?
+        Renderer.update_shm(mut state,CURSOR_TEX_BASE,cursor.width,cursor.height,bytes[offset..offset+n],[])?
+    }
+    if d.pos != bytes.len() { fail .Decode }
+    let tiles = desktop_geometry(batch.layout,batch.output,batch.area)?
+    for (id,rect) in tiles { input.tile_rects.insert(id,rect) }
+    let scene = merge_desktop(batch.layout,floats,move input,batch.area,[])?
+    if scene.draws.header.width != r.width || scene.draws.header.height != r.height { fail .Decode }
+    if batch.wallpaper.mode != .None { scene.draws.wallpaper = .Some((batch.wallpaper,batch.clock)) }
+    scene.draws.frames = [(w.z,w.rect) for w in scene.windows]
+    if batch.cursor is .Some(c) {
+        append_cursor(mut scene.draws,DrawQuad { buffer_id: CURSOR_TEX_BASE,x: c.x,y: c.y,width: c.w,height: c.h,opacity: 255,z: std.u32.MAX })
+    }
+    let graph = FramePlanInput { surfaces: scene.draws.header.quad_count,blur: batch.decoration.blur }
+    for w in scene.windows {
+        if w.redacted { graph.block_out.push(w.z); continue }
+        if has_sdf(batch.decoration) { graph.decor_items.push((w.z,window_style(batch.decoration,w.focused,WindowLook {},scene.scale_x120))) }
+    }
+    let sent = submit_graph(mut state,raw,plan_frame(graph),scene.draws)?
+    defer PnyxVk.close_fd(sent.sync_fd)
+    read_frame(mut state,scene.draws)?
+}
+
+priv fn invalidate_worker(mut u: UpgradeState) {
+    u.planes.clear()
+    u.plan_due = false
+    u.invalid = true
+    u.stamp = .None
+    u.h.topology = u.h.topology.saturating_add(1)
+}
+priv fn current_frame(u: UpgradeState,at: Stamp,locked: bool) -> bool {
+    !locked && !u.invalid && u.h.active != 0 && u.h.active == at.epoch && u.h.topology == at.topology && u.stamp == .Some(at)
+}
+
+priv service SceneExchange default LocalFrames {
+    fn enqueue(mut r: PnyxRuntime,id: OutputId,at: Stamp) -> bool
+}
+priv layer LocalFrames: SceneExchange {
+    fn enqueue(mut r: PnyxRuntime,id: OutputId,at: Stamp) -> bool { false }
+}
+priv layer DetachedFrames: SceneExchange needs { bwl.ScmSys,bwl.DmabufBackend } {
+    fn enqueue(mut r: PnyxRuntime,id: OutputId,at: Stamp) -> bool {
+        let .Ok(batch) = try detached_scene(r,id,at) else { return false }
+        r.upgrade.frames.push(move batch)
+        true
+    }
+}
+
+@derive(Copy,std.Json)
+priv struct PointerPlane {
+    priv x: i32
+    priv y: i32
+    priv w: u32
+    priv h: u32
+    priv width: u32
+    priv height: u32
+}

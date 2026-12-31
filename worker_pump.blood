@@ -128,6 +128,7 @@ priv fn active_worker(mut f: Fleet,mut r: PnyxRuntime,software: bool,now: u64)
                 let patch = decode_patch(p,reply.at)?
                 if r.upgrade.h.pending != .Some(reply.at) { fail .Stale }
                 if reply.at.topology != r.upgrade.h.topology { r.upgrade.h.pending = .None; return }
+                check_desktop(r,patch)?
                 let _ = hub_commit(mut r.upgrade.h,reply.at,p.clone())?
                 let changed = r.upgrade.patch != .Some(patch.clone())
                 r.upgrade.stamp = .Some(reply.at)
@@ -144,7 +145,8 @@ priv fn active_worker(mut f: Fleet,mut r: PnyxRuntime,software: bool,now: u64)
             .Worker(.Released(image)) => {
                 if f.submitted != .Some(image) || rights.files.len() != 1 { fail .Stale }
                 f.submitted = .None
-                if reply.at.topology != r.upgrade.h.topology || r.keys.locked || r.upgrade.invalid {
+                if !current_frame(r.upgrade,reply.at,r.keys.locked) || !r.upgrade.feedback.any({ item => item.0.raw == image.slot && item.1 == reply.at }) {
+                    r.upgrade.feedback.retain { item => item.0.raw != image.slot }
                     r.blocked_hosts.retain { v => v.raw != image.slot }
                     r.dirty = true
                     return
@@ -160,7 +162,8 @@ priv fn active_worker(mut f: Fleet,mut r: PnyxRuntime,software: bool,now: u64)
         return
     }
     if r.upgrade.h.pending.is_some() || r.upgrade.h.phase == .Shadow { return }
-    if r.upgrade.invalid || now >= f.tick_ms {
+    if r.upgrade.invalid || r.upgrade.plan_due || now >= f.tick_ms {
+        r.upgrade.plan_due = false
         let at = hub_turn(mut r.upgrade.h,now)?
         if !WorkerIo.send(mut f.serving,turn_msg(at,r.upgrade.h.through,r.now,seed_desktop(r,software)),[])? {
             r.upgrade.h.pending = .None
@@ -168,13 +171,21 @@ priv fn active_worker(mut f: Fleet,mut r: PnyxRuntime,software: bool,now: u64)
         }
         f.tick_ms = now.saturating_add(if r.upgrade.h.phase == .Probation { 100 } else { 500 })
     } else if !r.upgrade.frames.is_empty() && !r.keys.locked {
-        let (id,canvas) = r.upgrade.frames[0]
-        let at = hub_stamp(r.upgrade.h,f.serving.epoch)
-        let resource = Resource { slot: id.raw,generation: at.epoch,commit: r.seq,width: canvas.width,height: canvas.height,
-            fourcc: 0,stride: canvas.width*4,offset: 0,modifier: 0 }
-        let fd = bwl.memfd_from_bytes(c"pnyx-source",canvas.rgba,true) catch { _ => fail .Capacity }
+        let batch: view PendingScene = r.upgrade.frames[0]
+        if !current_frame(r.upgrade,batch.stamp,r.keys.locked) {
+            let id = batch.output
+            r.blocked_hosts.retain { v => v != id }
+            r.upgrade.frames.drop_front(1)
+            r.dirty = true
+            return
+        }
+        let at = batch.stamp
+        let resource = Resource { slot: batch.output.raw,generation: at.epoch,commit: r.seq,width: batch.width,height: batch.height,
+            fourcc: SCENE_BATCH,stride: batch.width*4,offset: 0,modifier: batch.payload.len() }
+        let fd = bwl.memfd_from_bytes(c"pnyx-source",batch.payload,true) catch { _ => fail .Capacity }
         defer PnyxHw.fd_close(std.os.into_raw(move fd))
         if WorkerIo.send(mut f.serving,Envelope { at,payload: .Hub(.Resources(resource)) },[fd.borrow().raw_fd()])? {
+            r.upgrade.feedback.push((batch.output,at,batch.commits.clone()))
             r.upgrade.frames.drop_front(1)
             f.submitted = .Some(resource)
             f.frame_due = now.saturating_add(1500)
@@ -226,7 +237,8 @@ priv fn pump_workers(mut f: Fleet,mut r: PnyxRuntime,software: bool)
         r.dirty = true
     }
     if r.keys.locked || r.upgrade.invalid {
-        for (id,_) in r.upgrade.frames { r.blocked_hosts.retain { v => v != id } }
+        for batch in r.upgrade.frames { r.blocked_hosts.retain { v => v != batch.output } }
+        r.upgrade.feedback.clear()
         for (id,_) in r.upgrade.completed { r.blocked_hosts.retain { v => v != id } }
         r.upgrade.frames.clear()
         r.upgrade.completed.clear()
