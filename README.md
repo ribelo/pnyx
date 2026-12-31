@@ -96,6 +96,10 @@ MIT. See [LICENSE](LICENSE).
 
 ## Live worker upgrade (experimental)
 
+![pnyx live worker upgrade and automatic rollback](assets/live-worker-upgrade.webp)
+
+<sub>Recorded live in real time (1x) from nested <code>pnyx</code>: typing in an unsaved buffer across <code>pnyx msg upgrade</code> (epoch 1 to 2) and <code>kill -9</code> rollback to epoch 3 with the same client PID and zero Wayland reconnects.</sub>
+
 Use the Human control socket to start an upgrade and watch it finish:
 
     pnyx msg upgrade /absolute/path/to/pnyx
