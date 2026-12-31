@@ -88,7 +88,7 @@ pnyx mcp --socket "$XDG_RUNTIME_DIR/pnyx-agent-1.ctl"
 
 `0.0.1-dev` experimental, Linux `x86_64` only. Nested and headless Vulkan sessions are verified live against `foot`, Firefox, Chrome, Rnote, Mousepad, and `xwayland-satellite`. Bare-metal multi-monitor `--kms` bringup is implemented and tested against connector fixtures; physical TTY sign-off is in progress. Screen capture (`wlr-screencopy-v1`, `ext-image-copy-capture-v1`) is SHM-only for now.
 
-Part of the Blood Wayland stack alongside [`bwl`](https://github.com/ribelo/bwl) and [`argos`](https://github.com/ribelo/argos).
+Part of the Pure-Blood Wayland stack alongside [`bwl`](https://github.com/ribelo/bwl) (protocol & multi-World core), [`argos`](https://github.com/ribelo/argos) (headless Agent WM), and [`skybleed`](https://github.com/ribelo/skybleed) (visual reflex runner).
 
 ## License
 
@@ -100,6 +100,11 @@ Use the Human control socket to start an upgrade and watch it finish:
 
     pnyx msg upgrade /absolute/path/to/pnyx
     pnyx msg upgrade-status
+
+| Boundary | Persistent Hub | Replaceable Worker |
+|---|---|---|
+| **Owns** | Wayland client sockets, window state, seats & held keys/buttons, effect application, KMS validation & submission, local/fallback/shell/Agent/locked/effect rendering | Workspace geometry projection, configured key-action selection, KMS plane/flip planning, detached Vulkan rendering for plain nested windows |
+| **Crash impact** | Ends the Wayland session | Automatic rollback to the sealed rollback image on a fresh epoch; clients stay connected and held input state is preserved |
 
 The JSON-RPC methods are `upgrade` with `{"path":"/absolute/path/to/pnyx"}` and
 `upgrade_status`. Only give the hub trusted native executables. The initial
